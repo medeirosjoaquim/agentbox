@@ -12,7 +12,7 @@ import type { Store } from './store.ts';
 const run = promisify(execFile);
 
 /** How long one `msb` call may take before it is killed, so none can hang the hub. Milliseconds. A VM's creation: `vmCreateTimeoutMs`. */
-export const MSB_TIMEOUTS = { start: 2 * 60_000, exec: 60_000, stop: 45_000, forceStop: 30_000, ls: 30_000, rm: 60_000 };
+export const MSB_TIMEOUTS = { start: 2 * 60_000, exec: 60_000, stop: 45_000, forceStop: 30_000, ls: 30_000, inspect: 30_000, rm: 60_000 };
 
 /** `signal` ends the call early: shutdown uses it on a command that does not return. */
 const msb = (args: string[], timeout: number, signal?: AbortSignal) =>
@@ -133,6 +133,26 @@ export const removeVm = (name: string) => msb(['rm', '-f', '-q', name], MSB_TIME
 export async function listVms(...filters: string[]): Promise<string[]> {
   const args = filters.flatMap((f) => (f.startsWith('--') ? [f] : ['--label', f]));
   return (await msb(['ls', '-q', '--label', 'app=agentbox', ...args], MSB_TIMEOUTS.ls)).stdout.split('\n').filter(Boolean);
+}
+
+/**
+ * The running VMs this hub stops with itself: those with its label, and those named in `names` that were made before
+ * hubs labelled theirs. `msb ls` selects a label only by value, so a VM without this hub's label is asked itself.
+ * One whose labels cannot be read counts as another hub's, and is left alone.
+ */
+export async function vmsToStop(names: string[], cfg: HubConfig): Promise<string[]> {
+  const labelled = await listVms('--running', hubLabel(cfg));
+  const unknown = (await listVms('--running')).filter((name) => names.includes(name) && !labelled.includes(name));
+  const older = await Promise.all(unknown.map(async (name) => (await predatesHubLabels(name)) ? name : null));
+  return [...labelled, ...older.filter((name) => name !== null)];
+}
+
+/** Whether the VM carries no hub label at all, as one made before hubs labelled theirs. */
+async function predatesHubLabels(name: string) {
+  try {
+    const labels = JSON.parse((await msb(['inspect', '--format', 'json', name], MSB_TIMEOUTS.inspect)).stdout).config?.labels;
+    return typeof labels === 'object' && labels !== null && !Array.isArray(labels) && !('agentbox.hub' in labels);
+  } catch { return false; }
 }
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };

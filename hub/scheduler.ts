@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AcpAgent } from './acp.ts';
-import { hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm } from './agents.ts';
+import { hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
 import type { AgentConfig, HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
 import { notify } from './notify.ts';
@@ -146,9 +146,9 @@ export class Scheduler {
       this.abort.abort();
       await within(pending, CLEANUP_MS); // a cut off creation removes its half-made VM
     }
-    // A VM can be up without a turn in this run: just created, or left by an earlier one.
+    // A VM can be up without a turn in this run: just created, or left by an earlier run, or by an earlier version.
     const up = this.workers.some((w) => w.cfg.runner === 'msb')
-      ? await listVms('--running', hubLabel(this.cfg)).catch((e: Error) => { console.log(`[hub] could not list VMs: ${e.message}`); return []; })
+      ? await vmsToStop(this.workers.filter((w) => w.cfg.runner === 'msb').map((w) => w.cfg.name), this.cfg).catch((e: Error) => { console.log(`[hub] could not list VMs: ${e.message}`); return []; })
       : [];
     await Promise.all(this.workers.filter((w) => this.active!.has(w) || up.includes(w.cfg.name)).map((w) => this.halt(w)));
   }

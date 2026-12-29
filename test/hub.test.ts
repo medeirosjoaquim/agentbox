@@ -962,6 +962,8 @@ case $cmd in
   stop) [ ! -e "$d/hang-stop" ] || [[ " $* " == *" -f "* ]] || exec sleep 60; rm -f "$d/vms/\${!#}/up";;
   start) [ ! -e "$d/broken" ] || { echo 'error: incomplete creation' >&2; exit 1; }; touch "$d/vms/\${!#}/up"; [ ! -e "$d/hang-start" ] || exec sleep 60;;
   exec) [ ! -e "$d/broken" ];;
+  inspect) n=\${!#}; [ -d "$d/vms/$n" ] || exit 1; l=$(sed -n 's/^\\(.*\\)=\\(.*\\)$/"\\1":"\\2"/p' "$d/vms/$n/labels" | paste -sd, -)
+    echo "{\\"config\\":{\\"labels\\":{$l}}}";;
 esac
 `;
 function fakeMsb() {
@@ -1506,4 +1508,21 @@ echo "msb $*" >> "${dir}/calls"
       assert.deepEqual(readdirSync(tmp), []);
     });
   } finally { delete process.env.TMPDIR; }
+});
+
+test('shutdown stops a running VM made before hub labels, and still not one of another hub', async () => {
+  const msb = fakeMsb();
+  await withPath(msb.PATH, async () => {
+    const { scheduler, cfg, store } = await hub({ agents: ['coder', 'reviewer', 'planner'].map((n) => agent(n, { runner: 'msb' })) });
+    await createVm(cfg.agents[0]!, { ...cfg, db: '/elsewhere/hub.db' }, store); // another hub's, by its label
+    await createVm(cfg.agents[1]!, cfg, store); // this hub's
+    // Running, with no turn in this run, and labelled before hubs added their own: only app=agentbox.
+    mkdirSync(join(msb.dir, 'vms', 'planner'));
+    writeFileSync(join(msb.dir, 'vms', 'planner', 'labels'), 'app=agentbox\n');
+    writeFileSync(join(msb.dir, 'vms', 'planner', 'up'), '');
+    await scheduler.stop();
+    assert.equal(msb.has('vms/coder/up'), true);
+    assert.equal(msb.has('vms/reviewer/up'), false);
+    assert.equal(msb.has('vms/planner/up'), false);
+  });
 });
