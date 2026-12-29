@@ -233,7 +233,9 @@ test('hub tokens stay out of the command line', () => {
 test('msb exec streams, so ACP and git get replies while the pipe is open', () => {
   const [a] = parseConfig({ agents: [{ name: 'c', kind: 'pi', role: 'coder', runner: 'msb' }] }).agents;
   // Without --stream, msb 0.8.7 returns output only when the command exits, and both protocols hang.
-  for (const argv of [launchSpec(a!, 7777, 'tok').argv, execPrefix(a!)]) assert.ok(argv.includes('--stream'), argv.join(' '));
+  for (const argv of [launchSpec(a!, 7777, 'tok').argv, execPrefix(a!)]) {
+    assert.ok(argv.slice(0, argv.indexOf('--')).includes('--stream'), argv.join(' ')); // after `--` msb would ignore it
+  }
 });
 
 test('approved work becomes a draft PR; unsafe or unapproved work does not', async () => {

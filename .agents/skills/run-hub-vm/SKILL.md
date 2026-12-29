@@ -55,7 +55,7 @@ msb image ls                     # is agentbox:latest loaded?
 ```
 
 For one VM: `msb logs <agent> --source all --tail 50`, `msb inspect <agent>`,
-`msb exec --no-tty <agent> -- <command>`.
+`msb exec --no-stdin <agent> -- <command>`.
 
 | Symptom | Cause and fix |
 |---|---|
@@ -69,6 +69,6 @@ For one VM: `msb logs <agent> --source all --tail 50`, `msb inspect <agent>`,
 | `429 ... Token Plan usage limit reached` from MiniMax | the plan's quota is used up; the user tops it up or waits |
 | `[agent] error: ...` in hub output | the turn failed and is retried; read `msb logs` for that agent |
 
-To test a provider without the hub (costs one model call): `msb exec --no-tty <agent> -- pi -p "Reply OK"`.
+To test a provider without the hub (costs one model call): `msb exec --no-stdin <agent> -- pi -p "Reply OK"`.
 
 `msb` is beta. Confirm a flag with `msb <command> --help` before relying on it.
