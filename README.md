@@ -186,8 +186,12 @@ or VM size: those come from `harnesses` in your config. The hub also enforces `m
 It wakes when you write, a task ends or an agent is ready, and after `checkInMs` if work is open but quiet.
 
 When a turn is cut off (cancel, `turnTimeoutMs`) or fails, the hub stops the agent's VM, so no command it
-started keeps running; Ctrl-C on the hub does the same for busy and idle agents. Files and the saved session stay
+started keeps running; Ctrl-C on the hub stops every agent's VM. Files and the saved session stay
 on the VM's disk, and the next turn starts it again. Background processes, such as a dev server, do not come back.
+Ctrl-C waits at most `shutdownTimeoutMs` (30 s) for a VM that is being created or started, then ends that and stops
+the VMs; a second Ctrl-C quits at once and can leave VMs running.
+A turn cut off by Ctrl-C does not count against `maxAttempts`; one cut off by a hub crash does.
+A VM whose creation or setup was interrupted is removed, at once or at the next start, and created again.
 
 Without `orchestrator`, list fixed `agents` yourself and queue work with `npm run cli -- add`.
 

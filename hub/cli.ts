@@ -1,4 +1,4 @@
-import { createVm, listVms, removeVm } from './agents.ts';
+import { ensureVm, listVms, removeVm } from './agents.ts';
 import { CONFIG_PATH, loadConfig } from './config.ts';
 import { duration } from './format.ts';
 import { fileURLToPath } from 'node:url';
@@ -143,11 +143,8 @@ switch (cmd) {
   case 'up': {
     const vms = cfg.agents.filter((a) => a.runner === 'msb');
     for (const n of args) if (!vms.some((a) => a.name === n)) die(`Unknown VM agent "${n}"`);
-    const existing = await listVms();
     for (const a of vms.filter((a) => (!args.length || args.includes(a.name)))) {
-      if (existing.includes(a.name)) { console.log(`${a.name}: already exists`); continue; }
-      await createVm(a, cfg);
-      console.log(`${a.name}: created`);
+      console.log(`${a.name}: ${(await ensureVm(a, cfg, store)) ? 'created' : 'already exists'}`);
     }
     break;
   }
@@ -156,6 +153,7 @@ switch (cmd) {
     for (const n of args) {
       if (!cfg.agents.some((a) => a.name === n && a.runner === 'msb')) die(`Unknown VM agent "${n}"`);
       await removeVm(n);
+      store.dropCreation(n);
       console.log(`${n}: removed`);
     }
     break;

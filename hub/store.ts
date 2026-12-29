@@ -70,6 +70,21 @@ export class Store {
   }
   removeSpawned(name: string) { this.run('DELETE FROM spawned WHERE name = ?', name); }
 
+  // --- VM creation ---
+  creation(name: string) { return this.get<{ id: string; pid: number }>('SELECT id, pid FROM creating WHERE name = ?', name); }
+  /** Returns the pid of another live process that is creating this VM; then nothing is recorded. */
+  startCreation(name: string, id: string, alive: (pid: number) => boolean = () => false): number | undefined {
+    return this.tx(() => {
+      const other = this.creation(name);
+      if (other && other.pid !== process.pid && alive(other.pid)) return other.pid;
+      this.run('INSERT OR REPLACE INTO creating VALUES (?, ?, ?)', name, id, process.pid);
+      return undefined;
+    });
+  }
+  endCreation(name: string, id: string) { this.run('DELETE FROM creating WHERE name = ? AND id = ?', name, id); }
+  /** The VM was deleted, so there is nothing left to finish. */
+  dropCreation(name: string) { this.run('DELETE FROM creating WHERE name = ?', name); }
+
   recordTurn(name: string) { this.run('INSERT INTO turns (agent) VALUES (?)', name); }
   turnsLastHour(name: string) {
     return this.get<{ n: number }>('SELECT count(*) n FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600', name)!.n;
@@ -146,6 +161,9 @@ export class Store {
   addAttempt(id: number) {
     return this.get<{ attempts: number }>('UPDATE tasks SET attempts = attempts + 1 WHERE id = ? RETURNING attempts', id)!.attempts;
   }
+  markInterrupted(id: number) { this.run('INSERT OR IGNORE INTO interrupted VALUES (?)', id); }
+  /** True once after markInterrupted. */
+  takeInterrupted(id: number) { return Number(this.run('DELETE FROM interrupted WHERE task_id = ?', id).changes) > 0; }
   finish(id: number, status: 'done' | 'failed', summary: string, commit: string | null, outcome: Outcome = status) {
     this.tx(() => {
       this.run('UPDATE tasks SET status = ?, summary = ?, commit_sha = ? WHERE id = ?', status, summary, commit, id);
@@ -156,7 +174,10 @@ export class Store {
   retry(id: number) {
     return this.tx(() => {
       const retried = Number(this.run("UPDATE tasks SET status = 'ready', owner = NULL, attempts = 0, prepared = 0 WHERE id = ? AND status = 'failed'", id).changes) > 0;
-      if (retried) this.run('DELETE FROM task_outcomes WHERE task_id = ?', id);
+      if (retried) {
+        this.run('DELETE FROM task_outcomes WHERE task_id = ?', id);
+        this.run('DELETE FROM interrupted WHERE task_id = ?', id); // must not excuse an attempt of the new run
+      }
       return retried;
     });
   }

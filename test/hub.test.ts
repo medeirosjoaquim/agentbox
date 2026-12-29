@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync, execSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -13,7 +14,7 @@ import { Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration } from '../hub/format.ts';
 import { startServer } from '../hub/server.ts';
-import { createArgs, execPrefix, launchSpec } from '../hub/agents.ts';
+import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, startVm, stopVm } from '../hub/agents.ts';
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import { Repo } from '../hub/repo.ts';
 import { secretConf } from '../hub/secrets.ts';
@@ -166,7 +167,7 @@ shift; exec "$@"
     const path = process.env.PATH;
     process.env.PATH = `${join(dir, 'bin')}:${path}`;
     try {
-      const { store } = await hub({
+      const { store, scheduler } = await hub({
         repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') },
         agents: [agent('coder', { cwd: join(dir, 'w1'), runner }), agent('reviewer', { cwd: join(dir, 'w2'), runner })],
       });
@@ -178,6 +179,7 @@ shift; exec "$@"
       assert.equal(store.task(c)!.status, 'done');
       assert.equal(sh(`git --git-dir repo.git show task/${a}:login.txt`), 'login');
       assert.equal(sh('git -C src log --oneline | wc -l'), '1'); // your repo is never written to
+      await scheduler.stop();
     } finally { process.env.PATH = path; }
   });
 }
@@ -809,4 +811,287 @@ esac
   } finally {
     process.env.PATH = path;
   }
+});
+
+// A stand-in msb that remembers its VMs. Each is a folder with its labels; `up` marks a running one.
+const MSB = `#!/bin/bash
+d=$(dirname "$0"); cmd=$1; shift; mkdir -p "$d/vms"
+case $cmd in
+  create) while [ $# -gt 0 ]; do case $1 in --name) n=$2; shift;; --label) l="$l$2 "; shift;; esac; shift; done
+    mkdir "$d/vms/$n" && echo "$l" | tr ' ' '\\n' > "$d/vms/$n/labels" && : > "$d/vms/$n/up"
+    [ ! -e "$d/hang" ] || exec sleep 60;;
+  ls) for v in "$d"/vms/*; do
+      [ -d "$v" ] || continue; ok=1; args=("$@")
+      for ((i=0; i<$#; i++)); do
+        [ "\${args[i]}" != --label ] || grep -qxF -- "\${args[i+1]}" "$v/labels" || ok=
+        [ "\${args[i]}" != --running ] || [ -e "$v/up" ] || ok=
+      done
+      [ -z "$ok" ] || basename "$v"
+    done;;
+  rm) rm -r "$d/vms/\${!#}"; echo "\${!#}" >> "$d/removed";;
+  stop) [ ! -e "$d/hang-stop" ] || [[ " $* " == *" -f "* ]] || exec sleep 60; rm -f "$d/vms/\${!#}/up";;
+  start) [ ! -e "$d/broken" ] || { echo 'error: incomplete creation' >&2; exit 1; }; touch "$d/vms/\${!#}/up"; [ ! -e "$d/hang-start" ] || exec sleep 60;;
+  exec) [ ! -e "$d/broken" ];;
+esac
+`;
+function fakeMsb() {
+  const dir = mkdtempSync(join(tmpdir(), 'msb-'));
+  writeFileSync(join(dir, 'msb'), MSB);
+  chmodSync(join(dir, 'msb'), 0o755);
+  const has = (p: string) => existsSync(join(dir, p));
+  const removed = () => (has('removed') ? readFileSync(join(dir, 'removed'), 'utf8').trim().split('\n') : []);
+  return { dir, has, removed, PATH: `${dir}:${process.env.PATH}` };
+}
+
+/** The real hub process, in its own process group like one started from a terminal. */
+function hubProcess(dir: string, PATH: string) {
+  const p = spawn(process.execPath, [fileURLToPath(new URL('../hub/main.ts', import.meta.url))],
+    { detached: true, env: { ...process.env, PATH, HUB_CONFIG: join(dir, 'hub.config.json') }, stdio: 'ignore' });
+  const exited = new Promise<void>((r) => p.once('exit', () => r()));
+  after(() => { try { process.kill(-p.pid!, 'SIGKILL'); } catch { /* already gone */ } });
+  return {
+    exited,
+    /** To the hub alone, as `kill <pid>` does; `signal` reaches its whole group, as Ctrl-C does. */
+    kill: (s: NodeJS.Signals) => process.kill(p.pid!, s),
+    signal: async (s: NodeJS.Signals) => { process.kill(-p.pid!, s); await exited; },
+  };
+}
+
+for (const signal of ['SIGINT', 'SIGKILL'] as const) {
+  test(`${signal} while a VM is being created: it is never reused half-made`, async () => {
+    const msb = fakeMsb();
+    writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: port++, agents: [agent('coder', { runner: 'msb' })] }));
+    writeFileSync(join(msb.dir, 'hang'), '');
+    const first = hubProcess(msb.dir, msb.PATH);
+    await until(() => msb.has('vms/coder/up'));
+    await first.signal(signal);
+    // Ctrl-C cleans up at once. A killed hub cannot, so the next start does.
+    assert.equal(msb.has('vms/coder'), signal === 'SIGKILL');
+    unlinkSync(join(msb.dir, 'hang'));
+    const second = hubProcess(msb.dir, msb.PATH);
+    const store = new Store(join(msb.dir, 'hub.db'));
+    await until(() => msb.has('vms/coder') && !store.creation('coder'));
+    assert.deepEqual(msb.removed(), ['coder']);
+    await second.signal('SIGINT');
+    assert.equal(msb.has('vms/coder/up'), false);
+  });
+}
+
+test('only the unfinished VM itself is replaced, never another of the same name', async () => {
+  const msb = fakeMsb();
+  const cfg = parseConfig({ agents: [agent('coder', { runner: 'msb' })] });
+  const store = new Store(join(msb.dir, 'hub.db'));
+  const path = process.env.PATH;
+  process.env.PATH = msb.PATH;
+  try {
+    store.startCreation('coder', 'interrupted');
+    mkdirSync(join(msb.dir, 'vms', 'coder'), { recursive: true }); // made later, by hand or by another config
+    writeFileSync(join(msb.dir, 'vms', 'coder', 'labels'), 'app=agentbox\nagentbox.creation=other\n');
+    assert.equal(await ensureVm(cfg.agents[0]!, cfg, store), false);
+    assert.deepEqual(msb.removed(), []);
+
+    writeFileSync(join(msb.dir, 'broken'), '');
+    await assert.rejects(startVm(cfg.agents[0]!), /error: incomplete creation\nTo replace it.*npm run cli -- rm coder$/);
+  } finally { process.env.PATH = path; }
+});
+
+test('shutdown stops a running VM that had no turn', async () => {
+  const msb = fakeMsb();
+  const path = process.env.PATH;
+  process.env.PATH = msb.PATH;
+  try {
+    const { scheduler, store, cfg } = await hub({ agents: [agent('coder', { runner: 'msb' })] });
+    await ensureVm(cfg.agents[0]!, cfg, store);
+    assert.ok(msb.has('vms/coder/up'));
+    await scheduler.stop();
+    assert.equal(msb.has('vms/coder/up'), false);
+  } finally { process.env.PATH = path; }
+});
+
+test('restarts do not use up attempts, but a task that keeps failing still gives up', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'restart-'));
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ port: port++, tickMs: 20, maxAttempts: 2, agents: [agent('coder')] }));
+  const store = new Store(join(dir, 'hub.db'));
+  const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  for (let turns = 1; turns <= 3; turns++) {
+    const run = hubProcess(dir, process.env.PATH!);
+    await until(() => store.task(a)!.prepared === 1 && store.turnsLastHour('coder') === turns);
+    await run.signal('SIGINT');
+  }
+  assert.equal(store.task(a)!.attempts, 0);
+  assert.equal(store.task(a)!.status, 'running');
+  // A hub that dies instead counts, so a task that takes it down every time does not loop forever.
+  for (let turns = 4; turns <= 5; turns++) {
+    const run = hubProcess(dir, process.env.PATH!);
+    await until(() => store.turnsLastHour('coder') === turns);
+    await run.signal('SIGKILL');
+  }
+  const last = hubProcess(dir, process.env.PATH!);
+  await until(() => store.task(a)!.status === 'failed');
+  await last.signal('SIGINT');
+});
+
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const exitsSoon = async (run: { exited: Promise<void> }) => assert.equal(await Promise.race([run.exited.then(() => true), pause(10_000).then(() => false)]), true, 'the hub did not exit');
+
+async function withPath<T>(path: string, fn: () => Promise<T>) {
+  const before = process.env.PATH;
+  process.env.PATH = path;
+  try { return await fn(); } finally { process.env.PATH = before; }
+}
+
+test('no turn starts once SIGTERM arrived, even while a spawned VM is still being created', async () => {
+  const msb = fakeMsb();
+  const harness = { kind: 'custom', command: fake, cwd: process.cwd() };
+  writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({
+    port: port++, tickMs: 20, shutdownTimeoutMs: 1500, orchestrator: 'lead',
+    harnesses: { lead: { ...harness, runner: 'local' }, fake: { ...harness, runner: 'msb' } }, agents: [agent('coder')],
+  }));
+  writeFileSync(join(msb.dir, 'hang'), '');
+  const store = new Store(join(msb.dir, 'hub.db'));
+  const run = hubProcess(msb.dir, msb.PATH);
+  store.send({ from: 'human', to: 'orchestrator-lead', body: 'LOGIN GOAL', taskId: null });
+  await until(() => msb.has('vms/coder-1/up'));
+  run.kill('SIGTERM');
+  await pause(300);
+  const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  await pause(500);
+  assert.equal(store.task(a)!.status, 'ready');
+  assert.equal(store.turnsLastHour('coder'), 0);
+  // `msb create` never returns: it is ended and the half-made VM removed.
+  await exitsSoon(run);
+  assert.deepEqual(msb.removed(), ['coder-1']);
+});
+
+test('SIGTERM ends a hub whose `msb start` hangs, and stops the VM', async () => {
+  const msb = fakeMsb();
+  writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: port++, tickMs: 20, shutdownTimeoutMs: 500, agents: [agent('coder', { runner: 'msb' })] }));
+  writeFileSync(join(msb.dir, 'hang-start'), '');
+  const store = new Store(join(msb.dir, 'hub.db'));
+  const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  const run = hubProcess(msb.dir, msb.PATH);
+  await until(() => store.turnsLastHour('coder') === 1 && msb.has('vms/coder/up'));
+  await pause(200);
+  run.kill('SIGTERM');
+  await exitsSoon(run);
+  assert.equal(msb.has('vms/coder/up'), false);
+  assert.equal(store.task(a)!.attempts, 0);
+});
+
+test('msb calls that hang are ended, and a stop that hangs is forced', async () => {
+  const msb = fakeMsb();
+  const cfg = parseConfig({ agents: [agent('coder', { runner: 'msb' })] });
+  const store = new Store(join(msb.dir, 'hub.db'));
+  const before = { ...MSB_TIMEOUTS };
+  Object.assign(MSB_TIMEOUTS, { create: 500, start: 500, stop: 500 });
+  try {
+    await withPath(msb.PATH, async () => {
+      const began = Date.now();
+      writeFileSync(join(msb.dir, 'hang'), '');
+      await assert.rejects(createVm(cfg.agents[0]!, cfg, store));
+      assert.equal(msb.has('vms/coder'), false);
+      unlinkSync(join(msb.dir, 'hang'));
+      await createVm(cfg.agents[0]!, cfg, store);
+      writeFileSync(join(msb.dir, 'hang-start'), '');
+      writeFileSync(join(msb.dir, 'broken'), '');
+      await assert.rejects(startVm(cfg.agents[0]!), /does not start/);
+      writeFileSync(join(msb.dir, 'hang-stop'), '');
+      await stopVm(cfg.agents[0]!);
+      assert.equal(msb.has('vms/coder/up'), false);
+      assert.ok(Date.now() - began < 20_000);
+    });
+  } finally { Object.assign(MSB_TIMEOUTS, before); }
+});
+
+test('an agent gets no turn until the creation of its VM has finished', async () => {
+  const msb = fakeMsb();
+  await withPath(msb.PATH, async () => {
+    const { store, scheduler } = await hub({ agents: [agent('coder', { runner: 'msb' })] });
+    store.startCreation('coder', 'half');
+    const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
+    await pause(300);
+    assert.equal(store.turnsLastHour('coder'), 0);
+    assert.equal(store.task(a)!.status, 'ready');
+    assert.equal(scheduler.progress()[0]!.state, 'waiting for its VM');
+    store.endCreation('coder', 'half');
+    await until(() => store.turnsLastHour('coder') > 0);
+    await scheduler.stop();
+  });
+});
+
+test('a record left for another VM of the name is cleared, and so is one of a removed VM', async () => {
+  const msb = fakeMsb();
+  const cfg = parseConfig({ agents: [agent('coder', { runner: 'msb' })] });
+  const store = new Store(join(msb.dir, 'hub.db'));
+  await withPath(msb.PATH, async () => {
+    await createVm(cfg.agents[0]!, cfg, store);
+    store.startCreation('coder', 'gone'); // this process is the creator, so it is not another live one
+    await ensureVm(cfg.agents[0]!, cfg, store);
+    assert.equal(store.creation('coder'), undefined);
+  });
+  writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ agents: [agent('coder', { runner: 'msb' })] }));
+  store.startCreation('coder', 'left');
+  const cli = spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'rm', 'coder'],
+    { env: { ...process.env, PATH: msb.PATH, HUB_CONFIG: join(msb.dir, 'hub.config.json') } });
+  assert.equal(cli.status, 0, String(cli.stderr));
+  assert.equal(store.creation('coder'), undefined);
+});
+
+test('a second process cannot take over a VM creation that is running', async () => {
+  const msb = fakeMsb();
+  const cfg = parseConfig({ agents: [agent('coder', { runner: 'msb' })] });
+  const store = new Store(join(msb.dir, 'hub.db'));
+  const other = spawn('sleep', ['30']);
+  try {
+    store.startCreation('coder', 'theirs');
+    const db = new DatabaseSync(join(msb.dir, 'hub.db'));
+    db.prepare('UPDATE creating SET pid = ?').run(other.pid!);
+    db.close();
+    await withPath(msb.PATH, () => assert.rejects(createVm(cfg.agents[0]!, cfg, store), /is being created by process/));
+    assert.equal(store.creation('coder')!.id, 'theirs');
+    assert.equal(msb.has('vms/coder'), false);
+  } finally { other.kill(); }
+});
+
+test('a retried task has no excused attempt left over', () => {
+  const store = new Store(join(mkdtempSync(join(tmpdir(), 'retry-')), 'hub.db'));
+  const a = store.createTask({ title: 'x', spec: 'x', role: 'coder', createdBy: 'human' });
+  store.markInterrupted(a);
+  store.finish(a, 'failed', 'no', null);
+  assert.ok(store.retry(a));
+  assert.equal(store.takeInterrupted(a), false);
+});
+
+test('a turn that failed just before shutdown is not counted', async () => {
+  const { store, scheduler } = await hub({ tickMs: 100 });
+  const a = store.createTask({ title: 'x', spec: 'CRASH', role: 'coder', createdBy: 'human' });
+  await until(() => scheduler.progress()[0]!.last_error !== null);
+  await pause(300);
+  await scheduler.stop();
+  assert.equal(store.takeInterrupted(a), true);
+});
+
+test('shutdown stops the VMs even when ending a turn fails', async () => {
+  const msb = fakeMsb();
+  await withPath(msb.PATH, async () => {
+    const { store, scheduler, cfg } = await hub({ agents: [agent('coder', { runner: 'msb' })] });
+    await ensureVm(cfg.agents[0]!, cfg, store);
+    writeFileSync(join(msb.dir, 'hang-start'), '');
+    store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
+    await until(() => store.turnsLastHour('coder') === 1);
+    store.markUnread = () => { throw new Error('database is locked'); };
+    cfg.shutdownTimeoutMs = 300;
+    await scheduler.stop();
+    assert.equal(msb.has('vms/coder/up'), false);
+  });
+});
+
+test('shutdown leaves a running VM of the same name that another hub made', async () => {
+  const msb = fakeMsb();
+  await withPath(msb.PATH, async () => {
+    const { scheduler, cfg, store } = await hub({ agents: [agent('coder', { runner: 'msb' })] });
+    await createVm(cfg.agents[0]!, { ...cfg, db: '/elsewhere/hub.db' }, store);
+    await scheduler.stop();
+    assert.equal(msb.has('vms/coder/up'), true);
+  });
 });
