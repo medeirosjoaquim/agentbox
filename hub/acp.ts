@@ -1,0 +1,119 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createInterface } from 'node:readline';
+
+type Json = Record<string, any>;
+type Pending = { resolve: (v: any) => void; reject: (e: Error) => void };
+
+/** Minimal Agent Client Protocol (v1) client: newline-delimited JSON-RPC over stdio. */
+export class AcpAgent {
+  private proc: ChildProcessWithoutNullStreams;
+  private pending = new Map<number, Pending>();
+  private nextId = 1;
+  private caps: Json = {};
+  private stderr = '';
+  sessionId: string | null = null;
+  exited = false;
+  /** Called with each piece of text the agent writes. */
+  onText: (text: string) => void = () => {};
+
+  private hub: { url: string; token: string };
+  private cwd: string;
+
+  constructor({ argv, env, stdin, hub, cwd, spawnCwd }: {
+    argv: string[]; env: Record<string, string>; hub: { url: string; token: string }; cwd: string;
+    /** Written before the first protocol message. */
+    stdin?: string;
+    spawnCwd?: string;
+  }) {
+    this.hub = hub;
+    this.cwd = cwd;
+    this.proc = spawn(argv[0]!, argv.slice(1), { env: { ...process.env, ...env }, cwd: spawnCwd });
+    this.proc.stderr.on('data', (d) => { this.stderr = (this.stderr + d).slice(-2000); });
+    this.proc.stdin.on('error', () => {}); // reported through 'close'
+    if (stdin) this.proc.stdin.write(stdin);
+    createInterface({ input: this.proc.stdout }).on('line', (l) => this.receive(l));
+    this.proc.on('error', (e) => this.die(e));
+    this.proc.on('close', (code) => this.die(new Error(`agent exited (${code}): ${this.stderr.trim()}`)));
+  }
+
+  private die(e: Error) {
+    this.exited = true;
+    for (const p of this.pending.values()) p.reject(e);
+    this.pending.clear();
+  }
+
+  private write(msg: Json) { this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n'); }
+
+  private request(method: string, params: Json, timeoutMs?: number): Promise<any> {
+    if (this.exited) return Promise.reject(new Error('agent is not running'));
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = timeoutMs ? setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`${method} timed out`));
+      }, timeoutMs) : undefined;
+      this.pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
+      this.write({ id, method, params });
+    });
+  }
+
+  private receive(line: string) {
+    let m: Json;
+    try { m = JSON.parse(line); } catch { return; } // stray log line
+    if (m.method === 'session/update') {
+      const u = m.params?.update;
+      if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') this.onText(u.content.text);
+    } else if (m.method === 'session/request_permission') {
+      // The VM is the boundary, so approve once. Never pick "always".
+      const opt = m.params?.options?.find((o: Json) => o.kind === 'allow_once');
+      this.write({ id: m.id, result: { outcome: opt ? { outcome: 'selected', optionId: opt.optionId } : { outcome: 'cancelled' } } });
+    } else if (m.method && m.id !== undefined) {
+      this.write({ id: m.id, error: { code: -32601, message: 'Method not found' } });
+    } else if (m.id !== undefined) {
+      const p = this.pending.get(m.id);
+      this.pending.delete(m.id);
+      if (m.error) p?.reject(new Error(`${m.error.message}${m.error.data ? ` ${JSON.stringify(m.error.data)}` : ''}`));
+      else p?.resolve(m.result);
+    }
+  }
+
+  async initialize() {
+    const r = await this.request('initialize', {
+      protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agentbox-hub', version: '0.1.0' },
+    }, 60_000);
+    this.caps = r.agentCapabilities ?? {};
+  }
+
+  private sessionParams() {
+    // pi-acp ignores MCP servers passed here; Pi reads its own mcp.json instead (see README).
+    const mcpServers = this.caps.mcpCapabilities?.http
+      ? [{ type: 'http', name: 'hub', url: this.hub.url, headers: [{ name: 'Authorization', value: `Bearer ${this.hub.token}` }] }]
+      : [];
+    return { cwd: this.cwd, mcpServers };
+  }
+
+  async newSession() {
+    this.sessionId = (await this.request('session/new', this.sessionParams(), 60_000)).sessionId;
+    return this.sessionId!;
+  }
+
+  /** Reopen an earlier session. Returns false if the agent no longer has it. */
+  async reopen(sessionId: string) {
+    const method = this.caps.sessionCapabilities?.resume ? 'session/resume' : this.caps.loadSession ? 'session/load' : null;
+    if (!method) return false;
+    try { await this.request(method, { sessionId, ...this.sessionParams() }, 60_000); }
+    catch (e) { if (this.exited) throw e; return false; }
+    this.sessionId = sessionId;
+    return true;
+  }
+
+  async prompt(text: string, timeoutMs: number): Promise<string> {
+    const r = await this.request('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] }, timeoutMs);
+    return r.stopReason;
+  }
+
+  kill() { this.proc.kill(); }
+}
