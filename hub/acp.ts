@@ -15,6 +15,9 @@ export class AcpAgent {
   exited = false;
   /** Called with each piece of text the agent writes. */
   onText: (text: string) => void = () => {};
+  /** Called when the agent does something else than write, so later text is a new message. */
+  onBreak: () => void = () => {};
+  private messageId: unknown;
 
   private hub: { url: string; token: string };
   private cwd: string;
@@ -65,7 +68,11 @@ export class AcpAgent {
     try { m = JSON.parse(line); } catch { return; } // stray log line
     if (m.method === 'session/update') {
       const u = m.params?.update;
-      if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') this.onText(u.content.text);
+      if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') {
+        if (u.messageId !== this.messageId) this.onBreak(); // optional in ACP
+        this.messageId = u.messageId;
+        this.onText(u.content.text);
+      } else if (['agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan'].includes(u?.sessionUpdate)) this.onBreak();
     } else if (m.method === 'session/request_permission') {
       // The VM is the boundary, so approve once. Never pick "always".
       const opt = m.params?.options?.find((o: Json) => o.kind === 'allow_once');
