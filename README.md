@@ -51,10 +51,11 @@ You need Node 22.18+, git and Docker (only to build the image).
 
     npm install && npm test
 
-The shipped `hub.config.json` runs on a **Claude Pro or Max subscription**, with no API key.
+The shipped `hub.config.json` runs Claude on a **Pro or Max subscription**, with no API key, plus Pi on Z.ai and
+MiniMax. The hub needs a key for every harness in the config: sign in to each, or remove the ones you do not use.
 Set `repo.path` in it to your project (the default, `../my-project`, is a placeholder). Then:
 
-    npm run cli -- login                 # checklist: tick what you use; Pi keys are copied for you
+    npm run cli -- login                 # checklist; Pi keys are copied for you
     npm run cli -- login status          # which providers are recorded as stored, or signed in with Pi
 
 This needs Claude Code installed on this machine. To use an API key instead, replace `CLAUDE_CODE_OAUTH_TOKEN` with
@@ -97,7 +98,8 @@ but no task has been run with it.
 
 ## More than one model
 
-The shipped config has three harnesses: `claude`, and Pi on `zai` and on `minimax`. Sign in to the ones you use:
+The shipped config has three harnesses: `claude`, and Pi on `zai` and on `minimax`. The hub needs a key for every
+harness in the config: sign in to each, or remove the ones you do not use. For the Pi ones:
 
     npm run cli -- login zai         # copies the key from Pi on this machine if it is signed in
     npm run cli -- login minimax
