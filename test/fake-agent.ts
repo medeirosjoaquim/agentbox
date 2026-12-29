@@ -1,0 +1,78 @@
+// A scripted ACP agent. It drives the real hub over real MCP, without an LLM.
+import { execSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+
+const send = (m: object) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
+let hub: { url: string; headers: { name: string; value: string }[] };
+
+async function call(name: string, args: Record<string, unknown> = {}) {
+  const client = new Client({ name: 'fake', version: '0' });
+  await client.connect(new StreamableHTTPClientTransport(new URL(hub.url.replace('host.microsandbox.internal', '127.0.0.1')), {
+    requestInit: { headers: Object.fromEntries(hub.headers.map((h) => [h.name, h.value])) },
+  }));
+  const r = await client.callTool({ name, arguments: args });
+  await client.close();
+  return r;
+}
+
+const data = (r: any) => JSON.parse(r.content[0].text);
+
+/** Scripted orchestrator: spawn a coder, give it work, have it reviewed, clean up, report. */
+async function lead(prompt: string) {
+  if (prompt.includes('LOGIN GOAL')) return void await call('spawn_agent', { harness: 'fake', role: 'coder' });
+  if (prompt.includes('Agent coder-1 (fake, role coder) is ready')) {
+    const { id } = data(await call('create_task', { title: 'build', spec: 'LEAD-BUILD', role: 'coder', agent: 'coder-1' }));
+    await call('create_task', { title: 'check', spec: 'LEAD-CHECK', role: 'reviewer', depends_on: [id] });
+    return void await call('spawn_agent', { harness: 'fake', role: 'reviewer' });
+  }
+  if (prompt.includes('Task 2 "check" done')) {
+    const s = data(await call('status'));
+    await call('remove_agent', { name: 'coder-1' });
+    return void await call('send_message', { to: 'human', body: `all ${s.tasks.filter((t: any) => t.status === 'done').length} done` });
+  }
+}
+
+async function act(prompt: string) {
+  if (prompt.includes('CRASH')) process.exit(3);
+  if (prompt.includes('You are the orchestrator')) return lead(prompt);
+  if (prompt.includes('GITREAD')) return void await call('finish_task', { status: existsSync('login.txt') ? 'done' : 'failed', summary: 'read' });
+  if (prompt.includes('GITWRITE')) {
+    execSync('echo login > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login');
+    const bad = await call('finish_task', { status: 'done', summary: 'x', commit: 'deadbeef' });
+    if (!bad.isError) throw new Error('hub accepted a made-up commit');
+    return void await call('finish_task', { status: 'done', summary: 'wrote login', commit: execSync('git rev-parse HEAD').toString().trim() });
+  }
+  if (prompt.includes('WORKFLOW')) {
+    execSync('mkdir -p .github/workflows && echo x > .github/workflows/x.yml && git add . && git -c user.name=a -c user.email=a@a commit -qm ci');
+    return void await call('finish_task', { status: 'done', summary: 'ci', commit: execSync('git rev-parse HEAD').toString().trim() });
+  }
+  if (prompt.includes('LEAD-')) return void await call('finish_task', { status: 'done', summary: 'ok' });
+  if (prompt.includes('HANG')) return void await new Promise(() => {});
+  if (prompt.includes('LAZY')) return;
+  if (prompt.includes('has not replied')) return void await call('finish_task', { status: 'done', summary: 'went ahead alone' });
+  if (prompt.includes('SILENT')) return void await call('send_message', { to: 'planner', body: 'LAZY', wait_for_reply: true });
+  if (prompt.includes('You have no task')) return void await call('send_message', { to: 'coder', body: 'use tabs' });
+  if (prompt.includes('use tabs')) return void await call('finish_task', { status: 'done', summary: 'built with tabs', commit: 'abc1234' });
+  if (prompt.includes('ASK')) return void await call('send_message', { to: 'reviewer', body: 'tabs or spaces?', wait_for_reply: true });
+  if (prompt.includes('REVIEW')) {
+    const sawCommit = prompt.includes('abc1234');
+    return void await call('finish_task', { status: sawCommit ? 'done' : 'failed', summary: `saw commit: ${sawCommit}` });
+  }
+}
+
+createInterface({ input: process.stdin }).on('line', async (line) => {
+  const { id, method, params } = JSON.parse(line);
+  switch (method) {
+    case 'initialize':
+      return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } } } });
+    case 'session/new': case 'session/load':
+      hub = params.mcpServers[0];
+      return send({ id, result: { sessionId: params.sessionId ?? `s-${process.pid}-${Date.now()}` } });
+    case 'session/prompt':
+      await act(params.prompt[0].text);
+      return send({ id, result: { stopReason: 'end_turn' } });
+  }
+});

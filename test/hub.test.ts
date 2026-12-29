@@ -1,0 +1,293 @@
+import assert from 'node:assert/strict';
+import { execSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { parseConfig } from '../hub/config.ts';
+import { Scheduler } from '../hub/scheduler.ts';
+import { Fleet, restoreSpawned } from '../hub/fleet.ts';
+import { startServer } from '../hub/server.ts';
+import { createArgs, launchSpec } from '../hub/agents.ts';
+import { openPr, quote, repoFromUrl } from '../hub/github.ts';
+import { Repo } from '../hub/repo.ts';
+import { secretConf } from '../hub/secrets.ts';
+import { Store } from '../hub/store.ts';
+import { Tokens } from '../hub/tokens.ts';
+
+const fake = [process.execPath, fileURLToPath(new URL('./fake-agent.ts', import.meta.url))];
+const agent = (name: string, extra = {}) =>
+  ({ name, kind: 'custom', command: fake, role: name, runner: 'local', cwd: process.cwd(), ...extra });
+
+const led = { orchestrator: 'fake', harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } }, agents: [] };
+
+let port = 17777;
+async function hub(overrides = {}) {
+  const cfg = parseConfig({
+    port: port++, db: join(mkdtempSync(join(tmpdir(), 'hub-')), 'hub.db'), tickMs: 20, maxAttempts: 2,
+    agents: [agent('coder'), agent('reviewer'), agent('planner')], ...overrides,
+  });
+  const store = new Store(cfg.db);
+  const repo = cfg.repo && new Repo(cfg.repo, store);
+  const tokens = new Tokens(cfg.agents.map((a) => a.name));
+  const orch = new Scheduler(cfg, store, tokens, repo);
+  const fleet = new Fleet(cfg, store, tokens, orch);
+  const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet, repo });
+  orch.start();
+  after(() => { orch.stop(); http.closeAllConnections(); http.close(); });
+  return { cfg, store, tokens, repo, scheduler: orch, fleet };
+}
+async function until(cond: () => boolean) {
+  const end = Date.now() + 20_000;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error('timed out');
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+async function client(p: number, token: string) {
+  const c = new Client({ name: 't', version: '0' });
+  await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${p}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+  return c;
+}
+
+test('ask, wait, reply, resume, then hand the commit to a dependent task', async () => {
+  const { store } = await hub();
+  const a = store.createTask({ title: 'build', spec: 'ASK first', role: 'coder', createdBy: 'human' });
+  const b = store.createTask({ title: 'check', spec: 'REVIEW it', role: 'reviewer', createdBy: 'human', dependsOn: [a] });
+  await until(() => store.task(b)!.status === 'done');
+  assert.equal(store.task(a)!.commit_sha, 'abc1234');
+  assert.equal(store.task(b)!.summary, 'saw commit: true');
+  assert.deepEqual(store.recentMessages().map((m) => [m.sender, m.recipient]), [['coder', 'reviewer'], ['reviewer', 'coder']]);
+});
+
+test('works when the agent process is stopped between turns', async () => {
+  const { store } = await hub({ idleStopMs: 0 });
+  const a = store.createTask({ title: 'build', spec: 'ASK first', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+});
+
+for (const mode of ['CRASH', 'LAZY']) {
+  test(`${mode}: gives up after maxAttempts and tells the human`, async () => {
+    const { store } = await hub();
+    const a = store.createTask({ title: 'x', spec: mode, role: 'coder', createdBy: 'human' });
+    await until(() => store.task(a)!.status === 'failed');
+    assert.equal(store.takeUnread('human').length, 1);
+    assert.ok(store.retry(a));
+  });
+}
+
+test('mail survives a crashed turn', async () => {
+  const { store } = await hub();
+  store.send({ from: 'human', to: 'coder', body: 'CRASH', taskId: null });
+  await until(() => store.turnsLastHour('coder') >= 2); // delivered again
+});
+
+test('a peer that never replies does not block the task', async () => {
+  const { store } = await hub({ replyTimeoutMs: 200 });
+  const a = store.createTask({ title: 'x', spec: 'SILENT', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  assert.equal(store.task(a)!.summary, 'went ahead alone');
+});
+
+// `runner: msb` runs through a stand-in msb that executes on the host, to exercise the real command lines.
+for (const runner of ['local', 'msb']) {
+  test(`commits travel between separate agent repos (${runner})`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'git-'));
+    const sh = (c: string) => execSync(c, { cwd: dir, encoding: 'utf8' }).trim();
+    sh('git init -q -b main src && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
+    for (const n of ['w1', 'w2', 'bin']) mkdirSync(join(dir, n));
+    writeFileSync(join(dir, 'w1', 'README'), 'baked into the image'); // must not block the checkout
+    writeFileSync(join(dir, 'bin', 'msb'), `#!/bin/bash
+[ "$1" = exec ] || exit 0
+shift
+while [ "$1" != -- ]; do case "$1" in
+  -w) cd "$2"; shift 2;; -e) export "\${2/host.microsandbox.internal/127.0.0.1}"; shift 2;; *) shift;; esac; done
+shift; exec "$@"
+`);
+    chmodSync(join(dir, 'bin', 'msb'), 0o755);
+    const path = process.env.PATH;
+    process.env.PATH = `${join(dir, 'bin')}:${path}`;
+    try {
+      const { store } = await hub({
+        repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') },
+        agents: [agent('coder', { cwd: join(dir, 'w1'), runner }), agent('reviewer', { cwd: join(dir, 'w2'), runner })],
+      });
+      const a = store.createTask({ title: 'w', spec: 'GITWRITE', role: 'coder', createdBy: 'human' });
+      const b = store.createTask({ title: 'r', spec: 'GITREAD', role: 'reviewer', createdBy: 'human', dependsOn: [a] });
+      const c = store.createTask({ title: 'r2', spec: 'GITREAD', role: 'coder', createdBy: 'human', dependsOn: [b] }); // through a review with no commit
+      await until(() => ['done', 'failed'].includes(store.task(c)!.status) || store.task(b)!.status === 'failed');
+      assert.equal(store.task(b)!.status, 'done');
+      assert.equal(store.task(c)!.status, 'done');
+      assert.equal(sh(`git --git-dir repo.git show task/${a}:login.txt`), 'login');
+      assert.equal(sh('git -C src log --oneline | wc -l'), '1'); // your repo is never written to
+    } finally { process.env.PATH = path; }
+  });
+}
+
+test('VMs get a deny-by-default network and only references to secrets', () => {
+  const secrets = (store: string) => ({ OPENAI_API_KEY: { store, hosts: ['api.openai.com'] } });
+  const cfg = parseConfig({ agents: ['a', 'b'].map((n) => ({ name: n, kind: 'codex', role: 'coder', runner: 'msb', secrets: secrets(`openai-${n}`) })) });
+  const [a, b] = cfg.agents;
+  const args = createArgs(a!, cfg, '/tmp/s.yaml');
+  assert.equal(args[args.indexOf('--net-default-egress') + 1], 'deny');
+  assert.equal(args[args.indexOf('--net-rule') + 1], 'allow@dns,allow@host:tcp:7777,allow@api.openai.com:tcp:443');
+  assert.equal(args[args.indexOf('--secret-conf') + 1], '/tmp/s.yaml');
+  assert.deepEqual(JSON.parse(secretConf(a!)), { OPENAI_API_KEY: { value: { store: 'agentbox/openai-a' }, allow: ['api.openai.com'] } });
+  assert.match(secretConf(b!), /openai-b/); // same variable, separate key
+});
+
+test('hub tokens stay out of the command line', () => {
+  const cfg = parseConfig({ agents: [{ name: 'c', kind: 'pi', role: 'coder', runner: 'msb' }] });
+  const spec = launchSpec(cfg.agents[0]!, 7777, 'tok');
+  assert.ok(!spec.argv.join(' ').includes('tok'));
+  assert.equal(spec.stdin, 'tok\n');
+});
+
+test('approved work becomes a draft PR; unsafe or unapproved work does not', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pr-'));
+  const sh = (c: string) => execSync(c, { cwd: dir, encoding: 'utf8' }).trim();
+  sh('git init -q --bare -b main origin.git && git init -q -b main src && cd src && git remote add origin ../origin.git');
+  const commit = (m: string) => sh(`cd src && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m ${m}`);
+  commit('init');
+  sh(`cd src && git remote set-url origin ${join(dir, 'origin.git')} && git push -q origin main`);
+  for (const n of ['w1', 'w2', 'bin']) mkdirSync(join(dir, n));
+  // Stand-in gh: records its arguments, and reports a PR once one was created.
+  writeFileSync(join(dir, 'bin', 'gh'), `#!/bin/bash
+echo "$@" >> ${dir}/gh.log
+if [ "$2" = create ]; then cat > ${dir}/body; touch ${dir}/created; echo https://example.test/pr/1
+elif [ -e ${dir}/created ]; then echo https://example.test/pr/1; fi
+`);
+  chmodSync(join(dir, 'bin', 'gh'), 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${join(dir, 'bin')}:${path}`;
+  try {
+    const { cfg, store, repo } = await hub({
+      repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') },
+      github: { repo: 'me/app', autoPrAfter: 'reviewer' },
+      agents: [agent('coder', { cwd: join(dir, 'w1') }), agent('reviewer', { cwd: join(dir, 'w2') })],
+    });
+    const task = (spec: string, role: string, dependsOn: number[] = []) => store.createTask({ title: `Add ${spec}`, spec, role, createdBy: 'human', dependsOn });
+    const heads = () => sh('git --git-dir origin.git for-each-ref --format="%(refname:short)" refs/heads');
+
+    const code = task('GITWRITE', 'coder');
+    await until(() => store.task(code)!.status === 'done');
+    assert.equal(heads(), 'main'); // not reviewed yet
+    const review = task('GITREAD', 'reviewer', [code]);
+    await until(() => store.hasUnread('human'));
+    assert.match(store.takeUnread('human')[0]!.body, /PR ready: https:\/\/example.test\/pr\/1/);
+    assert.equal(sh(`git --git-dir origin.git show agentbox/task-${code}:login.txt`), 'login');
+    const log = readFileSync(join(dir, 'gh.log'), 'utf8');
+    assert.match(log, new RegExp(`pr create --repo me/app --head agentbox/task-${code} --base main --title=Add GITWRITE --body-file - --draft`));
+    assert.match(readFileSync(join(dir, 'body'), 'utf8'), /wrote login/);
+    assert.equal(await openPr(cfg, store, repo!, review), 'https://example.test/pr/1'); // no duplicate
+    assert.equal(readFileSync(join(dir, 'gh.log'), 'utf8').match(/pr create/g)!.length, 1);
+
+    const ci = task('WORKFLOW', 'coder');
+    await until(() => store.task(ci)!.status === 'done');
+    await assert.rejects(openPr(cfg, store, repo!, ci), /allow-workflows/);
+    assert.ok(!heads().includes(`task-${ci}`));
+    await openPr(cfg, store, repo!, ci, { allowWorkflows: true });
+    assert.ok(heads().includes(`task-${ci}`));
+
+    commit('private-work'); // on local main, never pushed
+    const later = task('GITWRITE', 'coder');
+    await until(() => store.task(later)!.status === 'done');
+    await assert.rejects(openPr(cfg, store, repo!, later), /not on GitHub/);
+    assert.ok(!heads().includes(`task-${later}`));
+  } finally { process.env.PATH = path; }
+});
+
+test('GitHub repo names and quoting', () => {
+  for (const u of ['git@github.com:me/app.git', 'https://github.com/me/app', 'https://x@github.com/me/app.git', 'ssh://git@github.com:22/me/app.git']) assert.equal(repoFromUrl(u), 'me/app');
+  assert.equal(repoFromUrl('git@ghe.corp.com:me/app.git'), 'ghe.corp.com/me/app');
+  assert.throws(() => repoFromUrl('/srv/app.git'));
+  assert.ok(quote('a ```` b').startsWith('`````text\n'));
+});
+
+test('hourly turn limit stops new work', async () => {
+  const { store } = await hub({ maxTurnsPerHour: 0 });
+  const a = store.createTask({ title: 'x', spec: 'REVIEW', role: 'coder', createdBy: 'human' });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(store.task(a)!.status, 'ready');
+});
+
+test('auth, per-agent tools and message limits', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')], maxMessagesPerTask: 0, maxTurnsPerHour: 0, maxSpawned: 1 });
+  await assert.rejects(client(cfg.port, 'wrong'));
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const names = async (c: Client) => (await c.listTools()).tools.map((t) => t.name);
+  const refused = async (c: Client, name: string, args: Record<string, unknown>) => assert.ok((await c.callTool({ name, arguments: args })).isError, name);
+
+  for (const t of ['create_task', 'spawn_agent', 'remove_agent', 'cancel_task']) {
+    assert.ok(!(await names(coder)).includes(t));
+    assert.ok((await names(lead)).includes(t));
+  }
+  await refused(lead, 'create_task', { title: 't', spec: 's', role: 'coder', depends_on: [99] });
+  assert.equal(store.tasks().length, 0); // rolled back
+  await refused(lead, 'spawn_agent', { harness: 'nope', role: 'coder' });
+  await refused(lead, 'spawn_agent', { harness: 'fake', role: 'orchestrator' });
+  await refused(lead, 'remove_agent', { name: 'coder' }); // from the config, not spawned
+  assert.ok(!(await lead.callTool({ name: 'spawn_agent', arguments: { harness: 'fake', role: 'coder' } })).isError);
+  await refused(lead, 'spawn_agent', { harness: 'fake', role: 'coder' }); // over maxSpawned
+
+  store.createTask({ title: 'x', spec: 'x', role: 'coder', createdBy: 'human' });
+  store.claim('coder', 'coder');
+  await refused(coder, 'send_message', { to: 'reviewer', body: 'hi' });
+  await coder.close(); await lead.close();
+});
+
+test('orchestrator spawns agents, assigns work, gets a review, cleans up and reports', async () => {
+  const { cfg, store } = await hub(led);
+  store.send({ from: 'human', to: 'orchestrator-fake', body: 'LOGIN GOAL', taskId: null });
+  await until(() => store.hasUnread('human'));
+  assert.equal(store.takeUnread('human')[0]!.body, 'all 2 done');
+  assert.deepEqual(store.tasks().map((t) => [t.owner, t.status]), [['coder-1', 'done'], ['reviewer-1', 'done']]);
+  assert.deepEqual(cfg.agents.map((a) => a.name), ['orchestrator-fake', 'reviewer-1']);
+
+  const restarted = parseConfig({ db: cfg.db, ...led });
+  restoreSpawned(restarted, store);
+  assert.deepEqual(restarted.agents.map((a) => a.name), ['orchestrator-fake', 'reviewer-1']);
+  assert.equal(store.addSpawned('fake', 'coder', []), 'coder-2'); // names are not reused
+});
+
+test('cancelling interrupts a hung agent, which then takes new work', async () => {
+  const { store, scheduler } = await hub();
+  const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.prepared === 1);
+  scheduler.cancel(a, 'too slow');
+  const b = store.createTask({ title: 'y', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(b)!.status === 'done');
+  assert.equal(store.task(a)!.summary, 'Cancelled: too slow');
+});
+
+test('orchestrator is woken when open work goes quiet', async () => {
+  const { store } = await hub({ ...led, checkInMs: 100 });
+  store.createTask({ title: 'x', spec: 'x', role: 'nobody', createdBy: 'human' });
+  await until(() => store.recentMessages().some((m) => m.recipient === 'orchestrator-fake' && m.body.startsWith('Check-in')));
+});
+
+test('your own MCP client can drive the hub, from any folder', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-'));
+  const file = join(dir, 'c.json');
+  writeFileSync(file, JSON.stringify({ ...led, port: port + 500, db: 'hub.db' }));
+  const { store, cfg } = await hub({ ...led, port: port + 500, db: join(dir, 'hub.db') });
+  const c = new Client({ name: 't', version: '0' });
+  await c.connect(new StdioClientTransport({
+    command: process.execPath, args: [fileURLToPath(new URL('../hub/mcp.ts', import.meta.url))], cwd: '/', stderr: 'ignore',
+    env: { ...process.env as Record<string, string>, HUB_CONFIG: file },
+  }));
+  const call = async (name: string, args = {}) => ((await c.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
+  assert.match(await call('status'), /"hub": "running"/);
+  assert.match(await call('ask', { message: 'LOGIN GOAL' }), /Sent to orchestrator-fake/);
+  assert.match(await call('inbox', { wait_seconds: 15 }), /all 2 done/);
+  assert.match(await call('status'), /reviewer-1/); // spawned after this server started
+  assert.match(await call('add_task', { title: 'x', spec: 'x', role: 'ghost' }), /No agent has the role/);
+  assert.equal(store.tasks().length, 2);
+  assert.equal(cfg.db, join(dir, 'hub.db'));
+  await c.close();
+});
