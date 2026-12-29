@@ -116,7 +116,7 @@ export class Repo {
         const missing: number[] = [];
         for (const d of deps) if (!await this.contains(result, `refs/heads/${branch(d.id)}`)) missing.push(d.id);
         if (missing.length) {
-          throw new Error(`Your result lacks the work of task ${missing.join(', ')}. Run ${missing.map((id) => `git merge hub/${branch(id)}`).join(', then ')}, `
+          throw new Error(`Your result lacks the work of ${missing.length > 1 ? 'tasks' : 'task'} ${missing.join(', ')}. Run ${missing.map((id) => `git merge hub/${branch(id)}`).join(', then ')}, `
             + 'commit, and finish again. If it must not be included, say why in your summary and use `git merge -s ours`, or finish as "failed".');
         }
       }

@@ -267,7 +267,7 @@ test('a task with several dependencies is not done until it has the work of all 
   const lacks = new RegExp(`lacks the work of task ${a.id}\\b`);
   await assert.rejects(collect(both), /lacks the work of task/);
   sh(`git checkout -q --detach hub/task/${b.id}`);
-  await assert.rejects(collect(both), lacks);
+  await assert.rejects(collect(both), new RegExp(`lacks the work of tasks ${a.id}, ${b.id}\\. `)); // looking at b is not credited, so both are missing
   await assert.rejects(collect(both, b.sha), lacks);
   sh(`git checkout -q task/${both} && git merge -q hub/task/${a.id}`); // a fast-forward, with b still missing
   await assert.rejects(collect(both), /lacks the work of task/);
@@ -1397,4 +1397,14 @@ test('the human is told once when the orchestrator is paused and something waits
   const [from, body] = toHuman(store)[1]!;
   assert.equal(from, 'hub');
   assert.match(body!, /^orchestrator-fake reached its limit of 1 turns per hour and is paused\. It resumes about \d\d:\d\d /);
+});
+
+test('the refusal names several missing dependencies as tasks, and one as a task', async () => {
+  const { sh, start, collect, code } = collecting();
+  const a = await code('a');
+  const b = await code('b');
+  const both = await start([a.id, b.id]);
+  await assert.rejects(collect(both), new RegExp(`lacks the work of tasks ${a.id}, ${b.id}\\. `));
+  sh(`git merge -q --no-ff --no-edit hub/task/${a.id}`); // a merge commit of its own, with b still missing
+  await assert.rejects(collect(both), new RegExp(`lacks the work of task ${b.id}\\. `));
 });
