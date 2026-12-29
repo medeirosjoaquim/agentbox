@@ -95,6 +95,7 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
     catch (e) { if (status === 'done') return fail(`Could not collect your work: ${(e as Error).message}`); }
     if (store.currentTask(me.name)?.id !== task.id) return fail('This task was cancelled.');
     store.finish(task.id, status, summary, sha);
+    scheduler.settle(me.name);
     if (cfg.orchestrator) notify(cfg, store, `Task ${task.id} "${task.title}" ${status} by ${me.name}: ${summary}`, task.id);
     if (repo && status === 'done' && task.role === cfg.github.autoPrAfter) {
       const tell = (body: string) => notify(cfg, store, body, task.id, { alsoHuman: true });
