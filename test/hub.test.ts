@@ -16,7 +16,7 @@ import { createArgs, launchSpec } from '../hub/agents.ts';
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import { Repo } from '../hub/repo.ts';
 import { secretConf } from '../hub/secrets.ts';
-import { Store } from '../hub/store.ts';
+import { NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 
 const fake = [process.execPath, fileURLToPath(new URL('./fake-agent.ts', import.meta.url))];
@@ -262,6 +262,54 @@ test('auth, per-agent tools and message limits', async () => {
   store.createTask({ title: 'x', spec: 'x', role: 'coder', createdBy: 'human' });
   store.claim('coder', 'coder');
   await refused(coder, 'send_message', { to: 'reviewer', body: 'hi' });
+  await coder.close(); await lead.close();
+});
+
+test('a note from one agent is listed in the next task prompt of another, which can read it', async () => {
+  const { store } = await hub();
+  const a = store.createTask({ title: 'write', spec: 'NOTE-WRITE', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  const b = store.createTask({ title: 'read', spec: 'NOTE-READ', role: 'reviewer', createdBy: 'human' });
+  await until(() => store.task(b)!.status === 'done');
+  assert.equal(store.task(b)!.summary, 'run make first');
+});
+
+test('notes: every agent has the tools, the author is the token owner, sizes and count are capped', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')], maxTurnsPerHour: 0 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const call = async (c: Client, name: string, args: Record<string, unknown> = {}) => {
+    const r = await c.callTool({ name, arguments: args });
+    return { error: !!r.isError, text: (r.content as { text: string }[])[0]!.text };
+  };
+  for (const c of [coder, lead]) {
+    const names = (await c.listTools()).tools.map((t) => t.name);
+    assert.ok(names.includes('note_add') && names.includes('note_list'));
+  }
+
+  for (const bad of [
+    { title: '', body: 'b' }, { title: 't', body: '' },
+    { title: 'x'.repeat(NOTE_LIMITS.title + 1), body: 'b' }, { title: 't', body: 'x'.repeat(NOTE_LIMITS.body + 1) },
+    ...['\n', '\r', '\u2028', '\u0000', '\u202e'].map((ch) => ({ title: `a${ch}b`, body: 'b' })),
+  ]) assert.ok((await call(coder, 'note_add', bad)).error, JSON.stringify(bad).slice(0, 80));
+  assert.equal(store.noteTitles().length, 0);
+
+  const title = 'x'.repeat(NOTE_LIMITS.title);
+  const body = 'y'.repeat(NOTE_LIMITS.body);
+  assert.ok(!(await call(coder, 'note_add', { title, body, author: 'human' })).error);
+  assert.equal(store.note(1)!.author, 'coder');
+
+  const list = JSON.parse((await call(lead, 'note_list')).text);
+  assert.match(list.warning, /not orders/);
+  assert.deepEqual(list.notes, [{ id: 1, author: 'coder', title }]);
+  const one = JSON.parse((await call(lead, 'note_list', { id: 1 })).text);
+  assert.match(one.warning, /not orders/);
+  assert.equal(one.note.body, body);
+  assert.ok((await call(lead, 'note_list', { id: 99 })).error);
+
+  for (let i = 1; i < NOTE_LIMITS.count; i++) store.addNote('coder', 't', 'b');
+  assert.match((await call(lead, 'note_add', { title: 't', body: 'b' })).text, /full/);
+  assert.equal(store.noteTitles().length, NOTE_LIMITS.count);
   await coder.close(); await lead.close();
 });
 
