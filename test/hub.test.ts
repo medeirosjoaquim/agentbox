@@ -15,7 +15,7 @@ import { Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration } from '../hub/format.ts';
 import { startServer } from '../hub/server.ts';
-import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, startVm, stopVm } from '../hub/agents.ts';
+import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, startVm, stopVm, sweepSecretDirs } from '../hub/agents.ts';
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import type { AgentConfig } from '../hub/config.ts';
 import { Repo } from '../hub/repo.ts';
@@ -1407,4 +1407,16 @@ test('the refusal names several missing dependencies as tasks, and one as a task
   await assert.rejects(collect(both), new RegExp(`lacks the work of tasks ${a.id}, ${b.id}\\. `));
   sh(`git merge -q --no-ff --no-edit hub/task/${a.id}`); // a merge commit of its own, with b still missing
   await assert.rejects(collect(both), new RegExp(`lacks the work of task ${b.id}\\. `));
+});
+
+test('the sweep removes temp folders of the old naming too, and only those nobody uses', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'sweep-'));
+  const dead = spawnSync('true').pid!;
+  const folder = (name: string) => { mkdirSync(join(tmp, name)); return name; };
+  const gone = [folder('agentbox-3aFg7h'), folder(`agentbox-${dead}-Zx9yKb`)]; // before the pid was in the name, and of a dead process
+  const kept = [folder(`agentbox-${process.pid}-Qw8rTt`), folder('hub-abc123'), folder('agentbox')];
+  process.env.TMPDIR = tmp;
+  try { await sweepSecretDirs(); } finally { delete process.env.TMPDIR; }
+  assert.deepEqual(readdirSync(tmp).sort(), kept.sort());
+  for (const name of gone) assert.equal(existsSync(join(tmp, name)), false, name);
 });

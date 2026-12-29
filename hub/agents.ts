@@ -90,12 +90,13 @@ const CREATION = 'agentbox.creation';
 /** Tells the VMs of this hub (by its database) from another's of the same name. */
 export const hubLabel = (cfg: HubConfig) => `agentbox.hub=${createHash('sha256').update(cfg.db).digest('hex').slice(0, 16)}`;
 
-/** Removes the `--secret-conf` folders of processes that were killed before they could. Their names hold the pid. */
+/** Removes the `--secret-conf` folders of processes that were killed before they could. Newer ones hold the pid in their name. */
 export async function sweepSecretDirs() {
   for (const name of await readdir(tmpdir())) {
     const pid = /^agentbox-(\d+)-/.exec(name)?.[1];
+    // Without a pid, from before it was added to the name: no owner to check, so it goes as it is found.
     // Another user's folder cannot be removed, and is not ours to report.
-    if (pid && !alive(Number(pid))) await rm(join(tmpdir(), name), { recursive: true, force: true }).catch(() => {});
+    if (pid ? !alive(Number(pid)) : name.startsWith('agentbox-')) await rm(join(tmpdir(), name), { recursive: true, force: true }).catch(() => {});
   }
 }
 
