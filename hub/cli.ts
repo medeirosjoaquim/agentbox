@@ -1,0 +1,151 @@
+import { createVm, listVms, removeVm } from './agents.ts';
+import { CONFIG_PATH, loadConfig } from './config.ts';
+import { fileURLToPath } from 'node:url';
+import { createInterface } from 'node:readline/promises';
+import { restoreSpawned } from './fleet.ts';
+import { openPr } from './github.ts';
+import { buildImage } from './image.ts';
+import { Repo } from './repo.ts';
+import { removeSecret, secretUses, setSecret } from './secrets.ts';
+import { Store } from './store.ts';
+
+const USAGE = `usage:
+  chat                                  talk to the orchestrator
+  ask <text>                            send it one message; replies go to your inbox
+
+  secret set <name>                     store or replace a key (asks for it, or reads stdin)
+  secret rm <name>                      delete a stored key
+  secret ls                             which agents use which key
+  build                                 build the VM template
+  up [agent...]                         create missing VMs
+  rm <agent...>                         delete VMs and any work not collected by the hub
+
+  add <role> <title> <spec> [dep,dep]   queue a task
+  status                                list tasks
+  log                                   recent messages
+  inbox                                 messages addressed to you
+  send <agent> <text>                   message an agent
+  mcp                                   how to connect your own MCP client
+  retry <id>                            requeue a failed task
+  pr <id> [--allow-workflows]           push a finished task and open a PR`;
+
+const cfg = loadConfig(CONFIG_PATH);
+const store = new Store(cfg.db);
+restoreSpawned(cfg, store);
+const lead = cfg.agents.find((a) => a.orchestrator)?.name;
+const [cmd, ...args] = process.argv.slice(2);
+const die = (msg: string): never => { console.error(msg); process.exit(1); };
+
+process.on('uncaughtException', (e: Error & { stderr?: string }) => {
+  const text = e.stderr?.trim() || e.message;
+  const missing = /`agentbox\/([a-z0-9-]+)` was not found/.exec(text)?.[1];
+  die(missing ? `Key "${missing}" is not stored yet. Run: npm run cli -- secret set ${missing}` : text);
+});
+
+const showInbox = () => {
+  for (const m of store.takeUnread('human')) console.log(`${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}: ${m.body}`);
+};
+const askLead = (text: string) => {
+  if (!lead) die('Set "orchestrator" in the config first');
+  store.send({ from: 'human', to: lead!, body: text, taskId: null });
+};
+
+switch (cmd) {
+  case 'chat': {
+    if (!lead) die('Set "orchestrator" in the config first');
+    console.log(`Talking to ${lead}. The hub must be running. Ctrl+C to leave.`);
+    showInbox();
+    const poll = setInterval(showInbox, 1000);
+    for await (const line of createInterface({ input: process.stdin, output: process.stdout })) if (line.trim()) askLead(line);
+    clearInterval(poll);
+    break;
+  }
+  case 'ask':
+    if (!args.length) die(USAGE);
+    askLead(args.join(' '));
+    break;
+  case 'secret': {
+    const [action, name] = args;
+    const uses = secretUses(cfg);
+    if (action === 'ls') { console.table(uses); break; }
+    if (!name || (action !== 'set' && action !== 'rm')) die(USAGE);
+    if (action === 'rm') { await removeSecret(name!); break; }
+    const users = uses.filter((u) => u.secret === name).map((u) => u.agent);
+    if (!users.length) die(`No agent in the config uses "${name}"`);
+    await setSecret(name!);
+    const vms = (await listVms()).filter((vm) => users.includes(vm));
+    if (vms.length) console.log(`These VMs keep the old key until restarted: msb restart ${vms.join(' ')}`);
+    break;
+  }
+  case 'build':
+    await buildImage(cfg);
+    break;
+  case 'up': {
+    const vms = cfg.agents.filter((a) => a.runner === 'msb');
+    for (const n of args) if (!vms.some((a) => a.name === n)) die(`Unknown VM agent "${n}"`);
+    const existing = await listVms();
+    for (const a of vms.filter((a) => (!args.length || args.includes(a.name)))) {
+      if (existing.includes(a.name)) { console.log(`${a.name}: already exists`); continue; }
+      await createVm(a, cfg);
+      console.log(`${a.name}: created`);
+    }
+    break;
+  }
+  case 'rm':
+    if (!args.length) die(USAGE);
+    for (const n of args) {
+      if (!cfg.agents.some((a) => a.name === n && a.runner === 'msb')) die(`Unknown VM agent "${n}"`);
+      await removeVm(n);
+      console.log(`${n}: removed`);
+    }
+    break;
+  case 'add': {
+    const [role, title, spec, deps] = args;
+    if (!role || !title || !spec) die(USAGE);
+    if (!cfg.agents.some((a) => a.role === role)) die(`No agent has the role "${role}"`);
+    const dependsOn = deps ? deps.split(',').map(Number) : [];
+    console.log(`task ${store.createTask({ role: role!, title: title!, spec: spec!, createdBy: 'human', dependsOn })}`);
+    break;
+  }
+  case 'status':
+    console.table(store.tasks().map(({ id, status, role, owner, title, commit_sha }) => ({ id, status, role, owner, title, commit: commit_sha })));
+    break;
+  case 'log':
+    for (const m of store.recentMessages()) console.log(`${m.sender} -> ${m.recipient}: ${m.body}`);
+    break;
+  case 'inbox':
+    showInbox();
+    break;
+  case 'send': {
+    const [to, ...text] = args;
+    if (!to || !text.length) die(USAGE);
+    if (!cfg.agents.some((a) => a.name === to)) die(`Unknown agent "${to}"`);
+    store.send({ from: 'human', to: to!, body: text.join(' '), taskId: store.currentTask(to!)?.id ?? null });
+    break;
+  }
+  case 'pr': {
+    const id = Number(args[0]);
+    if (!Number.isInteger(id)) die(USAGE);
+    if (!cfg.repo) die('Set "repo" in the config first');
+    console.log(await openPr(cfg, store, new Repo(cfg.repo!, store), id, { allowWorkflows: args.includes('--allow-workflows') }));
+    break;
+  }
+  case 'mcp': {
+    const server = fileURLToPath(new URL('./mcp.ts', import.meta.url));
+    const q = (s: string) => (/^[\w./-]+$/.test(s) ? s : `'${s.replaceAll("'", "'\\''")}'`);
+    const run = `${q(process.execPath)} ${q(server)}`;
+    console.log(`Claude Code   claude mcp add --scope user agentbox -- ${run}
+Codex         codex mcp add agentbox -- ${run}
+Pi            pi mcp add agentbox -- ${run}
+
+Kimi (~/.kimi-code/mcp.json), Cursor, Claude Desktop and others:
+${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [server] } } }, null, 2)}`);
+    break;
+  }
+  case 'retry':
+    if (!store.retry(Number(args[0]))) die('No failed task with that id');
+    break;
+  default:
+    die(USAGE);
+}
+store.close();
