@@ -1445,3 +1445,28 @@ test('one line drops default-ignorable characters, and a tail keeps its length a
   assert.ok(end.length >= 290 && end.length <= 300, end);
   assert.ok(tail('word '.repeat(100) + 'end', 300).startsWith('…word ')); // still cut between words
 });
+
+test('a cancel while the agent is still starting does not hide why starting failed', async (t) => {
+  const log = t.mock.method(console, 'log', () => {});
+  const dir = mkdtempSync(join(tmpdir(), 'cancel-'));
+  // `msb start` takes a moment, so there is time to cancel; the check after it then fails, as for a VM that does not boot.
+  writeFileSync(join(dir, 'msb'), `#!/bin/bash
+[ "$1" != start ] || sleep 1
+[ "$1" != exec ] || { echo 'error: incomplete creation' >&2; exit 1; }
+`);
+  chmodSync(join(dir, 'msb'), 0o755);
+  await withPath(`${dir}:${process.env.PATH}`, async () => {
+    const { store, scheduler } = await hub({ agents: [agent('coder', { runner: 'msb' })] });
+    const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
+    await until(() => scheduler.progress()[0]!.state === 'working');
+    scheduler.cancel(a, 'stop');
+    const coder = () => scheduler.progress()[0]!;
+    await until(() => coder().last_error !== null);
+    assert.match(coder().last_error!, /^VM coder does not start: error: incomplete creation/);
+    assert.deepEqual(log.mock.calls.map((c) => c.arguments[0]).filter((l) => l.startsWith('[coder]')), [
+      `[coder] task ${a} cancelled`,
+      '[coder] error: VM coder does not start: error: incomplete creation To replace it, losing work the hub has not collected: npm run cli -- rm coder',
+    ]);
+    await scheduler.stop();
+  });
+});

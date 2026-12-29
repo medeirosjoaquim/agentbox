@@ -91,7 +91,9 @@ export class Scheduler {
     if (!w) return;
     w.mail = []; // the killed turn must not put back mail it read
     this.log(w, `task ${taskId} cancelled`);
-    if (w.busy) { w.cancelled = true; w.acp?.kill(); } // its turn now fails, which is not the agent's fault
+    // Its turn now fails, which is not the agent's fault. A worker still connecting has no agent to kill yet, so
+    // a failure there has a cause of its own, which must be seen.
+    if (w.busy) { w.cancelled = !!w.acp && !w.acp.exited; w.acp?.kill(); }
   }
 
   /** What each agent is doing, for the orchestrator. */
