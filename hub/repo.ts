@@ -1,0 +1,120 @@
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { execPrefix, inAgent } from './agents.ts';
+import type { AgentConfig, HubConfig } from './config.ts';
+import type { Store, Task } from './store.ts';
+
+const run = promisify(execFile);
+const branch = (taskId: number) => `task/${taskId}`;
+
+/**
+ * A bare repo on the host that relays commits between agents.
+ * Git talks to each VM through its exec channel (git's ext:: transport),
+ * so agents need no git credentials and no network access to the repo.
+ */
+export class Repo {
+  private dir: string;
+  private source: string;
+  private main: string;
+  private store: Store;
+  private queue: Promise<unknown> = Promise.resolve();
+
+  constructor(cfg: NonNullable<HubConfig['repo']>, store: Store) {
+    this.dir = resolve(cfg.mirror);
+    this.source = resolve(cfg.path);
+    this.main = cfg.branch;
+    this.store = store;
+  }
+
+  private async git(...args: string[]) {
+    const { stdout } = await run('git', ['--git-dir', this.dir, '-c', 'protocol.ext.allow=always', '-c', 'fetch.fsckObjects=true', '-c', 'push.negotiate=false', ...args],
+      { timeout: 120_000, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+    return stdout.trim();
+  }
+
+  /** One git operation at a time, so parallel agents never race on refs. */
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(fn, fn);
+    this.queue = next.catch(() => {});
+    return next;
+  }
+
+  private url(a: AgentConfig) {
+    const argv = [...execPrefix(a), 'git', '%s', a.cwd];
+    return `ext::${argv.map((s) => s.replaceAll(' ', '% ')).join(' ')}`;
+  }
+
+  private async refresh() {
+    if (!existsSync(this.dir)) await run('git', ['init', '-q', '--bare', this.dir]);
+    await this.git('fetch', '-q', '--no-tags', this.source, `+refs/heads/${this.main}:refs/heads/${this.main}`);
+  }
+
+  /** Show the orchestrator the current main branch, with every task branch as hub/task/<id>. */
+  view(a: AgentConfig) {
+    return this.serial(async () => {
+      await this.refresh();
+      await this.send(a);
+      await inAgent(a, `git checkout -q -f --detach refs/remotes/hub/${this.main}`);
+    });
+  }
+
+  private async send(a: AgentConfig) {
+    await inAgent(a, 'git rev-parse --git-dir >/dev/null 2>&1 || git init -q');
+    await this.git('push', '-q', '--force', this.url(a), 'refs/heads/*:refs/remotes/hub/*');
+  }
+
+  /** Send every branch to the agent and check out a fresh branch for the task. */
+  prepare(a: AgentConfig, task: Task) {
+    return this.serial(async () => {
+      await this.refresh();
+      const deps = this.store.dependencies(task.id);
+      const base = deps.length === 1 ? branch(deps[0]!.id) : this.main;
+      await this.send(a);
+      // Leftovers from an unfinished task are stashed, not deleted. -f lets the checkout replace files baked into the image.
+      await inAgent(a, `if git rev-parse -q --verify HEAD >/dev/null; then git stash push -q -u -m "before ${branch(task.id)}"; fi
+        git checkout -q -f --no-track -B ${branch(task.id)} refs/remotes/hub/${base}`);
+      await this.git('update-ref', `refs/base/${task.id}`, `refs/heads/${base}`);
+    });
+  }
+
+  /** Bring a finished task's commit to the host as branch task/<id>. */
+  collect(a: AgentConfig, taskId: number, commit: string | null) {
+    return this.serial(async () => {
+      if (!commit) { // e.g. a review: later tasks should still build on the code it looked at
+        await this.git('update-ref', `refs/heads/${branch(taskId)}`, `refs/base/${taskId}`);
+        return null;
+      }
+      const seen = `refs/agents/${a.name}`;
+      await this.git('fetch', '-q', '--no-tags', this.url(a), `+HEAD:${seen}`);
+      const sha = await this.git('rev-parse', '-q', '--verify', `${commit}^{commit}`).catch(() => { throw new Error(`Commit ${commit} is not on your current branch.`); });
+      await this.git('merge-base', '--is-ancestor', sha, seen).catch(() => { throw new Error(`Commit ${commit} is not on your current branch.`); });
+      await this.git('update-ref', `refs/heads/${branch(taskId)}`, sha);
+      return sha;
+    });
+  }
+
+  /** Push task/<id> to the project's origin as agentbox/task-<subjectId>. Never forces, never touches other branches. */
+  publish(taskId: number, subjectId: number, allowWorkflows: boolean) {
+    return this.serial(async () => {
+      const url = (await run('git', ['-C', this.source, 'remote', 'get-url', 'origin'])).stdout.trim();
+      const sha = await this.git('rev-parse', '--verify', '-q', `refs/heads/${branch(taskId)}`);
+      const upstream = 'refs/upstream/main';
+      await this.git('fetch', '-q', '--no-tags', url, `+refs/heads/${this.main}:${upstream}`);
+
+      const start = await this.git('merge-base', `refs/heads/${this.main}`, sha);
+      const unpushed = Number(await this.git('rev-list', '--count', start, `^${upstream}`));
+      if (unpushed) throw new Error(`Your local ${this.main} has ${unpushed} commit(s) that are not on GitHub. Push them first, or the PR would publish them.`);
+      if (await this.git('rev-list', '--count', sha, `^${upstream}`) === '0') throw new Error(`Task ${taskId} has no changes to publish.`);
+
+      // Pushing a changed workflow can run it with the repo's CI secrets, before anyone has reviewed it.
+      const ci = await this.git('diff', '--name-only', '--no-renames', `${upstream}...${sha}`, '--', '.github/');
+      if (ci && !allowWorkflows) throw new Error(`This changes ${ci.split('\n').join(', ')}. Review it, then run: pr ${taskId} --allow-workflows`);
+
+      const target = `agentbox/task-${subjectId}`;
+      await this.git('push', '-q', url, `${sha}:refs/heads/${target}`);
+      return { url, branch: target };
+    });
+  }
+}
