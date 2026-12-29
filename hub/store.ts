@@ -68,7 +68,15 @@ export class Store {
       return name;
     });
   }
-  removeSpawned(name: string) { this.run('DELETE FROM spawned WHERE name = ?', name); }
+  /** Unpins its tasks: names are never reused, so no one could take them. Returns the queued ones. */
+  removeSpawned(name: string): number[] {
+    return this.tx(() => {
+      this.run('DELETE FROM spawned WHERE name = ?', name);
+      const unpinned = this.all<{ id: number; status: string }>('SELECT id, status FROM tasks WHERE assignee = ?', name);
+      this.run('UPDATE tasks SET assignee = NULL WHERE assignee = ?', name);
+      return unpinned.filter((t) => t.status === 'ready').map((t) => t.id);
+    });
+  }
 
   // --- VM creation ---
   creation(name: string) { return this.get<{ id: string; pid: number }>('SELECT id, pid FROM creating WHERE name = ?', name); }

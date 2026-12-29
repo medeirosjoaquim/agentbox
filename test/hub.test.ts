@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -845,17 +846,29 @@ function fakeMsb() {
 }
 
 /** The real hub process, in its own process group like one started from a terminal. */
-function hubProcess(dir: string, PATH: string) {
-  const p = spawn(process.execPath, [fileURLToPath(new URL('../hub/main.ts', import.meta.url))],
-    { detached: true, env: { ...process.env, PATH, HUB_CONFIG: join(dir, 'hub.config.json') }, stdio: 'ignore' });
+function hubProcess(dir: string, PATH: string, env = {}, script = ['main.ts']) {
+  const [file, ...args] = script;
+  const p = spawn(process.execPath, [fileURLToPath(new URL(`../hub/${file}`, import.meta.url)), ...args],
+    { detached: true, env: { ...process.env, PATH, HUB_CONFIG: join(dir, 'hub.config.json'), ...env }, stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  p.stderr.on('data', (d) => { stderr += d; });
   const exited = new Promise<void>((r) => p.once('exit', () => r()));
   after(() => { try { process.kill(-p.pid!, 'SIGKILL'); } catch { /* already gone */ } });
   return {
     exited,
+    stderr: () => stderr,
+    code: () => p.exitCode,
     /** To the hub alone, as `kill <pid>` does; `signal` reaches its whole group, as Ctrl-C does. */
     kill: (s: NodeJS.Signals) => process.kill(p.pid!, s),
     signal: async (s: NodeJS.Signals) => { process.kill(-p.pid!, s); await exited; },
   };
+}
+
+/** A temp directory of its own for a hub process, to see which `--secret-conf` folders it leaves. */
+function ownTmp(dir: string) {
+  const tmp = join(dir, 'tmp');
+  mkdirSync(tmp);
+  return { env: { TMPDIR: tmp }, left: () => readdirSync(tmp).filter((n) => n.startsWith('agentbox-')) };
 }
 
 for (const signal of ['SIGINT', 'SIGKILL'] as const) {
@@ -863,15 +876,18 @@ for (const signal of ['SIGINT', 'SIGKILL'] as const) {
     const msb = fakeMsb();
     writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: port++, agents: [agent('coder', { runner: 'msb' })] }));
     writeFileSync(join(msb.dir, 'hang'), '');
-    const first = hubProcess(msb.dir, msb.PATH);
+    const { env, left } = ownTmp(msb.dir);
+    const first = hubProcess(msb.dir, msb.PATH, env);
     await until(() => msb.has('vms/coder/up'));
     await first.signal(signal);
+    assert.equal(left().length, signal === 'SIGKILL' ? 1 : 0);
     // Ctrl-C cleans up at once. A killed hub cannot, so the next start does.
     assert.equal(msb.has('vms/coder'), signal === 'SIGKILL');
     unlinkSync(join(msb.dir, 'hang'));
-    const second = hubProcess(msb.dir, msb.PATH);
+    const second = hubProcess(msb.dir, msb.PATH, env);
     const store = new Store(join(msb.dir, 'hub.db'));
     await until(() => msb.has('vms/coder') && !store.creation('coder'));
+    await until(() => left().length === 0);
     assert.deepEqual(msb.removed(), ['coder']);
     await second.signal('SIGINT');
     assert.equal(msb.has('vms/coder/up'), false);
@@ -962,6 +978,89 @@ test('no turn starts once SIGTERM arrived, even while a spawned VM is still bein
   // `msb create` never returns: it is ended and the half-made VM removed.
   await exitsSoon(run);
   assert.deepEqual(msb.removed(), ['coder-1']);
+  assertInterrupted(store);
+});
+
+/** A creation cut off by shutdown is reported as that, not as a failure with the `msb` command. */
+function assertInterrupted(store: Store) {
+  const about = store.recentMessages().filter((m) => m.sender === 'hub' && !m.body.endsWith('ended its turn without replying.')).map((m) => [m.recipient, m.body]);
+  assert.deepEqual(about, [['orchestrator-lead', 'Agent coder-1 was not created: the hub stopped while creating it.']]);
+}
+
+test('Ctrl-C during spawn_agent is not reported as a failed creation', async () => {
+  const msb = fakeMsb();
+  const harness = { kind: 'custom', command: fake, cwd: process.cwd() };
+  writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({
+    port: port++, tickMs: 20, orchestrator: 'lead',
+    harnesses: { lead: { ...harness, runner: 'local' }, fake: { ...harness, runner: 'msb' } }, agents: [],
+  }));
+  writeFileSync(join(msb.dir, 'hang'), '');
+  const store = new Store(join(msb.dir, 'hub.db'));
+  const run = hubProcess(msb.dir, msb.PATH);
+  store.send({ from: 'human', to: 'orchestrator-lead', body: 'LOGIN GOAL', taskId: null });
+  await until(() => msb.has('vms/coder-1/up'));
+  await run.signal('SIGINT'); // reaches `msb create` too
+  assert.deepEqual(msb.removed(), ['coder-1']);
+  assertInterrupted(store);
+});
+
+test('Ctrl-C during `up` removes the half-made VM and the temporary folder', async () => {
+  const msb = fakeMsb();
+  writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ agents: [agent('coder', { runner: 'msb' })] }));
+  writeFileSync(join(msb.dir, 'hang'), '');
+  const { env, left } = ownTmp(msb.dir);
+  const run = hubProcess(msb.dir, msb.PATH, env, ['cli.ts', 'up']);
+  await until(() => msb.has('vms/coder/up'));
+  await run.signal('SIGINT');
+  assert.equal(msb.has('vms/coder'), false);
+  assert.deepEqual(left(), []);
+  assert.equal(run.stderr().trim(), 'Interrupted.');
+});
+
+test('a port in use ends the hub with one line, before any VM work', async () => {
+  const msb = fakeMsb();
+  const taken = createServer();
+  await new Promise<void>((r) => taken.listen(0, '127.0.0.1', r));
+  const { port: busy } = taken.address() as AddressInfo;
+  writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: busy, agents: [agent('coder', { runner: 'msb' })] }));
+  try {
+    const run = hubProcess(msb.dir, msb.PATH);
+    await exitsSoon(run);
+    await until(() => run.stderr().endsWith('\n'));
+    assert.equal(run.code(), 1);
+    assert.match(run.stderr(), new RegExp(`^Port ${busy} is in use.*\n$`));
+    assert.equal(msb.has('vms'), false); // msb was never called
+  } finally { taken.close(); }
+});
+
+test('a VM that never had a turn is stopped when idle, but not one that another hub made', async () => {
+  const msb = fakeMsb();
+  await withPath(msb.PATH, async () => {
+    const { store, cfg } = await hub({ idleStopMs: 500, agents: [agent('coder', { runner: 'msb' }), agent('reviewer', { runner: 'msb' })] });
+    await createVm(cfg.agents[0]!, cfg, store);
+    await createVm(cfg.agents[1]!, { ...cfg, db: '/elsewhere/hub.db' }, store);
+    await until(() => !msb.has('vms/coder/up'));
+    await pause(200);
+    assert.equal(msb.has('vms/reviewer/up'), true);
+    assert.equal(store.turnsLastHour('coder'), 0);
+  });
+});
+
+test('removing an agent unpins its tasks, so queued and retried ones still run', async () => {
+  const { store, cfg, tokens } = await hub({ ...led, agents: [], maxTurnsPerHour: 0 });
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const call = async (name: string, args: Record<string, unknown>) =>
+    ((await lead.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
+  await call('spawn_agent', { harness: 'fake', role: 'coder' });
+  await until(() => cfg.agents.some((a) => a.name === 'coder-1'));
+  const pin = () => store.createTask({ title: 'x', spec: 'x', role: 'coder', assignee: 'coder-1', createdBy: 'human' });
+  const failed = pin();
+  store.finish(failed, 'failed', 'no', null);
+  const queued = pin();
+  assert.match(await call('remove_agent', { name: 'coder-1' }), new RegExp(`removed\\. Tasks ${queued} were pinned`));
+  assert.ok(store.retry(failed));
+  assert.deepEqual([failed, queued].map(() => store.claim('coder-2', 'coder')?.id), [failed, queued]);
+  await lead.close();
 });
 
 test('SIGTERM ends a hub whose `msb start` hangs, and stops the VM', async () => {

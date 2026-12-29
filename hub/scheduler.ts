@@ -9,7 +9,7 @@ import { NOTE_LIMITS, type Message, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[] };
-type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; toldPausedAt?: number };
+type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number };
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -54,7 +54,7 @@ export class Scheduler {
   private timer: NodeJS.Timeout | undefined;
   private stopping: Promise<void> | undefined;
   private active: Set<Worker> | undefined; // set once the hub is shutting down
-  private get stopped() { return !!this.active; }
+  get stopped() { return !!this.active; }
   /** Ends `msb` calls that keep shutdown waiting. */
   readonly abort = new AbortController();
   private cfg: HubConfig;
@@ -73,6 +73,7 @@ export class Scheduler {
     this.store.registerAgent(a.name);
     this.workers.push({
       cfg: a, token: this.tokens.of(a.name), acp: null, busy: false, idleSince: Date.now(), retryAt: 0, limited: false, output: '', lastError: null, mail: [],
+      up: a.runner === 'msb', // just created, or left running by an earlier run
     });
   }
 
@@ -109,7 +110,11 @@ export class Scheduler {
   settle(name: string) { const w = this.workers.find((x) => x.cfg.name === name); if (w) w.mail = []; }
   output(name: string) { return this.workers.find((w) => w.cfg.name === name)?.output; }
 
-  start() { if (!this.stopped) this.timer = setInterval(() => this.tick(), this.cfg.tickMs); }
+  start() {
+    if (this.stopped) return;
+    for (const w of this.workers) w.idleSince = Date.now(); // not the time spent creating VMs
+    this.timer = setInterval(() => this.tick(), this.cfg.tickMs);
+  }
   /** The part of shutdown that cannot wait: no new turns, and the running ones are cut off and excused. */
   quit() {
     if (this.active) return;
@@ -150,6 +155,7 @@ export class Scheduler {
   private halt(w: Worker): Promise<void> {
     w.acp?.kill();
     w.acp = null;
+    w.up = false;
     return w.halting ??= stopVm(w.cfg)
       .catch((e: Error) => this.log(w, `stop failed: ${e.message}`))
       .finally(() => { w.halting = undefined; });
@@ -338,9 +344,20 @@ export class Scheduler {
   }
 
   private maybeSleep(w: Worker) {
-    if (!w.acp || Date.now() - w.idleSince < this.cfg.idleStopMs) return;
+    if ((!w.acp && !w.up) || Date.now() - w.idleSince < this.cfg.idleStopMs) return;
     w.busy = true; // do not start a turn while the VM is going down
+    void this.sleep(w)
+      .catch((e: Error) => this.log(w, `idle stop failed: ${e.message}`))
+      .finally(() => { w.busy = false; });
+  }
+
+  private async sleep(w: Worker) {
+    // Without a turn in this run, the VM may be stopped already, or be one that another hub made.
+    if (!w.acp) {
+      w.up = false;
+      if (!(await listVms('--running', hubLabel(this.cfg))).includes(w.cfg.name)) return;
+    }
     this.log(w, 'idle, stopping');
-    void this.halt(w).finally(() => { w.busy = false; });
+    await this.halt(w);
   }
 }

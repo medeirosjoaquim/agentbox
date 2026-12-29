@@ -158,7 +158,10 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
   }, ({ harness, role }) => attempt(() => ({ name: fleet.spawn(harness, role) })));
 
   mcp.registerTool('remove_agent', { description: 'Delete a spawned agent and its VM. Finished tasks are kept.', inputSchema: { name: z.string() } },
-    ({ name }) => attempt(async () => { await fleet.remove(name); return `${name} removed.`; }));
+    ({ name }) => attempt(async () => {
+      const unpinned = await fleet.remove(name);
+      return `${name} removed.` + (unpinned.length ? ` Tasks ${unpinned.join(', ')} were pinned to it; any agent with their role can now take them.` : '');
+    }));
 
   mcp.registerTool('agent_output', { description: 'The latest text an agent wrote in its current or last turn.', inputSchema: { name: z.string() } },
     ({ name }) => attempt(() => {
