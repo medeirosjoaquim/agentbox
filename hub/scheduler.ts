@@ -197,7 +197,7 @@ export class Scheduler {
           const halted = this.onError(w, e);
           await halted; // no new turn while the VM is going down
         })
-        .finally(() => { w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); });
+        .finally(() => { w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); w.collecting = undefined; }); // a later turn must not wait on this one's collection
     }
   }
 
