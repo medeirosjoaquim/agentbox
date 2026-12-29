@@ -1,0 +1,54 @@
+PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY,
+  title TEXT NOT NULL,
+  spec TEXT NOT NULL,
+  role TEXT NOT NULL,
+  assignee TEXT, -- only this agent may take it
+  status TEXT NOT NULL DEFAULT 'ready'
+    CHECK (status IN ('ready', 'running', 'waiting', 'done', 'failed')),
+  owner TEXT,
+  waiting_on TEXT,
+  waiting_since INTEGER, -- ms
+  attempts INTEGER NOT NULL DEFAULT 0,
+  prepared INTEGER NOT NULL DEFAULT 0, -- branch checked out and session opened
+  created_by TEXT NOT NULL,
+  summary TEXT,
+  commit_sha TEXT
+);
+
+CREATE TABLE IF NOT EXISTS task_deps (
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  depends_on INTEGER NOT NULL REFERENCES tasks(id),
+  PRIMARY KEY (task_id, depends_on)
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY,
+  sender TEXT NOT NULL,
+  recipient TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  read_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS agents (
+  name TEXT PRIMARY KEY,
+  session_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS spawned (
+  name TEXT PRIMARY KEY,
+  harness TEXT NOT NULL,
+  role TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS turns (
+  agent TEXT NOT NULL,
+  started_at INTEGER NOT NULL DEFAULT (unixepoch())
+);

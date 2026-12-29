@@ -1,0 +1,133 @@
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
+
+export type Task = {
+  id: number; title: string; spec: string; role: string; assignee: string | null;
+  status: 'ready' | 'running' | 'waiting' | 'done' | 'failed';
+  owner: string | null; waiting_on: string | null; waiting_since: number | null; attempts: number; prepared: 0 | 1; created_by: string;
+  summary: string | null; commit_sha: string | null;
+};
+export type Message = {
+  id: number; sender: string; recipient: string; task_id: number | null;
+  body: string; created_at: number; read_at: number | null;
+};
+
+export class Store {
+  private db: DatabaseSync;
+
+  constructor(path: string) {
+    this.db = new DatabaseSync(path);
+    this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+  }
+
+  close() { this.db.close(); }
+
+  private get<T>(sql: string, ...args: (string | number | null)[]) {
+    return this.db.prepare(sql).get(...args) as T | undefined;
+  }
+  private all<T>(sql: string, ...args: (string | number | null)[]) {
+    return this.db.prepare(sql).all(...args) as T[];
+  }
+  private run(sql: string, ...args: (string | number | null)[]) {
+    return this.db.prepare(sql).run(...args);
+  }
+  private tx<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try { const r = fn(); this.db.exec('COMMIT'); return r; }
+    catch (e) { this.db.exec('ROLLBACK'); throw e; }
+  }
+
+  // --- agents ---
+  registerAgent(name: string) { this.run('INSERT OR IGNORE INTO agents (name) VALUES (?)', name); }
+  sessionOf(name: string) {
+    return this.get<{ session_id: string | null }>('SELECT session_id FROM agents WHERE name = ?', name)?.session_id ?? null;
+  }
+  setSession(name: string, id: string) { this.run('UPDATE agents SET session_id = ? WHERE name = ?', id, name); }
+
+  spawned() { return this.all<{ name: string; harness: string; role: string }>('SELECT * FROM spawned ORDER BY rowid'); }
+  /** Picks <role>-<n>. Names are never reused, so a new agent cannot inherit old mail or sessions. */
+  addSpawned(harness: string, role: string, taken: string[]): string {
+    return this.tx(() => {
+      let n = 1;
+      while (taken.includes(`${role}-${n}`) || this.get('SELECT 1 FROM agents WHERE name = ?', `${role}-${n}`)) n++;
+      const name = `${role}-${n}`;
+      this.registerAgent(name);
+      this.run('INSERT INTO spawned VALUES (?, ?, ?)', name, harness, role);
+      return name;
+    });
+  }
+  removeSpawned(name: string) { this.run('DELETE FROM spawned WHERE name = ?', name); }
+
+  recordTurn(name: string) { this.run('INSERT INTO turns (agent) VALUES (?)', name); }
+  turnsLastHour(name: string) {
+    return this.get<{ n: number }>('SELECT count(*) n FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600', name)!.n;
+  }
+
+  // --- tasks ---
+  createTask(t: { title: string; spec: string; role: string; assignee?: string; createdBy: string; dependsOn?: number[] }): number {
+    return this.tx(() => {
+      const id = Number(this.run('INSERT INTO tasks (title, spec, role, assignee, created_by) VALUES (?, ?, ?, ?, ?)',
+        t.title, t.spec, t.role, t.assignee ?? null, t.createdBy).lastInsertRowid);
+      for (const d of new Set(t.dependsOn ?? [])) {
+        if (d === id || !this.task(d)) throw new Error(`Unknown dependency: task ${d}`);
+        this.run('INSERT INTO task_deps VALUES (?, ?)', id, d);
+      }
+      return id;
+    });
+  }
+  task(id: number) { return this.get<Task>('SELECT * FROM tasks WHERE id = ?', id); }
+  tasks() { return this.all<Task>('SELECT * FROM tasks ORDER BY id'); }
+  dependencies(id: number) {
+    return this.all<Task>('SELECT t.* FROM tasks t JOIN task_deps d ON d.depends_on = t.id WHERE d.task_id = ? ORDER BY t.id', id);
+  }
+  /** The one unfinished task an agent owns, if any. */
+  currentTask(agent: string) {
+    return this.get<Task>("SELECT * FROM tasks WHERE owner = ? AND status IN ('running', 'waiting')", agent);
+  }
+  /** Atomically give the oldest unblocked task for this role to the agent. */
+  claim(agent: string, role: string) {
+    return this.get<Task>(`
+      UPDATE tasks SET status = 'running', owner = ? WHERE id = (
+        SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
+          SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on
+          WHERE d.task_id = t.id AND p.status <> 'done')
+        ORDER BY t.id LIMIT 1)
+      RETURNING *`, agent, role, agent, agent);
+  }
+  markPrepared(id: number) { this.run('UPDATE tasks SET prepared = 1 WHERE id = ?', id); }
+  wait(id: number, on: string) {
+    this.run("UPDATE tasks SET status = 'waiting', waiting_on = ?, waiting_since = ? WHERE id = ?", on, Date.now(), id);
+  }
+  resume(agent: string) {
+    this.run("UPDATE tasks SET status = 'running', waiting_on = NULL, waiting_since = NULL WHERE owner = ? AND status = 'waiting'", agent);
+  }
+  addAttempt(id: number) {
+    return this.get<{ attempts: number }>('UPDATE tasks SET attempts = attempts + 1 WHERE id = ? RETURNING attempts', id)!.attempts;
+  }
+  finish(id: number, status: 'done' | 'failed', summary: string, commit: string | null) {
+    this.run('UPDATE tasks SET status = ?, summary = ?, commit_sha = ? WHERE id = ?', status, summary, commit, id);
+  }
+  retry(id: number) {
+    return Number(this.run("UPDATE tasks SET status = 'ready', owner = NULL, attempts = 0, prepared = 0 WHERE id = ? AND status = 'failed'", id).changes) > 0;
+  }
+
+  // --- messages ---
+  send(m: { from: string; to: string; body: string; taskId: number | null }) {
+    this.run('INSERT INTO messages (sender, recipient, task_id, body) VALUES (?, ?, ?, ?)', m.from, m.to, m.taskId, m.body);
+  }
+  messagesOnTask(taskId: number) {
+    return this.get<{ n: number }>("SELECT count(*) n FROM messages WHERE task_id = ? AND sender NOT IN ('human', 'hub')", taskId)!.n;
+  }
+  hasUnread(to: string) {
+    return !!this.get('SELECT 1 FROM messages WHERE recipient = ? AND read_at IS NULL LIMIT 1', to);
+  }
+  takeUnread(to: string) {
+    return this.all<Message>('UPDATE messages SET read_at = unixepoch() WHERE recipient = ? AND read_at IS NULL RETURNING *', to)
+      .sort((a, b) => a.id - b.id);
+  }
+  /** Put messages back when the turn that should have delivered them failed. */
+  markUnread(ids: number[]) { for (const id of ids) this.run('UPDATE messages SET read_at = NULL WHERE id = ?', id); }
+  recentMessages(limit = 50) {
+    return this.all<Message>('SELECT * FROM messages ORDER BY id DESC LIMIT ?', limit).reverse();
+  }
+}
