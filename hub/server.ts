@@ -1,0 +1,170 @@
+import { createServer, type Server } from 'node:http';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { z } from 'zod';
+import type { AgentConfig, HubConfig } from './config.ts';
+import { openPr } from './github.ts';
+import type { Fleet } from './fleet.ts';
+import { notify } from './notify.ts';
+import type { Repo } from './repo.ts';
+import type { Scheduler } from './scheduler.ts';
+import type { Store } from './store.ts';
+import type { Tokens } from './tokens.ts';
+
+const ok = (data: unknown) => ({
+  content: [{ type: 'text' as const, text: typeof data === 'string' ? data : JSON.stringify(data, null, 2) }],
+});
+const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
+
+export type HubDeps = { cfg: HubConfig; store: Store; tokens: Tokens; scheduler: Scheduler; fleet: Fleet; repo?: Repo };
+
+/** The tools one agent sees. `me` comes from its token, never from tool input. */
+function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDeps) {
+  const mcp = new McpServer({ name: 'hub', version: '0.1.0' });
+
+  mcp.registerTool('list_agents', { description: 'List the agents you can message, with their roles.' }, async () =>
+    ok([...cfg.agents.map(({ name, role }) => ({ name, role })), { name: 'human', role: 'owner' }]));
+
+  mcp.registerTool('get_task', {
+    description: 'Read a task, including its result. Omit id for your current task.',
+    inputSchema: { id: z.number().int().optional() },
+  }, async ({ id }) => {
+    const task = id === undefined ? store.currentTask(me.name) : store.task(id);
+    return task ? ok(task) : fail('No such task.');
+  });
+
+  mcp.registerTool('inbox', { description: 'Read your unread messages.' }, async () => {
+    const mail = store.takeUnread(me.name);
+    if (mail.length) store.resume(me.name);
+    return mail.length ? ok(mail.map(({ sender, task_id, body }) => ({ from: sender, task_id, body }))) : ok('No new messages.');
+  });
+
+  mcp.registerTool('send_message', {
+    description: 'Message another agent, or "human". Set wait_for_reply if you cannot continue without an answer, ' +
+      'then end your turn: you will be resumed when a reply arrives. Refer to code by commit, do not paste it.',
+    inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false) },
+  }, async ({ to, body, wait_for_reply }) => {
+    if (to === me.name) return fail('You cannot message yourself.');
+    if (to !== 'human' && !cfg.agents.some((a) => a.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
+    const task = store.currentTask(me.name);
+    if (task && store.messagesOnTask(task.id) >= cfg.maxMessagesPerTask)
+      return fail('Message limit for this task reached. Finish it, or call finish_task with status "failed".');
+    store.send({ from: me.name, to, body, taskId: task?.id ?? null });
+    if (wait_for_reply && task) {
+      store.wait(task.id, to);
+      return ok('Sent. End your turn now; you will be resumed when a reply arrives.');
+    }
+    return ok('Sent.');
+  });
+
+  mcp.registerTool('finish_task', {
+    description: 'Finish your current task. Commit your work first and pass the commit hash.',
+    inputSchema: {
+      status: z.enum(['done', 'failed']),
+      summary: z.string().min(1).max(4000),
+      commit: z.string().regex(/^[0-9a-f]{7,64}$/).optional(),
+    },
+  }, async ({ status, summary, commit }) => {
+    const task = store.currentTask(me.name);
+    if (!task) return fail('You have no current task.');
+    let sha = commit ?? null;
+    try { if (repo) sha = await repo.collect(me, task.id, sha); }
+    catch (e) { if (status === 'done') return fail(`Could not collect your work: ${(e as Error).message}`); }
+    if (store.currentTask(me.name)?.id !== task.id) return fail('This task was cancelled.');
+    store.finish(task.id, status, summary, sha);
+    if (cfg.orchestrator) notify(cfg, store, `Task ${task.id} "${task.title}" ${status} by ${me.name}: ${summary}`, task.id);
+    if (repo && status === 'done' && task.role === cfg.github.autoPrAfter) {
+      const tell = (body: string) => notify(cfg, store, body, task.id, { alsoHuman: true });
+      void openPr(cfg, store, repo, task.id).then(
+        (url) => { console.log(`[hub] PR for task ${task.id}: ${url}`); tell(`PR ready: ${url}`); },
+        (e: Error) => { console.error(`[hub] no PR for task ${task.id}: ${e.message}`); tell(`No PR for task ${task.id}: ${e.message}`); });
+    }
+    return ok(`Task ${task.id} marked ${status}. End your turn.`);
+  });
+
+  if (me.orchestrator) leadTools(mcp, me, { cfg, store, scheduler, fleet });
+  return mcp;
+}
+
+/** Extra tools for the orchestrator. Limits are enforced here, not in its prompt. */
+function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fleet }: Omit<HubDeps, 'tokens' | 'repo'>) {
+  const attempt = async (fn: () => unknown) => {
+    try { return ok(await fn()); } catch (e) { return fail((e as Error).message); }
+  };
+  const id = z.number().int();
+  const role = z.string().regex(/^[a-z][a-z0-9-]{0,20}$/).refine((r) => r !== 'orchestrator', 'reserved');
+
+  mcp.registerTool('status', { description: 'Overview: agents and what they are doing, tasks, available harnesses and how many agents you may still spawn.' }, async () => ok({
+    agents: scheduler.progress(),
+    creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
+    capacity: fleet.capacity(),
+    harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind })),
+    tasks: store.tasks().slice(-50).map((t) => ({
+      id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
+      depends_on: store.dependencies(t.id).map((d) => d.id),
+    })),
+  }));
+
+  mcp.registerTool('create_task', {
+    description: 'Queue a task for a role. It starts once every task in depends_on is done. Set agent to give it to one specific agent.',
+    inputSchema: {
+      title: z.string().min(1).max(200), spec: z.string().min(1).max(20_000), role,
+      agent: z.string().optional(), depends_on: z.array(id).default([]),
+    },
+  }, ({ title, spec, role, agent, depends_on }) => attempt(() => {
+    if (agent && !cfg.agents.some((a) => a.name === agent && a.role === role)) throw new Error(`No agent "${agent}" with role "${role}".`);
+    const task = store.createTask({ title, spec, role, assignee: agent, createdBy: me.name, dependsOn: depends_on });
+    return { id: task, ...(cfg.agents.some((a) => a.role === role) ? {} : { warning: `No agent has the role "${role}" yet. Spawn one.` }) };
+  }));
+
+  mcp.registerTool('cancel_task', {
+    description: 'Stop an open task and mark it failed. Uncommitted work is stashed in the agent\'s VM.',
+    inputSchema: { id, reason: z.string().min(1).max(500) },
+  }, ({ id, reason }) => attempt(() => { scheduler.cancel(id, reason); return `Task ${id} cancelled.`; }));
+
+  mcp.registerTool('retry_task', { description: 'Queue a failed task again, from a clean branch.', inputSchema: { id } },
+    ({ id }) => attempt(() => { if (!store.retry(id)) throw new Error('Only failed tasks can be retried.'); return `Task ${id} queued.`; }));
+
+  mcp.registerTool('spawn_agent', {
+    description: 'Create an agent in its own VM. Returns its name at once; you are messaged when it is ready.',
+    inputSchema: { harness: z.string(), role },
+  }, ({ harness, role }) => attempt(() => ({ name: fleet.spawn(harness, role) })));
+
+  mcp.registerTool('remove_agent', { description: 'Delete a spawned agent and its VM. Finished tasks are kept.', inputSchema: { name: z.string() } },
+    ({ name }) => attempt(async () => { await fleet.remove(name); return `${name} removed.`; }));
+
+  mcp.registerTool('agent_output', { description: 'The latest text an agent wrote in its current or last turn.', inputSchema: { name: z.string() } },
+    ({ name }) => attempt(() => {
+      const text = scheduler.output(name);
+      if (text === undefined) throw new Error(`No agent "${name}".`);
+      return text || '(nothing yet)';
+    }));
+}
+
+export function startServer(deps: HubDeps): Promise<Server> {
+  const { cfg, tokens } = deps;
+  const http = createServer(async (req, res) => {
+    const reject = (code: number) => res.writeHead(code).end();
+    try {
+      if (req.url !== '/mcp') return reject(404);
+      const name = tokens.agentFor(/^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '');
+      const me = cfg.agents.find((a) => a.name === name);
+      if (!me) return reject(401);
+      if (req.method !== 'POST') return reject(405);
+
+      // Stateless: one server per request, so hub restarts never break an agent's connection.
+      const mcp = toolsFor(me, deps);
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+      res.on('close', () => { void transport.close(); void mcp.close(); });
+      await mcp.connect(transport);
+      await transport.handleRequest(req, res);
+    } catch (e) {
+      console.error('[mcp]', e);
+      if (!res.headersSent) reject(500);
+    }
+  });
+  return new Promise((resolve, rejectStart) => {
+    http.once('error', rejectStart);
+    http.listen(cfg.port, '127.0.0.1', () => resolve(http));
+  });
+}
