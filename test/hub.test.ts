@@ -14,6 +14,7 @@ import { parseConfig } from '../hub/config.ts';
 import { Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
+import { buildImage } from '../hub/image.ts';
 import { startServer } from '../hub/server.ts';
 import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, startVm, stopVm, sweepSecretDirs } from '../hub/agents.ts';
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
@@ -1207,10 +1208,10 @@ test('SIGTERM ends a hub whose `msb start` hangs, and stops the VM', async () =>
 
 test('msb calls that hang are ended, and a stop that hangs is forced', async () => {
   const msb = fakeMsb();
-  const cfg = parseConfig({ agents: [agent('coder', { runner: 'msb' })] });
+  const cfg = parseConfig({ vmCreateTimeoutMs: 500, agents: [agent('coder', { runner: 'msb' })] });
   const store = new Store(join(msb.dir, 'hub.db'));
   const before = { ...MSB_TIMEOUTS };
-  Object.assign(MSB_TIMEOUTS, { create: 500, start: 500, stop: 500 });
+  Object.assign(MSB_TIMEOUTS, { start: 500, stop: 500 });
   try {
     await withPath(msb.PATH, async () => {
       const began = Date.now();
@@ -1469,4 +1470,40 @@ test('a cancel while the agent is still starting does not hide why starting fail
     ]);
     await scheduler.stop();
   });
+});
+
+test('creating a VM is bounded by vmCreateTimeoutMs, 30 minutes unless set', async () => {
+  assert.equal(parseConfig({ agents: [agent('coder', { runner: 'msb' })] }).vmCreateTimeoutMs, 30 * 60_000);
+  assert.equal('create' in MSB_TIMEOUTS, false);
+});
+
+test('the image build saves and loads through one file, which goes afterwards; a step that hangs is ended', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'build-'));
+  writeFileSync(join(dir, 'docker'), `#!/bin/bash
+echo "docker $*" >> "${dir}/calls"
+[ "$1" != save ] || { [ ! -e "${dir}/hang" ] || exec sleep 60; : > "\${!#}"; }
+`);
+  writeFileSync(join(dir, 'msb'), `#!/bin/bash
+echo "msb $*" >> "${dir}/calls"
+`);
+  chmodSync(join(dir, 'docker'), 0o755);
+  chmodSync(join(dir, 'msb'), 0o755);
+  const cfg = parseConfig({ agents: [agent('coder')] });
+  const tmp = join(dir, 'tmp');
+  mkdirSync(tmp);
+  process.env.TMPDIR = tmp;
+  try {
+    await withPath(`${dir}:${process.env.PATH}`, async () => {
+      const calls = () => readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n');
+      await buildImage(cfg);
+      assert.deepEqual(calls().map((c) => c.split(' ').slice(0, 2).join(' ')), ['docker build', 'docker tag', 'docker save', 'msb load']);
+      const [, file] = /-o (\S+)$/.exec(calls()[2]!)!;
+      assert.match(file!, new RegExp(`^${tmp}/agentbox-\\d+-\\w+/image\\.tar$`));
+      assert.equal(calls()[3], `msb load -i ${file} -t agentbox:latest`);
+      assert.deepEqual(readdirSync(tmp), []);
+      writeFileSync(join(dir, 'hang'), '');
+      await assert.rejects(buildImage(cfg, 300), /docker save took longer than 0\.3s and was ended$/);
+      assert.deepEqual(readdirSync(tmp), []);
+    });
+  } finally { delete process.env.TMPDIR; }
 });

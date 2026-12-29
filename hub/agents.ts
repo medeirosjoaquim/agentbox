@@ -11,8 +11,8 @@ import type { Store } from './store.ts';
 
 const run = promisify(execFile);
 
-/** How long one `msb` call may take before it is killed, so none can hang the hub. Milliseconds. */
-export const MSB_TIMEOUTS = { create: 10 * 60_000, start: 2 * 60_000, exec: 60_000, stop: 45_000, forceStop: 30_000, ls: 30_000, rm: 60_000 };
+/** How long one `msb` call may take before it is killed, so none can hang the hub. Milliseconds. A VM's creation: `vmCreateTimeoutMs`. */
+export const MSB_TIMEOUTS = { start: 2 * 60_000, exec: 60_000, stop: 45_000, forceStop: 30_000, ls: 30_000, rm: 60_000 };
 
 /** `signal` ends the call early: shutdown uses it on a command that does not return. */
 const msb = (args: string[], timeout: number, signal?: AbortSignal) =>
@@ -90,7 +90,7 @@ const CREATION = 'agentbox.creation';
 /** Tells the VMs of this hub (by its database) from another's of the same name. */
 export const hubLabel = (cfg: HubConfig) => `agentbox.hub=${createHash('sha256').update(cfg.db).digest('hex').slice(0, 16)}`;
 
-/** Removes the `--secret-conf` folders of processes that were killed before they could. Newer ones hold the pid in their name. */
+/** Removes the temporary folders of processes that were killed before they could: `--secret-conf` files and saved images. */
 export async function sweepSecretDirs() {
   for (const name of await readdir(tmpdir())) {
     const pid = /^agentbox-(\d+)-/.exec(name)?.[1];
@@ -100,17 +100,20 @@ export async function sweepSecretDirs() {
   }
 }
 
+/** A new temporary folder. Its name holds this process's pid, so `sweepSecretDirs` removes it if the process dies first. */
+export const tempDir = () => mkdtemp(join(tmpdir(), `agentbox-${process.pid}-`));
+
 export async function createVm(a: AgentConfig, cfg: HubConfig, store: Store, signal?: AbortSignal) {
   const id = randomUUID();
   await sweepSecretDirs();
-  const dir = await mkdtemp(join(tmpdir(), `agentbox-${process.pid}-`));
+  const dir = await tempDir();
   try {
     const conf = join(dir, 'secrets.yaml');
     await writeFile(conf, secretConf(a));
     // Recorded first and cleared after setup, so a hub that dies in between leaves a trace.
     const other = store.startCreation(a.name, id, alive);
     if (other) throw new Error(beingCreated(a.name, other));
-    await msb(createArgs(a, cfg, conf, id), MSB_TIMEOUTS.create, signal);
+    await msb(createArgs(a, cfg, conf, id), cfg.vmCreateTimeoutMs, signal);
     const setup = KINDS[a.kind]?.setup;
     if (setup && !a.command) await inAgent(a, setup, signal);
     store.endCreation(a.name, id);

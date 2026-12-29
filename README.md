@@ -212,6 +212,9 @@ The build context is `repo.path`. Example for a pnpm project:
 Dependencies installed here live in the image. Keep them git-ignored so checkouts leave them alone.
 After changing it: `build`, then `rm` the VMs. The hub creates missing ones when it starts.
 
+Each step of `build` (Docker build, save, `msb load`) is ended after an hour. Creating a VM may take `vmCreateTimeoutMs`
+(30 minutes), which leaves room to pull a large image; raise it in the config if `msb create` is cut short.
+
 ## How commits travel
 
 The hub keeps a bare mirror (`repo.git`) and runs git through `msb exec`, so VMs need no git credentials.
