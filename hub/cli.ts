@@ -99,7 +99,7 @@ switch (cmd) {
     const vms = new Set(await listVms().catch(() => []));
     // One failure must not stop the others.
     for (const s of chosen) {
-      const { variable, hosts, kind, model, store: fallback } = s;
+      const { variable, hosts, kind, model, env, store: fallback } = s;
       const all = secretUses(cfg);
       const uses = all.filter((u) => u.variable === variable);
       const names = secretNames(s, all);
@@ -112,7 +112,7 @@ switch (cmd) {
         if (!uses.length) {
           const harness = freeName(s.id, harnesses); // pasting it must not replace a harness you have
           harnesses.push(harness);
-          add.push(`"${harness}": ${JSON.stringify({ kind, model, secrets: { [variable]: { store: names[0], hosts } } })}`);
+          add.push(`"${harness}": ${JSON.stringify({ kind, model, env, secrets: { [variable]: { store: names[0], hosts } } })}`);
         }
         for (const u of uses) if (vms.has(u.agent)) stale.add(u.agent);
       } catch (e) {

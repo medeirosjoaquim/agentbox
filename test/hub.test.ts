@@ -17,6 +17,7 @@ import { duration } from '../hub/format.ts';
 import { startServer } from '../hub/server.ts';
 import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, startVm, stopVm } from '../hub/agents.ts';
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
+import type { AgentConfig } from '../hub/config.ts';
 import { Repo } from '../hub/repo.ts';
 import { secretConf } from '../hub/secrets.ts';
 import { NOTE_LIMITS, Store } from '../hub/store.ts';
@@ -189,6 +190,127 @@ shift; exec "$@"
     } finally { process.env.PATH = path; }
   });
 }
+
+/** A project, a mirror and one agent repo, to drive `prepare` and `collect` without a hub. */
+function collecting() {
+  const dir = mkdtempSync(join(tmpdir(), 'collect-'));
+  const sh = (c: string, cwd = 'w') => execSync(c, { cwd: join(dir, cwd), encoding: 'utf8', stdio: 'pipe' }).trim();
+  for (const n of ['src', 'w']) mkdirSync(join(dir, n));
+  const commit = (file: string, cwd = 'w', flags = '') => {
+    sh(`echo ${file} > ${file} && git add ${file} && git -c user.name=t -c user.email=t@t commit -q ${flags} -m ${file}`, cwd);
+    return sh('git rev-parse HEAD', cwd);
+  };
+  sh('git init -q -b main', 'src');
+  commit('init', 'src');
+  const store = new Store(join(dir, 'hub.db'));
+  const repo = new Repo({ path: join(dir, 'src'), mirror: join(dir, 'repo.git'), branch: 'main' }, store);
+  const a = agent('w', { cwd: join(dir, 'w'), runner: 'local' }) as AgentConfig;
+  const start = async (deps: number[] = []) => {
+    const id = store.createTask({ title: 't', spec: 's', role: 'w', createdBy: 'human', dependsOn: deps });
+    await repo.prepare(a, store.task(id)!);
+    sh('git config user.name t && git config user.email t@t');
+    return id;
+  };
+  const collect = (id: number, hash: string | null = null, status: 'done' | 'failed' = 'done') => repo.collect(a, id, hash, status);
+  const files = (id: number) => sh(`git --git-dir repo.git ls-tree --name-only task/${id}`, '.').split('\n');
+  const code = async (file: string) => {
+    const id = await start();
+    const sha = commit(file);
+    await collect(id);
+    return { id, sha };
+  };
+  return { sh, commit, start, collect, files, code };
+}
+
+test('work is collected without a hash after an amend or a rebase', async () => {
+  const { sh, commit, start, collect, files, code } = collecting();
+  const dep = await code('dep');
+  const fix = await start([dep.id]);
+  commit('amended', 'w', '--amend');
+  assert.equal(await collect(fix), sh('git rev-parse HEAD'));
+  assert.ok(files(fix).includes('amended'));
+
+  const moved = await start([dep.id]);
+  commit('moved-main', 'src');
+  await start(); // the hub fetches the new main
+  sh(`git checkout -q task/${moved} && git fetch -q . && git rebase -q --onto hub/task/${dep.id} HEAD~1`);
+  commit('mine');
+  sh('git rebase -q --onto hub/main HEAD~1');
+  assert.equal(await collect(moved), sh('git rev-parse HEAD'));
+  assert.ok(files(moved).includes('mine'));
+});
+
+test('looking at older or other commits is not credited as work', async () => {
+  const { sh, start, collect, files, code, commit } = collecting();
+  const one = await code('one');
+  const other = await code('other');
+  const review = await start([one.id]);
+  for (const ref of [`hub/task/${other.id}`, 'hub/main', `${one.sha}~1`]) {
+    sh(`git checkout -q --detach ${ref}`);
+    assert.equal(await collect(review), null);
+    assert.deepEqual(files(review), ['init', 'one']);
+  }
+  // A retry that picks up what its failed run left on the task's own branch keeps it.
+  const retried = await start();
+  commit('half');
+  await collect(retried, null, 'failed');
+  sh(`git checkout -q --detach hub/main && git fetch -q ../repo.git task/${retried} && git merge -q FETCH_HEAD`);
+  assert.equal(await collect(retried), sh('git rev-parse HEAD'));
+  assert.ok(files(retried).includes('half'));
+});
+
+test('a task with several dependencies is not done until it has the work of all of them', async () => {
+  const { sh, commit, start, collect, files, code } = collecting();
+  const a = await code('a');
+  const b = await code('b');
+  const both = await start([a.id, b.id]);
+  const lacks = new RegExp(`lacks the work of task ${a.id}\\b`);
+  await assert.rejects(collect(both), /lacks the work of task/);
+  sh(`git checkout -q --detach hub/task/${b.id}`);
+  await assert.rejects(collect(both), lacks);
+  await assert.rejects(collect(both, b.sha), lacks);
+  sh(`git checkout -q task/${both} && git merge -q hub/task/${a.id}`); // a fast-forward, with b still missing
+  await assert.rejects(collect(both), /lacks the work of task/);
+  sh(`git merge -q --no-edit hub/task/${b.id}`);
+  assert.equal(await collect(both), sh('git rev-parse HEAD'));
+  assert.deepEqual(files(both), ['a', 'b', 'init']);
+
+  // One dependency already holds the other: merging is a fast-forward, and still the task's result.
+  const top = await start([a.id]);
+  const sha = commit('top');
+  await collect(top);
+  const ff = await start([a.id, top]);
+  sh(`git merge -q hub/task/${top}`);
+  assert.equal(await collect(ff), sha);
+});
+
+test('a failed task with a wrong hash still gets its branch and stores no hash', async () => {
+  const { sh, commit, start, collect, files } = collecting();
+  const id = await start();
+  commit('partial');
+  await assert.rejects(collect(id, 'deadbeef'), /not on your current branch/);
+  assert.equal(await collect(id, 'deadbeef', 'failed'), sh('git rev-parse HEAD'));
+  assert.ok(files(id).includes('partial'));
+  const idle = await start();
+  assert.equal(await collect(idle, 'deadbeef', 'failed'), null);
+  assert.ok(files(idle).includes('init'));
+});
+
+test('a kimi agent gets a model name from login, and is refused without one', () => {
+  const kimi = (env: object) => ({ orchestrator: 'k', harnesses: { k: { kind: 'kimi', env, secrets: { KIMI_MODEL_API_KEY: { store: 'kimi', hosts: ['api.moonshot.ai'] } } } } });
+  assert.throws(() => parseConfig(kimi({})), /KIMI_MODEL_NAME/);
+  parseConfig(kimi({ KIMI_MODEL_NAME: 'm' }));
+
+  const dir = mkdtempSync(join(tmpdir(), 'kimi-'));
+  writeFileSync(join(dir, 'msb'), '#!/bin/sh\n[ "$2" != set ] || cat > /dev/null\n');
+  chmodSync(join(dir, 'msb'), 0o755);
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ orchestrator: 'c', harnesses: { c: { kind: 'claude' } } }));
+  const out = execSync(`"${process.execPath}" "${fileURLToPath(new URL('../hub/cli.ts', import.meta.url))}" login kimi`,
+    { env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HUB_CONFIG: join(dir, 'hub.config.json') }, encoding: 'utf8', input: 'value', stdio: 'pipe' });
+  const harness = JSON.parse(`{${out.split('\n').find((l) => l.startsWith('"kimi"'))}}`);
+  assert.ok(harness.kimi.env.KIMI_MODEL_NAME);
+  parseConfig({ orchestrator: 'kimi', harnesses: harness });
+});
 
 test('login runs setup-token, then stores the token under the subscription secret', () => {
   const dir = mkdtempSync(join(tmpdir(), 'login-'));

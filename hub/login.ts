@@ -18,6 +18,8 @@ export type LoginStrategy = {
   piProvider?: string;
   /** For Pi: the model its agents start with, as "provider/model". */
   model?: string;
+  /** Variables the agent needs besides the key, printed with the harness to paste. */
+  env?: { [name: string]: string };
   /** Secret name to use when your config has none for this variable, unless another variable has taken it. */
   store: string;
   /** Signs you in and prints a token to paste. Without it, you paste a key you already have. */
@@ -32,7 +34,8 @@ export const STRATEGIES: LoginStrategy[] = [
   { id: 'openai', label: 'OpenAI API key (Codex)', kind: 'codex', store: 'openai',
     variable: 'OPENAI_API_KEY', hosts: ['api.openai.com'] },
   { id: 'kimi', label: 'Moonshot API key (Kimi)', kind: 'kimi', store: 'kimi',
-    variable: 'KIMI_MODEL_API_KEY', hosts: ['api.moonshot.ai'] },
+    variable: 'KIMI_MODEL_API_KEY', hosts: ['api.moonshot.ai'],
+    env: { KIMI_MODEL_NAME: 'kimi-k3' } }, // without a model name, kimi ignores the key
   { id: 'zai', label: 'Z.ai coding plan (Pi)', kind: 'pi', store: 'zai', piProvider: 'zai', model: 'zai/glm-5.4',
     variable: 'ZAI_API_KEY', hosts: ['api.z.ai'] },
   { id: 'minimax', label: 'MiniMax (Pi)', kind: 'pi', store: 'minimax', piProvider: 'minimax', model: 'minimax/MiniMax-M4',
