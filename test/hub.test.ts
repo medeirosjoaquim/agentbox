@@ -166,10 +166,17 @@ test('login runs setup-token, then stores the token under the subscription secre
   }
   writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ orchestrator: 'claude', harnesses: { claude: {
     kind: 'claude', secrets: { CLAUDE_CODE_OAUTH_TOKEN: { store: 'claude', hosts: ['api.anthropic.com'] } } } } }));
-  execSync(`"${process.execPath}" "${fileURLToPath(new URL('../hub/cli.ts', import.meta.url))}" login`,
+  execSync(`"${process.execPath}" "${fileURLToPath(new URL('../hub/cli.ts', import.meta.url))}" login claude`,
     { env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HUB_CONFIG: join(dir, 'hub.config.json') }, stdio: 'pipe' });
   assert.deepEqual(readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n').slice(0, 2),
     ['claude setup-token', 'msb secret set --value-stdin agentbox/claude']);
+
+  // A provider your config does not use yet: the key is stored and you are told what to add.
+  writeFileSync(join(dir, 'calls'), '');
+  const out = execSync(`"${process.execPath}" "${fileURLToPath(new URL('../hub/cli.ts', import.meta.url))}" login openai`,
+    { env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HUB_CONFIG: join(dir, 'hub.config.json') }, encoding: 'utf8', stdio: 'pipe' });
+  assert.equal(readFileSync(join(dir, 'calls'), 'utf8').split('\n')[0], 'msb secret set --value-stdin agentbox/openai');
+  assert.match(out, /"OPENAI_API_KEY"/);
 });
 
 test('VMs get a deny-by-default network and only references to secrets', () => {

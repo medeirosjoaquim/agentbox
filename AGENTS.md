@@ -27,6 +27,7 @@ Run `npm run typecheck` and `npm test` before every commit.
 | `hub/mcp.ts` | MCP server for the human's own client, over stdio. Never print to stdout here |
 | `hub/agents.ts` | Per-agent commands and VM lifecycle through `msb` |
 | `hub/secrets.ts` | References to keys in microsandbox's host secret store |
+| `hub/login.ts` | One sign-in strategy per provider |
 | `hub/tokens.ts` | In-memory hub tokens, one per agent |
 | `hub/repo.ts` | Bare git mirror that relays commits |
 | `hub/github.ts` | Opens PRs with the user's own `gh` login |

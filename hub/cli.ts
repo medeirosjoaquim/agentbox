@@ -3,17 +3,18 @@ import { CONFIG_PATH, loadConfig } from './config.ts';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 import { restoreSpawned } from './fleet.ts';
+import { login, pickStrategy, STRATEGIES } from './login.ts';
 import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
 import { Repo } from './repo.ts';
-import { removeSecret, secretUses, setSecret, subscriptionLogin, SUBSCRIPTION_VAR } from './secrets.ts';
+import { removeSecret, secretUses, setSecret } from './secrets.ts';
 import { Store } from './store.ts';
 
 const USAGE = `usage:
   chat                                  talk to the orchestrator
   ask <text>                            send it one message; replies go to your inbox
 
-  login                                 create a token for your Claude subscription and store it
+  login [claude|anthropic|openai|kimi]  sign in and store the token or key; shows a menu without a name
   secret set <name>                     store or replace a key (asks for it, or reads stdin)
   secret rm <name>                      delete a stored key
   secret ls                             which agents use which key
@@ -73,11 +74,16 @@ switch (cmd) {
     askLead(args.join(' '));
     break;
   case 'login': {
-    const uses = secretUses(cfg).filter((u) => u.variable === SUBSCRIPTION_VAR);
-    if (!uses.length) die(`No agent in the config reads ${SUBSCRIPTION_VAR}`);
-    await subscriptionLogin([...new Set(uses.map((u) => u.secret))]);
+    const strategy = args[0] ? STRATEGIES.find((s) => s.id === args[0]) : await pickStrategy();
+    if (!strategy) die(`Choose one of: ${STRATEGIES.map((s) => s.id).join(', ')}`);
+    const { variable, hosts, kind, store: fallback } = strategy!;
+    const uses = secretUses(cfg).filter((u) => u.variable === variable);
+    const names = [...new Set(uses.map((u) => u.secret))];
+    await login(strategy!, names.length ? names : [fallback], setSecret);
+    if (!uses.length) console.log(`\nStored. To use it, add this under "harnesses" in your config:\n\n` +
+      `"${strategy!.id}": ${JSON.stringify({ kind, secrets: { [variable]: { store: fallback, hosts } } })}`);
     const vms = (await listVms()).filter((vm) => uses.some((u) => u.agent === vm));
-    if (vms.length) console.log(`These VMs keep the old token until restarted: msb restart ${vms.join(' ')}`);
+    if (vms.length) console.log(`These VMs keep the old value until restarted: msb restart ${vms.join(' ')}`);
     break;
   }
   case 'secret': {

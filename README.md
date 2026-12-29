@@ -54,7 +54,7 @@ You need Node 22.18+, git and Docker (only to build the image).
 The shipped `hub.config.json` runs on a **Claude Pro or Max subscription**, with no API key.
 Set `repo.path` in it to your project (the default, `../my-project`, is a placeholder). Then:
 
-    npm run cli -- login                 # runs `claude setup-token`; paste the token it prints at the next prompt
+    npm run cli -- login                 # menu: pick "Claude subscription", then paste the token it prints
 
 This needs Claude Code installed on this machine. To use an API key instead, replace `CLAUDE_CODE_OAUTH_TOKEN` with
 `ANTHROPIC_API_KEY` in the config and run `npm run cli -- secret set claude`.
@@ -223,7 +223,10 @@ command; those files are readable only by your user but **not encrypted**.
 
 To rotate a key, run `secret set` again, then `msb restart <agent>`. Revoke the old one at the provider.
 
-- claude with a subscription: `npm run cli -- login` (see setup). The token is stored like any other key.
+- `npm run cli -- login` offers: Claude subscription, Anthropic, OpenAI and Moonshot keys. Each is one entry in
+  `hub/login.ts`; add a provider there.
+- A ChatGPT Plus or Pro plan cannot be used yet. Codex and Pi keep that sign-in in a file with a refresh token, and
+  the hub never puts secrets into a VM. Codex access tokens exist only for ChatGPT Business and Enterprise.
 - kimi: set `KIMI_MODEL_NAME`, and change the host if your key belongs to another endpoint.
 - pi: use the key variable of the provider you choose.
 
