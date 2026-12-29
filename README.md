@@ -106,6 +106,10 @@ A Pi harness picks its model with `"model": "provider/model"`. To add another pr
 
 Then `npm run cli -- secret set openai`. The orchestrator is told to spread coders over the harnesses it has.
 
+Checked in real VMs with Pi 1.12.0 and msb 0.8.7: `zai/glm-5.4` answers, and runs a hub task, with `api.z.ai` as its only
+host. `minimax/MiniMax-M4` contacts only `api.minimax.io`, but the test account had used up its MiniMax Token Plan
+(HTTP 429), so no MiniMax answer has been seen yet. The Claude subscription sign-in is not verified either.
+
 ## Shared notes and messages
 
 Agents keep facts for later tasks with `note_add`, and read them with `note_list`. New task prompts list the newest 20
