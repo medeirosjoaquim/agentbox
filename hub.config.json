@@ -32,31 +32,6 @@
         }
       }
     },
-    "codex": {
-      "kind": "codex",
-      "secrets": {
-        "OPENAI_API_KEY": {
-          "store": "openai",
-          "hosts": [
-            "api.openai.com"
-          ]
-        }
-      }
-    },
-    "kimi": {
-      "kind": "kimi",
-      "env": {
-        "KIMI_MODEL_NAME": "set-your-kimi-model"
-      },
-      "secrets": {
-        "KIMI_MODEL_API_KEY": {
-          "store": "kimi",
-          "hosts": [
-            "api.moonshot.ai"
-          ]
-        }
-      }
-    },
     "pi": {
       "kind": "pi",
       "secrets": {
