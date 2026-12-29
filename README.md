@@ -91,7 +91,7 @@ Mail turns without a task are not counted. The orchestrator's own turns are not 
 | `microsandbox: runtime not installed` | npm left the platform package out. On Linux x64: `npm install -g @superradcompany/microsandbox-linux-x64-gnu@<version of microsandbox>` |
 | `catalog ancestor ~/.microsandbox permits path substitution` | The folder is group-writable: `chmod -R go-w ~/.microsandbox`, then `build` again |
 | `harness codex: key "openai" for OPENAI_API_KEY is not stored by this hub` | `npm run cli -- login openai` |
-| `harness kimi: no key configured` | `npm run cli -- login kimi`, then add the harness it prints |
+| `harness kimi: no key configured` | `npm run cli -- login kimi`, then add to harness `kimi` the `"secrets"` it prints |
 
 The image uses Node 22, and the build warns that Kimi Code wants 24.15 or newer. `kimi --version` runs in the VM,
 but no task has been run with it.

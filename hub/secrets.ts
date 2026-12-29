@@ -60,7 +60,8 @@ export function missingKeys(agents: AgentConfig[], stored: Set<string>): string[
     // A command of its own brings its own sign-in, and any secret at all means a key is configured.
     const needed = a.command || Object.keys(a.secrets).length ? [] : REQUIRED_KEYS.filter((k) => k.kind === a.kind);
     if (!needed.length) return unstored;
+    // What `login` prints: the key for a harness that is in the config already, or a new harness for an agent without one.
     return [`${who}: no key configured. ${a.kind} reads ${[...new Set(needed.map((k) => k.variable))].join(' or ')}. ` +
-      `Run: ${needed.map((k) => `npm run cli -- login ${k.id}`).join(', or ')}`];
+      `Run: ${needed.map((k) => `npm run cli -- login ${k.id}`).join(', or ')}, then add the "secrets" it prints to ${who}`];
   });
 }

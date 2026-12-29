@@ -89,6 +89,7 @@ switch (cmd) {
     if (!chosen.length) die('Nothing selected.');
     const results: string[] = [];
     const add: string[] = [];
+    const into: string[] = [];
     const stale = new Set<string>();
     const harnesses = Object.keys(cfg.harnesses);
     const vms = new Set(await listVms().catch(() => []));
@@ -105,9 +106,19 @@ switch (cmd) {
         await login(s, names, setSecret, record);
         results.push(`ok      ${s.label}`);
         if (!uses.length) {
-          const harness = freeName(s.id, harnesses); // pasting it must not replace a harness you have
-          harnesses.push(harness);
-          add.push(`"${harness}": ${JSON.stringify({ kind, model, env, secrets: { [variable]: { store: names[0], hosts } } })}`);
+          // Harnesses of this kind without any key get this one, instead of a second of the kind beside them.
+          const keyless = Object.entries(cfg.harnesses).filter(([, h]) => h.kind === kind && !h.command && !Object.keys(h.secrets).length);
+          for (const [name, h] of keyless) {
+            const more = { ...(model && !h.model ? { model } : {}),
+              ...(Object.keys(env ?? {}).some((k) => !(k in h.env)) ? { env: { ...env, ...h.env } } : {}),
+              secrets: { [variable]: { store: names[0], hosts } } };
+            into.push(`To use it, add to harness "${name}" in your config:\n\n  ${Object.entries(more).map(([k, v]) => `"${k}": ${JSON.stringify(v)}`).join(',\n  ')}`);
+          }
+          if (!keyless.length) {
+            const harness = freeName(s.id, harnesses); // pasting it must not replace a harness you have
+            harnesses.push(harness);
+            add.push(`"${harness}": ${JSON.stringify({ kind, model, env, secrets: { [variable]: { store: names[0], hosts } } })}`);
+          }
         }
         for (const u of uses) if (vms.has(u.agent)) stale.add(u.agent);
       } catch (e) {
@@ -117,6 +128,7 @@ switch (cmd) {
     }
     console.log(`\n${results.join('\n')}`);
     if (add.length) console.log(`\nTo use them, add under "harnesses" in your config:\n\n${add.join(',\n')}`);
+    if (into.length) console.log(`\n${into.join('\n')}`);
     if (stale.size) console.log(`\nThese VMs keep the old value until restarted: msb restart ${[...stale].join(' ')}`);
     break;
   }

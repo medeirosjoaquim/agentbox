@@ -312,6 +312,31 @@ test('a kimi agent gets a model name from login, and is refused without one', ()
   parseConfig({ orchestrator: 'kimi', harnesses: harness });
 });
 
+test('login gives the key to a harness of its kind that has none, instead of a second harness beside it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'keyless-'));
+  writeFileSync(join(dir, 'msb'), '#!/bin/sh\n[ "$2" != set ] || cat > /dev/null\n');
+  chmodSync(join(dir, 'msb'), 0o755);
+  const login = (harnesses: object) => {
+    writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ orchestrator: 'kimi', harnesses }));
+    return execSync(`"${process.execPath}" "${fileURLToPath(new URL('../hub/cli.ts', import.meta.url))}" login kimi`,
+      { env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HUB_CONFIG: join(dir, 'hub.config.json') }, encoding: 'utf8', input: 'value', stdio: 'pipe' });
+  };
+  const secret = '"secrets": {"KIMI_MODEL_API_KEY":{"store":"kimi","hosts":["api.moonshot.ai"]}}';
+
+  // With a model name of its own, only the key is missing.
+  const out = login({ kimi: { kind: 'kimi', env: { KIMI_MODEL_NAME: 'mine' } } });
+  assert.ok(out.includes(`To use it, add to harness "kimi" in your config:\n\n  ${secret}`), out);
+  assert.ok(!out.includes('kimi-2') && !out.includes('add under "harnesses"'), out);
+
+  // Without one, the model name comes with the key, and what it prints makes a config the hub accepts.
+  const out2 = login({ kimi: { kind: 'kimi' } });
+  assert.ok(out2.includes(`To use it, add to harness "kimi" in your config:\n\n  "env": {"KIMI_MODEL_NAME":"kimi-k3"},\n  ${secret}`), out2);
+  const entries = out2.split('\n').filter((l) => l.startsWith('  "')).map((l) => l.trim().replace(/,$/, '')).join(',');
+  const config = { orchestrator: 'kimi', harnesses: { kimi: { kind: 'kimi', ...JSON.parse(`{${entries}}`) } } };
+  parseConfig(config);
+  assert.deepEqual(missingKeys(keyUsers(parseConfig(config)), new Set(['kimi'])), []);
+});
+
 test('login runs setup-token, then stores the token under the subscription secret', () => {
   const dir = mkdtempSync(join(tmpdir(), 'login-'));
   for (const bin of ['claude', 'msb']) {
@@ -1407,9 +1432,12 @@ test('missing keys are named with the harness, the variable and the login, from 
 
   // Each harness once, the orchestrator\'s too, with the sign-in that fills the variable its kind reads.
   assert.deepEqual(problems({ orchestrator: 'c', harnesses: { c: { kind: 'claude' } } }), [
-    'harness c: no key configured. claude reads CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY. Run: npm run cli -- login claude, or npm run cli -- login anthropic']);
+    'harness c: no key configured. claude reads CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY. Run: npm run cli -- login claude, or npm run cli -- login anthropic, then add the "secrets" it prints to harness c']);
   assert.deepEqual(problems({ orchestrator: 'k', harnesses: { k: { kind: 'kimi', env: { KIMI_MODEL_NAME: 'kimi-k3' } } } }),
-    ['harness k: no key configured. kimi reads KIMI_MODEL_API_KEY. Run: npm run cli -- login kimi']);
+    ['harness k: no key configured. kimi reads KIMI_MODEL_API_KEY. Run: npm run cli -- login kimi, then add the "secrets" it prints to harness k']);
+  // An agent listed without a harness is told the same, for the agent itself.
+  assert.deepEqual(problems({ orchestrator: 'k', harnesses: { k: openai }, agents: [agent('t', { kind: 'codex', runner: 'msb', command: undefined })] }, ['openai']),
+    ['agent t: no key configured. codex reads OPENAI_API_KEY. Run: npm run cli -- login openai, then add the "secrets" it prints to agent t']);
   assert.deepEqual(problems({ orchestrator: 'o', harnesses: { o: openai } }),
     ['harness o: key "openai" for OPENAI_API_KEY is not stored by this hub. Run: npm run cli -- login openai']);
   assert.deepEqual(problems({ orchestrator: 'o', harnesses: { o: openai } }, ['openai']), []);
@@ -1431,7 +1459,7 @@ test('the hub and `up` stop before any VM work while a key is missing, and the h
   const kimi = { kind: 'kimi', env: { KIMI_MODEL_NAME: 'kimi-k3' } };
   const config = (k: object) => writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: port++, orchestrator: 'codex',
     agents: [agent('coder')], harnesses: { codex: { kind: 'codex', secrets: { OPENAI_API_KEY: key('openai', ['api.openai.com']) } }, kimi: k } }));
-  const noKimi = 'harness kimi: no key configured. kimi reads KIMI_MODEL_API_KEY. Run: npm run cli -- login kimi';
+  const noKimi = 'harness kimi: no key configured. kimi reads KIMI_MODEL_API_KEY. Run: npm run cli -- login kimi, then add the "secrets" it prints to harness kimi';
   const noOpenai = 'harness codex: key "openai" for OPENAI_API_KEY is not stored by this hub. Run: npm run cli -- login openai';
   config(kimi);
 
