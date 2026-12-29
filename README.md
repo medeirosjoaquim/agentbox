@@ -184,6 +184,10 @@ or VM size: those come from `harnesses` in your config. The hub also enforces `m
 (per agent), `maxAttempts` and `turnTimeoutMs`, whatever the orchestrator decides.
 
 It wakes when you write, a task ends or an agent is ready, and after `checkInMs` if work is open but quiet.
+It is also told when you queue or retry a task yourself.
+
+You always hear back. If a turn that had a message from you sends you nothing, the hub forwards that turn's text.
+If it reaches `maxTurnsPerHour` while something is waiting for it, the hub tells you when it resumes (at most once an hour).
 
 When a turn is cut off (cancel, `turnTimeoutMs`) or fails, the hub stops the agent's VM, so no command it
 started keeps running; Ctrl-C on the hub stops every agent's VM. Files and the saved session stay

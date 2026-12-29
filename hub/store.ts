@@ -98,6 +98,12 @@ export class Store {
     return this.get<{ n: number }>('SELECT count(*) n FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600', name)!.n;
   }
 
+  /** When an agent at its limit may run again, in seconds: once the `max`th newest turn is an hour old. */
+  turnFreeAt(name: string, max: number) {
+    return this.get<{ t: number }>(`SELECT started_at + 3600 t FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600
+      ORDER BY started_at DESC LIMIT 1 OFFSET ?`, name, max - 1)?.t;
+  }
+
   // --- secrets ---
   /** Names only. This records what this hub stored, not what msb's store holds now. */
   recordSecret(name: string) { this.run('INSERT OR IGNORE INTO stored_secrets (name) VALUES (?)', name); }
@@ -213,6 +219,14 @@ export class Store {
   // --- messages ---
   send(m: { from: string; to: string; body: string; taskId: number | null }) {
     this.run('INSERT INTO messages (sender, recipient, task_id, body) VALUES (?, ?, ?, ?)', m.from, m.to, m.taskId, m.body);
+  }
+  lastMessageId() { return this.get<{ id: number }>('SELECT coalesce(max(id), 0) id FROM messages')!.id; }
+  /** The newest of these messages that the human wrote. */
+  lastFromHuman(ids: number[]) {
+    return ids.filter((id) => this.get("SELECT 1 FROM messages WHERE id = ? AND sender = 'human'", id)).sort((a, b) => b - a)[0];
+  }
+  wroteToHuman(from: string, afterId: number) {
+    return !!this.get("SELECT 1 FROM messages WHERE sender = ? AND recipient = 'human' AND id > ? LIMIT 1", from, afterId);
   }
   messagesOnTask(taskId: number) {
     return this.get<{ n: number }>("SELECT count(*) n FROM messages WHERE task_id = ? AND sender NOT IN ('human', 'hub')", taskId)!.n;

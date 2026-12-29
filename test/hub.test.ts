@@ -588,8 +588,7 @@ test('task prompts list only the newest 20 note titles, and say how many there a
 test('orchestrator spawns agents, assigns work, gets a review, cleans up and reports', async () => {
   const { cfg, store } = await hub(led);
   store.send({ from: 'human', to: 'orchestrator-fake', body: 'LOGIN GOAL', taskId: null });
-  await until(() => store.hasUnread('human'));
-  assert.equal(store.takeUnread('human')[0]!.body, 'all 2 done');
+  await until(() => store.recentMessages().some((m) => m.recipient === 'human' && m.body === 'all 2 done'));
   assert.deepEqual(store.tasks().map((t) => [t.owner, t.status]), [['coder-1', 'done'], ['reviewer-1', 'done']]);
   assert.deepEqual(cfg.agents.map((a) => a.name), ['orchestrator-fake', 'reviewer-1']);
 
@@ -678,7 +677,9 @@ test('your own MCP client can drive the hub, from any folder', async () => {
   const call = async (name: string, args = {}) => ((await c.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
   assert.match(await call('status'), /"hub": "running"/);
   assert.match(await call('ask', { message: 'LOGIN GOAL' }), /Sent to orchestrator-fake/);
-  assert.match(await call('inbox', { wait_seconds: 15 }), /all 2 done/);
+  // The lead's first turn says nothing, so a notice from the hub comes before its report.
+  await until(() => store.recentMessages().some((m) => m.body === 'all 2 done'));
+  assert.match(await call('inbox'), /all 2 done/);
   assert.match(await call('status'), /reviewer-1/); // spawned after this server started
   assert.match(await call('add_task', { title: 'x', spec: 'x', role: 'ghost' }), /No agent has the role/);
   assert.equal(store.tasks().length, 2);
@@ -982,7 +983,7 @@ test('no turn starts once SIGTERM arrived, even while a spawned VM is still bein
 
 /** A creation cut off by shutdown is reported as that, not as a failure with the `msb` command. */
 function assertInterrupted(store: Store) {
-  const about = store.recentMessages().filter((m) => m.sender === 'hub').map((m) => [m.recipient, m.body]);
+  const about = store.recentMessages().filter((m) => m.sender === 'hub' && !m.body.endsWith('ended its turn without replying.')).map((m) => [m.recipient, m.body]);
   assert.deepEqual(about, [['orchestrator-lead', 'Agent coder-1 was not created: the hub stopped while creating it.']]);
 }
 
@@ -1193,4 +1194,80 @@ test('shutdown leaves a running VM of the same name that another hub made', asyn
     await scheduler.stop();
     assert.equal(msb.has('vms/coder/up'), true);
   });
+});
+
+const toHuman = (store: Store) => store.recentMessages().filter((m) => m.recipient === 'human').map((m) => [m.sender, m.body]);
+const toLead = (store: Store) => store.recentMessages().filter((m) => m.recipient === 'orchestrator-fake').map((m) => [m.sender, m.body]);
+const failedTask = (store: Store) => {
+  const id = store.createTask({ title: 'slow', spec: 'x', role: 'nobody', createdBy: 'orchestrator-fake' });
+  store.finish(id, 'failed', 'Cancelled: test', null, 'cancelled');
+  return id;
+};
+const queued = [['hub', 'The human queued task 1 "slow" again (retry).'], ['hub', 'The human queued task 2 "new" for role coder.']];
+
+test('the orchestrator is told when the human retries or queues a task with the CLI', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tell-'));
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ ...led, db: 'hub.db', agents: [agent('coder')] }));
+  const store = new Store(join(dir, 'hub.db'));
+  const id = failedTask(store);
+  const cli = (...args: string[]) => execFileSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args],
+    { env: { ...process.env, HUB_CONFIG: join(dir, 'hub.config.json') }, stdio: 'pipe' });
+  cli('retry', String(id));
+  cli('add', 'coder', 'new', 'spec');
+  assert.deepEqual(toLead(store), queued);
+  assert.deepEqual(toHuman(store), []);
+});
+
+test('the orchestrator is told when the human retries or queues a task with their MCP client', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tell-'));
+  writeFileSync(join(dir, 'c.json'), JSON.stringify({ ...led, db: 'hub.db', agents: [agent('coder')] }));
+  const store = new Store(join(dir, 'hub.db'));
+  const id = failedTask(store);
+  const c = new Client({ name: 't', version: '0' });
+  await c.connect(new StdioClientTransport({
+    command: process.execPath, args: [fileURLToPath(new URL('../hub/mcp.ts', import.meta.url))], stderr: 'ignore',
+    env: { ...process.env as Record<string, string>, HUB_CONFIG: join(dir, 'c.json') },
+  }));
+  await c.callTool({ name: 'retry_task', arguments: { id } });
+  await c.callTool({ name: 'add_task', arguments: { title: 'new', spec: 'spec', role: 'coder' } });
+  await c.close();
+  assert.deepEqual(toLead(store), queued);
+});
+
+test('every message from the human gets an answer, and only then', async () => {
+  const { store } = await hub(led);
+  const lead = 'orchestrator-fake';
+  const turn = async (from: string, body: string) => {
+    const turns = store.turnsLastHour(lead);
+    store.send({ from, to: lead, body, taskId: null });
+    await until(() => store.turnsLastHour(lead) > turns);
+    await new Promise((r) => setTimeout(r, 400)); // the turn ends, and nothing follows from it
+    assert.equal(store.turnsLastHour(lead), turns + 1);
+  };
+  await turn('human', 'TEXT-GOAL');
+  await turn('human', 'ANSWERED-GOAL');
+  await turn('human', 'MUTE-GOAL');
+  await turn('hub', 'TEXT-GOAL'); // not from the human: its text stays in the log
+  assert.deepEqual(toHuman(store), [
+    [lead, '(turn text, forwarded by the hub) Created task #4'],
+    [lead, 'on it'],
+    ['hub', `${lead} ended its turn without replying.`],
+  ]);
+});
+
+test('the human is told once when the orchestrator is paused and something waits for it', async () => {
+  const { store } = await hub({ ...led, maxTurnsPerHour: 1 });
+  const send = (body: string) => store.send({ from: 'human', to: 'orchestrator-fake', body, taskId: null });
+  send('ANSWERED-GOAL');
+  await until(() => toHuman(store).length === 1);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(toHuman(store).length, 1); // paused, but nothing is waiting
+  send('TEXT-GOAL');
+  await until(() => toHuman(store).length === 2);
+  send('TEXT-GOAL');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(toHuman(store).length, 2);
+  const [from, body] = toHuman(store)[1]!;
+  assert.equal(from, 'hub');
+  assert.match(body!, /^orchestrator-fake reached its limit of 1 turns per hour and is paused\. It resumes about \d\d:\d\d /);
 });

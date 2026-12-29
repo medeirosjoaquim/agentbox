@@ -8,6 +8,7 @@ import { restoreSpawned } from './fleet.ts';
 import { freeName, login, pickStrategies, providerStates, RECORD_NOTE, secretNames, STRATEGIES } from './login.ts';
 import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
+import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
 import { removeSecret, secretUses, setSecret } from './secrets.ts';
 import { Store } from './store.ts';
@@ -172,7 +173,9 @@ switch (cmd) {
     if (!role || !title || !spec) die(USAGE);
     if (!cfg.agents.some((a) => a.role === role)) die(`No agent has the role "${role}"`);
     const dependsOn = deps ? deps.split(',').map(Number) : [];
-    console.log(`task ${store.createTask({ role: role!, title: title!, spec: spec!, createdBy: 'human', dependsOn })}`);
+    const id = store.createTask({ role: role!, title: title!, spec: spec!, createdBy: 'human', dependsOn });
+    tellLead(cfg, store, `The human queued task ${id} "${title}" for role ${role}.`, id);
+    console.log(`task ${id}`);
     break;
   }
   case 'status': {
@@ -237,9 +240,12 @@ Kimi (~/.kimi-code/mcp.json), Cursor, Claude Desktop and others:
 ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [server] } } }, null, 2)}`);
     break;
   }
-  case 'retry':
-    if (!store.retry(Number(args[0]))) die('No failed task with that id');
+  case 'retry': {
+    const id = Number(args[0]);
+    if (!store.retry(id)) die('No failed task with that id');
+    tellLead(cfg, store, `The human queued task ${id} "${store.task(id)!.title}" again (retry).`, id);
     break;
+  }
   default:
     die(USAGE);
 }

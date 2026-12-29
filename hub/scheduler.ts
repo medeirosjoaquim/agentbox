@@ -9,7 +9,7 @@ import { NOTE_LIMITS, type Message, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[] };
-type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean };
+type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number };
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -42,7 +42,8 @@ The project's main branch is checked out here for reading. Task branches are ava
 - If a review fails, create a fix task that depends on the original code task and include the reviewer's findings, then a new review.
 - After handing out work, end your turn. You are woken when a task ends, an agent is ready or someone writes to you. Do not poll.
 - When a review finishes as done, the hub opens a pull request if that is enabled, and tells you.
-- Tell the human when a goal is finished, or when you need a decision, with send_message to "human".`;
+- Answer every message from the human with send_message to "human": the human does not see your turn text.
+- Also tell the human when a goal is finished, or when you need a decision, the same way.`;
 
 const formatMail = (mail: Message[]) =>
   mail.map((m) => `From ${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}:\n${m.body}`).join('\n\n');
@@ -219,7 +220,7 @@ export class Scheduler {
     const { name, role } = w.cfg;
     const over = this.store.turnsLastHour(name) >= this.cfg.maxTurnsPerHour;
     if (over !== w.limited) { w.limited = over; this.log(w, over ? 'hourly turn limit reached, pausing' : 'resuming'); }
-    if (over) return null;
+    if (over) { this.tellPaused(w); return null; }
 
     const task = this.store.currentTask(name);
     // Read for every job, so it cannot excuse a later turn.
@@ -251,6 +252,18 @@ export class Scheduler {
     return claimed ? { task: claimed, prompt: this.taskPrompt(claimed) } : null;
   }
 
+  /** A paused orchestrator would be silent. Say so once something waits for it, at most once an hour. */
+  private tellPaused(w: Worker) {
+    const { name, orchestrator } = w.cfg;
+    if (!orchestrator || Date.now() - (w.toldPausedAt ?? 0) < 3_600_000 || !this.store.hasUnread(name)) return;
+    const free = this.store.turnFreeAt(name, this.cfg.maxTurnsPerHour);
+    if (free === undefined) return; // a turn just aged out
+    w.toldPausedAt = Date.now();
+    const at = new Date(free * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
+    this.store.send({ from: 'hub', to: 'human', taskId: null,
+      body: `${name} reached its limit of ${this.cfg.maxTurnsPerHour} turns per hour and is paused. It resumes about ${at}; messages to it wait until then.` });
+  }
+
   private taskPrompt(t: Task) {
     const deps = this.store.dependencies(t.id)
       .map((d) => `- Task ${d.id} "${d.title}" by ${d.owner}, branch hub/task/${d.id}, commit ${d.commit_sha ?? 'none'}: ${d.summary}`);
@@ -277,9 +290,20 @@ export class Scheduler {
       w.output = (w.output + (gap && w.output ? ' | ' : '') + t).slice(-4000);
       gap = false;
     };
+    const before = this.store.lastMessageId();
     const reason = await acp.prompt(job.prompt, this.cfg.turnTimeoutMs);
     this.log(w, `turn ended (${reason}) ${tail(oneLine(w.output), 300)}`);
     w.lastError = null;
+    if (w.cfg.orchestrator) this.answerHuman(w, before);
+  }
+
+  /** The human never sees turn text, so pass it on if a message from the human got no reply. */
+  private answerHuman(w: Worker, before: number) {
+    const asked = this.store.lastFromHuman(w.mail); // includes mail read with inbox during the turn
+    if (asked === undefined || this.store.wroteToHuman(w.cfg.name, Math.max(before, asked))) return;
+    const text = oneLine(w.output);
+    this.store.send({ from: text ? w.cfg.name : 'hub', to: 'human', taskId: null,
+      body: text ? `(turn text, forwarded by the hub) ${text}` : `${w.cfg.name} ended its turn without replying.` });
   }
 
   /** New task => new session, to keep context small. Otherwise carry on where the agent left off. */
