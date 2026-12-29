@@ -55,6 +55,7 @@ The shipped `hub.config.json` runs on a **Claude Pro or Max subscription**, with
 Set `repo.path` in it to your project (the default, `../my-project`, is a placeholder). Then:
 
     npm run cli -- login                 # checklist: tick what you use; Pi keys are copied for you
+    npm run cli -- login status          # which providers are stored, available from Pi or missing
 
 This needs Claude Code installed on this machine. To use an API key instead, replace `CLAUDE_CODE_OAUTH_TOKEN` with
 `ANTHROPIC_API_KEY` in the config and run `npm run cli -- secret set claude`.
@@ -229,6 +230,20 @@ An AI reviewer is not a security check. If your CI runs on branches or PRs, it r
 
 Keys go into your system keyring. On a server without one, set `MSB_SECRET_STORE=file` for every `msb` and hub
 command; those files are readable only by your user but **not encrypted**.
+
+`login status` and the `login` checklist mark each provider:
+
+| state | meaning |
+|---|---|
+| `stored` | stored by this hub's `login` or `secret set` |
+| `partly stored` | your config uses several names for it, and only some were stored that way |
+| `available from Pi` | not recorded here, but Pi on this machine is signed in, so `login` copies the key |
+| `missing` | neither |
+
+`msb secret` cannot list its keys, so the hub records the names (never the values) in its database. It is a record,
+not a check: a key stored with `msb` directly or by a hub with another database shows as missing, and one removed
+with `msb secret remove` still shows as stored. `secret rm` removes the record with the key. Deleting `hub.db*`
+clears the records, not the keys. Keys stored before this record existed show as missing until stored again.
 
 To rotate a key, run `secret set` again, then `msb restart <agent>`. Revoke the old one at the provider.
 

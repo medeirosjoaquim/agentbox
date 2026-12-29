@@ -22,6 +22,8 @@ export const setSecret = (name: string, input?: Readable) =>
   msbSecret(['set', ...(input || !process.stdin.isTTY ? ['--value-stdin'] : []), ref(name)], input);
 export const removeSecret = (name: string) => msbSecret(['remove', ref(name)]);
 
+export type SecretUse = ReturnType<typeof secretUses>[number];
+
 /** Every stored secret the config refers to, with who uses it and where it may be sent. */
 export function secretUses(cfg: HubConfig) {
   const users = [

@@ -75,6 +75,12 @@ export class Store {
     return this.get<{ n: number }>('SELECT count(*) n FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600', name)!.n;
   }
 
+  // --- secrets ---
+  /** Names only. This records what this hub stored, not what msb's store holds now. */
+  recordSecret(name: string) { this.run('INSERT OR IGNORE INTO stored_secrets (name) VALUES (?)', name); }
+  forgetSecret(name: string) { this.run('DELETE FROM stored_secrets WHERE name = ?', name); }
+  storedSecrets() { return new Set(this.all<{ name: string }>('SELECT name FROM stored_secrets').map((r) => r.name)); }
+
   // --- metrics ---
   /** The caller decides the harness label: the kind for agents in the config, the harness name for spawned ones. */
   startTaskTurn(taskId: number, agent: string, harness: string): number {

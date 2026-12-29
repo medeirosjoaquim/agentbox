@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, execSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -209,6 +209,66 @@ test('login runs setup-token, then stores the token under the subscription secre
   execSync(`"${process.execPath}" "${fileURLToPath(new URL('../hub/cli.ts', import.meta.url))}" login zai`,
     { env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HUB_CONFIG: join(dir, 'hub.config.json') }, stdio: 'pipe' });
   assert.equal(readFileSync(join(dir, 'value'), 'utf8'), 'from-pi\n');
+});
+
+test('login status and the checklist show what this hub stored, what Pi has and what is missing', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'status-'));
+  const bin = (name: string, script: string) => {
+    writeFileSync(join(dir, name), `#!/bin/sh\n${script}\n`);
+    chmodSync(join(dir, name), 0o755);
+  };
+  bin('msb', `[ "$1 $2" = "secret set" ] && cat > /dev/null; [ ! -e "${dir}/fail" ]`);
+  // Pi is signed in to zai only; printing its key fails while ${dir}/pifail exists.
+  bin('pi', `case "$2" in check) [ "$4" = zai ];; print-api-key) echo k; [ ! -e "${dir}/pifail" ];; esac`);
+  bin('gum', `printf '%s\\n' "$@" > "${dir}/menu"`);
+  const secret = (store: string) => ({ store, hosts: ['api.openai.com'] });
+  const harness = (store: string) => ({ kind: 'codex', secrets: { OPENAI_API_KEY: secret(store) } });
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ orchestrator: 'a', harnesses: { a: harness('openai-a'), b: harness('openai-b'),
+    c: { kind: 'claude', secrets: { ANTHROPIC_API_KEY: secret('claude') } } } }));
+  const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args],
+    { env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HUB_CONFIG: join(dir, 'hub.config.json') }, encoding: 'utf8', input: 'value' });
+  const state = (provider: string) => {
+    const out = cli('login', 'status').stdout;
+    assert.match(out, /stored by this hub's login or secret set/);
+    return new RegExp(`'${provider}'\\s*│\\s*'([^']*)'`).exec(out)?.[1];
+  };
+
+  assert.equal(state('openai'), 'missing');
+  assert.equal(state('zai'), 'available from Pi');
+
+  assert.equal(cli('secret', 'set', 'openai-a').status, 0);
+  assert.equal(state('openai'), 'partly stored (not openai-b)');
+  assert.equal(cli('secret', 'set', 'openai-b').status, 0);
+  assert.equal(state('openai'), 'stored');
+
+  // The name "claude" holds the Anthropic key here, so it says nothing about the subscription.
+  assert.equal(cli('secret', 'set', 'claude').status, 0);
+  assert.equal(state('anthropic'), 'stored');
+  assert.equal(state('claude'), 'missing');
+
+  cli('login');
+  const menu = readFileSync(join(dir, 'menu'), 'utf8');
+  assert.match(menu, /OpenAI API key \(Codex\) \[stored\]/);
+  assert.match(menu, /Z\.ai coding plan \(Pi\) \[available from Pi\]: copied from Pi/);
+  assert.match(menu, /MiniMax \(Pi\) \[missing\]/);
+
+  // A failed msb call changes nothing: no new record, and a failed rm keeps the old one.
+  writeFileSync(join(dir, 'fail'), '');
+  assert.notEqual(cli('secret', 'rm', 'openai-a').status, 0);
+  assert.notEqual(cli('login', 'kimi').status, 0);
+  assert.equal(state('openai'), 'stored');
+  assert.equal(state('kimi'), 'missing');
+  unlinkSync(join(dir, 'fail'));
+
+  assert.equal(cli('secret', 'rm', 'openai-a').status, 0);
+  assert.equal(state('openai'), 'partly stored (not openai-a)');
+
+  assert.equal(cli('login', 'zai').status, 0);
+  assert.equal(state('zai'), 'stored');
+  // msb took whatever a failing pi printed, so the key is no longer counted as stored.
+  writeFileSync(join(dir, 'pifail'), '');
+  assert.notEqual(cli('login', 'zai').status, 0);
+  assert.equal(state('zai'), 'available from Pi');
 });
 
 test('VMs get a deny-by-default network and only references to secrets', () => {

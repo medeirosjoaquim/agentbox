@@ -4,7 +4,7 @@ import { duration } from './format.ts';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 import { restoreSpawned } from './fleet.ts';
-import { login, pickStrategies, STRATEGIES } from './login.ts';
+import { login, pickStrategies, providerStates, RECORD_NOTE, secretNames, STRATEGIES } from './login.ts';
 import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
 import { Repo } from './repo.ts';
@@ -16,6 +16,7 @@ const USAGE = `usage:
   ask <text>                            send it one message; replies go to your inbox
 
   login [provider...]      sign in and store the token or key; shows a menu without a name
+  login status                          which providers are stored, available from Pi or missing
   secret set <name>                     store or replace a key (asks for it, or reads stdin)
   secret rm <name>                      delete a stored key
   secret ls                             which agents use which key
@@ -50,6 +51,7 @@ process.on('uncaughtException', (e: Error & { stderr?: string }) => {
 
 /** Notes are written by agents: show control and invisible characters as escapes, not as terminal commands. */
 const printable = (s: string) => s.replace(/\p{C}/gu, (c) => (c === '\n' || c === '\t' ? c : `\\u{${c.codePointAt(0)!.toString(16)}}`));
+const record = (name: string, ok: boolean) => (ok ? store.recordSecret(name) : store.forgetSecret(name));
 const showInbox = () => {
   for (const m of store.takeUnread('human')) console.log(`${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}: ${m.body}`);
 };
@@ -73,9 +75,15 @@ switch (cmd) {
     askLead(args.join(' '));
     break;
   case 'login': {
+    if (args.length === 1 && args[0] === 'status') {
+      const states = await providerStates(secretUses(cfg), store.storedSecrets());
+      console.table(states.map(({ strategy, state, names }) => ({ provider: strategy.id, state, secrets: names.join(', ') })));
+      console.log(RECORD_NOTE);
+      break;
+    }
     const unknown = args.filter((a) => !STRATEGIES.some((s) => s.id === a));
     if (unknown.length) die(`Choose from: ${STRATEGIES.map((s) => s.id).join(', ')}`);
-    const chosen = args.length ? STRATEGIES.filter((s) => args.includes(s.id)) : await pickStrategies();
+    const chosen = args.length ? STRATEGIES.filter((s) => args.includes(s.id)) : await pickStrategies(secretUses(cfg), store.storedSecrets());
     if (!chosen.length) die('Nothing selected.');
     const results: string[] = [];
     const add: string[] = [];
@@ -85,9 +93,8 @@ switch (cmd) {
     for (const s of chosen) {
       const { variable, hosts, kind, model, store: fallback } = s;
       const uses = secretUses(cfg).filter((u) => u.variable === variable);
-      const names = [...new Set(uses.map((u) => u.secret))];
       try {
-        await login(s, names.length ? names : [fallback], setSecret);
+        await login(s, secretNames(s, uses), setSecret, record);
         results.push(`ok      ${s.label}`);
         if (!uses.length) add.push(`"${s.id}": ${JSON.stringify({ kind, model, secrets: { [variable]: { store: fallback, hosts } } })}`);
         for (const u of uses) if (vms.has(u.agent)) stale.add(u.agent);
@@ -106,10 +113,11 @@ switch (cmd) {
     const uses = secretUses(cfg);
     if (action === 'ls') { console.table(uses); break; }
     if (!name || (action !== 'set' && action !== 'rm')) die(USAGE);
-    if (action === 'rm') { await removeSecret(name!); break; }
+    if (action === 'rm') { await removeSecret(name!); store.forgetSecret(name!); break; }
     const users = uses.filter((u) => u.secret === name).map((u) => u.agent);
     if (!users.length) die(`No agent in the config uses "${name}"`);
     await setSecret(name!);
+    store.recordSecret(name!);
     const vms = (await listVms()).filter((vm) => users.includes(vm));
     if (vms.length) console.log(`These VMs keep the old key until restarted: msb restart ${vms.join(' ')}`);
     break;
