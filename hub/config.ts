@@ -83,11 +83,12 @@ const Config = z.object({
   .refine((c) => c.orchestrator || c.agents.length, 'set `orchestrator`, or list at least one agent')
   .refine((c) => c.agents.every((a) => a.kind !== 'custom' || a.command), 'custom agents need a command');
 
-export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean };
+/** `harness` is set by the hub for agents made from a harness; agents listed in `agents` have none. */
+export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean; harness?: string };
 export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: AgentConfig[] };
 
 export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string): AgentConfig =>
-  ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false });
+  ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness });
 
 export function parseConfig(raw: unknown): HubConfig {
   const cfg: HubConfig = Config.parse(raw);

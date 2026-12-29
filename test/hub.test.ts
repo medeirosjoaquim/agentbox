@@ -11,6 +11,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { parseConfig } from '../hub/config.ts';
 import { Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
+import { duration } from '../hub/format.ts';
 import { startServer } from '../hub/server.ts';
 import { createArgs, launchSpec } from '../hub/agents.ts';
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
@@ -554,5 +555,69 @@ test('status shows what each task cost, across a hub restart', () => {
   store.close();
   const out = execFileSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'status'],
     { env: { ...process.env, HUB_CONFIG: file }, encoding: 'utf8' });
-  for (const text of ['harness', 'turns', 'time', 'wall', 'outcome', 'claude,codex', '0.0s']) assert.ok(out.includes(text), text);
+  for (const text of ['agents', 'harness', 'turns', 'time', 'wall', 'outcome', 'claude,codex', '0.0s']) assert.ok(out.includes(text), text);
+});
+
+test('metrics name the agents, so two setups of the same harness can be told apart', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agents-'));
+  const file = join(dir, 'c.json');
+  writeFileSync(file, JSON.stringify({ db: 'hub.db', agents: [agent('coder-a'), agent('coder-b')] }));
+  const store = new Store(join(dir, 'hub.db'));
+  const id = store.createTask({ title: 'x', spec: 'x', role: 'coder', createdBy: 'human' });
+  store.touchTaskTurn(store.startTaskTurn(id, 'coder-a', 'claude'));
+  store.touchTaskTurn(store.startTaskTurn(id, 'coder-b', 'claude'));
+  store.touchTaskTurn(store.startTaskTurn(id, 'coder-a', 'claude'));
+  const [m] = store.taskMetrics();
+  assert.equal(m!.harness, 'claude');
+  assert.deepEqual(m!.agents!.split(',').sort(), ['coder-a', 'coder-b']);
+  store.close();
+  const out = execFileSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'status'],
+    { env: { ...process.env, HUB_CONFIG: file }, encoding: 'utf8' });
+  assert.ok(out.includes('coder-a,coder-b') || out.includes('coder-b,coder-a'), out);
+});
+
+test('durations never print as 60.0s', () => {
+  assert.equal(duration(null), null);
+  assert.equal(duration(0), '0.0s');
+  assert.equal(duration(59_949), '59.9s');
+  assert.equal(duration(59_950), '1m00s');
+  assert.equal(duration(59_999), '1m00s');
+  assert.equal(duration(61_000), '1m01s');
+  assert.equal(duration(3_600_000), '1h00m');
+});
+
+test('a database error while timing a turn is logged, and the worker keeps taking work', async () => {
+  const { store, scheduler } = await hub({ tickMs: 20 });
+  // Every beat and the final write fail, like a locked database would.
+  store.touchTaskTurn = () => { throw new Error('database is locked'); };
+  const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.prepared === 1);
+  await new Promise((r) => setTimeout(r, 100)); // several beats fire
+  scheduler.cancel(a, 'too slow');
+  Reflect.deleteProperty(store, 'touchTaskTurn');
+  const b = store.createTask({ title: 'y', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(b)!.status === 'done');
+});
+
+test('a database error when a turn starts does not stop the task', async () => {
+  const { store } = await hub();
+  store.startTaskTurn = () => { throw new Error('database is locked'); };
+  const a = store.createTask({ title: 'x', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  Reflect.deleteProperty(store, 'startTaskTurn');
+  assert.equal(store.task(a)!.summary, 'ok');
+});
+
+test('a leftover spawned row does not change the harness of a config agent with the same name', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'stale-'));
+  const db = join(dir, 'hub.db');
+  const old = new Store(db);
+  const name = old.addSpawned('claude', 'coder', []); // coder-1, from an earlier run
+  old.close();
+  const { store, cfg } = await hub({ db, agents: [agent(name)] });
+  restoreSpawned(cfg, store); // what the hub does at startup
+  assert.equal(store.spawned().length, 1); // kept: reading the config never deletes anything
+  const a = store.createTask({ title: 'x', spec: 'LEAD-', role: name, createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  assert.deepEqual(store.taskMetrics().map((m) => [m.harness, m.agents]), [['custom', name]]);
 });

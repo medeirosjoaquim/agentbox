@@ -71,13 +71,15 @@ In a second terminal:
 
 | column | meaning |
 |---|---|
+| `agents` | agent names that worked on it, so two setups of the same harness can be told apart |
 | `harness` | harness that worked on it (the `kind` for agents listed in `agents`) |
 | `turns` | agent turns, retries included |
 | `time` | time spent in those turns, including VM start and branch setup |
 | `wall` | first turn to finish (or now), including waiting, gaps before a retry and hub downtime |
 | `outcome` | `done`, `failed` (the agent said so), `gave_up` (too many attempts) or `cancelled` |
 
-The orchestrator's own turns are not part of any task.
+A turn that helps another task, such as answering a message, is counted on the helper's own task, the one it owns.
+Mail turns without a task are not counted. The orchestrator's own turns are not part of any task either.
 
 ### If setup fails
 
