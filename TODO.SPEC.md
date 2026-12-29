@@ -1,6 +1,6 @@
 # TODO: improve the hub's multi-agent results
 
-Written 29 December 2026. Nothing here is built yet.
+Written 29 December 2026. Ticked boxes are built and merged.
 
 ## Source and confidence
 
@@ -34,7 +34,7 @@ Run `npm run typecheck` and `npm test` before each commit.
 
 ### 1. Mix models in the team
 
-- [ ] In `LEAD_RULES` (`hub/scheduler.ts`), tell the orchestrator to spread coders across different harnesses,
+- [x] In `LEAD_RULES` (`hub/scheduler.ts`), tell the orchestrator to spread coders across different harnesses,
       not only the reviewer.
 - [ ] Set a key for each harness in use (`npm run cli -- secret set <store>`).
 
@@ -46,13 +46,13 @@ Note: Gemini is not a built-in kind. It would need a `custom` harness.
 
 Workers now share only messages, dependency commits and task summaries. Each new task starts a fresh session.
 
-- [ ] Add a `notes` table in `hub/schema.sql`, with all SQL in `hub/store.ts`.
-- [ ] Register `note_add` and `note_list` for every agent in `toolsFor` (`hub/server.ts`).
-- [ ] List note titles in `taskPrompt` (`hub/scheduler.ts`).
-- [ ] Cap title length, body length and note count in code. The author comes from the bearer token.
-- [ ] Label notes as information from other agents, not orders.
-- [ ] Cover the tools and limits in `test/hub.test.ts`.
-- [ ] Delete the local `hub.db*` (there are no migrations).
+- [x] Add a `notes` table in `hub/schema.sql`, with all SQL in `hub/store.ts`.
+- [x] Register `note_add` and `note_list` for every agent in `toolsFor` (`hub/server.ts`).
+- [x] List note titles in `taskPrompt` (`hub/scheduler.ts`).
+- [x] Cap title length, body length and note count in code. The author comes from the bearer token.
+- [x] Label notes as information from other agents, not orders.
+- [x] Cover the tools and limits in `test/hub.test.ts`.
+- [x] Delete the local `hub.db*` (there are no migrations).
 
 Done when: a note added by one agent is listed in another agent's next task prompt.
 
@@ -60,7 +60,7 @@ Done when: a note added by one agent is listed in another agent's next task prom
 
 A busy worker gets mail only when its turn ends (up to `turnTimeoutMs`, 30 minutes), unless it calls `inbox`.
 
-- [ ] In `RULES` (`hub/scheduler.ts`), tell workers to call `inbox` between major steps and before `finish_task`.
+- [x] In `RULES` (`hub/scheduler.ts`), tell workers to call `inbox` between major steps and before `finish_task`.
 
 Done when: the worker prompt contains the instruction.
 

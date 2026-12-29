@@ -38,6 +38,15 @@ async function lead(prompt: string) {
 async function act(prompt: string) {
   if (prompt.includes('CRASH')) process.exit(3);
   if (prompt.includes('You are the orchestrator')) return lead(prompt);
+  if (prompt.includes('NOTE-WRITE')) {
+    await call('note_add', { title: 'build tip', body: 'run make first', author: 'human' });
+    return void await call('finish_task', { status: 'done', summary: 'noted' });
+  }
+  if (prompt.includes('NOTE-READ')) {
+    const id = /^- (\d+) by coder: "build tip"$/m.exec(prompt)?.[1];
+    const body = id ? data(await call('note_list', { id: Number(id) })).note.body : 'not listed';
+    return void await call('finish_task', { status: 'done', summary: body });
+  }
   if (prompt.includes('GITREAD')) return void await call('finish_task', { status: existsSync('login.txt') ? 'done' : 'failed', summary: 'read' });
   if (prompt.includes('GITWRITE')) {
     execSync('echo login > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login');
@@ -50,6 +59,13 @@ async function act(prompt: string) {
     return void await call('finish_task', { status: 'done', summary: 'ci', commit: execSync('git rev-parse HEAD').toString().trim() });
   }
   if (prompt.includes('LEAD-')) return void await call('finish_task', { status: 'done', summary: 'ok' });
+  if (prompt.includes('REDELIVERED')) return void await call('finish_task', { status: 'done', summary: 'got the mail again' });
+  if (prompt.includes('POLL')) {
+    while ((await call('inbox') as any).content[0].text === 'No new messages.') await new Promise((r) => setTimeout(r, 20));
+    process.exit(3);
+  }
+  if (prompt.includes('RULESCHECK'))
+    return void await call('finish_task', { status: prompt.includes('Call inbox between major steps and before finish_task') ? 'done' : 'failed', summary: 'rules' });
   if (prompt.includes('HANG')) return void await new Promise(() => {});
   if (prompt.includes('LAZY')) return;
   if (prompt.includes('has not replied')) return void await call('finish_task', { status: 'done', summary: 'went ahead alone' });

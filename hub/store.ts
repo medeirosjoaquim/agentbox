@@ -17,6 +17,10 @@ export type Message = {
   body: string; created_at: number; read_at: number | null;
 };
 
+export type Note = { id: number; author: string; title: string; body: string; created_at: number };
+/** Every title goes into every task prompt, so these also bound how much agents can add to it. */
+export const NOTE_LIMITS = { title: 100, body: 4000, count: 100 };
+
 export class Store {
   private db: DatabaseSync;
 
@@ -147,6 +151,16 @@ export class Store {
       return retried;
     });
   }
+
+  // --- notes ---
+  addNote(author: string, title: string, body: string): number {
+    return this.tx(() => {
+      if (this.get<{ n: number }>('SELECT count(*) n FROM notes')!.n >= NOTE_LIMITS.count) throw new Error('The notes board is full.');
+      return Number(this.run('INSERT INTO notes (author, title, body) VALUES (?, ?, ?)', author, title, body).lastInsertRowid);
+    });
+  }
+  note(id: number) { return this.get<Note>('SELECT * FROM notes WHERE id = ?', id); }
+  noteTitles() { return this.all<Pick<Note, 'id' | 'author' | 'title'>>('SELECT id, author, title FROM notes ORDER BY id'); }
 
   // --- messages ---
   send(m: { from: string; to: string; body: string; taskId: number | null }) {
