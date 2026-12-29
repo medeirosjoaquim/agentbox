@@ -28,9 +28,9 @@ console.log(`hub on 127.0.0.1:${cfg.port}: ${cfg.agents.map((a) => a.name).join(
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => {
-    scheduler.stop();
     http.closeAllConnections();
     http.close();
-    process.exit(0);
+    // Waits for the VMs to stop. A second signal ends the hub at once.
+    void scheduler.stop().finally(() => process.exit(0));
   });
 }
