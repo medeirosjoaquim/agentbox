@@ -27,8 +27,11 @@ if [ -n "$AGENT_MODEL" ]; then node -e '
 export const hubUrl = (a: AgentConfig, port: number) =>
   `http://${a.runner === 'msb' ? 'host.microsandbox.internal' : '127.0.0.1'}:${port}/mcp`;
 
-/** Prefix that runs a command where the agent lives. */
-export const execPrefix = (a: AgentConfig): string[] => (a.runner === 'msb' ? ['msb', 'exec', '--no-tty', '-q', a.name, '--'] : []);
+/**
+ * Prefix that runs a command where the agent lives. `--stream` matters: without it msb holds back output until
+ * the command exits, so ACP and git, which wait for replies on an open pipe, hang.
+ */
+export const execPrefix = (a: AgentConfig): string[] => (a.runner === 'msb' ? ['msb', 'exec', '--stream', '-q', a.name, '--'] : []);
 
 /** Run a shell script in the agent's work directory. */
 export async function inAgent(a: AgentConfig, script: string) {
@@ -42,7 +45,7 @@ export function launchSpec(a: AgentConfig, port: number, token: string): { argv:
   // The token goes in as the first line of stdin, because `msb exec -e` would show it in the host's process list.
   const wrapper = 'IFS= read -r HUB_TOKEN; export HUB_TOKEN; exec "$@"';
   return {
-    argv: ['msb', 'exec', '--no-tty', '-q', '-w', a.cwd, a.name, '--', 'sh', '-c', wrapper, 'sh', ...command],
+    argv: ['msb', 'exec', '--stream', '-q', '-w', a.cwd, a.name, '--', 'sh', '-c', wrapper, 'sh', ...command],
     env: {},
     stdin: `${token}\n`,
   };
