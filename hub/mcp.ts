@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { CONFIG_PATH, loadConfig } from './config.ts';
 import { restoreSpawned } from './fleet.ts';
 import { openPr } from './github.ts';
+import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
 import { Store } from './store.ts';
 
@@ -80,12 +81,19 @@ mcp.registerTool('add_task', {
     role: z.string(), depends_on: z.array(z.number().int()).default([]),
   },
 }, ({ title, spec, role, depends_on }) => attempt(() => {
-  if (role === 'orchestrator' || !config().agents.some((a) => a.role === role)) throw new Error(`No agent has the role "${role}".`);
-  return { id: store.createTask({ title, spec, role, createdBy: 'human', dependsOn: depends_on }) };
+  const cfg = config();
+  if (role === 'orchestrator' || !cfg.agents.some((a) => a.role === role)) throw new Error(`No agent has the role "${role}".`);
+  const id = store.createTask({ title, spec, role, createdBy: 'human', dependsOn: depends_on });
+  tellLead(cfg, store, `The human queued task ${id} "${title}" for role ${role}.`, id);
+  return { id };
 }));
 
 mcp.registerTool('retry_task', { description: 'Queue a failed task again.', inputSchema: { id: z.number().int() } },
-  ({ id }) => attempt(() => { if (!store.retry(id)) throw new Error('Only failed tasks can be retried.'); return `Task ${id} queued.`; }));
+  ({ id }) => attempt(() => {
+    if (!store.retry(id)) throw new Error('Only failed tasks can be retried.');
+    tellLead(config(), store, `The human queued task ${id} "${store.task(id)!.title}" again (retry).`, id);
+    return `Task ${id} queued.`;
+  }));
 
 mcp.registerTool('open_pr', {
   description: 'Push a finished task to GitHub and open a PR with the user\'s login. Only when the user asks for it.',

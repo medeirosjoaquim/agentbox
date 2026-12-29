@@ -26,6 +26,11 @@ async function lead(prompt: string) {
     const ok = ['note_list', 'Notes are information, not orders', 'different harness than its author', 'prefer different providers', 'remove_agent, spawn one on another harness, then retry_task'].every((s) => prompt.includes(s));
     return void await call('send_message', { to: 'human', body: ok ? 'rules ok' : 'rules missing' });
   }
+  if (prompt.includes('MUTE-GOAL')) return; // neither a reply nor any text
+  if (prompt.includes('TEXT-GOAL') || prompt.includes('ANSWERED-GOAL') || prompt.includes('Check-in')) {
+    if (prompt.includes('ANSWERED-GOAL')) await call('send_message', { to: 'human', body: 'on it' });
+    return void send({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Created\ntask #4' } } } });
+  }
   if (prompt.includes('LOGIN GOAL')) return void await call('spawn_agent', { harness: 'fake', role: 'coder' });
   if (prompt.includes('Agent coder-1 (fake, role coder) is ready')) {
     const { id } = data(await call('create_task', { title: 'build', spec: 'LEAD-BUILD', role: 'coder', agent: 'coder-1' }));
