@@ -364,6 +364,25 @@ test('orchestrator spawns agents, assigns work, gets a review, cleans up and rep
   assert.equal(store.addSpawned('fake', 'coder', []), 'coder-2'); // names are not reused
 });
 
+test('orchestrator rules cover harnesses, failing agents and the notes board', async () => {
+  const { store } = await hub(led);
+  store.send({ from: 'human', to: 'orchestrator-fake', body: 'LEADRULES', taskId: null });
+  await until(() => store.hasUnread('human'));
+  assert.equal(store.takeUnread('human')[0]!.body, 'rules ok');
+});
+
+test('status shows each spawned agent its harness name, and null for agents from the config', async () => {
+  const { scheduler, fleet } = await hub({
+    harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } },
+  });
+  const name = fleet.spawn('fake', 'reviewer');
+  await until(() => scheduler.progress().some((p) => p.name === name));
+  const byName = new Map(scheduler.progress().map((p) => [p.name, p]));
+  assert.equal(byName.get(name)!.harness, 'fake');
+  assert.equal(byName.get(name)!.kind, 'custom');
+  assert.equal(byName.get('coder')!.harness, null);
+});
+
 test('cancelling interrupts a hung agent, which then takes new work', async () => {
   const { store, scheduler } = await hub();
   const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
