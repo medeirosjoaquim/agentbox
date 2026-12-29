@@ -50,6 +50,13 @@ async function act(prompt: string) {
     return void await call('finish_task', { status: 'done', summary: 'ci', commit: execSync('git rev-parse HEAD').toString().trim() });
   }
   if (prompt.includes('LEAD-')) return void await call('finish_task', { status: 'done', summary: 'ok' });
+  if (prompt.includes('REDELIVERED')) return void await call('finish_task', { status: 'done', summary: 'got the mail again' });
+  if (prompt.includes('POLL')) {
+    while ((await call('inbox') as any).content[0].text === 'No new messages.') await new Promise((r) => setTimeout(r, 20));
+    process.exit(3);
+  }
+  if (prompt.includes('RULESCHECK'))
+    return void await call('finish_task', { status: prompt.includes('Call inbox between major steps and before finish_task') ? 'done' : 'failed', summary: 'rules' });
   if (prompt.includes('HANG')) return void await new Promise(() => {});
   if (prompt.includes('LAZY')) return;
   if (prompt.includes('has not replied')) return void await call('finish_task', { status: 'done', summary: 'went ahead alone' });
