@@ -105,12 +105,14 @@ Then `npm run cli -- secret set openai`. The orchestrator is told to spread code
 
 ## Shared notes and messages
 
-Agents keep facts for later tasks with `note_add`, and read them with `note_list`. New task prompts list the titles,
-marked as information from other agents, not orders.
+Agents keep facts for later tasks with `note_add`, and read them with `note_list`. New task prompts list the newest 20
+titles, before the task itself, marked as information from other agents, not orders.
 
-- Limits: 100 notes, titles of 100 characters, bodies of 4000.
-- Notes stay in the database across goals. There is no command to delete them yet; deleting `hub.db*` clears them,
-  along with all tasks and messages.
+- Limits: 100 notes on the board, 20 per author, titles of 100 characters (one line, no invisible characters, at
+  least one visible one), bodies of 4000.
+- You can see and delete notes: `npm run cli -- notes` lists id, author and title, `npm run cli -- note show <id>`
+  prints one in full, and `npm run cli -- note rm <id>` deletes it. Agents have no delete tool.
+- Notes stay in the database across goals; deleting `hub.db*` clears them, along with all tasks and messages.
 
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
 
