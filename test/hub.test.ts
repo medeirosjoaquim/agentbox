@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -76,7 +76,13 @@ for (const mode of ['CRASH', 'LAZY']) {
     const a = store.createTask({ title: 'x', spec: mode, role: 'coder', createdBy: 'human' });
     await until(() => store.task(a)!.status === 'failed');
     assert.equal(store.takeUnread('human').length, 1);
+    const cost = () => store.taskMetrics()[0]!;
+    await until(() => cost().turns === 2);
+    assert.equal(cost().outcome, 'gave_up');
     assert.ok(store.retry(a));
+    assert.equal(cost().outcome, null);
+    await until(() => store.task(a)!.status === 'failed');
+    assert.equal(cost().turns, 4); // retries add up
   });
 }
 
@@ -324,6 +330,8 @@ test('orchestrator spawns agents, assigns work, gets a review, cleans up and rep
   const restarted = parseConfig({ db: cfg.db, ...led });
   restoreSpawned(restarted, store);
   assert.deepEqual(restarted.agents.map((a) => a.name), ['orchestrator-fake', 'reviewer-1']);
+  // coder-1 is gone, but what it ran on is still known. The orchestrator's turns belong to no task.
+  assert.deepEqual(store.taskMetrics().map((m) => [m.harness, m.turns, m.outcome]), [['fake', 1, 'done'], ['fake', 1, 'done']]);
   assert.equal(store.addSpawned('fake', 'coder', []), 'coder-2'); // names are not reused
 });
 
@@ -331,10 +339,14 @@ test('cancelling interrupts a hung agent, which then takes new work', async () =
   const { store, scheduler } = await hub();
   const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
   await until(() => store.task(a)!.prepared === 1);
+  // Saved while the turn runs, so a hub crash does not lose it.
+  await until(() => store.taskMetrics()[0]!.active_ms! >= 100);
   scheduler.cancel(a, 'too slow');
   const b = store.createTask({ title: 'y', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
   await until(() => store.task(b)!.status === 'done');
   assert.equal(store.task(a)!.summary, 'Cancelled: too slow');
+  const [cancelled, done] = store.taskMetrics();
+  assert.deepEqual([cancelled!.harness, cancelled!.turns, cancelled!.outcome, done!.outcome], ['custom', 1, 'cancelled', 'done']);
 });
 
 test('orchestrator is woken when open work goes quiet', async () => {
@@ -362,4 +374,23 @@ test('your own MCP client can drive the hub, from any folder', async () => {
   assert.equal(store.tasks().length, 2);
   assert.equal(cfg.db, join(dir, 'hub.db'));
   await c.close();
+});
+
+test('status shows what each task cost, across a hub restart', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'status-'));
+  const file = join(dir, 'c.json');
+  writeFileSync(file, JSON.stringify({ db: 'hub.db', agents: [agent('coder')] }));
+  const before = new Store(join(dir, 'hub.db'));
+  const id = before.createTask({ title: 'x', spec: 'x', role: 'coder', createdBy: 'human' });
+  before.createTask({ title: 'untouched', spec: 'x', role: 'coder', createdBy: 'human' });
+  before.startTaskTurn(id, 'coder', 'claude'); // never ended: the hub died
+  before.close();
+  const store = new Store(join(dir, 'hub.db'));
+  store.touchTaskTurn(store.startTaskTurn(id, 'coder', 'codex'));
+  store.finish(id, 'done', 'ok', null);
+  assert.deepEqual(store.taskMetrics().map((m) => [m.turns, m.outcome, m.wall_ms === null]), [[2, 'done', false], [0, null, true]]);
+  store.close();
+  const out = execFileSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'status'],
+    { env: { ...process.env, HUB_CONFIG: file }, encoding: 'utf8' });
+  for (const text of ['harness', 'turns', 'time', 'wall', 'outcome', 'claude,codex', '0.0s']) assert.ok(out.includes(text), text);
 });

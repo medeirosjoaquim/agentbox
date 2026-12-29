@@ -7,6 +7,11 @@ export type Task = {
   owner: string | null; waiting_on: string | null; waiting_since: number | null; attempts: number; prepared: 0 | 1; created_by: string;
   summary: string | null; commit_sha: string | null;
 };
+export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
+export type TaskMetrics = {
+  task_id: number; harness: string | null; turns: number; active_ms: number | null;
+  wall_ms: number | null; outcome: Outcome | null;
+};
 export type Message = {
   id: number; sender: string; recipient: string; task_id: number | null;
   body: string; created_at: number; read_at: number | null;
@@ -67,6 +72,30 @@ export class Store {
     return this.get<{ n: number }>('SELECT count(*) n FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600', name)!.n;
   }
 
+  // --- metrics ---
+  /** `kind` names the harness of agents from the config; spawned agents have a harness of their own. */
+  startTaskTurn(taskId: number, agent: string, kind: string): number {
+    const now = Date.now();
+    return Number(this.run(`INSERT INTO task_turns (task_id, agent, harness, started_at, ended_at)
+      VALUES (?, ?, coalesce((SELECT harness FROM spawned WHERE name = ?), ?), ?, ?)`, taskId, agent, agent, kind, now, now).lastInsertRowid);
+  }
+  touchTaskTurn(id: number) { this.run('UPDATE task_turns SET ended_at = ? WHERE id = ?', Date.now(), id); }
+  /**
+   * Totals per task, retries included. `active_ms` is time spent in turns. `wall_ms` runs from the first turn
+   * until the task ended (or now), so it also counts waiting, gaps before retries and hub downtime.
+   */
+  taskMetrics() {
+    return this.all<TaskMetrics>(`
+      SELECT t.id task_id, group_concat(DISTINCT r.harness) harness, count(r.id) turns,
+        sum(r.ended_at - r.started_at) active_ms,
+        CASE WHEN o.finished_at IS NULL THEN ? ELSE max(o.finished_at, max(r.ended_at)) END - min(r.started_at) wall_ms,
+        o.outcome
+      FROM tasks t
+      LEFT JOIN task_turns r ON r.task_id = t.id
+      LEFT JOIN task_outcomes o ON o.task_id = t.id
+      GROUP BY t.id ORDER BY t.id`, Date.now());
+  }
+
   // --- tasks ---
   createTask(t: { title: string; spec: string; role: string; assignee?: string; createdBy: string; dependsOn?: number[] }): number {
     return this.tx(() => {
@@ -108,11 +137,19 @@ export class Store {
   addAttempt(id: number) {
     return this.get<{ attempts: number }>('UPDATE tasks SET attempts = attempts + 1 WHERE id = ? RETURNING attempts', id)!.attempts;
   }
-  finish(id: number, status: 'done' | 'failed', summary: string, commit: string | null) {
-    this.run('UPDATE tasks SET status = ?, summary = ?, commit_sha = ? WHERE id = ?', status, summary, commit, id);
+  finish(id: number, status: 'done' | 'failed', summary: string, commit: string | null, outcome: Outcome = status) {
+    this.tx(() => {
+      this.run('UPDATE tasks SET status = ?, summary = ?, commit_sha = ? WHERE id = ?', status, summary, commit, id);
+      this.run('INSERT OR REPLACE INTO task_outcomes VALUES (?, ?, ?)', id, outcome, Date.now());
+    });
   }
+  /** Turns already spent stay counted; only the outcome is cleared. */
   retry(id: number) {
-    return Number(this.run("UPDATE tasks SET status = 'ready', owner = NULL, attempts = 0, prepared = 0 WHERE id = ? AND status = 'failed'", id).changes) > 0;
+    return this.tx(() => {
+      const retried = Number(this.run("UPDATE tasks SET status = 'ready', owner = NULL, attempts = 0, prepared = 0 WHERE id = ? AND status = 'failed'", id).changes) > 0;
+      if (retried) this.run('DELETE FROM task_outcomes WHERE task_id = ?', id);
+      return retried;
+    });
   }
 
   // --- notes ---

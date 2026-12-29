@@ -21,7 +21,7 @@ const USAGE = `usage:
   rm <agent...>                         delete VMs and any work not collected by the hub
 
   add <role> <title> <spec> [dep,dep]   queue a task
-  status                                list tasks
+  status                                list tasks, with what each one cost
   log                                   recent messages
   inbox                                 messages addressed to you
   send <agent> <text>                   message an agent
@@ -42,6 +42,13 @@ process.on('uncaughtException', (e: Error & { stderr?: string }) => {
   die(missing ? `Key "${missing}" is not stored yet. Run: npm run cli -- secret set ${missing}` : text);
 });
 
+const duration = (ms: number | null) => {
+  if (ms === null) return null;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const s = Math.round(ms / 1000);
+  const two = (n: number) => String(n).padStart(2, '0');
+  return s < 3600 ? `${Math.floor(s / 60)}m${two(s % 60)}s` : `${Math.floor(s / 3600)}h${two(Math.floor(s / 60) % 60)}m`;
+};
 const showInbox = () => {
   for (const m of store.takeUnread('human')) console.log(`${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}: ${m.body}`);
 };
@@ -107,9 +114,15 @@ switch (cmd) {
     console.log(`task ${store.createTask({ role: role!, title: title!, spec: spec!, createdBy: 'human', dependsOn })}`);
     break;
   }
-  case 'status':
-    console.table(store.tasks().map(({ id, status, role, owner, title, commit_sha }) => ({ id, status, role, owner, title, commit: commit_sha })));
+  case 'status': {
+    const metrics = new Map(store.taskMetrics().map((m) => [m.task_id, m]));
+    console.table(store.tasks().map(({ id, status, role, owner, title, commit_sha }) => {
+      const m = metrics.get(id)!;
+      return { id, status, role, owner, title, commit: commit_sha,
+        harness: m.harness, turns: m.turns, time: duration(m.active_ms), wall: duration(m.wall_ms), outcome: m.outcome };
+    }));
     break;
+  }
   case 'log':
     for (const m of store.recentMessages()) console.log(`${m.sender} -> ${m.recipient}: ${m.body}`);
     break;

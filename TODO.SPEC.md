@@ -1,6 +1,6 @@
 # TODO: improve the hub's multi-agent results
 
-Written 29 December 2026. Nothing here is built yet.
+Written 29 December 2026. Ticked boxes are built and merged.
 
 ## Source and confidence
 
@@ -66,8 +66,8 @@ Done when: the worker prompt contains the instruction.
 
 ### 4. Measure whether the team helps
 
-- [ ] Record harness, duration, turns and outcome per task.
-- [ ] Show them in `npm run cli -- status`.
+- [x] Record harness, duration, turns and outcome per task.
+- [x] Show them in `npm run cli -- status`.
 - [ ] Run one goal with a single agent, then with the mixed team. Repeat more than once before drawing a
       conclusion.
 

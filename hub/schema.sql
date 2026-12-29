@@ -60,3 +60,19 @@ CREATE TABLE IF NOT EXISTS turns (
   agent TEXT NOT NULL,
   started_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
+
+-- What each task cost, for comparing team setups. One row per agent turn spent on a task.
+CREATE TABLE IF NOT EXISTS task_turns (
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  agent TEXT NOT NULL,
+  harness TEXT NOT NULL, -- kept here because spawned agents are deleted
+  started_at INTEGER NOT NULL, -- ms
+  ended_at INTEGER NOT NULL -- ms, moved forward while the turn runs, so a hub crash keeps it
+);
+
+CREATE TABLE IF NOT EXISTS task_outcomes (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+  outcome TEXT NOT NULL CHECK (outcome IN ('done', 'failed', 'cancelled', 'gave_up')),
+  finished_at INTEGER NOT NULL -- ms
+);
