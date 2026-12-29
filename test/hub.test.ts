@@ -129,7 +129,7 @@ test('mail acted on before a cancelled turn is not redelivered', async () => {
   store.send({ from: 'human', to: 'coder', body: 'do it', taskId: null });
   await until(() => !store.hasUnread('coder')); // read with inbox
   scheduler.cancel(a, 'stop');
-  await until(() => scheduler.progress().find((p) => p.name === 'coder')!.last_error !== null); // the killed turn failed
+  await until(() => scheduler.progress().find((p) => p.name === 'coder')!.state !== 'working'); // the killed turn failed
   assert.equal(store.hasUnread('coder'), false);
 });
 
@@ -629,6 +629,31 @@ test('cancelling interrupts a hung agent, which then takes new work', async () =
   assert.equal(store.task(a)!.summary, 'Cancelled: too slow');
   const [cancelled, done] = store.taskMetrics();
   assert.deepEqual([cancelled!.harness, cancelled!.turns, cancelled!.outcome, done!.outcome], ['custom', 1, 'cancelled', 'done']);
+});
+
+test('a cancel is logged as a cancel, not as an agent error', async (t) => {
+  const log = t.mock.method(console, 'log', () => {});
+  const { store, scheduler } = await hub();
+  const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.prepared === 1);
+  await until(() => store.taskMetrics()[0]!.active_ms! >= 100); // the prompt is in flight
+  scheduler.cancel(a, 'stop');
+  const coder = () => scheduler.progress().find((p) => p.name === 'coder')!;
+  await until(() => coder().state !== 'working');
+  assert.deepEqual(log.mock.calls.map((c) => c.arguments[0]), [`[coder] task ${a} cancelled`]);
+  assert.equal(coder().last_error, null);
+});
+
+test('a turn is logged on one line, cut between words, without control characters', async (t) => {
+  const log = t.mock.method(console, 'log', () => {});
+  const { store } = await hub();
+  store.createTask({ title: 'x', spec: 'CHATTY', role: 'coder', createdBy: 'human' });
+  const ended = () => log.mock.calls.map((c) => String(c.arguments[0])).find((l) => l.includes('turn ended'));
+  await until(() => !!ended());
+  const line = ended()!;
+  assert.match(line, /^\[coder\] turn ended \(end_turn\) …word /);
+  assert.ok(line.endsWith('word resuming. | Only [31mone harness.'), line);
+  assert.doesNotMatch(line, /\p{C}/u);
 });
 
 test('orchestrator is woken when open work goes quiet', async () => {

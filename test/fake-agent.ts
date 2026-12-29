@@ -41,6 +41,14 @@ async function lead(prompt: string) {
 
 async function act(prompt: string) {
   if (prompt.includes('CRASH')) process.exit(3);
+  if (prompt.includes('CHATTY')) { // two messages around a tool call, with line breaks and terminal escapes
+    const update = (u: object) => send({ method: 'session/update', params: { update: u } });
+    const say = (text: string) => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+    say('word '.repeat(100) + 'resum'); say('ing.');
+    update({ sessionUpdate: 'tool_call', toolCallId: 't', title: 't' });
+    say('Only\r\n\n\x1b[31mone\x07 harness.');
+    return void await call('finish_task', { status: 'done', summary: 'chatted' });
+  }
   if (prompt.includes('You are the orchestrator')) return lead(prompt);
   if (prompt.includes('NOTE-WRITE')) {
     await call('note_add', { title: 'build tip', body: 'run make first', author: 'human' });
