@@ -43,6 +43,18 @@ In a second terminal:
     npm run cli -- chat                  # or: npm run cli -- ask "Add login with email and password"
     npm run cli -- status
 
+`status` also shows what each task cost, to compare team setups:
+
+| column | meaning |
+|---|---|
+| `harness` | harness that worked on it (the `kind` for agents listed in `agents`) |
+| `turns` | agent turns, retries included |
+| `time` | time spent in those turns, including VM start and branch setup |
+| `wall` | first turn to finish (or now), including waiting, gaps before a retry and hub downtime |
+| `outcome` | `done`, `failed` (the agent said so), `gave_up` (too many attempts) or `cancelled` |
+
+The orchestrator's own turns are not part of any task.
+
 ## Use it from your own agent (MCP)
 
 You can run agentbox from Claude Code, Codex, Kimi, Pi, Cursor or any other MCP client on this machine,

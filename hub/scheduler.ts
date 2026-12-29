@@ -61,7 +61,7 @@ export class Scheduler {
   cancel(taskId: number, reason: string) {
     const task = this.store.task(taskId);
     if (!task || task.status === 'done' || task.status === 'failed') throw new Error(`Task ${taskId} is not open.`);
-    this.store.finish(taskId, 'failed', `Cancelled: ${reason}`, null);
+    this.store.finish(taskId, 'failed', `Cancelled: ${reason}`, null, 'cancelled');
     const w = this.workers.find((x) => x.cfg.name === task.owner);
     if (w?.busy) w.acp?.kill();
   }
@@ -94,13 +94,21 @@ export class Scheduler {
       const job = this.nextJob(w);
       if (!job) { this.maybeSleep(w); continue; }
       w.busy = true;
+      const endTiming = job.task && this.timeTurn(w, job.task.id);
       void this.turn(w, job)
         .catch((e: Error) => {
           this.store.markUnread(job.mail ?? []);
           this.onError(w, e);
         })
-        .finally(() => { w.busy = false; w.idleSince = Date.now(); });
+        .finally(() => { endTiming?.(); w.busy = false; w.idleSince = Date.now(); });
     }
+  }
+
+  /** Record a turn spent on a task. Returns the function that ends it. */
+  private timeTurn(w: Worker, taskId: number) {
+    const turn = this.store.startTaskTurn(taskId, w.cfg.name, w.cfg.kind);
+    const beat = setInterval(() => this.store.touchTaskTurn(turn), this.cfg.tickMs);
+    return () => { clearInterval(beat); this.store.touchTaskTurn(turn); };
   }
 
   private checkIn(w: Worker) {
@@ -193,7 +201,7 @@ export class Scheduler {
 
   private giveUp(w: Worker, task: Task, why: string) {
     this.log(w, `task ${task.id} failed: ${why}`);
-    this.store.finish(task.id, 'failed', why, null);
+    this.store.finish(task.id, 'failed', why, null, 'gave_up');
     notify(this.cfg, this.store, `Task ${task.id} "${task.title}" failed: ${why}`, task.id);
   }
 
