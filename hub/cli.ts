@@ -25,6 +25,9 @@ const USAGE = `usage:
   status                                list tasks, with what each one cost
   log                                   recent messages
   inbox                                 messages addressed to you
+  notes                                 the notes board: id, author, title
+  note show <id>                        print one note in full
+  note rm <id>                          delete a note (only the human can)
   send <agent> <text>                   message an agent
   mcp                                   how to connect your own MCP client
   retry <id>                            requeue a failed task
@@ -50,6 +53,8 @@ const duration = (ms: number | null) => {
   const two = (n: number) => String(n).padStart(2, '0');
   return s < 3600 ? `${Math.floor(s / 60)}m${two(s % 60)}s` : `${Math.floor(s / 3600)}h${two(Math.floor(s / 60) % 60)}m`;
 };
+/** Notes are written by agents: show control and invisible characters as escapes, not as terminal commands. */
+const printable = (s: string) => s.replace(/\p{C}/gu, (c) => (c === '\n' || c === '\t' ? c : `\\u{${c.codePointAt(0)!.toString(16)}}`));
 const showInbox = () => {
   for (const m of store.takeUnread('human')) console.log(`${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}: ${m.body}`);
 };
@@ -138,6 +143,26 @@ switch (cmd) {
   case 'inbox':
     showInbox();
     break;
+  case 'notes': {
+    const notes = store.noteTitles();
+    if (!notes.length) console.log('No notes.');
+    else console.table(notes.map(({ id, author, title }) => ({ id, author, title: printable(title) })));
+    break;
+  }
+  case 'note': {
+    const [action, raw] = args;
+    const id = Number(raw);
+    if (!Number.isInteger(id) || (action !== 'show' && action !== 'rm')) die(USAGE);
+    if (action === 'show') {
+      const note = store.note(id);
+      if (!note) die(`No note ${id}`);
+      console.log(`#${note!.id} by ${note!.author}\n${printable(note!.title)}\n\n${printable(note!.body)}`);
+    } else {
+      if (!store.deleteNote(id)) die(`No note ${id}`);
+      console.log(`removed note ${id}`);
+    }
+    break;
+  }
   case 'send': {
     const [to, ...text] = args;
     if (!to || !text.length) die(USAGE);
