@@ -1,0 +1,6 @@
+node_modules/
+hub.db*
+repo.git/
+.env
+.env.*
+*.log
