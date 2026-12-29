@@ -276,7 +276,8 @@ To rotate a key, run `secret set` again, then `msb restart <agent>`. Revoke the 
   `hub/login.ts`; add a provider there.
 - A ChatGPT Plus or Pro plan cannot be used yet. Codex and Pi keep that sign-in in a file with a refresh token, and
   the hub never puts secrets into a VM. Codex access tokens exist only for ChatGPT Business and Enterprise.
-- kimi: set `KIMI_MODEL_NAME`, and change the host if your key belongs to another endpoint.
+- kimi: `env.KIMI_MODEL_NAME` is required with the key. The printed harness has one; change it, and the host, if your
+  key belongs to another model or endpoint.
 - pi: use the key variable of the provider you choose.
 
 Substitution works for HTTPS only. Something like a database password would be a real value in the VM, so use

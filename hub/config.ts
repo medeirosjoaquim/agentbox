@@ -37,6 +37,10 @@ const Harness = Agent.omit({ name: true, role: true, orchestrator: true, ports: 
   .refine((h) => h.kind !== 'custom' || h.command, 'custom harnesses need a command')
   .refine((h) => !h.model || h.kind === 'pi', '`model` only works for pi harnesses');
 
+/** Without a model name kimi ignores its key, and every turn fails with "Authentication required". */
+const kimiHasModel = (a: { kind: string; command?: string[]; secrets: object; env: Record<string, string> }) =>
+  a.kind !== 'kimi' || !!a.command || !('KIMI_MODEL_API_KEY' in a.secrets) || !!a.env.KIMI_MODEL_NAME;
+
 const Config = z.object({
   port: z.number().int().default(7777),
   db: z.string().default('hub.db'),
@@ -83,7 +87,8 @@ const Config = z.object({
   .refine((c) => !c.github.autoPrAfter || c.repo, 'github.autoPrAfter needs `repo`')
   .refine((c) => !c.orchestrator || c.harnesses[c.orchestrator], '`orchestrator` must name one of `harnesses`')
   .refine((c) => c.orchestrator || c.agents.length, 'set `orchestrator`, or list at least one agent')
-  .refine((c) => c.agents.every((a) => a.kind !== 'custom' || a.command), 'custom agents need a command');
+  .refine((c) => c.agents.every((a) => a.kind !== 'custom' || a.command), 'custom agents need a command')
+  .refine((c) => [...Object.values(c.harnesses), ...c.agents].every(kimiHasModel), 'kimi with KIMI_MODEL_API_KEY also needs `env.KIMI_MODEL_NAME`');
 
 /** `harness` is set by the hub for agents made from a harness; agents listed in `agents` have none. */
 export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean; harness?: string };

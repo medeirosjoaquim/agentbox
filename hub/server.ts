@@ -93,8 +93,8 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
   }, async ({ status, summary, commit }) => {
     const task = store.currentTask(me.name);
     if (!task) return fail('You have no current task.');
-    let sha = commit ?? null;
-    try { if (repo) sha = await repo.collect(me, task.id, sha); }
+    let sha = repo ? null : commit ?? null; // with a repo, only a hash the hub has checked is stored
+    try { if (repo) sha = await repo.collect(me, task.id, commit ?? null, status); }
     catch (e) { if (status === 'done') return fail(`Could not collect your work: ${(e as Error).message}`); }
     if (store.currentTask(me.name)?.id !== task.id) return fail('This task was cancelled.');
     store.finish(task.id, status, summary, sha);

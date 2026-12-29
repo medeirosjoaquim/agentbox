@@ -267,7 +267,8 @@ export class Scheduler {
   private taskPrompt(t: Task) {
     const deps = this.store.dependencies(t.id)
       .map((d) => `- Task ${d.id} "${d.title}" by ${d.owner}, branch hub/task/${d.id}, commit ${d.commit_sha ?? 'none'}: ${d.summary}`);
-    const merge = deps.length > 1 ? '\nYour branch starts from the main branch. Merge the ones you need.' : '';
+    const merge = deps.length > 1 ? '\nYour branch starts from the main branch. Merge all of these branches before you finish as "done", '
+      + 'also for a review. To leave one out on purpose, merge it with `-s ours` and say why in your summary.' : '';
     const review = t.role === this.cfg.github.autoPrAfter
       ? '\n\nFinishing this task as "done" approves the work and opens a pull request. If it should not ship, finish as "failed" and say why.' : '';
     // The notes come before the task, so agent-written titles are never the last thing the agent reads.

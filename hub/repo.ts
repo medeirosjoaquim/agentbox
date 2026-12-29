@@ -81,25 +81,70 @@ export class Repo {
 
   /**
    * Bring a finished task's commit to the host as branch task/<id>. An agent may leave the hash out, so without
-   * one we take its HEAD when that is ahead of where the task started: forgetting it must not lose work.
+   * one we take its HEAD when that holds new work: forgetting it must not lose anything.
+   * A `done` result is refused if it cannot be collected, or lacks the work of one of several dependencies.
+   * A failed task keeps what can be collected, and never an unchecked hash.
    */
-  collect(a: AgentConfig, taskId: number, commit: string | null) {
+  collect(a: AgentConfig, taskId: number, commit: string | null, status: 'done' | 'failed') {
     return this.serial(async () => {
       const seen = `refs/agents/${a.name}`;
-      await this.git('fetch', '-q', '--no-tags', this.url(a), `+HEAD:${seen}`);
-      if (commit) {
-        const sha = await this.git('rev-parse', '-q', '--verify', `${commit}^{commit}`).catch(() => { throw new Error(`Commit ${commit} is not on your current branch.`); });
-        await this.git('merge-base', '--is-ancestor', sha, seen).catch(() => { throw new Error(`Commit ${commit} is not on your current branch.`); });
-        await this.git('update-ref', `refs/heads/${branch(taskId)}`, sha);
-        return sha;
-      }
+      const save = (sha: string) => this.git('update-ref', `refs/heads/${branch(taskId)}`, sha);
       const base = await this.git('rev-parse', `refs/base/${taskId}`);
-      const head = await this.git('rev-parse', seen);
-      const ahead = head !== base && await this.git('merge-base', '--is-ancestor', base, head).then(() => true, () => false);
-      // Not ahead, e.g. a review: later tasks still build on the code it looked at.
-      await this.git('update-ref', `refs/heads/${branch(taskId)}`, ahead ? head : base);
-      return ahead ? head : null;
+      try {
+        await this.git('fetch', '-q', '--no-tags', this.url(a), `+HEAD:${seen}`);
+      } catch (e) {
+        if (status === 'done') throw e;
+        await save(base);
+        return null;
+      }
+      const deps = this.store.dependencies(taskId);
+      let sha: string | null = null;
+      if (commit) {
+        try {
+          sha = await this.git('rev-parse', '-q', '--verify', `${commit}^{commit}`);
+          await this.git('merge-base', '--is-ancestor', sha, seen);
+        } catch {
+          if (status === 'done') throw new Error(`Commit ${commit} is not on your current branch.`);
+          sha = null;
+        }
+      }
+      sha ??= await this.newWork(taskId, await this.git('rev-parse', seen), deps);
+      // Nothing new, e.g. a review: later tasks still build on the code it looked at.
+      const result = sha ?? base;
+      // One dependency is where the task started, so a fix may rewrite it. Several have to be merged by the agent.
+      if (status === 'done' && deps.length > 1) {
+        const missing: number[] = [];
+        for (const d of deps) if (!await this.contains(result, `refs/heads/${branch(d.id)}`)) missing.push(d.id);
+        if (missing.length) {
+          throw new Error(`Your result lacks the work of task ${missing.join(', ')}. Run ${missing.map((id) => `git merge hub/${branch(id)}`).join(', then ')}, `
+            + 'commit, and finish again. If it must not be included, say why in your summary and use `git merge -s ours`, or finish as "failed".');
+        }
+      }
+      await save(result);
+      return sha;
     });
+  }
+
+  private contains(sha: string, part: string) {
+    return this.git('merge-base', '--is-ancestor', part, sha).then(() => true, () => false);
+  }
+
+  /**
+   * `head` if the task made it, otherwise null. New means it has commits that no mirror branch or task start has,
+   * which keeps amended and rebased work and ignores an agent that only checked out older or others' commits.
+   * The task's own branch does not count: a retry may reuse what its earlier run left there.
+   */
+  private async newWork(taskId: number, head: string, deps: Task[]) {
+    const fresh = await this.git('rev-list', '-n1', head, '--not', '--glob=refs/base/*', `--exclude=${branch(taskId)}`, '--branches');
+    if (fresh) return head;
+    // Merging several dependencies can be a mere fast-forward to one of them that already holds the rest.
+    if (deps.length < 2) return null;
+    let tip = false;
+    for (const d of deps) {
+      if (!await this.contains(head, `refs/heads/${branch(d.id)}`)) return null;
+      tip ||= head === await this.git('rev-parse', `refs/heads/${branch(d.id)}`);
+    }
+    return tip ? head : null;
   }
 
   /** Push task/<id> to the project's origin as agentbox/task-<subjectId>. Never forces, never touches other branches. */
