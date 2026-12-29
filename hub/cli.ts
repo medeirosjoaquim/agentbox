@@ -52,15 +52,21 @@ process.on('uncaughtException', (e: Error & { stderr?: string }) => {
   die(missing ? `Key "${missing}" is not stored yet. Run: npm run cli -- secret set ${missing}` : text);
 });
 
-/** Notes are written by agents: show control and invisible characters as escapes, not as terminal commands. */
-const printable = (s: string) => s.replace(/\p{C}/gu, (c) => (c === '\n' || c === '\t' ? c : `\\u{${c.codePointAt(0)!.toString(16)}}`));
+/** Terminal escape sequences, 7- or 8-bit: CSI (`ESC [` … a letter) and OSC (`ESC ]` … BEL or `ESC \`). */
+const ESCAPE_SEQUENCE = /(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)/gu;
+/**
+ * Text from an agent (notes, messages, task titles): escape sequences are removed and other control or invisible
+ * characters are shown as escapes, so none of it reaches the terminal as a command. Newlines and tabs stay.
+ */
+const printable = (s: string) => s.replace(ESCAPE_SEQUENCE, '')
+  .replace(/\p{C}/gu, (c) => (c === '\n' || c === '\t' ? c : `\\u{${c.codePointAt(0)!.toString(16)}}`));
 const record = async (name: string, ok: boolean) => {
   if (ok) return store.recordSecret(name);
   store.forgetSecret(name);
   await removeSecret(name);
 };
 const showInbox = () => {
-  for (const m of store.takeUnread('human')) console.log(`${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}: ${m.body}`);
+  for (const m of store.takeUnread('human')) console.log(`${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}: ${printable(m.body)}`);
 };
 const askLead = (text: string) => {
   if (!lead) die('Set "orchestrator" in the config first');
@@ -183,13 +189,13 @@ switch (cmd) {
     console.table(store.tasks().map(({ id, status, role, owner, title, commit_sha }) => {
       // A task created after the metrics were read has no row yet.
       const m = metrics.get(id) ?? { harness: null, agents: null, turns: 0, active_ms: null, wall_ms: null, outcome: null };
-      return { id, status, role, owner, title, commit: commit_sha, agents: m.agents,
+      return { id, status, role, owner, title: printable(title), commit: commit_sha, agents: m.agents,
         harness: m.harness, turns: m.turns, time: duration(m.active_ms), wall: duration(m.wall_ms), outcome: m.outcome };
     }));
     break;
   }
   case 'log':
-    for (const m of store.recentMessages()) console.log(`${m.sender} -> ${m.recipient}: ${m.body}`);
+    for (const m of store.recentMessages()) console.log(`${m.sender} -> ${m.recipient}: ${printable(m.body)}`);
     break;
   case 'inbox':
     showInbox();
