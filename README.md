@@ -1,0 +1,166 @@
+# agentbox hub
+
+Give a goal to an orchestrator agent. It splits the work, spawns coding agents in their own microVMs,
+hands out tasks, has the results reviewed and reports back. Approved work becomes a draft PR.
+
+    you <-> orchestrator (claude, codex, kimi or pi)
+                 |  hub tools: spawn, assign, status, cancel, retry
+                hub: queue, messages, limits, git, PRs
+                 |
+       coder-1   coder-2   reviewer-1 ...   (one microVM each)
+
+The hub drives every agent over ACP (stdio). Agents talk back to it over MCP (HTTP).
+
+| kind   | ACP command        | how it finds the hub        |
+|--------|--------------------|-----------------------------|
+| claude | `claude-agent-acp` | passed when a session opens |
+| codex  | `codex-acp`        | passed when a session opens |
+| kimi   | `kimi acp`         | passed when a session opens |
+| pi     | `pi-acp`           | `~/.pi/agent/mcp.json`, written when the VM is created |
+
+Any other ACP agent: `"kind": "custom", "command": ["my-agent", "acp"]`.
+
+## Set up on Ubuntu
+
+You need Node 22.18+, git and Docker (only to build the image).
+
+    npm install -g microsandbox
+    msb doctor                      # checks KVM; if /dev/kvm is not accessible:
+    sudo usermod -aG kvm "$USER"    # then log out and back in
+
+    npm install && npm test
+
+Edit `hub.config.json`: set `repo.path` to your project, pick the `orchestrator`, and delete the `harnesses`
+you have no key for. Then:
+
+    npm run cli -- secret ls             # the keys your config needs
+    npm run cli -- secret set anthropic  # asks for the value; repeat for each
+    npm run cli -- build
+    npm start                            # creates the orchestrator's VM on first run
+
+In a second terminal:
+
+    npm run cli -- chat                  # or: npm run cli -- ask "Add login with email and password"
+    npm run cli -- status
+
+## Use it from your own agent (MCP)
+
+You can run agentbox from Claude Code, Codex, Kimi, Pi, Cursor or any other MCP client on this machine,
+instead of the CLI. The MCP server is included; there is nothing extra to install.
+
+**1. Print the setup command for your client**, with the right paths filled in:
+
+    npm run cli -- mcp
+
+**2. Run the line for your client.** They look like this:
+
+    claude mcp add --scope user agentbox -- /path/to/node /path/to/agentbox/hub/mcp.ts
+    codex mcp add agentbox -- /path/to/node /path/to/agentbox/hub/mcp.ts
+    pi mcp add agentbox -- /path/to/node /path/to/agentbox/hub/mcp.ts
+
+For Kimi, Cursor, Claude Desktop and others, paste the printed JSON into the client's MCP config file.
+For Kimi that is `~/.kimi-code/mcp.json`.
+
+**3. Keep the hub running** in its own terminal with `npm start`. The MCP server only passes messages to it.
+
+**4. Restart your client and ask it**, for example:
+
+> Use agentbox to add login with email and password, then tell me when the PR is ready.
+
+| Tool | What it does |
+|---|---|
+| `ask` | Send the orchestrator a goal, question or answer |
+| `inbox` | Read its replies, PR links and failures; can wait up to 50 seconds |
+| `status` | Is the hub running, which agents exist, how tasks are going |
+| `get_task` | One task in full, with its result |
+| `add_task` | Queue a task directly, without the orchestrator |
+| `retry_task` | Queue a failed task again |
+| `open_pr` | Push a finished task and open a PR with your GitHub login |
+
+Good to know:
+
+- Your client acts as you here. If it asks before using a tool, keep that on for `open_pr`.
+- Each message is shown once. If `chat` is open too, whichever reads first gets it.
+- If you move the agentbox folder or switch Node version, run step 1 again and replace the old entry.
+- Not connecting? Run the printed `node ... mcp.ts` command yourself. It should wait silently; an error tells you
+  what is wrong, usually in `hub.config.json`.
+
+This is separate from the MCP server the hub offers to agents inside the VMs, which is set up for you.
+
+## The orchestrator
+
+`"orchestrator": "codex"` puts that harness in charge. Switching later gives it a new VM and a fresh session.
+
+It can create, assign, cancel and retry tasks, and spawn or remove agents. It cannot choose keys, network access
+or VM size: those come from `harnesses` in your config. The hub also enforces `maxSpawned`, `maxTurnsPerHour`
+(per agent), `maxAttempts` and `turnTimeoutMs`, whatever the orchestrator decides.
+
+It wakes when you write, a task ends or an agent is ready, and after `checkInMs` if work is open but quiet.
+
+Without `orchestrator`, list fixed `agents` yourself and queue work with `npm run cli -- add`.
+
+## Your project's tools
+
+Put a Dockerfile in your project and point `vm.dockerfile` at it (paths in the config are relative to the config file).
+The build context is `repo.path`. Example for a pnpm project:
+
+    FROM agentbox-base
+    RUN corepack enable
+    COPY package.json pnpm-lock.yaml ./
+    RUN pnpm install --frozen-lockfile
+
+Dependencies installed here live in the image. Keep them git-ignored so checkouts leave them alone.
+After changing it: `build`, then `rm` the VMs. The hub creates missing ones when it starts.
+
+## How commits travel
+
+The hub keeps a bare mirror (`repo.git`) and runs git through `msb exec`, so VMs need no git credentials.
+Each task gets a branch `task/<id>`, starting from the task it depends on, or from your main branch.
+Your own working copy is only read.
+
+## Pull requests
+
+Needs the GitHub CLI, signed in as you (`gh auth login`), and `git push` working from your machine.
+Agents never see that login.
+
+With `"github": { "autoPrAfter": "reviewer" }`, a task with the role `reviewer` that finishes as done pushes the
+code it reviewed to `agentbox/task-<id>` and opens a draft PR. Results show up in `npm run cli -- inbox`.
+Remove `autoPrAfter` to turn this off. To do it by hand for any finished task: `npm run cli -- pr <id>`.
+
+The hub refuses to publish when:
+
+- your local main branch has commits that are not on GitHub, because the PR would include them;
+- files under `.github/` changed. Review them, then run `pr <id> --allow-workflows`.
+
+An AI reviewer is not a security check. If your CI runs on branches or PRs, it runs agent-written code
+(tests, package scripts) as soon as the PR opens. Limit which secrets those jobs can read.
+
+## Secrets
+
+    "secrets": { "OPENAI_API_KEY": { "store": "openai", "hosts": ["api.openai.com"] } }
+
+- `OPENAI_API_KEY` is the variable the agent sees. It holds a placeholder.
+- `store` names the real key in microsandbox's host secret store. Agents spawned from the same harness share it.
+  To separate keys, define two harnesses, for example `claude-lead` and `claude-coder`.
+- `hosts` are the only places the real key is sent, over HTTPS. All other outbound traffic is denied, except
+  DNS, the hub, and hosts in `allow`.
+
+Keys go into your system keyring. On a server without one, set `MSB_SECRET_STORE=file` for every `msb` and hub
+command; those files are readable only by your user but **not encrypted**.
+
+To rotate a key, run `secret set` again, then `msb restart <agent>`. Revoke the old one at the provider.
+
+- claude with a subscription (not tested): run `claude setup-token` on the host, store the result, and use the
+  variable `CLAUDE_CODE_OAUTH_TOKEN` in place of `ANTHROPIC_API_KEY`.
+- kimi: set `KIMI_MODEL_NAME`, and change the host if your key belongs to another endpoint.
+- pi: use the key variable of the provider you choose.
+
+Substitution works for HTTPS only. Something like a database password would be a real value in the VM, so use
+throwaway test databases.
+
+Agents identify themselves to the hub with tokens that exist only in memory and change on every hub start.
+
+## Runners
+
+`"runner": "local"` runs an agent on this machine with your permissions and **no isolation**.
+The hub approves every permission request once, so use `local` only for trusted tests.
