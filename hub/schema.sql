@@ -37,6 +37,11 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
 
+-- Names of keys stored through this hub's CLI, never values. msb cannot list its store, so this is all we know.
+CREATE TABLE IF NOT EXISTS stored_secrets (
+  name TEXT PRIMARY KEY
+);
+
 CREATE TABLE IF NOT EXISTS notes (
   id INTEGER PRIMARY KEY,
   author TEXT NOT NULL,

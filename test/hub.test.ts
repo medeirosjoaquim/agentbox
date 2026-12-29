@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, execSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -209,6 +209,117 @@ test('login runs setup-token, then stores the token under the subscription secre
   execSync(`"${process.execPath}" "${fileURLToPath(new URL('../hub/cli.ts', import.meta.url))}" login zai`,
     { env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HUB_CONFIG: join(dir, 'hub.config.json') }, stdio: 'pipe' });
   assert.equal(readFileSync(join(dir, 'value'), 'utf8'), 'from-pi\n');
+});
+
+test('login status and the checklist show what this hub stored, what Pi has and what is not recorded', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'status-'));
+  const bin = (name: string, script: string) => {
+    writeFileSync(join(dir, name), `#!/bin/sh\n${script}\n`);
+    chmodSync(join(dir, name), 0o755);
+  };
+  bin('msb', `[ "$1 $2" = "secret set" ] && cat > /dev/null; [ ! -e "${dir}/fail" ]`);
+  // Pi is signed in to zai only; printing its key fails while ${dir}/pifail exists.
+  bin('pi', `case "$2" in check) [ "$4" = zai ];; print-api-key) echo k; [ ! -e "${dir}/pifail" ];; esac`);
+  bin('gum', `printf '%s\\n' "$@" > "${dir}/menu"`);
+  const secret = (store: string) => ({ store, hosts: ['api.openai.com'] });
+  const harness = (store: string) => ({ kind: 'codex', secrets: { OPENAI_API_KEY: secret(store) } });
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ orchestrator: 'a', harnesses: { a: harness('openai-a'), b: harness('openai-b'),
+    c: { kind: 'claude', secrets: { ANTHROPIC_API_KEY: secret('claude') } } } }));
+  const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args],
+    { env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HUB_CONFIG: join(dir, 'hub.config.json') }, encoding: 'utf8', input: 'value' });
+  const state = (provider: string) => {
+    const out = cli('login', 'status').stdout;
+    assert.match(out, /stored by this hub's login or secret set/);
+    return new RegExp(`'${provider}'\\s*│\\s*'([^']*)'`).exec(out)?.[1];
+  };
+
+  assert.equal(state('openai'), 'not recorded');
+  assert.equal(state('zai'), 'not recorded, Pi has it');
+
+  assert.equal(cli('secret', 'set', 'openai-a').status, 0);
+  assert.equal(state('openai'), 'partly stored (not openai-b)');
+  assert.equal(cli('secret', 'set', 'openai-b').status, 0);
+  assert.equal(state('openai'), 'stored');
+
+  // The name "claude" holds the Anthropic key here, so it says nothing about the subscription.
+  assert.equal(cli('secret', 'set', 'claude').status, 0);
+  assert.equal(state('anthropic'), 'stored');
+  assert.equal(state('claude'), 'not recorded');
+
+  cli('login');
+  const menu = readFileSync(join(dir, 'menu'), 'utf8');
+  assert.match(menu, /OpenAI API key \(Codex\) \[stored\]/);
+  assert.match(menu, /Z\.ai coding plan \(Pi\) \[not recorded, Pi has it\]: will be copied from Pi/);
+  assert.match(menu, /MiniMax \(Pi\) \[not recorded\]/);
+
+  // A failed msb call changes nothing: no new record, and a failed rm keeps the old one.
+  writeFileSync(join(dir, 'fail'), '');
+  assert.notEqual(cli('secret', 'rm', 'openai-a').status, 0);
+  assert.notEqual(cli('login', 'kimi').status, 0);
+  assert.equal(state('openai'), 'stored');
+  assert.equal(state('kimi'), 'not recorded');
+  unlinkSync(join(dir, 'fail'));
+
+  assert.equal(cli('secret', 'rm', 'openai-a').status, 0);
+  assert.equal(state('openai'), 'partly stored (not openai-a)');
+
+  assert.equal(cli('login', 'zai').status, 0);
+  assert.equal(state('zai'), 'stored');
+  // msb took whatever a failing pi printed, so the key is no longer counted as stored.
+  writeFileSync(join(dir, 'pifail'), '');
+  bin('msb', `echo "$*" >> "${dir}/calls"\n[ "$2" != set ] || cat > /dev/null`);
+  assert.notEqual(cli('login', 'zai').status, 0);
+  assert.equal(state('zai'), 'not recorded, Pi has it');
+  assert.match(readFileSync(join(dir, 'calls'), 'utf8'), /^secret remove agentbox\/zai$/m); // the bad value is not kept
+});
+
+test('login claude on the API-key setup keeps the API key, and status agrees', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apikey-'));
+  const bin = (name: string, script: string) => {
+    writeFileSync(join(dir, name), `#!/bin/sh\n${script}\n`);
+    chmodSync(join(dir, name), 0o755);
+  };
+  bin('msb', `echo "$*" >> "${dir}/calls"\n[ "$2" != set ] || cat > /dev/null`);
+  bin('claude', 'true');
+  bin('pi', 'exit 1');
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ orchestrator: 'claude', harnesses: { claude: {
+    kind: 'claude', secrets: { ANTHROPIC_API_KEY: { store: 'claude', hosts: ['api.anthropic.com'] } } } } }));
+  const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args],
+    { env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HUB_CONFIG: join(dir, 'hub.config.json') }, encoding: 'utf8', input: 'value' });
+  const row = (provider: string) =>
+    new RegExp(`'${provider}'\\s*│\\s*'([^']*)'\\s*│\\s*'([^']*)'`).exec(cli('login', 'status').stdout)?.slice(1);
+
+  assert.equal(cli('secret', 'set', 'claude').status, 0);
+  writeFileSync(join(dir, 'calls'), '');
+  const out = cli('login', 'claude');
+  assert.equal(out.status, 0, out.stderr);
+  assert.deepEqual(readFileSync(join(dir, 'calls'), 'utf8').split('\n').filter((l) => l.startsWith('secret')),
+    ['secret set --value-stdin agentbox/claude-2']);
+  assert.match(out.stdout, /"claude-2": .*"CLAUDE_CODE_OAUTH_TOKEN":\{"store":"claude-2"/);
+  assert.deepEqual(row('claude'), ['stored', 'claude-2']);
+  assert.deepEqual(row('anthropic'), ['stored', 'claude']);
+});
+
+test('a key msb reports as not found loses its record', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'stale-'));
+  writeFileSync(join(dir, 'msb'), `#!/bin/sh
+case "$1" in
+  secret) cat > /dev/null;;
+  create) echo 'secret \`agentbox/openai\` was not found' >&2; exit 1;;
+  ls) echo '[]';;
+esac
+`);
+  chmodSync(join(dir, 'msb'), 0o755);
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ agents: [{ name: 'c', kind: 'codex', role: 'coder', runner: 'msb',
+    secrets: { OPENAI_API_KEY: { store: 'openai', hosts: ['api.openai.com'] } } }] }));
+  const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args],
+    { env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HUB_CONFIG: join(dir, 'hub.config.json') }, encoding: 'utf8', input: 'value' });
+  const stored = () => /'openai'\s*│\s*'stored'/.test(cli('login', 'status').stdout);
+
+  assert.equal(cli('secret', 'set', 'openai').status, 0);
+  assert.ok(stored());
+  assert.match(cli('up').stderr, /Key "openai" is not stored yet/);
+  assert.ok(!stored());
 });
 
 test('VMs get a deny-by-default network and only references to secrets', () => {
