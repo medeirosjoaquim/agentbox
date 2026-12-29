@@ -4,7 +4,7 @@ import { duration } from './format.ts';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 import { restoreSpawned } from './fleet.ts';
-import { login, pickStrategies, providerStates, RECORD_NOTE, secretNames, STRATEGIES } from './login.ts';
+import { freeName, login, pickStrategies, providerStates, RECORD_NOTE, secretNames, STRATEGIES } from './login.ts';
 import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
 import { Repo } from './repo.ts';
@@ -16,7 +16,7 @@ const USAGE = `usage:
   ask <text>                            send it one message; replies go to your inbox
 
   login [provider...]      sign in and store the token or key; shows a menu without a name
-  login status                          which providers are stored, available from Pi or missing
+  login status                          which providers are recorded as stored, or signed in with Pi
   secret set <name>                     store or replace a key (asks for it, or reads stdin)
   secret rm <name>                      delete a stored key
   secret ls                             which agents use which key
@@ -46,12 +46,17 @@ const die = (msg: string): never => { console.error(msg); process.exit(1); };
 process.on('uncaughtException', (e: Error & { stderr?: string }) => {
   const text = e.stderr?.trim() || e.message;
   const missing = /`agentbox\/([a-z0-9-]+)` was not found/.exec(text)?.[1];
+  if (missing) store.forgetSecret(missing); // msb itself says so, which beats our record
   die(missing ? `Key "${missing}" is not stored yet. Run: npm run cli -- secret set ${missing}` : text);
 });
 
 /** Notes are written by agents: show control and invisible characters as escapes, not as terminal commands. */
 const printable = (s: string) => s.replace(/\p{C}/gu, (c) => (c === '\n' || c === '\t' ? c : `\\u{${c.codePointAt(0)!.toString(16)}}`));
-const record = (name: string, ok: boolean) => (ok ? store.recordSecret(name) : store.forgetSecret(name));
+const record = async (name: string, ok: boolean) => {
+  if (ok) return store.recordSecret(name);
+  store.forgetSecret(name);
+  await removeSecret(name);
+};
 const showInbox = () => {
   for (const m of store.takeUnread('human')) console.log(`${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}: ${m.body}`);
 };
@@ -88,15 +93,25 @@ switch (cmd) {
     const results: string[] = [];
     const add: string[] = [];
     const stale = new Set<string>();
+    const harnesses = Object.keys(cfg.harnesses);
     const vms = new Set(await listVms().catch(() => []));
     // One failure must not stop the others.
     for (const s of chosen) {
       const { variable, hosts, kind, model, store: fallback } = s;
-      const uses = secretUses(cfg).filter((u) => u.variable === variable);
+      const all = secretUses(cfg);
+      const uses = all.filter((u) => u.variable === variable);
+      const names = secretNames(s, all);
+      if (!uses.length && names[0] !== fallback) {
+        console.log(`"${fallback}" holds another key in your config, so this one goes to "${names[0]}".`);
+      }
       try {
-        await login(s, secretNames(s, uses), setSecret, record);
+        await login(s, names, setSecret, record);
         results.push(`ok      ${s.label}`);
-        if (!uses.length) add.push(`"${s.id}": ${JSON.stringify({ kind, model, secrets: { [variable]: { store: fallback, hosts } } })}`);
+        if (!uses.length) {
+          const harness = freeName(s.id, harnesses); // pasting it must not replace a harness you have
+          harnesses.push(harness);
+          add.push(`"${harness}": ${JSON.stringify({ kind, model, secrets: { [variable]: { store: names[0], hosts } } })}`);
+        }
         for (const u of uses) if (vms.has(u.agent)) stale.add(u.agent);
       } catch (e) {
         results.push(`failed  ${s.label}: ${(e as Error).message}`);

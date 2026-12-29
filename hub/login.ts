@@ -18,7 +18,7 @@ export type LoginStrategy = {
   piProvider?: string;
   /** For Pi: the model its agents start with, as "provider/model". */
   model?: string;
-  /** Secret name to use when your config has none for this variable. */
+  /** Secret name to use when your config has none for this variable, unless another variable has taken it. */
   store: string;
   /** Signs you in and prints a token to paste. Without it, you paste a key you already have. */
   command?: [string, ...string[]];
@@ -58,41 +58,50 @@ async function copyFromPi(provider: string, name: string, store: StoreSecret, re
   await store(name, pi.stdout);
   pi.stdout.destroy();
   const ok = await done === 0;
-  // msb has already written whatever pi gave, so after a failure the old record is no longer true.
-  record(name, ok);
-  if (!ok) throw new Error(`pi could not give its ${provider} key; run the login again`);
+  // msb has already written whatever pi gave, so after a failure neither that value nor the old record can stay.
+  await record(name, ok);
+  if (!ok) throw new Error(`pi could not give its ${provider} key, so "${name}" was removed; run the login again`);
 }
 
 type StoreSecret = (name: string, input?: Readable) => Promise<void>;
 /** Told after msb wrote `name`: `ok` is false when what it wrote cannot be trusted. */
-type Record = (name: string, ok: boolean) => void;
+type Record = (name: string, ok: boolean) => void | Promise<void>;
 
-/** The secret names a provider fills: those your config uses for its variable, or its default. */
+/** `name`, or `name-2`, `name-3`… if it is taken. */
+export function freeName(name: string, taken: string[]) {
+  let free = name;
+  for (let n = 2; taken.includes(free); n++) free = `${name}-${n}`;
+  return free;
+}
+
+/**
+ * The secret names a provider fills, for both `login` and its status: those your config uses for its variable,
+ * or its default. `uses` must be everything in the config: a default name that holds another variable's key is
+ * not used, so signing in never overwrites that key.
+ */
 export function secretNames(s: LoginStrategy, uses: SecretUse[]) {
   const names = [...new Set(uses.filter((u) => u.variable === s.variable).map((u) => u.secret))];
-  return names.length ? names : [s.store];
+  return names.length ? names : [freeName(s.store, uses.map((u) => u.secret))];
 }
 
 /**
  * What we can say about each provider without reading any key. "stored" means this hub's `login` or `secret set`
- * stored it: msb cannot list its store, so "missing" also covers keys stored some other way.
+ * stored it: msb cannot list its store, so "not recorded" says nothing about keys stored some other way.
  */
 export function providerStates(uses: SecretUse[], stored: Set<string>) {
   return Promise.all(STRATEGIES.map(async (s) => {
-    // A default name that your config fills from another variable holds that other key, not this provider's.
-    const names = secretNames(s, uses).filter((n) =>
-      uses.some((u) => u.secret === n && u.variable === s.variable) || !uses.some((u) => u.secret === n));
+    const names = secretNames(s, uses);
     const have = names.filter((n) => stored.has(n));
     const pi = !!s.piProvider && await piSignedIn(s.piProvider);
-    const state = names.length && have.length === names.length ? 'stored'
+    const state = have.length === names.length ? 'stored'
       : have.length ? `partly stored (not ${names.filter((n) => !stored.has(n)).join(', ')})`
-        : pi ? 'available from Pi' : 'missing';
+        : pi ? 'not recorded, Pi has it' : 'not recorded';
     return { strategy: s, state, names, pi };
   }));
 }
 
 export const RECORD_NOTE = '"stored" means stored by this hub\'s login or secret set. msb cannot list its keys, so one stored ' +
-  'another way shows as missing, and one removed with msb itself still shows as stored.';
+  'another way shows as not recorded, and one removed with msb itself still shows as stored.';
 
 /** Runs the strategy and stores the result under each of `names`. */
 export async function login(s: LoginStrategy, names: string[], store: StoreSecret, record: Record) {
@@ -105,7 +114,7 @@ export async function login(s: LoginStrategy, names: string[], store: StoreSecre
     } else {
       console.log(`\nPaste the ${s.command ? 'token printed above' : 'key'} to store it as "${name}".`);
       await store(name);
-      record(name, true);
+      await record(name, true);
     }
   }
 }
@@ -113,7 +122,7 @@ export async function login(s: LoginStrategy, names: string[], store: StoreSecre
 /** A checklist, so you sign in to everything in one run and don't remember ids. Uses gum when it is installed. */
 export async function pickStrategies(uses: SecretUse[], stored: Set<string>): Promise<LoginStrategy[]> {
   const labels = (await providerStates(uses, stored)).map(({ strategy, state, pi }) =>
-    `${strategy.label} [${state}]${pi ? ': copied from Pi, nothing to paste' : ''}`);
+    `${strategy.label} [${state}]${pi ? ': will be copied from Pi, nothing to paste' : ''}`);
   console.log(RECORD_NOTE);
   const picked = await new Promise<string[] | null>((resolve) => {
     let out = '';
