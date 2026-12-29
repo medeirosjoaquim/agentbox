@@ -108,7 +108,7 @@ export class Repo {
           sha = null;
         }
       }
-      sha ??= await this.newWork(taskId, await this.git('rev-parse', seen), deps);
+      sha ??= await this.newWork(a, taskId, await this.git('rev-parse', seen), deps);
       // Nothing new, e.g. a review: later tasks still build on the code it looked at.
       const result = sha ?? base;
       // One dependency is where the task started, so a fix may rewrite it. Several have to be merged by the agent.
@@ -132,11 +132,13 @@ export class Repo {
   /**
    * `head` if the task made it, otherwise null. New means it has commits that no mirror branch or task start has,
    * which keeps amended and rebased work and ignores an agent that only checked out older or others' commits.
-   * The task's own branch does not count: a retry may reuse what its earlier run left there.
+   * Commits removed on purpose are new too, as long as the task's own branch was moved back to them.
+   * The task's own branch does not count otherwise: a retry may reuse what its earlier run left there.
    */
-  private async newWork(taskId: number, head: string, deps: Task[]) {
+  private async newWork(a: AgentConfig, taskId: number, head: string, deps: Task[]) {
     const fresh = await this.git('rev-list', '-n1', head, '--not', '--glob=refs/base/*', `--exclude=${branch(taskId)}`, '--branches');
     if (fresh) return head;
+    if (await this.movedBack(a, taskId, head)) return head;
     // Merging several dependencies can be a mere fast-forward to one of them that already holds the rest.
     if (deps.length < 2) return null;
     let tip = false;
@@ -145,6 +147,17 @@ export class Repo {
       tip ||= head === await this.git('rev-parse', `refs/heads/${branch(d.id)}`);
     }
     return tip ? head : null;
+  }
+
+  /**
+   * Whether the agent left the task's branch at `head`, behind where the task started: work that only removes commits,
+   * as with `git reset`. A detached look at the same commit leaves the branch where it was.
+   */
+  private async movedBack(a: AgentConfig, taskId: number, head: string) {
+    const base = await this.git('rev-parse', `refs/base/${taskId}`);
+    if (head === base || !await this.contains(base, head)) return false; // not behind where the task started
+    const tip = await inAgent(a, `git rev-parse -q --verify refs/heads/${branch(taskId)}`).catch(() => null);
+    return tip === head;
   }
 
   /** Push task/<id> to the project's origin as agentbox/task-<subjectId>. Never forces, never touches other branches. */

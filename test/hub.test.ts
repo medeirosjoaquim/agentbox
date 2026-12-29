@@ -1420,3 +1420,19 @@ test('the sweep removes temp folders of the old naming too, and only those nobod
   assert.deepEqual(readdirSync(tmp).sort(), kept.sort());
   for (const name of gone) assert.equal(existsSync(join(tmp, name)), false, name);
 });
+
+test('a task that only removes commits is collected without a hash; a look at the older commit is not work', async () => {
+  const { sh, commit, start, collect, files, code } = collecting();
+  const dep = await code('dep');
+  const more = await start([dep.id]);
+  commit('extra');
+  await collect(more); // task/more holds dep and extra
+  const look = await start([more]);
+  sh(`git checkout -q --detach hub/task/${dep.id}`); // just looking: its branch still holds `extra`
+  assert.equal(await collect(look), null);
+  assert.deepEqual(files(look), ['dep', 'extra', 'init']);
+  const cut = await start([more]);
+  sh(`git reset -q --hard hub/task/${dep.id}`); // moves the branch, so `extra` is removed on purpose
+  assert.equal(await collect(cut), dep.sha);
+  assert.deepEqual(files(cut), ['dep', 'init']);
+});
