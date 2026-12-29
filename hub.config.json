@@ -31,6 +31,30 @@
           ]
         }
       }
+    },
+    "zai": {
+      "kind": "pi",
+      "model": "zai/glm-5.4",
+      "secrets": {
+        "ZAI_API_KEY": {
+          "store": "zai",
+          "hosts": [
+            "api.z.ai"
+          ]
+        }
+      }
+    },
+    "minimax": {
+      "kind": "pi",
+      "model": "minimax/MiniMax-M4",
+      "secrets": {
+        "MINIMAX_API_KEY": {
+          "store": "minimax",
+          "hosts": [
+            "api.minimax.io"
+          ]
+        }
+      }
     }
   }
 }

@@ -10,6 +10,8 @@ const Agent = z.object({
   /** ACP command for `custom` agents, or to override a built-in kind. */
   command: z.array(z.string()).min(1).optional(),
   role: z.string(),
+  /** The model a Pi agent starts with, as "provider/model". */
+  model: z.string().regex(/^[a-z0-9-]+\/[\w.:-]+$/).optional(),
   /** Set by the hub, from the top-level `orchestrator`. */
   orchestrator: z.literal(false).default(false),
   /** msb: inside the microVM called `name`. local: straight on the host, NO isolation. */
@@ -32,7 +34,8 @@ const Agent = z.object({
 /** Everything about an agent except who it is. Host ports are left out, because copies would clash. */
 const Harness = Agent.omit({ name: true, role: true, orchestrator: true, ports: true })
   .extend({ runner: z.enum(['msb', 'local']).default('msb') }).strict()
-  .refine((h) => h.kind !== 'custom' || h.command, 'custom harnesses need a command');
+  .refine((h) => h.kind !== 'custom' || h.command, 'custom harnesses need a command')
+  .refine((h) => !h.model || h.kind === 'pi', '`model` only works for pi harnesses');
 
 const Config = z.object({
   port: z.number().int().default(7777),

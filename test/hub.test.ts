@@ -168,15 +168,23 @@ test('login runs setup-token, then stores the token under the subscription secre
     kind: 'claude', secrets: { CLAUDE_CODE_OAUTH_TOKEN: { store: 'claude', hosts: ['api.anthropic.com'] } } } } }));
   execSync(`"${process.execPath}" "${fileURLToPath(new URL('../hub/cli.ts', import.meta.url))}" login claude`,
     { env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HUB_CONFIG: join(dir, 'hub.config.json') }, stdio: 'pipe' });
-  assert.deepEqual(readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n').slice(0, 2),
+  assert.deepEqual(readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n').filter((l) => !l.startsWith('msb ls')),
     ['claude setup-token', 'msb secret set --value-stdin agentbox/claude']);
 
   // A provider your config does not use yet: the key is stored and you are told what to add.
   writeFileSync(join(dir, 'calls'), '');
   const out = execSync(`"${process.execPath}" "${fileURLToPath(new URL('../hub/cli.ts', import.meta.url))}" login openai`,
     { env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HUB_CONFIG: join(dir, 'hub.config.json') }, encoding: 'utf8', stdio: 'pipe' });
-  assert.equal(readFileSync(join(dir, 'calls'), 'utf8').split('\n')[0], 'msb secret set --value-stdin agentbox/openai');
+  assert.equal(readFileSync(join(dir, 'calls'), 'utf8').split('\n').find((l) => l.startsWith('msb secret')), 'msb secret set --value-stdin agentbox/openai');
   assert.match(out, /"OPENAI_API_KEY"/);
+
+  // Pi is signed in to zai: its key is piped into msb, and nothing is pasted.
+  writeFileSync(join(dir, 'pi'), `#!/bin/sh\ncase "$2" in print-api-key) echo from-pi;; esac\n`);
+  writeFileSync(join(dir, 'msb'), `#!/bin/sh\nif [ "$1 $2" = "secret set" ]; then cat > "${dir}/value"; fi\n`);
+  chmodSync(join(dir, 'pi'), 0o755);
+  execSync(`"${process.execPath}" "${fileURLToPath(new URL('../hub/cli.ts', import.meta.url))}" login zai`,
+    { env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HUB_CONFIG: join(dir, 'hub.config.json') }, stdio: 'pipe' });
+  assert.equal(readFileSync(join(dir, 'value'), 'utf8'), 'from-pi\n');
 });
 
 test('VMs get a deny-by-default network and only references to secrets', () => {

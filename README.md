@@ -54,7 +54,7 @@ You need Node 22.18+, git and Docker (only to build the image).
 The shipped `hub.config.json` runs on a **Claude Pro or Max subscription**, with no API key.
 Set `repo.path` in it to your project (the default, `../my-project`, is a placeholder). Then:
 
-    npm run cli -- login                 # menu: pick "Claude subscription", then paste the token it prints
+    npm run cli -- login                 # checklist: tick what you use; Pi keys are copied for you
 
 This needs Claude Code installed on this machine. To use an API key instead, replace `CLAUDE_CODE_OAUTH_TOKEN` with
 `ANTHROPIC_API_KEY` in the config and run `npm run cli -- secret set claude`.
@@ -92,7 +92,12 @@ but no task has been run with it.
 
 ## More than one model
 
-The shipped config has one harness, `claude`. To mix models, add a harness with its own key, for example:
+The shipped config has three harnesses: `claude`, and Pi on `zai` and on `minimax`. Sign in to the ones you use:
+
+    npm run cli -- login zai         # copies the key from Pi on this machine if it is signed in
+    npm run cli -- login minimax
+
+A Pi harness picks its model with `"model": "provider/model"`. To add another provider, for example:
 
     "codex": { "kind": "codex", "secrets": { "OPENAI_API_KEY": { "store": "openai", "hosts": ["api.openai.com"] } } }
 
@@ -223,7 +228,7 @@ command; those files are readable only by your user but **not encrypted**.
 
 To rotate a key, run `secret set` again, then `msb restart <agent>`. Revoke the old one at the provider.
 
-- `npm run cli -- login` offers: Claude subscription, Anthropic, OpenAI and Moonshot keys. Each is one entry in
+- `npm run cli -- login` offers: Claude subscription, Anthropic, OpenAI and Moonshot keys, and Z.ai and MiniMax for Pi. Each is one entry in
   `hub/login.ts`; add a provider there.
 - A ChatGPT Plus or Pro plan cannot be used yet. Codex and Pi keep that sign-in in a file with a refresh token, and
   the hub never puts secrets into a VM. Codex access tokens exist only for ChatGPT Business and Enterprise.

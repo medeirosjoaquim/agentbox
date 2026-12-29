@@ -3,7 +3,7 @@ import { CONFIG_PATH, loadConfig } from './config.ts';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 import { restoreSpawned } from './fleet.ts';
-import { login, pickStrategy, STRATEGIES } from './login.ts';
+import { login, pickStrategies, STRATEGIES } from './login.ts';
 import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
 import { Repo } from './repo.ts';
@@ -14,7 +14,7 @@ const USAGE = `usage:
   chat                                  talk to the orchestrator
   ask <text>                            send it one message; replies go to your inbox
 
-  login [claude|anthropic|openai|kimi]  sign in and store the token or key; shows a menu without a name
+  login [provider...]      sign in and store the token or key; shows a menu without a name
   secret set <name>                     store or replace a key (asks for it, or reads stdin)
   secret rm <name>                      delete a stored key
   secret ls                             which agents use which key
@@ -74,16 +74,32 @@ switch (cmd) {
     askLead(args.join(' '));
     break;
   case 'login': {
-    const strategy = args[0] ? STRATEGIES.find((s) => s.id === args[0]) : await pickStrategy();
-    if (!strategy) die(`Choose one of: ${STRATEGIES.map((s) => s.id).join(', ')}`);
-    const { variable, hosts, kind, store: fallback } = strategy!;
-    const uses = secretUses(cfg).filter((u) => u.variable === variable);
-    const names = [...new Set(uses.map((u) => u.secret))];
-    await login(strategy!, names.length ? names : [fallback], setSecret);
-    if (!uses.length) console.log(`\nStored. To use it, add this under "harnesses" in your config:\n\n` +
-      `"${strategy!.id}": ${JSON.stringify({ kind, secrets: { [variable]: { store: fallback, hosts } } })}`);
-    const vms = (await listVms()).filter((vm) => uses.some((u) => u.agent === vm));
-    if (vms.length) console.log(`These VMs keep the old value until restarted: msb restart ${vms.join(' ')}`);
+    const unknown = args.filter((a) => !STRATEGIES.some((s) => s.id === a));
+    if (unknown.length) die(`Choose from: ${STRATEGIES.map((s) => s.id).join(', ')}`);
+    const chosen = args.length ? STRATEGIES.filter((s) => args.includes(s.id)) : await pickStrategies();
+    if (!chosen.length) die('Nothing selected.');
+    const results: string[] = [];
+    const add: string[] = [];
+    const stale = new Set<string>();
+    const vms = new Set(await listVms().catch(() => []));
+    // One failure must not stop the others.
+    for (const s of chosen) {
+      const { variable, hosts, kind, model, store: fallback } = s;
+      const uses = secretUses(cfg).filter((u) => u.variable === variable);
+      const names = [...new Set(uses.map((u) => u.secret))];
+      try {
+        await login(s, names.length ? names : [fallback], setSecret);
+        results.push(`ok      ${s.label}`);
+        if (!uses.length) add.push(`"${s.id}": ${JSON.stringify({ kind, model, secrets: { [variable]: { store: fallback, hosts } } })}`);
+        for (const u of uses) if (vms.has(u.agent)) stale.add(u.agent);
+      } catch (e) {
+        results.push(`failed  ${s.label}: ${(e as Error).message}`);
+        process.exitCode = 1;
+      }
+    }
+    console.log(`\n${results.join('\n')}`);
+    if (add.length) console.log(`\nTo use them, add under "harnesses" in your config:\n\n${add.join(',\n')}`);
+    if (stale.size) console.log(`\nThese VMs keep the old value until restarted: msb restart ${[...stale].join(' ')}`);
     break;
   }
   case 'secret': {

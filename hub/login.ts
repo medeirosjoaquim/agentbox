@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
+import type { Readable } from 'node:stream';
 
 /**
  * One strategy per way of signing in. To add a provider, add an entry: nothing else changes.
@@ -11,7 +12,11 @@ export type LoginStrategy = {
   /** The variable the agent reads in its VM. It also tells which secrets in your config this strategy fills. */
   variable: string;
   hosts: string[];
-  kind: 'claude' | 'codex' | 'kimi';
+  kind: 'claude' | 'codex' | 'kimi' | 'pi';
+  /** Pi's name for this provider. If Pi on this machine is signed in to it, its key is copied instead of pasted. */
+  piProvider?: string;
+  /** For Pi: the model its agents start with, as "provider/model". */
+  model?: string;
   /** Secret name to use when your config has none for this variable. */
   store: string;
   /** Signs you in and prints a token to paste. Without it, you paste a key you already have. */
@@ -27,6 +32,10 @@ export const STRATEGIES: LoginStrategy[] = [
     variable: 'OPENAI_API_KEY', hosts: ['api.openai.com'] },
   { id: 'kimi', label: 'Moonshot API key (Kimi)', kind: 'kimi', store: 'kimi',
     variable: 'KIMI_MODEL_API_KEY', hosts: ['api.moonshot.ai'] },
+  { id: 'zai', label: 'Z.ai coding plan (Pi)', kind: 'pi', store: 'zai', piProvider: 'zai', model: 'zai/glm-5.4',
+    variable: 'ZAI_API_KEY', hosts: ['api.z.ai'] },
+  { id: 'minimax', label: 'MiniMax (Pi)', kind: 'pi', store: 'minimax', piProvider: 'minimax', model: 'minimax/MiniMax-M4',
+    variable: 'MINIMAX_API_KEY', hosts: ['api.minimax.io'] },
 ];
 
 const run = (cmd: string, args: string[]) => new Promise<void>((resolve, reject) => {
@@ -35,27 +44,52 @@ const run = (cmd: string, args: string[]) => new Promise<void>((resolve, reject)
     .on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${cmd} ${args.join(' ')} failed`))));
 });
 
+const piSignedIn = (provider: string) => new Promise<boolean>((resolve) => {
+  spawn('pi', ['auth', 'check', '--provider', provider, '--no-refresh'], { stdio: 'ignore' })
+    .on('error', () => resolve(false))
+    .on('close', (code) => resolve(code === 0));
+});
+
+async function copyFromPi(provider: string, name: string, store: Store) {
+  const pi = spawn('pi', ['auth', 'print-api-key', '--provider', provider], { stdio: ['ignore', 'pipe', 'inherit'] });
+  // 'exit', not 'close': msb reads this pipe, so it never closes on our side.
+  const done = new Promise<number | null>((resolve) => pi.on('error', () => resolve(null)).on('exit', resolve));
+  await store(name, pi.stdout);
+  pi.stdout.destroy();
+  if (await done !== 0) throw new Error(`pi could not give its ${provider} key; run the login again`);
+}
+
+type Store = (name: string, input?: Readable) => Promise<void>;
+
 /** Runs the strategy and stores the result under each of `names`. */
-export async function login(s: LoginStrategy, names: string[], store: (name: string) => Promise<void>) {
+export async function login(s: LoginStrategy, names: string[], store: Store) {
+  const fromPi = s.piProvider && await piSignedIn(s.piProvider) ? s.piProvider : null;
   if (s.command) await run(s.command[0], s.command.slice(1));
   for (const name of names) {
-    console.log(`\nPaste the ${s.command ? 'token printed above' : 'key'} to store it as "${name}".`);
-    await store(name);
+    if (fromPi) {
+      console.log(`Copying the ${fromPi} key from Pi into "${name}".`);
+      await copyFromPi(fromPi, name, store);
+    } else {
+      console.log(`\nPaste the ${s.command ? 'token printed above' : 'key'} to store it as "${name}".`);
+      await store(name);
+    }
   }
 }
 
-/** A menu, so you don't have to remember the ids. Uses gum when it is installed. */
-export async function pickStrategy(): Promise<LoginStrategy | undefined> {
-  const labels = STRATEGIES.map((s) => s.label);
-  const picked = await new Promise<string | null>((resolve) => {
+/** A checklist, so you sign in to everything in one run and don't remember ids. Uses gum when it is installed. */
+export async function pickStrategies(): Promise<LoginStrategy[]> {
+  const labels = await Promise.all(STRATEGIES.map(async (s) =>
+    s.piProvider && await piSignedIn(s.piProvider) ? `${s.label}: copied from Pi, nothing to paste` : s.label));
+  const picked = await new Promise<string[] | null>((resolve) => {
     let out = '';
-    const gum = spawn('gum', ['choose', '--header', 'Sign in with', ...labels], { stdio: ['inherit', 'pipe', 'inherit'] });
+    const gum = spawn('gum', ['choose', '--no-limit', '--header', 'Sign in with (space selects, enter confirms)', ...labels],
+      { stdio: ['inherit', 'pipe', 'inherit'] });
     gum.stdout.on('data', (d) => { out += d; });
-    gum.on('error', () => resolve(null)).on('close', () => resolve(out.trim()));
+    gum.on('error', () => resolve(null)).on('close', () => resolve(out.trim().split('\n')));
   });
-  if (picked !== null) return STRATEGIES.find((s) => s.label === picked);
+  if (picked) return STRATEGIES.filter((_, i) => picked.includes(labels[i]!));
   const ask = createInterface({ input: process.stdin, output: process.stdout });
-  const n = await ask.question(`${labels.map((l, i) => `  ${i + 1}. ${l}`).join('\n')}\nSign in with (number): `);
+  const answer = await ask.question(`${labels.map((l, i) => `  ${i + 1}. ${l}`).join('\n')}\nSign in with (numbers, spaces between): `);
   ask.close();
-  return STRATEGIES[Number(n) - 1];
+  return answer.split(/\s+/).flatMap((n) => STRATEGIES[Number(n) - 1] ?? []);
 }
