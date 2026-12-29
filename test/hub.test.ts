@@ -95,6 +95,14 @@ test('mail read with inbox survives a crashed turn', async () => {
   assert.equal(store.task(a)!.summary, 'got the mail again');
 });
 
+test('mail that crashes every turn does not retry forever', async () => {
+  const { store } = await hub();
+  const a = store.createTask({ title: 'x', spec: 'POLL', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.prepared === 1);
+  store.send({ from: 'human', to: 'coder', body: 'CRASH', taskId: null });
+  await until(() => store.task(a)!.status === 'failed');
+});
+
 test('the worker prompt asks for inbox checks mid-task', async () => {
   const { store } = await hub();
   const a = store.createTask({ title: 'x', spec: 'RULESCHECK', role: 'coder', createdBy: 'human' });
