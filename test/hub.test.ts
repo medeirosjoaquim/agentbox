@@ -13,7 +13,7 @@ import { Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration } from '../hub/format.ts';
 import { startServer } from '../hub/server.ts';
-import { createArgs, launchSpec } from '../hub/agents.ts';
+import { createArgs, execPrefix, launchSpec } from '../hub/agents.ts';
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import { Repo } from '../hub/repo.ts';
 import { secretConf } from '../hub/secrets.ts';
@@ -228,6 +228,14 @@ test('hub tokens stay out of the command line', () => {
   const spec = launchSpec(cfg.agents[0]!, 7777, 'tok');
   assert.ok(!spec.argv.join(' ').includes('tok'));
   assert.equal(spec.stdin, 'tok\n');
+});
+
+test('msb exec streams, so ACP and git get replies while the pipe is open', () => {
+  const [a] = parseConfig({ agents: [{ name: 'c', kind: 'pi', role: 'coder', runner: 'msb' }] }).agents;
+  // Without --stream, msb 0.8.7 returns output only when the command exits, and both protocols hang.
+  for (const argv of [launchSpec(a!, 7777, 'tok').argv, execPrefix(a!)]) {
+    assert.ok(argv.slice(0, argv.indexOf('--')).includes('--stream'), argv.join(' ')); // after `--` msb would ignore it
+  }
 });
 
 test('approved work becomes a draft PR; unsafe or unapproved work does not', async () => {
