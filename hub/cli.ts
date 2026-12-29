@@ -10,7 +10,7 @@ import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
-import { removeSecret, secretUses, setSecret } from './secrets.ts';
+import { missingKeys, notFound, removeSecret, secretUses, setSecret } from './secrets.ts';
 import { Store } from './store.ts';
 
 const USAGE = `usage:
@@ -47,7 +47,7 @@ const die = (msg: string): never => { console.error(msg); process.exit(1); };
 
 process.on('uncaughtException', (e: Error & { stderr?: string }) => {
   const text = e.stderr?.trim() || e.message;
-  const missing = /`agentbox\/([a-z0-9-]+)` was not found/.exec(text)?.[1];
+  const missing = notFound(e);
   if (missing) store.forgetSecret(missing); // msb itself says so, which beats our record
   die(missing ? `Key "${missing}" is not stored yet. Run: npm run cli -- secret set ${missing}` : text);
 });
@@ -145,6 +145,9 @@ switch (cmd) {
   case 'up': {
     const vms = cfg.agents.filter((a) => a.runner === 'msb');
     for (const n of args) if (!vms.some((a) => a.name === n)) die(`Unknown VM agent "${n}"`);
+    // Names only, and before any VM is made: a missing key would otherwise fail inside the VM.
+    const missing = missingKeys(vms.filter((a) => (!args.length || args.includes(a.name))), store.storedSecrets());
+    if (missing.length) die(missing.join('\n'));
     // A signal ends the creation, which then removes its half-made VM and temporary files.
     const abort = new AbortController();
     for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => abort.abort());

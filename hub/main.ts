@@ -3,6 +3,7 @@ import { CONFIG_PATH, loadConfig } from './config.ts';
 import { Fleet, restoreSpawned } from './fleet.ts';
 import { Repo } from './repo.ts';
 import { Scheduler } from './scheduler.ts';
+import { keyUsers, missingKeys, notFound } from './secrets.ts';
 import { startServer } from './server.ts';
 import { Store } from './store.ts';
 import { Tokens } from './tokens.ts';
@@ -10,6 +11,14 @@ import { Tokens } from './tokens.ts';
 const cfg = loadConfig(CONFIG_PATH);
 const store = new Store(cfg.db);
 restoreSpawned(cfg, store);
+/** Ends the hub: `missing` is what `missingKeys` found. */
+const noKeys = (missing: string[]): never => {
+  console.error(`${missing.join('\n')}\nThe hub did not start.`);
+  process.exit(1);
+};
+// Names only, and before anything listens or a VM is made: a missing key would otherwise fail inside the VM.
+const missing = missingKeys(keyUsers(cfg), store.storedSecrets());
+if (missing.length) noKeys(missing);
 const tokens = new Tokens(cfg.agents.map((a) => a.name));
 const repo = cfg.repo && new Repo(cfg.repo, store);
 const scheduler = new Scheduler(cfg, store, tokens, repo);
@@ -46,8 +55,14 @@ try {
 } catch (e) {
   if (!stopping) {
     const err = e as Error & { stderr?: string };
-    console.error(`Could not create a VM: ${err.stderr?.trim() || err.message}`);
-    process.exit(1);
+    const gone = notFound(err);
+    if (!gone) {
+      console.error(`Could not create a VM: ${err.stderr?.trim() || err.message}`);
+      process.exit(1);
+    }
+    // msb itself says the key is gone, which beats our record.
+    store.forgetSecret(gone);
+    noKeys(missingKeys(keyUsers(cfg), store.storedSecrets()));
   }
 }
 if (!stopping) {

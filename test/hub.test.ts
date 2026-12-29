@@ -19,7 +19,7 @@ import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, s
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import type { AgentConfig } from '../hub/config.ts';
 import { Repo } from '../hub/repo.ts';
-import { secretConf } from '../hub/secrets.ts';
+import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 
@@ -1397,4 +1397,78 @@ test('the human is told once when the orchestrator is paused and something waits
   const [from, body] = toHuman(store)[1]!;
   assert.equal(from, 'hub');
   assert.match(body!, /^orchestrator-fake reached its limit of 1 turns per hour and is paused\. It resumes about \d\d:\d\d /);
+});
+
+test('missing keys are named with the harness, the variable and the login, from the hub\'s records alone', () => {
+  const key = (store: string, hosts: string[]) => ({ store, hosts });
+  const problems = (raw: object, stored: string[] = []) => missingKeys(keyUsers(parseConfig(raw)), new Set(stored));
+  const openai = { kind: 'codex', secrets: { OPENAI_API_KEY: key('openai', ['api.openai.com']) } };
+
+  // Each harness once, the orchestrator\'s too, with the sign-in that fills the variable its kind reads.
+  assert.deepEqual(problems({ orchestrator: 'c', harnesses: { c: { kind: 'claude' } } }), [
+    'harness c: no key configured. claude reads CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY. Run: npm run cli -- login claude, or npm run cli -- login anthropic']);
+  assert.deepEqual(problems({ orchestrator: 'k', harnesses: { k: { kind: 'kimi', env: { KIMI_MODEL_NAME: 'kimi-k3' } } } }),
+    ['harness k: no key configured. kimi reads KIMI_MODEL_API_KEY. Run: npm run cli -- login kimi']);
+  assert.deepEqual(problems({ orchestrator: 'o', harnesses: { o: openai } }),
+    ['harness o: key "openai" for OPENAI_API_KEY is not stored by this hub. Run: npm run cli -- login openai']);
+  assert.deepEqual(problems({ orchestrator: 'o', harnesses: { o: openai } }, ['openai']), []);
+
+  // Not checked: pi (the variable is its provider\'s, and a local provider needs no key), a local runner, a command of its own.
+  assert.deepEqual(problems({ orchestrator: 'p', harnesses: { p: { kind: 'pi', model: 'zai/glm-5.4' } },
+    agents: [agent('local', { kind: 'codex' }), agent('own', { kind: 'codex', runner: 'msb', command: ['codex-acp'] })] }), []);
+  // A variable no `login` knows is stored under its name.
+  assert.deepEqual(problems({ orchestrator: 'p', harnesses: { p: { kind: 'pi', model: 'zai/glm-5.4', secrets: { ZAI_API_KEY: key('zai', ['api.z.ai']) } } },
+    agents: [agent('t', { kind: 'custom', runner: 'msb', secrets: { TOKEN: key('tok', ['x.com']) } })] }), [
+    'harness p: key "zai" for ZAI_API_KEY is not stored by this hub. Run: npm run cli -- login zai',
+    'agent t: key "tok" for TOKEN is not stored by this hub. Run: npm run cli -- secret set tok',
+  ]);
+});
+
+test('the hub and `up` stop before any VM work while a key is missing, and the hub starts once it is stored', async () => {
+  const msb = fakeMsb();
+  const key = (store: string, hosts: string[]) => ({ store, hosts });
+  const kimi = { kind: 'kimi', env: { KIMI_MODEL_NAME: 'kimi-k3' } };
+  const config = (k: object) => writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: port++, orchestrator: 'codex',
+    agents: [agent('coder')], harnesses: { codex: { kind: 'codex', secrets: { OPENAI_API_KEY: key('openai', ['api.openai.com']) } }, kimi: k } }));
+  const noKimi = 'harness kimi: no key configured. kimi reads KIMI_MODEL_API_KEY. Run: npm run cli -- login kimi';
+  const noOpenai = 'harness codex: key "openai" for OPENAI_API_KEY is not stored by this hub. Run: npm run cli -- login openai';
+  config(kimi);
+
+  const run = hubProcess(msb.dir, msb.PATH);
+  await exitsSoon(run);
+  await until(() => run.stderr().endsWith('\n'));
+  assert.equal(run.code(), 1);
+  assert.equal(run.stderr(), `${noOpenai}\n${noKimi}\nThe hub did not start.\n`);
+  assert.equal(msb.has('vms'), false); // msb was never called
+
+  // `up` makes VMs for agents, so only those are checked.
+  const up = hubProcess(msb.dir, msb.PATH, {}, ['cli.ts', 'up']);
+  await exitsSoon(up);
+  assert.equal(up.code(), 1);
+  assert.equal(up.stderr(), `${noOpenai}\n`);
+  assert.equal(msb.has('vms'), false);
+
+  // msb itself says a recorded key is gone: that beats the record, and the hub still says which key and login.
+  const store = new Store(join(msb.dir, 'hub.db'));
+  store.recordSecret('openai');
+  store.recordSecret('kimi');
+  config({ ...kimi, secrets: { KIMI_MODEL_API_KEY: key('kimi', ['api.moonshot.ai']) } });
+  writeFileSync(join(msb.dir, 'msb'), MSB.replace(/  create\) while[\s\S]*?exec sleep 60;;\n/,
+    "  create) echo 'secret `agentbox/openai` was not found' >&2; exit 1;;\n"));
+  const stale = hubProcess(msb.dir, msb.PATH);
+  await exitsSoon(stale);
+  await until(() => stale.stderr().endsWith('\n'));
+  assert.equal(stale.code(), 1);
+  assert.equal(stale.stderr(), `${noOpenai}\nThe hub did not start.\n`);
+  assert.deepEqual([...store.storedSecrets()], ['kimi']);
+
+  // Stored again: the hub starts and makes its VM.
+  store.recordSecret('openai');
+  store.close();
+  writeFileSync(join(msb.dir, 'msb'), MSB);
+  const started = hubProcess(msb.dir, msb.PATH);
+  await until(() => msb.has('vms/orchestrator-codex/up'));
+  await started.signal('SIGINT');
+  assert.equal(started.stderr(), '');
+  assert.equal(msb.has('vms/orchestrator-codex/up'), false);
 });

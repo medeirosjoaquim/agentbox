@@ -90,6 +90,8 @@ Mail turns without a task are not counted. The orchestrator's own turns are not 
 | `microsandbox: runtime not installed` | npm left the platform package out. On Linux x64: `npm install -g @superradcompany/microsandbox-linux-x64-gnu@<version of microsandbox>` |
 | `catalog ancestor ~/.microsandbox permits path substitution` | The folder is group-writable: `chmod -R go-w ~/.microsandbox`, then `build` again |
 | `Key "x" is not stored yet` | `npm run cli -- secret set x` |
+| `harness codex: key "openai" for OPENAI_API_KEY is not stored by this hub` | `npm run cli -- login openai` |
+| `harness kimi: no key configured` | `npm run cli -- login kimi`, then add the harness it prints |
 
 The image uses Node 22, and the build warns that Kimi Code wants 24.15 or newer. `kimi --version` runs in the VM,
 but no task has been run with it.
@@ -269,6 +271,10 @@ not a check of msb's store:
   in a shell without it, where VM creation does not find it.
 - It does not say which variable the key was for. If you change the variable a name is used for, store it again.
 - Deleting `hub.db*` clears the records, not the keys.
+
+The hub and `up` go by these records. Before they make a VM, they name each harness that has no key and each key
+without a record, with the variable and the `login` command to run, and stop until it is stored. A key that msb holds
+without a record, after a `msb secret set` or a deleted database, must be stored again with `login` or `secret set`.
 
 To rotate a key, run `secret set` again, then `msb restart <agent>`. Revoke the old one at the provider.
 
