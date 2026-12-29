@@ -84,7 +84,7 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
   });
 
   mcp.registerTool('finish_task', {
-    description: 'Finish your current task. Commit your work first and pass the commit hash.',
+    description: 'Finish your current task. Commit your work first and pass the commit hash. Uncommitted changes are not collected.',
     inputSchema: {
       status: z.enum(['done', 'failed']),
       summary: z.string().min(1).max(4000),
