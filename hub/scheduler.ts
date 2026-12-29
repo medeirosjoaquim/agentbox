@@ -350,7 +350,8 @@ export class Scheduler {
 
   /**
    * Bring what the agent of a failed task committed to branch task/<id>, as `finish_task` does for a task the agent
-   * ended itself. Only a running VM can be read: one that is gone or stopped leaves the branch at the task's start.
+   * ended itself. Only a running VM can be read: one that is gone or stopped leaves the branch as it is, at the task's
+   * start if there was none.
    * Nothing is thrown, so the hub and the task go on; a task whose branch was never set up is logged as not collected.
    */
   private async collect(w: Worker, taskId: number) {

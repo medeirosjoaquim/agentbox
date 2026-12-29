@@ -213,13 +213,15 @@ function collecting() {
   };
   const collect = (id: number, hash: string | null = null, status: 'done' | 'failed' = 'done') => repo.collect(a, id, hash, status);
   const files = (id: number) => sh(`git --git-dir repo.git ls-tree --name-only task/${id}`, '.').split('\n');
+  /** The commit `task/<id>` points at, or `''` before the task has a branch. */
+  const tip = (id: number) => sh(`git --git-dir repo.git for-each-ref '--format=%(objectname)' refs/heads/task/${id}`, '.');
   const code = async (file: string) => {
     const id = await start();
     const sha = commit(file);
     await collect(id);
     return { id, sha };
   };
-  return { sh, commit, start, collect, files, code };
+  return { dir, sh, commit, start, collect, files, tip, code };
 }
 
 test('work is collected without a hash after an amend or a rebase', async () => {
@@ -294,6 +296,26 @@ test('a failed task with a wrong hash still gets its branch and stores no hash',
   const idle = await start();
   assert.equal(await collect(idle, 'deadbeef', 'failed'), null);
   assert.ok(files(idle).includes('init'));
+});
+
+test('a failed collect that reads nothing new never lowers task/<id>: a retried task keeps what its earlier run left', async () => {
+  const { dir, sh, commit, start, collect, files, tip } = collecting();
+  const id = await start();
+  commit('half');
+  const first = await collect(id, null, 'failed');
+  assert.equal(first, sh('git rev-parse HEAD'));
+  assert.deepEqual(files(id), ['half', 'init']);
+
+  // The retried task was cancelled after its clean checkout, before it committed anything new.
+  sh('git checkout -q --detach hub/main');
+  assert.equal(await collect(id, null, 'failed'), null);
+  assert.equal(tip(id), first);
+
+  // The retried task crashed and its VM was already stopped: nothing could be read.
+  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 });
+  assert.equal(await collect(id, null, 'failed'), null);
+  assert.equal(tip(id), first);
+  assert.deepEqual(files(id), ['half', 'init']);
 });
 
 test('a kimi agent gets a model name from login, and is refused without one', () => {
@@ -1502,4 +1524,20 @@ test('what a cancelled or given-up task committed is read from the VM before the
   await until(() => calls().filter((c) => c === 'stop').length >= 3 && idle()); // the cancel, then one per crash
   assert.equal(store.task(b)!.status, 'failed');
   assert.deepEqual(files(b), ['README', 'login.txt']); // the stand-in refuses to read a stopped VM
+});
+
+test('a retried task that is cancelled with its VM gone keeps on task/<id> what its earlier run left', async () => {
+  const { store, scheduler, dir, task, last, head, branch, files } = await gitHub();
+  const a = task('GITPART HANG');
+  await until(() => last() === 'login');
+  await scheduler.cancel(a, 'too slow');
+  const first = head();
+  assert.equal(branch(a), first);
+
+  assert.ok(store.retry(a)); // a clean branch in the VM, so the mirror is the only copy of the first run's commit
+  await until(() => store.task(a)!.prepared === 1);
+  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // the VM is gone, with the second run
+  await scheduler.cancel(a, 'VM removed');
+  assert.equal(branch(a), first);
+  assert.deepEqual(files(a), ['README', 'login.txt']);
 });
