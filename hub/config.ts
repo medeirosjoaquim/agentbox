@@ -1,0 +1,107 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
+
+const Agent = z.object({
+  name: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
+  /** One of the kinds in agents.ts; ignored when `command` is set. */
+  kind: z.enum(['claude', 'codex', 'kimi', 'pi', 'custom']),
+  /** ACP command for `custom` agents, or to override a built-in kind. */
+  command: z.array(z.string()).min(1).optional(),
+  role: z.string(),
+  /** Set by the hub, from the top-level `orchestrator`. */
+  orchestrator: z.literal(false).default(false),
+  /** msb: inside the microVM called `name`. local: straight on the host, NO isolation. */
+  runner: z.enum(['msb', 'local']),
+  cwd: z.string().regex(/^\/[\w./-]*$/, 'must be an absolute path without spaces').default('/work'),
+  /** Variable in the VM -> stored secret and the only hosts it may be sent to. Give agents different `store` names for separate keys. */
+  secrets: z.record(z.string().regex(/^[A-Za-z_]\w*$/), z.object({
+    store: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
+    hosts: z.array(z.string().regex(/^[\w.*-]+$/)).min(1),
+  }).strict()).default({}),
+  env: z.record(z.string(), z.string()).default({}),
+  /** Extra hosts this agent may reach over HTTPS. */
+  allow: z.array(z.string()).default([]),
+  /** host:guest */
+  ports: z.array(z.string()).default([]),
+  cpus: z.number().int().optional(),
+  memory: z.string().optional(),
+});
+
+/** Everything about an agent except who it is. Host ports are left out, because copies would clash. */
+const Harness = Agent.omit({ name: true, role: true, orchestrator: true, ports: true })
+  .extend({ runner: z.enum(['msb', 'local']).default('msb') }).strict()
+  .refine((h) => h.kind !== 'custom' || h.command, 'custom harnesses need a command');
+
+const Config = z.object({
+  port: z.number().int().default(7777),
+  db: z.string().default('hub.db'),
+  /** Your project. Agents get its branch; finished work lands in the mirror as task/<id>. */
+  repo: z.object({ path: z.string(), branch: z.string().default('main'), mirror: z.string().default('repo.git') }).optional(),
+  github: z.object({
+    /** OWNER/REPO. Read from the project's origin remote when omitted. */
+    repo: z.string().optional(),
+    /** Open a PR by itself when a task with this role is done, e.g. "reviewer". Off when omitted. */
+    autoPrAfter: z.string().optional(),
+    draft: z.boolean().default(true),
+  }).strict().prefault({}),
+  vm: z.object({
+    image: z.string().default('agentbox:latest'),
+    /** Project image, built FROM agentbox-base with the repo as context. */
+    dockerfile: z.string().optional(),
+    cpus: z.number().int().default(2),
+    memory: z.string().default('4G'),
+    /** Upper limit for what one VM may write on top of the image. */
+    disk: z.string().default('10G'),
+    allow: z.array(z.string()).default([]),
+  }).prefault({}),
+  tickMs: z.number().default(500),
+  turnTimeoutMs: z.number().default(30 * 60_000),
+  idleStopMs: z.number().default(5 * 60_000),
+  /** Resume a task if another agent has not replied by then. Waiting on the human never times out. */
+  replyTimeoutMs: z.number().default(15 * 60_000),
+  maxAttempts: z.number().int().default(3),
+  maxTurnsPerHour: z.number().int().default(30),
+  maxMessagesPerTask: z.number().int().default(30),
+  /** Kinds of agent the orchestrator may spawn. */
+  harnesses: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]*$/), Harness).default({}),
+  /** Which harness leads. It plans, spawns agents, hands out tasks and reports to you. */
+  orchestrator: z.string().optional(),
+  maxSpawned: z.number().int().default(4),
+  /** Wake the orchestrator if work is open and nothing has happened for this long. */
+  checkInMs: z.number().default(20 * 60_000),
+  /** Agents that always exist, besides the orchestrator. */
+  agents: z.array(Agent).default([]),
+}).refine((c) => new Set(c.agents.map((a) => a.name)).size === c.agents.length, 'agent names must be unique')
+  .refine((c) => !c.agents.some((a) => a.name === 'human' || a.name === 'hub'), '"human" and "hub" are reserved names')
+  .refine((c) => !c.github.autoPrAfter || c.repo, 'github.autoPrAfter needs `repo`')
+  .refine((c) => !c.orchestrator || c.harnesses[c.orchestrator], '`orchestrator` must name one of `harnesses`')
+  .refine((c) => c.orchestrator || c.agents.length, 'set `orchestrator`, or list at least one agent')
+  .refine((c) => c.agents.every((a) => a.kind !== 'custom' || a.command), 'custom agents need a command');
+
+export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean };
+export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: AgentConfig[] };
+
+export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string): AgentConfig =>
+  ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false });
+
+export function parseConfig(raw: unknown): HubConfig {
+  const cfg: HubConfig = Config.parse(raw);
+  if (cfg.orchestrator) {
+    // The harness is part of the name, so switching harness gives you a new VM and session.
+    cfg.agents.unshift({ ...agentFromHarness(cfg, cfg.orchestrator, `orchestrator-${cfg.orchestrator}`, 'orchestrator'), orchestrator: true });
+  }
+  return cfg;
+}
+export const CONFIG_PATH = resolve(process.env.HUB_CONFIG ?? fileURLToPath(new URL('../hub.config.json', import.meta.url)));
+
+/** Paths in the file are relative to the file, so every entry point works from any folder. */
+export function loadConfig(path: string): HubConfig {
+  const cfg = parseConfig(JSON.parse(readFileSync(path, 'utf8')));
+  const abs = (p: string) => resolve(dirname(path), p);
+  cfg.db = abs(cfg.db);
+  if (cfg.repo) { cfg.repo.path = abs(cfg.repo.path); cfg.repo.mirror = abs(cfg.repo.mirror); }
+  if (cfg.vm.dockerfile) cfg.vm.dockerfile = abs(cfg.vm.dockerfile);
+  return cfg;
+}

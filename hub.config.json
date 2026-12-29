@@ -1,0 +1,72 @@
+{
+  "port": 7777,
+  "db": "hub.db",
+  "repo": {
+    "path": "../my-project",
+    "branch": "main"
+  },
+  "github": {
+    "autoPrAfter": "reviewer",
+    "draft": true
+  },
+  "vm": {
+    "image": "agentbox:latest",
+    "cpus": 2,
+    "memory": "4G",
+    "disk": "10G",
+    "allow": [
+      "registry.npmjs.org"
+    ]
+  },
+  "orchestrator": "claude",
+  "maxSpawned": 4,
+  "harnesses": {
+    "claude": {
+      "kind": "claude",
+      "secrets": {
+        "ANTHROPIC_API_KEY": {
+          "store": "anthropic",
+          "hosts": [
+            "api.anthropic.com"
+          ]
+        }
+      }
+    },
+    "codex": {
+      "kind": "codex",
+      "secrets": {
+        "OPENAI_API_KEY": {
+          "store": "openai",
+          "hosts": [
+            "api.openai.com"
+          ]
+        }
+      }
+    },
+    "kimi": {
+      "kind": "kimi",
+      "env": {
+        "KIMI_MODEL_NAME": "set-your-kimi-model"
+      },
+      "secrets": {
+        "KIMI_MODEL_API_KEY": {
+          "store": "kimi",
+          "hosts": [
+            "api.moonshot.ai"
+          ]
+        }
+      }
+    },
+    "pi": {
+      "kind": "pi",
+      "secrets": {
+        "ANTHROPIC_API_KEY": {
+          "store": "anthropic",
+          "hosts": [
+            "api.anthropic.com"
+          ]
+        }
+      }
+    }
+  }
+}
