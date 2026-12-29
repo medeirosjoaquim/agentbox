@@ -24,19 +24,8 @@
     "claude": {
       "kind": "claude",
       "secrets": {
-        "ANTHROPIC_API_KEY": {
-          "store": "anthropic",
-          "hosts": [
-            "api.anthropic.com"
-          ]
-        }
-      }
-    },
-    "pi": {
-      "kind": "pi",
-      "secrets": {
-        "ANTHROPIC_API_KEY": {
-          "store": "anthropic",
+        "CLAUDE_CODE_OAUTH_TOKEN": {
+          "store": "claude",
           "hosts": [
             "api.anthropic.com"
           ]

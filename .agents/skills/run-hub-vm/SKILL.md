@@ -11,8 +11,8 @@ Full setup and config reference: `README.md`.
 
 - Never read, print, log or search for a key value: no keyring tools, no `echo` of key variables,
   no files of the secret store, no `.env` files.
-- Do not run `secret set` yourself. Ask the user to run it in their own terminal:
-  `npm run cli -- secret set <name>`
+- Do not run `login` or `secret set` yourself (`login` prints a subscription token on screen). Ask the user to
+  run `npm run cli -- login` (Claude subscription) or `npm run cli -- secret set <name>` in their own terminal.
 - You may run `npm run cli -- secret ls` (names, agents, variables and hosts, taken from the config)
   and `msb secret status` (which store is in use).
 

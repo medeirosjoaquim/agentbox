@@ -51,11 +51,14 @@ You need Node 22.18+, git and Docker (only to build the image).
 
     npm install && npm test
 
-The shipped `hub.config.json` needs **one key**: the `claude` and `pi` harnesses both use the secret `anthropic`.
+The shipped `hub.config.json` runs on a **Claude Pro or Max subscription**, with no API key.
 Set `repo.path` in it to your project (the default, `../my-project`, is a placeholder). Then:
 
-    npm run cli -- secret ls             # should list only "anthropic"
-    npm run cli -- secret set anthropic  # asks for the value
+    npm run cli -- login                 # runs `claude setup-token`; paste the token it prints at the next prompt
+
+This needs Claude Code installed on this machine. To use an API key instead, replace `CLAUDE_CODE_OAUTH_TOKEN` with
+`ANTHROPIC_API_KEY` in the config and run `npm run cli -- secret set claude`.
+
     npm run cli -- build
     npm start                            # creates the orchestrator's VM on first run
 
@@ -89,8 +92,7 @@ but no task has been run with it.
 
 ## More than one model
 
-The shipped config uses one Anthropic key, so `claude` and `pi` are two agent programs on the same provider.
-To mix models, add a harness with its own key, for example:
+The shipped config has one harness, `claude`. To mix models, add a harness with its own key, for example:
 
     "codex": { "kind": "codex", "secrets": { "OPENAI_API_KEY": { "store": "openai", "hosts": ["api.openai.com"] } } }
 
@@ -221,8 +223,7 @@ command; those files are readable only by your user but **not encrypted**.
 
 To rotate a key, run `secret set` again, then `msb restart <agent>`. Revoke the old one at the provider.
 
-- claude with a subscription (not tested): run `claude setup-token` on the host, store the result, and use the
-  variable `CLAUDE_CODE_OAUTH_TOKEN` in place of `ANTHROPIC_API_KEY`.
+- claude with a subscription: `npm run cli -- login` (see setup). The token is stored like any other key.
 - kimi: set `KIMI_MODEL_NAME`, and change the host if your key belongs to another endpoint.
 - pi: use the key variable of the provider you choose.
 
