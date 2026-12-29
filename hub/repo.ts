@@ -79,19 +79,26 @@ export class Repo {
     });
   }
 
-  /** Bring a finished task's commit to the host as branch task/<id>. */
+  /**
+   * Bring a finished task's commit to the host as branch task/<id>. An agent may leave the hash out, so without
+   * one we take its HEAD when that is ahead of where the task started: forgetting it must not lose work.
+   */
   collect(a: AgentConfig, taskId: number, commit: string | null) {
     return this.serial(async () => {
-      if (!commit) { // e.g. a review: later tasks should still build on the code it looked at
-        await this.git('update-ref', `refs/heads/${branch(taskId)}`, `refs/base/${taskId}`);
-        return null;
-      }
       const seen = `refs/agents/${a.name}`;
       await this.git('fetch', '-q', '--no-tags', this.url(a), `+HEAD:${seen}`);
-      const sha = await this.git('rev-parse', '-q', '--verify', `${commit}^{commit}`).catch(() => { throw new Error(`Commit ${commit} is not on your current branch.`); });
-      await this.git('merge-base', '--is-ancestor', sha, seen).catch(() => { throw new Error(`Commit ${commit} is not on your current branch.`); });
-      await this.git('update-ref', `refs/heads/${branch(taskId)}`, sha);
-      return sha;
+      if (commit) {
+        const sha = await this.git('rev-parse', '-q', '--verify', `${commit}^{commit}`).catch(() => { throw new Error(`Commit ${commit} is not on your current branch.`); });
+        await this.git('merge-base', '--is-ancestor', sha, seen).catch(() => { throw new Error(`Commit ${commit} is not on your current branch.`); });
+        await this.git('update-ref', `refs/heads/${branch(taskId)}`, sha);
+        return sha;
+      }
+      const base = await this.git('rev-parse', `refs/base/${taskId}`);
+      const head = await this.git('rev-parse', seen);
+      const ahead = head !== base && await this.git('merge-base', '--is-ancestor', base, head).then(() => true, () => false);
+      // Not ahead, e.g. a review: later tasks still build on the code it looked at.
+      await this.git('update-ref', `refs/heads/${branch(taskId)}`, ahead ? head : base);
+      return ahead ? head : null;
     });
   }
 

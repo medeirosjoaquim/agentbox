@@ -65,6 +65,10 @@ async function act(prompt: string) {
     return void await call('finish_task', { status: 'done', summary: body });
   }
   if (prompt.includes('GITREAD')) return void await call('finish_task', { status: existsSync('login.txt') ? 'done' : 'failed', summary: 'read' });
+  if (prompt.includes('GITNOHASH')) {
+    execSync('echo forgot > forgot.txt && git add forgot.txt && git -c user.name=a -c user.email=a@a commit -qm forgot');
+    return void await call('finish_task', { status: 'done', summary: 'committed, no hash given' });
+  }
   if (prompt.includes('GITWRITE')) {
     execSync('echo login > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login');
     const bad = await call('finish_task', { status: 'done', summary: 'x', commit: 'deadbeef' });

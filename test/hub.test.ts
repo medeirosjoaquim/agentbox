@@ -175,7 +175,12 @@ shift; exec "$@"
       const a = store.createTask({ title: 'w', spec: 'GITWRITE', role: 'coder', createdBy: 'human' });
       const b = store.createTask({ title: 'r', spec: 'GITREAD', role: 'reviewer', createdBy: 'human', dependsOn: [a] });
       const c = store.createTask({ title: 'r2', spec: 'GITREAD', role: 'coder', createdBy: 'human', dependsOn: [b] }); // through a review with no commit
+      const d = store.createTask({ title: 'f', spec: 'GITNOHASH', role: 'coder', createdBy: 'human' });
       await until(() => ['done', 'failed'].includes(store.task(c)!.status) || store.task(b)!.status === 'failed');
+      await until(() => ['done', 'failed'].includes(store.task(d)!.status));
+      assert.equal(sh(`git --git-dir repo.git show task/${d}:forgot.txt`), 'forgot'); // a left-out hash loses nothing
+      assert.match(store.task(d)!.commit_sha!, /^[0-9a-f]{40}$/);
+      assert.equal(store.task(b)!.commit_sha, null); // a review that committed nothing records none
       assert.equal(store.task(b)!.status, 'done');
       assert.equal(store.task(c)!.status, 'done');
       assert.equal(sh(`git --git-dir repo.git show task/${a}:login.txt`), 'login');
