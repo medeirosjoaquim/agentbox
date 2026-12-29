@@ -9,7 +9,7 @@ export type Task = {
 };
 export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
 export type TaskMetrics = {
-  task_id: number; harness: string | null; turns: number; active_ms: number | null;
+  task_id: number; harness: string | null; agents: string | null; turns: number; active_ms: number | null;
   wall_ms: number | null; outcome: Outcome | null;
 };
 export type Message = {
@@ -73,11 +73,11 @@ export class Store {
   }
 
   // --- metrics ---
-  /** `kind` names the harness of agents from the config; spawned agents have a harness of their own. */
-  startTaskTurn(taskId: number, agent: string, kind: string): number {
+  /** The caller decides the harness label: the kind for agents in the config, the harness name for spawned ones. */
+  startTaskTurn(taskId: number, agent: string, harness: string): number {
     const now = Date.now();
     return Number(this.run(`INSERT INTO task_turns (task_id, agent, harness, started_at, ended_at)
-      VALUES (?, ?, coalesce((SELECT harness FROM spawned WHERE name = ?), ?), ?, ?)`, taskId, agent, agent, kind, now, now).lastInsertRowid);
+      VALUES (?, ?, ?, ?, ?)`, taskId, agent, harness, now, now).lastInsertRowid);
   }
   touchTaskTurn(id: number) { this.run('UPDATE task_turns SET ended_at = ? WHERE id = ?', Date.now(), id); }
   /**
@@ -86,7 +86,7 @@ export class Store {
    */
   taskMetrics() {
     return this.all<TaskMetrics>(`
-      SELECT t.id task_id, group_concat(DISTINCT r.harness) harness, count(r.id) turns,
+      SELECT t.id task_id, group_concat(DISTINCT r.harness) harness, group_concat(DISTINCT r.agent) agents, count(r.id) turns,
         sum(r.ended_at - r.started_at) active_ms,
         CASE WHEN o.finished_at IS NULL THEN ? ELSE max(o.finished_at, max(r.ended_at)) END - min(r.started_at) wall_ms,
         o.outcome

@@ -108,15 +108,24 @@ export class Scheduler {
           const task = w.mail.length ? this.store.currentTask(w.cfg.name) : undefined;
           if (task && this.store.addAttempt(task.id) >= this.cfg.maxAttempts) this.giveUp(w, task, 'Turns with new messages failed too many times.');
         })
-        .finally(() => { endTiming?.(); w.busy = false; w.idleSince = Date.now(); });
+        .finally(() => { w.busy = false; w.idleSince = Date.now(); endTiming?.(); });
     }
   }
 
-  /** Record a turn spent on a task. Returns the function that ends it. */
-  private timeTurn(w: Worker, taskId: number) {
-    const turn = this.store.startTaskTurn(taskId, w.cfg.name, w.cfg.kind);
-    const beat = setInterval(() => this.store.touchTaskTurn(turn), this.cfg.tickMs);
-    return () => { clearInterval(beat); this.store.touchTaskTurn(turn); };
+  /** Record a turn spent on a task. Returns the function that ends it. Database errors are logged, never thrown. */
+  private timeTurn(w: Worker, taskId: number): () => void {
+    const safely = (fn: () => void) => {
+      try { fn(); } catch (e) { this.log(w, `task timing not saved: ${(e as Error).message}`); }
+    };
+    let turn = 0;
+    safely(() => { turn = this.store.startTaskTurn(taskId, w.cfg.name, this.harnessOf(w)); });
+    const beat = setInterval(() => safely(() => this.store.touchTaskTurn(turn)), this.cfg.tickMs);
+    return () => { clearInterval(beat); safely(() => this.store.touchTaskTurn(turn)); };
+  }
+
+  /** Spawned agents report the harness they were made from; config agents report their kind. */
+  private harnessOf(w: Worker) {
+    return this.store.spawned().find((s) => s.name === w.cfg.name)?.harness ?? w.cfg.kind;
   }
 
   private checkIn(w: Worker) {
