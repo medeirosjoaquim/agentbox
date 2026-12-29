@@ -1,0 +1,68 @@
+import { ensureVm, removeVm } from './agents.ts';
+import { agentFromHarness, type HubConfig } from './config.ts';
+import { notify } from './notify.ts';
+import type { Scheduler } from './scheduler.ts';
+import type { Store } from './store.ts';
+import type { Tokens } from './tokens.ts';
+
+/** Add agents spawned in earlier runs to the config. */
+export function restoreSpawned(cfg: HubConfig, store: Store) {
+  for (const s of store.spawned()) {
+    if (cfg.agents.some((a) => a.name === s.name)) continue;
+    if (cfg.harnesses[s.harness]) cfg.agents.push(agentFromHarness(cfg, s.harness, s.name, s.role));
+    else console.warn(`[hub] ignoring ${s.name}: harness "${s.harness}" is no longer in the config`);
+  }
+}
+
+/** Creates and removes agents while the hub runs. Harnesses, keys and network access always come from your config. */
+export class Fleet {
+  private creating = new Map<string, Promise<void>>();
+  private cfg: HubConfig;
+  private store: Store;
+  private tokens: Tokens;
+  private scheduler: Scheduler;
+
+  constructor(cfg: HubConfig, store: Store, tokens: Tokens, scheduler: Scheduler) {
+    this.cfg = cfg;
+    this.store = store;
+    this.tokens = tokens;
+    this.scheduler = scheduler;
+  }
+
+  capacity() { return { used: this.store.spawned().length, max: this.cfg.maxSpawned }; }
+  isCreating(name: string) { return this.creating.has(name); }
+
+  /** Returns the name at once. The VM is created in the background and the result is announced. */
+  spawn(harness: string, role: string): string {
+    if (!this.cfg.harnesses[harness]) throw new Error(`Unknown harness "${harness}". Available: ${Object.keys(this.cfg.harnesses).join(', ')}`);
+    const { used, max } = this.capacity();
+    if (used >= max) throw new Error(`Limit of ${max} spawned agents reached. Remove one first.`);
+    const name = this.store.addSpawned(harness, role, this.cfg.agents.map((a) => a.name));
+    const agent = agentFromHarness(this.cfg, harness, name, role);
+    const done = ensureVm(agent, this.cfg).then(() => {
+      this.tokens.add(name);
+      this.cfg.agents.push(agent);
+      this.scheduler.add(agent);
+      notify(this.cfg, this.store, `Agent ${name} (${harness}, role ${role}) is ready.`);
+    }, (e: Error & { stderr?: string }) => {
+      this.store.removeSpawned(name);
+      notify(this.cfg, this.store, `Could not create agent ${name}: ${e.stderr?.trim() || e.message}`, null, { alsoHuman: true });
+    }).finally(() => this.creating.delete(name));
+    this.creating.set(name, done);
+    return name;
+  }
+
+  async remove(name: string) {
+    if (this.creating.has(name)) throw new Error(`${name} is still being created.`);
+    const agent = this.cfg.agents.find((a) => a.name === name);
+    if (!agent || !this.store.spawned().some((s) => s.name === name)) throw new Error(`${name} is not a spawned agent.`);
+    const task = this.store.currentTask(name);
+    if (task) throw new Error(`${name} is working on task ${task.id}. Cancel it first.`);
+    // Out of the pool first, so it cannot pick up work while its VM is being deleted.
+    this.scheduler.remove(name);
+    this.cfg.agents.splice(this.cfg.agents.indexOf(agent), 1);
+    this.tokens.remove(name);
+    this.store.removeSpawned(name);
+    if (agent.runner === 'msb') await removeVm(name);
+  }
+}
