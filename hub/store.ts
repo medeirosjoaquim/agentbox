@@ -70,6 +70,11 @@ export class Store {
   }
   removeSpawned(name: string) { this.run('DELETE FROM spawned WHERE name = ?', name); }
 
+  // --- VM creation ---
+  creation(name: string) { return this.get<{ id: string; pid: number }>('SELECT id, pid FROM creating WHERE name = ?', name); }
+  startCreation(name: string, id: string) { this.run('INSERT OR REPLACE INTO creating VALUES (?, ?, ?)', name, id, process.pid); }
+  endCreation(name: string, id: string) { this.run('DELETE FROM creating WHERE name = ? AND id = ?', name, id); }
+
   recordTurn(name: string) { this.run('INSERT INTO turns (agent) VALUES (?)', name); }
   turnsLastHour(name: string) {
     return this.get<{ n: number }>('SELECT count(*) n FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600', name)!.n;
@@ -146,6 +151,9 @@ export class Store {
   addAttempt(id: number) {
     return this.get<{ attempts: number }>('UPDATE tasks SET attempts = attempts + 1 WHERE id = ? RETURNING attempts', id)!.attempts;
   }
+  markInterrupted(id: number) { this.run('INSERT OR IGNORE INTO interrupted VALUES (?)', id); }
+  /** True once after markInterrupted. */
+  takeInterrupted(id: number) { return Number(this.run('DELETE FROM interrupted WHERE task_id = ?', id).changes) > 0; }
   finish(id: number, status: 'done' | 'failed', summary: string, commit: string | null, outcome: Outcome = status) {
     this.tx(() => {
       this.run('UPDATE tasks SET status = ?, summary = ?, commit_sha = ? WHERE id = ?', status, summary, commit, id);

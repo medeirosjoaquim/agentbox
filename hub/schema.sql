@@ -61,6 +61,18 @@ CREATE TABLE IF NOT EXISTS spawned (
   role TEXT NOT NULL
 );
 
+-- VMs whose creation has not finished. `id` is also a label on the VM, so only that very VM is ever replaced.
+CREATE TABLE IF NOT EXISTS creating (
+  name TEXT PRIMARY KEY,
+  id TEXT NOT NULL,
+  pid INTEGER NOT NULL
+);
+
+-- Tasks whose turn a hub shutdown cut off. The next turn on them does not count as an attempt.
+CREATE TABLE IF NOT EXISTS interrupted (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id)
+);
+
 CREATE TABLE IF NOT EXISTS turns (
   agent TEXT NOT NULL,
   started_at INTEGER NOT NULL DEFAULT (unixepoch())

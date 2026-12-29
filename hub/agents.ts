@@ -1,10 +1,12 @@
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { AgentConfig, HubConfig } from './config.ts';
 import { secretConf } from './secrets.ts';
+import type { Store } from './store.ts';
 
 const run = promisify(execFile);
 
@@ -52,7 +54,7 @@ export function launchSpec(a: AgentConfig, port: number, token: string): { argv:
 }
 
 /** Arguments for `msb create`. Nothing is reachable except DNS, the hub and the listed hosts. */
-export function createArgs(a: AgentConfig, cfg: HubConfig, secretConfPath: string): string[] {
+export function createArgs(a: AgentConfig, cfg: HubConfig, secretConfPath: string, creation?: string): string[] {
   const secretHosts = Object.values(a.secrets).flatMap((s) => s.hosts);
   const hosts = new Set([...cfg.vm.allow, ...a.allow, ...secretHosts]);
   const env = {
@@ -62,7 +64,7 @@ export function createArgs(a: AgentConfig, cfg: HubConfig, secretConfPath: strin
     ...a.env,
   };
   return [
-    'create', '--name', a.name, '--label', 'app=agentbox', '-c', String(a.cpus ?? cfg.vm.cpus), '-m', a.memory ?? cfg.vm.memory, '-w', a.cwd,
+    'create', '--name', a.name, '--label', 'app=agentbox', ...(creation ? ['--label', `${CREATION}=${creation}`] : []), '-c', String(a.cpus ?? cfg.vm.cpus), '-m', a.memory ?? cfg.vm.memory, '-w', a.cwd,
     ...Object.entries(env).flatMap(([k, v]) => ['-e', `${k}=${v}`]),
     ...a.ports.flatMap((p) => ['-p', p]),
     ...(secretHosts.length ? ['--secret-conf', secretConfPath] : []),
@@ -75,17 +77,24 @@ export function createArgs(a: AgentConfig, cfg: HubConfig, secretConfPath: strin
   ];
 }
 
-export async function createVm(a: AgentConfig, cfg: HubConfig) {
+const CREATION = 'agentbox.creation';
+
+export async function createVm(a: AgentConfig, cfg: HubConfig, store: Store) {
+  const id = randomUUID();
   const dir = await mkdtemp(join(tmpdir(), 'agentbox-'));
   try {
     const conf = join(dir, 'secrets.yaml');
     await writeFile(conf, secretConf(a));
-    await run('msb', createArgs(a, cfg, conf));
+    // Recorded first and cleared after setup, so a hub that dies in between leaves a trace.
+    store.startCreation(a.name, id);
+    await run('msb', createArgs(a, cfg, conf, id));
     const setup = KINDS[a.kind]?.setup;
     if (setup && !a.command) await inAgent(a, setup);
+    store.endCreation(a.name, id);
   } catch (e) {
-    // A failed boot can leave a stopped VM behind. The label check keeps us off VMs we did not make.
-    if ((await listVms()).includes(a.name)) await removeVm(a.name);
+    // A failed boot can leave a stopped VM behind. The label check keeps us off VMs we did not just make.
+    if ((await listVms(`${CREATION}=${id}`)).includes(a.name)) await removeVm(a.name);
+    store.endCreation(a.name, id);
     throw e;
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -94,19 +103,39 @@ export async function createVm(a: AgentConfig, cfg: HubConfig) {
 
 export const removeVm = (name: string) => run('msb', ['rm', '-f', '-q', name]);
 
-export async function listVms(): Promise<string[]> {
-  return (await run('msb', ['ls', '-q', '--label', 'app=agentbox'])).stdout.split('\n').filter(Boolean);
+/** Names of the VMs the hub made. `filters` are more `msb ls` arguments: a label, or `--running`. */
+export async function listVms(...filters: string[]): Promise<string[]> {
+  const args = filters.flatMap((f) => (f.startsWith('--') ? [f] : ['--label', f]));
+  return (await run('msb', ['ls', '-q', '--label', 'app=agentbox', ...args])).stdout.split('\n').filter(Boolean);
 }
 
-export async function ensureVm(a: AgentConfig, cfg: HubConfig) {
-  if (a.runner === 'msb' && !(await listVms()).includes(a.name)) await createVm(a, cfg);
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+/** Creates the VM if it is missing or its creation never finished. Returns whether it did. */
+export async function ensureVm(a: AgentConfig, cfg: HubConfig, store: Store): Promise<boolean> {
+  if (a.runner !== 'msb') return false;
+  if ((await listVms()).includes(a.name)) {
+    const half = store.creation(a.name);
+    // Only the very VM whose creation did not finish is replaced. It never had a turn, so it holds no work.
+    if (!half || !(await listVms(`${CREATION}=${half.id}`)).includes(a.name)) return false;
+    if (half.pid !== process.pid && alive(half.pid)) {
+      throw new Error(`VM ${a.name} is being created by process ${half.pid}. If not, run: npm run cli -- rm ${a.name}`);
+    }
+    await removeVm(a.name);
+  }
+  await createVm(a, cfg, store);
+  return true;
 }
 
 export async function startVm(a: AgentConfig) {
   if (a.runner !== 'msb') return;
+  type Failed = Error & { stderr?: string };
   // `msb start` may fail if the VM is already up, so only the follow-up check decides.
-  const started = await run('msb', ['start', '-q', a.name]).then(() => null, (e: Error) => e);
-  await run('msb', ['exec', '--no-stdin', '-q', a.name, '--', 'true']).catch(() => { throw started ?? new Error(`VM ${a.name} is not responding`); });
+  const started = await run('msb', ['start', a.name]).then(() => null, (e: Failed) => e);
+  await run('msb', ['exec', '--no-stdin', '-q', a.name, '--', 'true']).catch((e: Failed) => {
+    const why = started?.stderr?.trim() || e.stderr?.trim() || e.message;
+    throw new Error(`VM ${a.name} does not start. To replace it, losing work the hub has not collected: npm run cli -- rm ${a.name}\n${why}`);
+  });
 }
 
 /**

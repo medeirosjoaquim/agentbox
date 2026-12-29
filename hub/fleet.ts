@@ -32,6 +32,9 @@ export class Fleet {
   capacity() { return { used: this.store.spawned().length, max: this.cfg.maxSpawned }; }
   isCreating(name: string) { return this.creating.has(name); }
 
+  /** Resolves when no VM is being created. */
+  async settled() { await Promise.all(this.creating.values()); }
+
   /** Returns the name at once. The VM is created in the background and the result is announced. */
   spawn(harness: string, role: string): string {
     if (!this.cfg.harnesses[harness]) throw new Error(`Unknown harness "${harness}". Available: ${Object.keys(this.cfg.harnesses).join(', ')}`);
@@ -39,7 +42,7 @@ export class Fleet {
     if (used >= max) throw new Error(`Limit of ${max} spawned agents reached. Remove one first.`);
     const name = this.store.addSpawned(harness, role, this.cfg.agents.map((a) => a.name));
     const agent = agentFromHarness(this.cfg, harness, name, role);
-    const done = ensureVm(agent, this.cfg).then(() => {
+    const done = ensureVm(agent, this.cfg, this.store).then(() => {
       this.tokens.add(name);
       this.cfg.agents.push(agent);
       this.scheduler.add(agent);

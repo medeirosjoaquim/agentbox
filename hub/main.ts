@@ -15,22 +15,34 @@ const repo = cfg.repo && new Repo(cfg.repo, store);
 const scheduler = new Scheduler(cfg, store, tokens, repo);
 const fleet = new Fleet(cfg, store, tokens, scheduler);
 
-try {
-  for (const a of cfg.agents) await ensureVm(a, cfg);
-} catch (e) {
-  const err = e as Error & { stderr?: string };
-  console.error(`Could not create a VM: ${err.stderr?.trim() || err.message}`);
-  process.exit(1);
-}
-const http = await startServer({ cfg, store, tokens, scheduler, fleet, repo });
-scheduler.start();
-console.log(`hub on 127.0.0.1:${cfg.port}: ${cfg.agents.map((a) => a.name).join(', ')}`);
+let stopping = false;
+let http: Awaited<ReturnType<typeof startServer>> | undefined;
+const created = (async () => {
+  for (const a of cfg.agents) if (!stopping) await ensureVm(a, cfg, store);
+})();
 
+// Registered before the VMs exist, so Ctrl-C during their creation still cleans up.
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => {
-    http.closeAllConnections();
-    http.close();
-    // Waits for the VMs to stop. A second signal ends the hub at once.
-    void scheduler.stop().finally(() => process.exit(0));
+    stopping = true;
+    http?.closeAllConnections();
+    http?.close();
+    // Lets VM creation finish or clean up, then waits for the VMs to stop. A second signal ends the hub at once.
+    void created.catch(() => {}).then(() => fleet.settled()).then(() => scheduler.stop()).finally(() => process.exit(0));
   });
+}
+
+try {
+  await created;
+} catch (e) {
+  if (!stopping) {
+    const err = e as Error & { stderr?: string };
+    console.error(`Could not create a VM: ${err.stderr?.trim() || err.message}`);
+    process.exit(1);
+  }
+}
+if (!stopping) {
+  http = await startServer({ cfg, store, tokens, scheduler, fleet, repo });
+  scheduler.start();
+  console.log(`hub on 127.0.0.1:${cfg.port}: ${cfg.agents.map((a) => a.name).join(', ')}`);
 }
