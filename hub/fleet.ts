@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { ensureVm, removeVm } from './agents.ts';
 import { agentFromHarness, type HubConfig } from './config.ts';
 import { notify } from './notify.ts';
@@ -47,15 +48,19 @@ export class Fleet {
       this.cfg.agents.push(agent);
       this.scheduler.add(agent);
       notify(this.cfg, this.store, `Agent ${name} (${harness}, role ${role}) is ready.`);
-    }, (e: Error & { stderr?: string }) => {
+    }, async (e: Error & { stderr?: string }) => {
       this.store.removeSpawned(name);
+      // Ctrl-C also reaches `msb`, whose exit can be seen before the hub's own signal.
+      await sleep(100);
+      if (this.scheduler.stopped) return notify(this.cfg, this.store, `Agent ${name} was not created: the hub stopped while creating it.`);
       notify(this.cfg, this.store, `Could not create agent ${name}: ${e.stderr?.trim() || e.message}`, null, { alsoHuman: true });
     }).finally(() => this.creating.delete(name));
     this.creating.set(name, done);
     return name;
   }
 
-  async remove(name: string) {
+  /** Returns the queued tasks that were pinned to the agent. */
+  async remove(name: string): Promise<number[]> {
     if (this.creating.has(name)) throw new Error(`${name} is still being created.`);
     const agent = this.cfg.agents.find((a) => a.name === name);
     if (!agent || !this.store.spawned().some((s) => s.name === name)) throw new Error(`${name} is not a spawned agent.`);
@@ -65,7 +70,8 @@ export class Fleet {
     this.scheduler.remove(name);
     this.cfg.agents.splice(this.cfg.agents.indexOf(agent), 1);
     this.tokens.remove(name);
-    this.store.removeSpawned(name);
+    const unpinned = this.store.removeSpawned(name);
     if (agent.runner === 'msb') await removeVm(name);
+    return unpinned;
   }
 }

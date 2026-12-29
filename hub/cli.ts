@@ -3,6 +3,7 @@ import { CONFIG_PATH, loadConfig } from './config.ts';
 import { duration } from './format.ts';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { restoreSpawned } from './fleet.ts';
 import { freeName, login, pickStrategies, providerStates, RECORD_NOTE, secretNames, STRATEGIES } from './login.ts';
 import { openPr } from './github.ts';
@@ -143,8 +144,17 @@ switch (cmd) {
   case 'up': {
     const vms = cfg.agents.filter((a) => a.runner === 'msb');
     for (const n of args) if (!vms.some((a) => a.name === n)) die(`Unknown VM agent "${n}"`);
+    // A signal ends the creation, which then removes its half-made VM and temporary files.
+    const abort = new AbortController();
+    for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => abort.abort());
     for (const a of vms.filter((a) => (!args.length || args.includes(a.name)))) {
-      console.log(`${a.name}: ${(await ensureVm(a, cfg, store)) ? 'created' : 'already exists'}`);
+      if (abort.signal.aborted) die('Interrupted.');
+      const made = await ensureVm(a, cfg, store, abort.signal).catch(async (e: Error) => {
+        await sleep(100); // Ctrl-C also reaches `msb`, whose exit can be seen before our own signal
+        if (abort.signal.aborted) die('Interrupted.');
+        throw e;
+      });
+      console.log(`${a.name}: ${made ? 'created' : 'already exists'}`);
     }
     break;
   }

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -90,9 +90,19 @@ const CREATION = 'agentbox.creation';
 /** Tells the VMs of this hub (by its database) from another's of the same name. */
 export const hubLabel = (cfg: HubConfig) => `agentbox.hub=${createHash('sha256').update(cfg.db).digest('hex').slice(0, 16)}`;
 
+/** Removes the `--secret-conf` folders of processes that were killed before they could. Their names hold the pid. */
+export async function sweepSecretDirs() {
+  for (const name of await readdir(tmpdir())) {
+    const pid = /^agentbox-(\d+)-/.exec(name)?.[1];
+    // Another user's folder cannot be removed, and is not ours to report.
+    if (pid && !alive(Number(pid))) await rm(join(tmpdir(), name), { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export async function createVm(a: AgentConfig, cfg: HubConfig, store: Store, signal?: AbortSignal) {
   const id = randomUUID();
-  const dir = await mkdtemp(join(tmpdir(), 'agentbox-'));
+  await sweepSecretDirs();
+  const dir = await mkdtemp(join(tmpdir(), `agentbox-${process.pid}-`));
   try {
     const conf = join(dir, 'secrets.yaml');
     await writeFile(conf, secretConf(a));

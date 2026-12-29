@@ -1,4 +1,4 @@
-import { ensureVm } from './agents.ts';
+import { ensureVm, sweepSecretDirs } from './agents.ts';
 import { CONFIG_PATH, loadConfig } from './config.ts';
 import { Fleet, restoreSpawned } from './fleet.ts';
 import { Repo } from './repo.ts';
@@ -15,8 +15,16 @@ const repo = cfg.repo && new Repo(cfg.repo, store);
 const scheduler = new Scheduler(cfg, store, tokens, repo);
 const fleet = new Fleet(cfg, store, tokens, scheduler);
 
+// Listens before any VM work, so a port in use ends the hub with nothing to clean up. No agent has a turn yet.
+const http = await startServer({ cfg, store, tokens, scheduler, fleet, repo }).catch((e: NodeJS.ErrnoException) => {
+  console.error(e.code === 'EADDRINUSE'
+    ? `Port ${cfg.port} is in use. Is a hub already running? If not, set another "port" in the config.`
+    : `Could not listen on port ${cfg.port}: ${e.message}`);
+  process.exit(1);
+});
+await sweepSecretDirs();
+
 let stopping = false;
-let http: Awaited<ReturnType<typeof startServer>> | undefined;
 const created = (async () => {
   for (const a of cfg.agents) if (!stopping) await ensureVm(a, cfg, store, scheduler.abort.signal);
 })();
@@ -25,8 +33,8 @@ const created = (async () => {
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => {
     stopping = true;
-    http?.closeAllConnections();
-    http?.close();
+    http.closeAllConnections();
+    http.close();
     // Ends turns at once, lets VM creation finish or clean up (for a limited time), then stops the VMs.
     // A second signal ends the hub at once.
     void scheduler.stop(Promise.allSettled([created, fleet.settled()])).finally(() => process.exit(0));
@@ -43,7 +51,6 @@ try {
   }
 }
 if (!stopping) {
-  http = await startServer({ cfg, store, tokens, scheduler, fleet, repo });
   scheduler.start();
   console.log(`hub on 127.0.0.1:${cfg.port}: ${cfg.agents.map((a) => a.name).join(', ')}`);
 }
