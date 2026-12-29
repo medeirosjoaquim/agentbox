@@ -34,7 +34,7 @@ Run `npm run typecheck` and `npm test` before each commit.
 
 ### 1. Mix models in the team
 
-- [ ] In `LEAD_RULES` (`hub/scheduler.ts`), tell the orchestrator to spread coders across different harnesses,
+- [x] In `LEAD_RULES` (`hub/scheduler.ts`), tell the orchestrator to spread coders across different harnesses,
       not only the reviewer.
 - [ ] Set a key for each harness in use (`npm run cli -- secret set <store>`).
 
