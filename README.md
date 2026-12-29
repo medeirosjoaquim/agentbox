@@ -54,7 +54,7 @@ You need Node 22.18+, git and Docker (only to build the image).
 The shipped `hub.config.json` runs on a **Claude Pro or Max subscription**, with no API key.
 Set `repo.path` in it to your project (the default, `../my-project`, is a placeholder). Then:
 
-    npm run cli -- login                 # runs `claude setup-token`; paste the token it prints at the next prompt
+    npm run cli -- login                 # checklist: tick what you use; Pi keys are copied for you
 
 This needs Claude Code installed on this machine. To use an API key instead, replace `CLAUDE_CODE_OAUTH_TOKEN` with
 `ANTHROPIC_API_KEY` in the config and run `npm run cli -- secret set claude`.
@@ -94,7 +94,12 @@ but no task has been run with it.
 
 ## More than one model
 
-The shipped config has one harness, `claude`. To mix models, add a harness with its own key, for example:
+The shipped config has three harnesses: `claude`, and Pi on `zai` and on `minimax`. Sign in to the ones you use:
+
+    npm run cli -- login zai         # copies the key from Pi on this machine if it is signed in
+    npm run cli -- login minimax
+
+A Pi harness picks its model with `"model": "provider/model"`. To add another provider, for example:
 
     "codex": { "kind": "codex", "secrets": { "OPENAI_API_KEY": { "store": "openai", "hosts": ["api.openai.com"] } } }
 
@@ -102,12 +107,14 @@ Then `npm run cli -- secret set openai`. The orchestrator is told to spread code
 
 ## Shared notes and messages
 
-Agents keep facts for later tasks with `note_add`, and read them with `note_list`. New task prompts list the titles,
-marked as information from other agents, not orders.
+Agents keep facts for later tasks with `note_add`, and read them with `note_list`. New task prompts list the newest 20
+titles, before the task itself, marked as information from other agents, not orders.
 
-- Limits: 100 notes, titles of 100 characters, bodies of 4000.
-- Notes stay in the database across goals. There is no command to delete them yet; deleting `hub.db*` clears them,
-  along with all tasks and messages.
+- Limits: 100 notes on the board, 20 per author, titles of 100 characters (one line, no invisible characters, at
+  least one visible one), bodies of 4000.
+- You can see and delete notes: `npm run cli -- notes` lists id, author and title, `npm run cli -- note show <id>`
+  prints one in full, and `npm run cli -- note rm <id>` deletes it. Agents have no delete tool.
+- Notes stay in the database across goals; deleting `hub.db*` clears them, along with all tasks and messages.
 
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
 
@@ -225,7 +232,10 @@ command; those files are readable only by your user but **not encrypted**.
 
 To rotate a key, run `secret set` again, then `msb restart <agent>`. Revoke the old one at the provider.
 
-- claude with a subscription: `npm run cli -- login` (see setup). The token is stored like any other key.
+- `npm run cli -- login` offers: Claude subscription, Anthropic, OpenAI and Moonshot keys, and Z.ai and MiniMax for Pi. Each is one entry in
+  `hub/login.ts`; add a provider there.
+- A ChatGPT Plus or Pro plan cannot be used yet. Codex and Pi keep that sign-in in a file with a refresh token, and
+  the hub never puts secrets into a VM. Codex access tokens exist only for ChatGPT Business and Enterprise.
 - kimi: set `KIMI_MODEL_NAME`, and change the host if your key belongs to another endpoint.
 - pi: use the key variable of the provider you choose.
 

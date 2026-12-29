@@ -15,7 +15,13 @@ const KINDS: Record<string, { acp: string[]; setup?: string }> = {
   codex: { acp: ['codex-acp'], setup: 'printf %s "$OPENAI_API_KEY" | codex login --with-api-key' },
   kimi: { acp: ['kimi', 'acp'] },
   // pi-acp ignores MCP servers sent over ACP, so Pi reads the hub from its own config.
-  pi: { acp: ['pi-acp'], setup: 'pi mcp add hub --url "$HUB_URL" --bearer-token-env-var HUB_TOKEN --exposure direct' },
+  pi: { acp: ['pi-acp'], setup: `pi mcp add hub --url "$HUB_URL" --bearer-token-env-var HUB_TOKEN --exposure direct
+if [ -n "$AGENT_MODEL" ]; then node -e '
+  const fs = require("node:fs"), file = require("node:os").homedir() + "/.pi/agent/settings.json";
+  const [defaultProvider, defaultModel] = process.env.AGENT_MODEL.split("/");
+  const old = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+  fs.writeFileSync(file, JSON.stringify({ ...old, defaultProvider, defaultModel }));
+'; fi` },
 };
 
 export const hubUrl = (a: AgentConfig, port: number) =>
@@ -49,6 +55,7 @@ export function createArgs(a: AgentConfig, cfg: HubConfig, secretConfPath: strin
   const env = {
     HUB_URL: hubUrl(a, cfg.port),
     NODE_EXTRA_CA_CERTS: '/.msb/tls/ca.pem', // Node does not read the system CA store
+    ...(a.model ? { AGENT_MODEL: a.model } : {}),
     ...a.env,
   };
   return [

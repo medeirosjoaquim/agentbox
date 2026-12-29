@@ -4,17 +4,18 @@ import { duration } from './format.ts';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 import { restoreSpawned } from './fleet.ts';
+import { login, pickStrategies, STRATEGIES } from './login.ts';
 import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
 import { Repo } from './repo.ts';
-import { removeSecret, secretUses, setSecret, subscriptionLogin, SUBSCRIPTION_VAR } from './secrets.ts';
+import { removeSecret, secretUses, setSecret } from './secrets.ts';
 import { Store } from './store.ts';
 
 const USAGE = `usage:
   chat                                  talk to the orchestrator
   ask <text>                            send it one message; replies go to your inbox
 
-  login                                 create a token for your Claude subscription and store it
+  login [provider...]      sign in and store the token or key; shows a menu without a name
   secret set <name>                     store or replace a key (asks for it, or reads stdin)
   secret rm <name>                      delete a stored key
   secret ls                             which agents use which key
@@ -26,6 +27,9 @@ const USAGE = `usage:
   status                                list tasks, with what each one cost
   log                                   recent messages
   inbox                                 messages addressed to you
+  notes                                 the notes board: id, author, title
+  note show <id>                        print one note in full
+  note rm <id>                          delete a note (only the human can)
   send <agent> <text>                   message an agent
   mcp                                   how to connect your own MCP client
   retry <id>                            requeue a failed task
@@ -44,6 +48,8 @@ process.on('uncaughtException', (e: Error & { stderr?: string }) => {
   die(missing ? `Key "${missing}" is not stored yet. Run: npm run cli -- secret set ${missing}` : text);
 });
 
+/** Notes are written by agents: show control and invisible characters as escapes, not as terminal commands. */
+const printable = (s: string) => s.replace(/\p{C}/gu, (c) => (c === '\n' || c === '\t' ? c : `\\u{${c.codePointAt(0)!.toString(16)}}`));
 const showInbox = () => {
   for (const m of store.takeUnread('human')) console.log(`${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}: ${m.body}`);
 };
@@ -67,11 +73,32 @@ switch (cmd) {
     askLead(args.join(' '));
     break;
   case 'login': {
-    const uses = secretUses(cfg).filter((u) => u.variable === SUBSCRIPTION_VAR);
-    if (!uses.length) die(`No agent in the config reads ${SUBSCRIPTION_VAR}`);
-    await subscriptionLogin([...new Set(uses.map((u) => u.secret))]);
-    const vms = (await listVms()).filter((vm) => uses.some((u) => u.agent === vm));
-    if (vms.length) console.log(`These VMs keep the old token until restarted: msb restart ${vms.join(' ')}`);
+    const unknown = args.filter((a) => !STRATEGIES.some((s) => s.id === a));
+    if (unknown.length) die(`Choose from: ${STRATEGIES.map((s) => s.id).join(', ')}`);
+    const chosen = args.length ? STRATEGIES.filter((s) => args.includes(s.id)) : await pickStrategies();
+    if (!chosen.length) die('Nothing selected.');
+    const results: string[] = [];
+    const add: string[] = [];
+    const stale = new Set<string>();
+    const vms = new Set(await listVms().catch(() => []));
+    // One failure must not stop the others.
+    for (const s of chosen) {
+      const { variable, hosts, kind, model, store: fallback } = s;
+      const uses = secretUses(cfg).filter((u) => u.variable === variable);
+      const names = [...new Set(uses.map((u) => u.secret))];
+      try {
+        await login(s, names.length ? names : [fallback], setSecret);
+        results.push(`ok      ${s.label}`);
+        if (!uses.length) add.push(`"${s.id}": ${JSON.stringify({ kind, model, secrets: { [variable]: { store: fallback, hosts } } })}`);
+        for (const u of uses) if (vms.has(u.agent)) stale.add(u.agent);
+      } catch (e) {
+        results.push(`failed  ${s.label}: ${(e as Error).message}`);
+        process.exitCode = 1;
+      }
+    }
+    console.log(`\n${results.join('\n')}`);
+    if (add.length) console.log(`\nTo use them, add under "harnesses" in your config:\n\n${add.join(',\n')}`);
+    if (stale.size) console.log(`\nThese VMs keep the old value until restarted: msb restart ${[...stale].join(' ')}`);
     break;
   }
   case 'secret': {
@@ -133,6 +160,26 @@ switch (cmd) {
   case 'inbox':
     showInbox();
     break;
+  case 'notes': {
+    const notes = store.noteTitles();
+    if (!notes.length) console.log('No notes.');
+    else console.table(notes.map(({ id, author, title }) => ({ id, author, title: printable(title) })));
+    break;
+  }
+  case 'note': {
+    const [action, raw] = args;
+    const id = Number(raw);
+    if (!Number.isInteger(id) || (action !== 'show' && action !== 'rm')) die(USAGE);
+    if (action === 'show') {
+      const note = store.note(id);
+      if (!note) die(`No note ${id}`);
+      console.log(`#${note!.id} by ${note!.author}\n${printable(note!.title)}\n\n${printable(note!.body)}`);
+    } else {
+      if (!store.deleteNote(id)) die(`No note ${id}`);
+      console.log(`removed note ${id}`);
+    }
+    break;
+  }
   case 'send': {
     const [to, ...text] = args;
     if (!to || !text.length) die(USAGE);
