@@ -1473,6 +1473,7 @@ test('the hub and `up` stop before any VM work while a key is missing, and the h
   // `up` makes VMs for agents, so only those are checked.
   const up = hubProcess(msb.dir, msb.PATH, {}, ['cli.ts', 'up']);
   await exitsSoon(up);
+  await until(() => up.stderr().endsWith('\n')); // Node may deliver piped stderr after the exit
   assert.equal(up.code(), 1);
   assert.equal(up.stderr(), `${noOpenai}\n`);
   assert.equal(msb.has('vms'), false);
