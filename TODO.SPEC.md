@@ -60,7 +60,7 @@ Done when: a note added by one agent is listed in another agent's next task prom
 
 A busy worker gets mail only when its turn ends (up to `turnTimeoutMs`, 30 minutes), unless it calls `inbox`.
 
-- [ ] In `RULES` (`hub/scheduler.ts`), tell workers to call `inbox` between major steps and before `finish_task`.
+- [x] In `RULES` (`hub/scheduler.ts`), tell workers to call `inbox` between major steps and before `finish_task`.
 
 Done when: the worker prompt contains the instruction.
 

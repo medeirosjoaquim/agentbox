@@ -35,6 +35,7 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
 
   mcp.registerTool('inbox', { description: 'Read your unread messages.' }, async () => {
     const mail = store.takeUnread(me.name);
+    scheduler.delivered(me.name, mail.map((m) => m.id));
     if (mail.length) store.resume(me.name);
     return mail.length ? ok(mail.map(({ sender, task_id, body }) => ({ from: sender, task_id, body }))) : ok('No new messages.');
   });
