@@ -61,6 +61,8 @@ const Config = z.object({
   }).prefault({}),
   tickMs: z.number().default(500),
   turnTimeoutMs: z.number().default(30 * 60_000),
+  /** On Ctrl-C, how long to wait for turns and VM creations before ending them and stopping the VMs. */
+  shutdownTimeoutMs: z.number().default(30_000),
   idleStopMs: z.number().default(5 * 60_000),
   /** Resume a task if another agent has not replied by then. Waiting on the human never times out. */
   replyTimeoutMs: z.number().default(15 * 60_000),

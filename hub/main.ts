@@ -18,7 +18,7 @@ const fleet = new Fleet(cfg, store, tokens, scheduler);
 let stopping = false;
 let http: Awaited<ReturnType<typeof startServer>> | undefined;
 const created = (async () => {
-  for (const a of cfg.agents) if (!stopping) await ensureVm(a, cfg, store);
+  for (const a of cfg.agents) if (!stopping) await ensureVm(a, cfg, store, scheduler.abort.signal);
 })();
 
 // Registered before the VMs exist, so Ctrl-C during their creation still cleans up.
@@ -27,8 +27,9 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     stopping = true;
     http?.closeAllConnections();
     http?.close();
-    // Lets VM creation finish or clean up, then waits for the VMs to stop. A second signal ends the hub at once.
-    void created.catch(() => {}).then(() => fleet.settled()).then(() => scheduler.stop()).finally(() => process.exit(0));
+    // Ends turns at once, lets VM creation finish or clean up (for a limited time), then stops the VMs.
+    // A second signal ends the hub at once.
+    void scheduler.stop(Promise.allSettled([created, fleet.settled()])).finally(() => process.exit(0));
   });
 }
 

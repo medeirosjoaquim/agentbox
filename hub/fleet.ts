@@ -42,7 +42,7 @@ export class Fleet {
     if (used >= max) throw new Error(`Limit of ${max} spawned agents reached. Remove one first.`);
     const name = this.store.addSpawned(harness, role, this.cfg.agents.map((a) => a.name));
     const agent = agentFromHarness(this.cfg, harness, name, role);
-    const done = ensureVm(agent, this.cfg, this.store).then(() => {
+    const done = ensureVm(agent, this.cfg, this.store, this.scheduler.abort.signal).then(() => {
       this.tokens.add(name);
       this.cfg.agents.push(agent);
       this.scheduler.add(agent);

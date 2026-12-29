@@ -153,6 +153,7 @@ switch (cmd) {
     for (const n of args) {
       if (!cfg.agents.some((a) => a.name === n && a.runner === 'msb')) die(`Unknown VM agent "${n}"`);
       await removeVm(n);
+      store.dropCreation(n);
       console.log(`${n}: removed`);
     }
     break;

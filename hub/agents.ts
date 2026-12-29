@@ -1,14 +1,22 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { AgentConfig, HubConfig } from './config.ts';
+import { oneLine, tail } from './format.ts';
 import { secretConf } from './secrets.ts';
 import type { Store } from './store.ts';
 
 const run = promisify(execFile);
+
+/** How long one `msb` call may take before it is killed, so none can hang the hub. Milliseconds. */
+export const MSB_TIMEOUTS = { create: 10 * 60_000, start: 2 * 60_000, exec: 60_000, stop: 45_000, forceStop: 30_000, ls: 30_000, rm: 60_000 };
+
+/** `signal` ends the call early: shutdown uses it on a command that does not return. */
+const msb = (args: string[], timeout: number, signal?: AbortSignal) =>
+  run('msb', args, { timeout, signal, killSignal: 'SIGKILL' });
 
 /** `acp`: starts the agent as an ACP server on stdio. `setup`: runs once in a new VM. */
 const KINDS: Record<string, { acp: string[]; setup?: string }> = {
@@ -36,9 +44,9 @@ export const hubUrl = (a: AgentConfig, port: number) =>
 export const execPrefix = (a: AgentConfig): string[] => (a.runner === 'msb' ? ['msb', 'exec', '--stream', '-q', a.name, '--'] : []);
 
 /** Run a shell script in the agent's work directory. */
-export async function inAgent(a: AgentConfig, script: string) {
+export async function inAgent(a: AgentConfig, script: string, signal?: AbortSignal) {
   const [cmd, ...args] = [...execPrefix(a), 'sh', '-ec', `cd "$1"\n${script}`, 'sh', a.cwd];
-  return (await run(cmd!, args, { timeout: 120_000 })).stdout.trim();
+  return (await run(cmd!, args, { timeout: 120_000, signal })).stdout.trim();
 }
 
 export function launchSpec(a: AgentConfig, port: number, token: string): { argv: string[]; env: Record<string, string>; stdin?: string } {
@@ -64,7 +72,7 @@ export function createArgs(a: AgentConfig, cfg: HubConfig, secretConfPath: strin
     ...a.env,
   };
   return [
-    'create', '--name', a.name, '--label', 'app=agentbox', ...(creation ? ['--label', `${CREATION}=${creation}`] : []), '-c', String(a.cpus ?? cfg.vm.cpus), '-m', a.memory ?? cfg.vm.memory, '-w', a.cwd,
+    'create', '--name', a.name, '--label', 'app=agentbox', '--label', hubLabel(cfg), ...(creation ? ['--label', `${CREATION}=${creation}`] : []), '-c', String(a.cpus ?? cfg.vm.cpus), '-m', a.memory ?? cfg.vm.memory, '-w', a.cwd,
     ...Object.entries(env).flatMap(([k, v]) => ['-e', `${k}=${v}`]),
     ...a.ports.flatMap((p) => ['-p', p]),
     ...(secretHosts.length ? ['--secret-conf', secretConfPath] : []),
@@ -79,17 +87,21 @@ export function createArgs(a: AgentConfig, cfg: HubConfig, secretConfPath: strin
 
 const CREATION = 'agentbox.creation';
 
-export async function createVm(a: AgentConfig, cfg: HubConfig, store: Store) {
+/** Tells the VMs of this hub (by its database) from another's of the same name. */
+export const hubLabel = (cfg: HubConfig) => `agentbox.hub=${createHash('sha256').update(cfg.db).digest('hex').slice(0, 16)}`;
+
+export async function createVm(a: AgentConfig, cfg: HubConfig, store: Store, signal?: AbortSignal) {
   const id = randomUUID();
   const dir = await mkdtemp(join(tmpdir(), 'agentbox-'));
   try {
     const conf = join(dir, 'secrets.yaml');
     await writeFile(conf, secretConf(a));
     // Recorded first and cleared after setup, so a hub that dies in between leaves a trace.
-    store.startCreation(a.name, id);
-    await run('msb', createArgs(a, cfg, conf, id));
+    const other = store.startCreation(a.name, id, alive);
+    if (other) throw new Error(beingCreated(a.name, other));
+    await msb(createArgs(a, cfg, conf, id), MSB_TIMEOUTS.create, signal);
     const setup = KINDS[a.kind]?.setup;
-    if (setup && !a.command) await inAgent(a, setup);
+    if (setup && !a.command) await inAgent(a, setup, signal);
     store.endCreation(a.name, id);
   } catch (e) {
     // A failed boot can leave a stopped VM behind. The label check keeps us off VMs we did not just make.
@@ -101,40 +113,48 @@ export async function createVm(a: AgentConfig, cfg: HubConfig, store: Store) {
   }
 }
 
-export const removeVm = (name: string) => run('msb', ['rm', '-f', '-q', name]);
+export const removeVm = (name: string) => msb(['rm', '-f', '-q', name], MSB_TIMEOUTS.rm);
 
 /** Names of the VMs the hub made. `filters` are more `msb ls` arguments: a label, or `--running`. */
 export async function listVms(...filters: string[]): Promise<string[]> {
   const args = filters.flatMap((f) => (f.startsWith('--') ? [f] : ['--label', f]));
-  return (await run('msb', ['ls', '-q', '--label', 'app=agentbox', ...args])).stdout.split('\n').filter(Boolean);
+  return (await msb(['ls', '-q', '--label', 'app=agentbox', ...args], MSB_TIMEOUTS.ls)).stdout.split('\n').filter(Boolean);
 }
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const beingCreated = (name: string, pid: number) =>
+  `VM ${name} is being created by process ${pid}. If not, run: npm run cli -- rm ${name}`;
 
 /** Creates the VM if it is missing or its creation never finished. Returns whether it did. */
-export async function ensureVm(a: AgentConfig, cfg: HubConfig, store: Store): Promise<boolean> {
+export async function ensureVm(a: AgentConfig, cfg: HubConfig, store: Store, signal?: AbortSignal): Promise<boolean> {
   if (a.runner !== 'msb') return false;
   if ((await listVms()).includes(a.name)) {
     const half = store.creation(a.name);
     // Only the very VM whose creation did not finish is replaced. It never had a turn, so it holds no work.
-    if (!half || !(await listVms(`${CREATION}=${half.id}`)).includes(a.name)) return false;
-    if (half.pid !== process.pid && alive(half.pid)) {
-      throw new Error(`VM ${a.name} is being created by process ${half.pid}. If not, run: npm run cli -- rm ${a.name}`);
+    if (!half) return false;
+    const unfinished = (await listVms(`${CREATION}=${half.id}`)).includes(a.name);
+    const running = half.pid !== process.pid && alive(half.pid);
+    if (!unfinished) {
+      // Another VM took the name. A record whose creator is gone would keep the agent without turns for good.
+      if (!running) store.endCreation(a.name, half.id);
+      return false;
     }
+    if (running) throw new Error(beingCreated(a.name, half.pid));
     await removeVm(a.name);
   }
-  await createVm(a, cfg, store);
+  await createVm(a, cfg, store, signal);
   return true;
 }
 
-export async function startVm(a: AgentConfig) {
+export async function startVm(a: AgentConfig, signal?: AbortSignal) {
   if (a.runner !== 'msb') return;
   type Failed = Error & { stderr?: string };
   // `msb start` may fail if the VM is already up, so only the follow-up check decides.
-  const started = await run('msb', ['start', a.name]).then(() => null, (e: Failed) => e);
-  await run('msb', ['exec', '--no-stdin', '-q', a.name, '--', 'true']).catch((e: Failed) => {
+  const started = await msb(['start', a.name], MSB_TIMEOUTS.start, signal).then(() => null, (e: Failed) => e);
+  await msb(['exec', '--no-stdin', '-q', a.name, '--', 'true'], MSB_TIMEOUTS.exec, signal).catch((e: Failed) => {
     const why = started?.stderr?.trim() || e.stderr?.trim() || e.message;
-    throw new Error(`VM ${a.name} does not start. To replace it, losing work the hub has not collected: npm run cli -- rm ${a.name}\n${why}`);
+    // Logs are one line and the status keeps the first 500 characters: the command goes last, after a bounded reason.
+    throw new Error(`VM ${a.name} does not start: ${tail(oneLine(why), 300)}\nTo replace it, losing work the hub has not collected: npm run cli -- rm ${a.name}`);
   });
 }
 
@@ -145,5 +165,6 @@ export async function startVm(a: AgentConfig) {
 export async function stopVm(a: AgentConfig) {
   if (a.runner !== 'msb') return;
   // The graceful stop lets processes clean up (e.g. git lock files) and syncs the disk. It never kills by itself.
-  await run('msb', ['stop', '-q', '-t', '30', a.name]).catch(() => run('msb', ['stop', '-q', '-f', a.name]));
+  await msb(['stop', '-q', '-t', '30', a.name], MSB_TIMEOUTS.stop)
+    .catch(() => msb(['stop', '-q', '-f', a.name], MSB_TIMEOUTS.forceStop));
 }
