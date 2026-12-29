@@ -3,6 +3,7 @@ import { ensureVm, removeVm } from './agents.ts';
 import { agentFromHarness, type HubConfig } from './config.ts';
 import { notify } from './notify.ts';
 import type { Scheduler } from './scheduler.ts';
+import { missingKeys } from './secrets.ts';
 import type { Store } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
@@ -53,7 +54,9 @@ export class Fleet {
       // Ctrl-C also reaches `msb`, whose exit can be seen before the hub's own signal.
       await sleep(100);
       if (this.scheduler.stopped) return notify(this.cfg, this.store, `Agent ${name} was not created: the hub stopped while creating it.`);
-      notify(this.cfg, this.store, `Could not create agent ${name}: ${e.stderr?.trim() || e.message}`, null, { alsoHuman: true });
+      // A key msb says is gone lost its record in createVm, so the line from the start check names the fix.
+      const missing = missingKeys([agent], this.store.storedSecrets());
+      notify(this.cfg, this.store, `Could not create agent ${name}: ${missing.join('\n') || e.stderr?.trim() || e.message}`, null, { alsoHuman: true });
     }).finally(() => this.creating.delete(name));
     this.creating.set(name, done);
     return name;

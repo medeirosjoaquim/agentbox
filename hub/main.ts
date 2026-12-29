@@ -3,7 +3,7 @@ import { CONFIG_PATH, loadConfig } from './config.ts';
 import { Fleet, restoreSpawned } from './fleet.ts';
 import { Repo } from './repo.ts';
 import { Scheduler } from './scheduler.ts';
-import { keyUsers, missingKeys, notFound } from './secrets.ts';
+import { keyUsers, missingKeys } from './secrets.ts';
 import { startServer } from './server.ts';
 import { Store } from './store.ts';
 import { Tokens } from './tokens.ts';
@@ -54,15 +54,12 @@ try {
   await created;
 } catch (e) {
   if (!stopping) {
+    // A creation that found a key gone forgot its record (createVm), so the check from the start names it again.
+    const missing = missingKeys(keyUsers(cfg), store.storedSecrets());
+    if (missing.length) noKeys(missing);
     const err = e as Error & { stderr?: string };
-    const gone = notFound(err);
-    if (!gone) {
-      console.error(`Could not create a VM: ${err.stderr?.trim() || err.message}`);
-      process.exit(1);
-    }
-    // msb itself says the key is gone, which beats our record.
-    store.forgetSecret(gone);
-    noKeys(missingKeys(keyUsers(cfg), store.storedSecrets()));
+    console.error(`Could not create a VM: ${err.stderr?.trim() || err.message}`);
+    process.exit(1);
   }
 }
 if (!stopping) {

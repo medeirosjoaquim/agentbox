@@ -448,7 +448,8 @@ esac
 
   assert.equal(cli('secret', 'set', 'openai').status, 0);
   assert.ok(stored());
-  assert.match(cli('up').stderr, /Key "openai" is not stored yet/);
+  // The same line as the check before any VM work, not the msb error.
+  assert.equal(cli('up').stderr, 'agent c: key "openai" for OPENAI_API_KEY is not stored by this hub. Run: npm run cli -- login openai\n');
   assert.ok(!stored());
 });
 
@@ -1471,4 +1472,26 @@ test('the hub and `up` stop before any VM work while a key is missing, and the h
   await started.signal('SIGINT');
   assert.equal(started.stderr(), '');
   assert.equal(msb.has('vms/orchestrator-codex/up'), false);
+});
+
+test('spawn_agent names a key msb says is gone, as `npm start` and `up` do, and the record is forgotten', async () => {
+  const msb = fakeMsb();
+  const harness = { kind: 'custom', command: fake, cwd: process.cwd() };
+  writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({
+    port: port++, tickMs: 20, orchestrator: 'lead',
+    harnesses: { lead: { ...harness, runner: 'local' }, fake: { ...harness, runner: 'msb', secrets: { TOKEN: { store: 'tok', hosts: ['x.com'] } } } }, agents: [],
+  }));
+  const store = new Store(join(msb.dir, 'hub.db'));
+  store.recordSecret('tok');
+  writeFileSync(join(msb.dir, 'msb'), MSB.replace(/  create\) while[\s\S]*?exec sleep 60;;\n/,
+    "  create) echo 'secret `agentbox/tok` was not found' >&2; exit 1;;\n"));
+  const run = hubProcess(msb.dir, msb.PATH);
+  store.send({ from: 'human', to: 'orchestrator-lead', body: 'LOGIN GOAL', taskId: null });
+  const line = 'Could not create agent coder-1: harness fake: key "tok" for TOKEN is not stored by this hub. Run: npm run cli -- secret set tok';
+  await until(() => toHuman(store).some(([, body]) => body === line));
+  assert.deepEqual([...store.storedSecrets()], []);
+  assert.deepEqual(store.spawned(), []);
+  assert.equal(msb.has('vms/coder-1'), false);
+  await run.signal('SIGINT');
+  assert.equal(run.stderr(), '');
 });

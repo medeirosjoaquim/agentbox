@@ -89,7 +89,6 @@ Mail turns without a task are not counted. The orchestrator's own turns are not 
 |---|---|
 | `microsandbox: runtime not installed` | npm left the platform package out. On Linux x64: `npm install -g @superradcompany/microsandbox-linux-x64-gnu@<version of microsandbox>` |
 | `catalog ancestor ~/.microsandbox permits path substitution` | The folder is group-writable: `chmod -R go-w ~/.microsandbox`, then `build` again |
-| `Key "x" is not stored yet` | `npm run cli -- secret set x` |
 | `harness codex: key "openai" for OPENAI_API_KEY is not stored by this hub` | `npm run cli -- login openai` |
 | `harness kimi: no key configured` | `npm run cli -- login kimi`, then add the harness it prints |
 

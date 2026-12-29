@@ -10,7 +10,7 @@ import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
-import { missingKeys, notFound, removeSecret, secretUses, setSecret } from './secrets.ts';
+import { missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
 import { Store } from './store.ts';
 
 const USAGE = `usage:
@@ -45,12 +45,7 @@ const lead = cfg.agents.find((a) => a.orchestrator)?.name;
 const [cmd, ...args] = process.argv.slice(2);
 const die = (msg: string): never => { console.error(msg); process.exit(1); };
 
-process.on('uncaughtException', (e: Error & { stderr?: string }) => {
-  const text = e.stderr?.trim() || e.message;
-  const missing = notFound(e);
-  if (missing) store.forgetSecret(missing); // msb itself says so, which beats our record
-  die(missing ? `Key "${missing}" is not stored yet. Run: npm run cli -- secret set ${missing}` : text);
-});
+process.on('uncaughtException', (e: Error & { stderr?: string }) => die(e.stderr?.trim() || e.message));
 
 /** Notes are written by agents: show control and invisible characters as escapes, not as terminal commands. */
 const printable = (s: string) => s.replace(/\p{C}/gu, (c) => (c === '\n' || c === '\t' ? c : `\\u{${c.codePointAt(0)!.toString(16)}}`));
@@ -145,17 +140,22 @@ switch (cmd) {
   case 'up': {
     const vms = cfg.agents.filter((a) => a.runner === 'msb');
     for (const n of args) if (!vms.some((a) => a.name === n)) die(`Unknown VM agent "${n}"`);
+    const wanted = vms.filter((a) => (!args.length || args.includes(a.name)));
+    const problems = () => missingKeys(wanted, store.storedSecrets());
     // Names only, and before any VM is made: a missing key would otherwise fail inside the VM.
-    const missing = missingKeys(vms.filter((a) => (!args.length || args.includes(a.name))), store.storedSecrets());
+    const missing = problems();
     if (missing.length) die(missing.join('\n'));
     // A signal ends the creation, which then removes its half-made VM and temporary files.
     const abort = new AbortController();
     for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => abort.abort());
-    for (const a of vms.filter((a) => (!args.length || args.includes(a.name)))) {
+    for (const a of wanted) {
       if (abort.signal.aborted) die('Interrupted.');
       const made = await ensureVm(a, cfg, store, abort.signal).catch(async (e: Error) => {
         await sleep(100); // Ctrl-C also reaches `msb`, whose exit can be seen before our own signal
         if (abort.signal.aborted) die('Interrupted.');
+        // A creation that found a key gone forgot its record, so the same lines as above name the fix.
+        const missing = problems();
+        if (missing.length) die(missing.join('\n'));
         throw e;
       });
       console.log(`${a.name}: ${made ? 'created' : 'already exists'}`);
