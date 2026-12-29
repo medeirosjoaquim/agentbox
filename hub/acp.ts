@@ -115,5 +115,9 @@ export class AcpAgent {
     return r.stopReason;
   }
 
-  kill() { this.proc.kill(); }
+  /** Fails open requests at once: `close` may never fire, because `msb` can leave a child holding the pipes. */
+  kill() {
+    this.proc.kill();
+    this.die(new Error('agent was killed'));
+  }
 }

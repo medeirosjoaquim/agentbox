@@ -629,3 +629,48 @@ test('a leftover spawned row does not change the harness of a config agent with 
   await until(() => store.task(a)!.status === 'done');
   assert.deepEqual(store.taskMetrics().map((m) => [m.harness, m.agents]), [['custom', name]]);
 });
+
+// Like the real msb (0.8.7, installed with npm): killing `exec` leaves the command running, and only `stop` ends it.
+test('a killed agent leaves nothing running: the hub stops its VM, then starts it again', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orphan-'));
+  writeFileSync(join(dir, 'msb'), `#!/bin/bash
+cmd=$1; echo "$cmd" >> "${dir}/calls"
+case $cmd in
+  stop) xargs -r kill < "${dir}/pids" 2>/dev/null; : > "${dir}/pids";;
+  exec) while [ "$1" != -- ]; do [ "$1" = -w ] && cd "$2"; shift; done; shift
+        "$@" <&0 & echo $! >> "${dir}/pids"; wait;;
+esac
+`);
+  chmodSync(join(dir, 'msb'), 0o755);
+  const calls = () => readFileSync(join(dir, 'calls'), 'utf8').split('\n').filter((c) => c === 'start' || c === 'stop');
+  const running = () => readFileSync(join(dir, 'pids'), 'utf8').split('\n').filter(Boolean);
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}:${path}`;
+  try {
+    const { store, scheduler, cfg } = await hub({ agents: [agent('coder', { runner: 'msb' })] });
+    const task = (spec: string) => store.createTask({ title: spec, spec, role: 'coder', createdBy: 'human' });
+
+    const a = task('HANG');
+    await until(() => store.task(a)!.prepared === 1);
+    scheduler.cancel(a, 'stop');
+    await until(() => calls().includes('stop') && running().length === 0);
+    const b = task('LEAD-NEXT');
+    await until(() => store.task(b)!.status === 'done'); // the worker is free again
+    assert.deepEqual(calls(), ['start', 'stop', 'start']);
+
+    cfg.turnTimeoutMs = 300;
+    const c = task('HANG');
+    await until(() => store.task(c)!.status === 'failed'); // every attempt times out
+    await until(() => scheduler.progress()[0]!.state === 'asleep' && running().length === 0);
+    assert.equal(calls().filter((x) => x === 'stop').length, 3); // the cancel, then one per attempt
+
+    cfg.turnTimeoutMs = 60_000;
+    const d = task('HANG');
+    await until(() => store.task(d)!.prepared === 1);
+    await scheduler.stop(); // hub shutdown
+    assert.deepEqual(running(), []);
+    assert.equal(store.task(d)!.status, 'running'); // not counted against the task
+  } finally {
+    process.env.PATH = path;
+  }
+});

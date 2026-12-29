@@ -109,6 +109,12 @@ export async function startVm(a: AgentConfig) {
   await run('msb', ['exec', '--no-stdin', '-q', a.name, '--', 'true']).catch(() => { throw started ?? new Error(`VM ${a.name} is not responding`); });
 }
 
+/**
+ * Ends every process in the VM; its disk stays. This is the only sure way to end an agent's commands: killing
+ * `msb exec` on the host leaves them running (msb 0.8.7), and they can start their own process groups.
+ */
 export async function stopVm(a: AgentConfig) {
-  if (a.runner === 'msb') await run('msb', ['stop', '-q', '-t', '30', a.name]);
+  if (a.runner !== 'msb') return;
+  // The graceful stop lets processes clean up (e.g. git lock files) and syncs the disk. It never kills by itself.
+  await run('msb', ['stop', '-q', '-t', '30', a.name]).catch(() => run('msb', ['stop', '-q', '-f', a.name]));
 }
