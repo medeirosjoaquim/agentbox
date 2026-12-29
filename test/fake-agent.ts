@@ -38,6 +38,15 @@ async function lead(prompt: string) {
 async function act(prompt: string) {
   if (prompt.includes('CRASH')) process.exit(3);
   if (prompt.includes('You are the orchestrator')) return lead(prompt);
+  if (prompt.includes('NOTE-WRITE')) {
+    await call('note_add', { title: 'build tip', body: 'run make first', author: 'human' });
+    return void await call('finish_task', { status: 'done', summary: 'noted' });
+  }
+  if (prompt.includes('NOTE-READ')) {
+    const id = /^- (\d+) by coder: "build tip"$/m.exec(prompt)?.[1];
+    const body = id ? data(await call('note_list', { id: Number(id) })).note.body : 'not listed';
+    return void await call('finish_task', { status: 'done', summary: body });
+  }
   if (prompt.includes('GITREAD')) return void await call('finish_task', { status: existsSync('login.txt') ? 'done' : 'failed', summary: 'read' });
   if (prompt.includes('GITWRITE')) {
     execSync('echo login > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login');
