@@ -109,6 +109,29 @@ test('mail that crashes every turn does not retry forever', async () => {
   await until(() => store.task(a)!.status === 'failed');
 });
 
+test('mail acted on before finish_task is not redelivered when the turn then fails', async () => {
+  const { store, scheduler } = await hub();
+  const a = store.createTask({ title: 'x', spec: 'DONE-THEN-DIE', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.prepared === 1);
+  store.send({ from: 'human', to: 'coder', body: 'do it', taskId: null });
+  await until(() => store.task(a)!.status === 'done');
+  await until(() => scheduler.progress().find((p) => p.name === 'coder')!.last_error !== null); // the turn failed
+  assert.equal(store.hasUnread('coder'), false);
+  await new Promise((r) => setTimeout(r, 400)); // long enough for a redelivery to start a turn
+  assert.equal(store.turnsLastHour('coder'), 1);
+});
+
+test('mail acted on before a cancelled turn is not redelivered', async () => {
+  const { store, scheduler } = await hub();
+  const a = store.createTask({ title: 'x', spec: 'INBOX-HANG', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.prepared === 1);
+  store.send({ from: 'human', to: 'coder', body: 'do it', taskId: null });
+  await until(() => !store.hasUnread('coder')); // read with inbox
+  scheduler.cancel(a, 'stop');
+  await until(() => scheduler.progress().find((p) => p.name === 'coder')!.last_error !== null); // the killed turn failed
+  assert.equal(store.hasUnread('coder'), false);
+});
+
 test('the worker prompt asks for inbox checks mid-task', async () => {
   const { store } = await hub();
   const a = store.createTask({ title: 'x', spec: 'RULESCHECK', role: 'coder', createdBy: 'human' });

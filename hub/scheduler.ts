@@ -65,6 +65,7 @@ export class Scheduler {
     if (!task || task.status === 'done' || task.status === 'failed') throw new Error(`Task ${taskId} is not open.`);
     this.store.finish(taskId, 'failed', `Cancelled: ${reason}`, null, 'cancelled');
     const w = this.workers.find((x) => x.cfg.name === task.owner);
+    if (w) w.mail = []; // the killed turn must not put back mail it read
     if (w?.busy) w.acp?.kill();
   }
 
@@ -80,6 +81,8 @@ export class Scheduler {
   }
   /** Mail an agent read during its turn goes back to unread if that turn fails. */
   delivered(name: string, ids: number[]) { this.workers.find((w) => w.cfg.name === name)?.mail.push(...ids); }
+  /** The agent finished its task, so the mail it read was acted on: a later failure of that turn must not redeliver it. */
+  settle(name: string) { const w = this.workers.find((x) => x.cfg.name === name); if (w) w.mail = []; }
   output(name: string) { return this.workers.find((w) => w.cfg.name === name)?.output; }
 
   start() { this.timer = setInterval(() => this.tick(), this.cfg.tickMs); }
