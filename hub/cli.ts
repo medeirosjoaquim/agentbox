@@ -153,7 +153,8 @@ switch (cmd) {
     const vms = cfg.agents.filter((a) => a.runner === 'msb');
     for (const n of args) if (!vms.some((a) => a.name === n)) die(`Unknown VM agent "${n}"`);
     const wanted = vms.filter((a) => (!args.length || args.includes(a.name)));
-    const problems = () => missingKeys(wanted, store.storedSecrets());
+    // Each problem once, however many agents have it.
+    const problems = () => [...new Set(missingKeys(wanted, store.storedSecrets()))];
     // Names only, and before any VM is made: a missing key would otherwise fail inside the VM.
     const missing = problems();
     if (missing.length) die(missing.join('\n'));

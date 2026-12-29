@@ -1523,3 +1523,17 @@ test('spawn_agent names a key msb says is gone, as `npm start` and `up` do, and 
   await run.signal('SIGINT');
   assert.equal(run.stderr(), '');
 });
+
+test('`up` says each missing key once, however many agents run on the harness', () => {
+  const msb = fakeMsb();
+  writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: port++, orchestrator: 'codex',
+    harnesses: { codex: { kind: 'codex', secrets: { OPENAI_API_KEY: { store: 'openai', hosts: ['api.openai.com'] } } } } }));
+  const store = new Store(join(msb.dir, 'hub.db'));
+  store.addSpawned('codex', 'coder', ['orchestrator-codex']); // spawned in an earlier run; `up` restores it
+  store.close();
+  const up = spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'up'],
+    { env: { ...process.env, PATH: msb.PATH, HUB_CONFIG: join(msb.dir, 'hub.config.json') }, encoding: 'utf8' });
+  assert.equal(up.status, 1);
+  assert.equal(up.stderr, 'harness codex: key "openai" for OPENAI_API_KEY is not stored by this hub. Run: npm run cli -- login openai\n');
+  assert.equal(msb.has('vms/orchestrator-codex'), false);
+});
