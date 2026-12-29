@@ -20,6 +20,27 @@ The hub drives every agent over ACP (stdio). Agents talk back to it over MCP (HT
 
 Any other ACP agent: `"kind": "custom", "command": ["my-agent", "acp"]`.
 
+## Try it without a key
+
+The scripted agent in `test/fake-agent.ts` stands in for a model, so you can watch a full run with no key and no VM.
+It runs on your machine without isolation, so use it only with that script. From the project folder:
+
+    npm install
+    D=$(mktemp -d) && mkdir "$D/work"
+    cat > "$D/hub.config.json" <<EOF
+    { "port": 7799, "db": "hub.db", "orchestrator": "fake",
+      "harnesses": { "fake": { "kind": "custom", "command": ["$(command -v node)", "$PWD/test/fake-agent.ts"],
+                               "runner": "local", "cwd": "$D/work" } } }
+    EOF
+    export HUB_CONFIG="$D/hub.config.json"
+    node hub/main.ts &                    # the hub
+    sleep 1
+    npm run cli -- ask "LOGIN GOAL"       # the goal the script understands
+    sleep 8
+    npm run cli -- status                 # tasks "build" and "check", both done
+    npm run cli -- log                    # ends with: orchestrator-fake -> human: all 2 done
+    kill %1; unset HUB_CONFIG
+
 ## Set up on Ubuntu
 
 You need Node 22.18+, git and Docker (only to build the image).
@@ -30,11 +51,11 @@ You need Node 22.18+, git and Docker (only to build the image).
 
     npm install && npm test
 
-Edit `hub.config.json`: set `repo.path` to your project, pick the `orchestrator`, and delete the `harnesses`
-you have no key for. Then:
+The shipped `hub.config.json` needs **one key**: the `claude` and `pi` harnesses both use the secret `anthropic`.
+Set `repo.path` in it to your project (the default, `../my-project`, is a placeholder). Then:
 
-    npm run cli -- secret ls             # the keys your config needs
-    npm run cli -- secret set anthropic  # asks for the value; repeat for each
+    npm run cli -- secret ls             # should list only "anthropic"
+    npm run cli -- secret set anthropic  # asks for the value
     npm run cli -- build
     npm start                            # creates the orchestrator's VM on first run
 
@@ -54,6 +75,44 @@ In a second terminal:
 | `outcome` | `done`, `failed` (the agent said so), `gave_up` (too many attempts) or `cancelled` |
 
 The orchestrator's own turns are not part of any task.
+
+### If setup fails
+
+| Message | Fix |
+|---|---|
+| `microsandbox: runtime not installed` | npm left the platform package out. On Linux x64: `npm install -g @superradcompany/microsandbox-linux-x64-gnu@<version of microsandbox>` |
+| `catalog ancestor ~/.microsandbox permits path substitution` | The folder is group-writable: `chmod -R go-w ~/.microsandbox`, then `build` again |
+| `Key "x" is not stored yet` | `npm run cli -- secret set x` |
+
+The image uses Node 22, and the build warns that Kimi Code wants 24.15 or newer. `kimi --version` runs in the VM,
+but no task has been run with it.
+
+## More than one model
+
+The shipped config uses one Anthropic key, so `claude` and `pi` are two agent programs on the same provider.
+To mix models, add a harness with its own key, for example:
+
+    "codex": { "kind": "codex", "secrets": { "OPENAI_API_KEY": { "store": "openai", "hosts": ["api.openai.com"] } } }
+
+Then `npm run cli -- secret set openai`. The orchestrator is told to spread coders over the harnesses it has.
+
+## Shared notes and messages
+
+Agents keep facts for later tasks with `note_add`, and read them with `note_list`. New task prompts list the titles,
+marked as information from other agents, not orders.
+
+- Limits: 100 notes, titles of 100 characters, bodies of 4000.
+- Notes stay in the database across goals. There is no command to delete them yet; deleting `hub.db*` clears them,
+  along with all tasks and messages.
+
+A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
+
+## Working on agentbox
+
+    npm run typecheck && npm test   # no VM, key or network needed
+
+Coding agents started in this folder find skills in `.agents/skills/` (`.claude/skills` links to it): `run-tests`,
+`run-hub-demo` and `run-hub-vm`. Pi loads them only after you trust the project. Open work is in `TODO.SPEC.md`.
 
 ## Use it from your own agent (MCP)
 
