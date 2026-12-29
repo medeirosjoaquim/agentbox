@@ -13,7 +13,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { parseConfig } from '../hub/config.ts';
 import { Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
-import { duration } from '../hub/format.ts';
+import { duration, oneLine, tail } from '../hub/format.ts';
 import { startServer } from '../hub/server.ts';
 import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, startVm, stopVm, sweepSecretDirs } from '../hub/agents.ts';
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
@@ -1435,4 +1435,13 @@ test('a task that only removes commits is collected without a hash; a look at th
   sh(`git reset -q --hard hub/task/${dep.id}`); // moves the branch, so `extra` is removed on purpose
   assert.equal(await collect(cut), dep.sha);
   assert.deepEqual(files(cut), ['dep', 'init']);
+});
+
+test('one line drops default-ignorable characters, and a tail keeps its length after a long word', () => {
+  assert.equal(oneLine('a\u3164b\r\n\x1b[31mc'), 'a b [31mc');
+  const end = tail(`The build finished ${'x'.repeat(330)} ok`, 300); // a long word, then the last one
+  assert.ok(end.startsWith('…xxxx'), end);
+  assert.ok(end.endsWith(' ok'), end);
+  assert.ok(end.length >= 290 && end.length <= 300, end);
+  assert.ok(tail('word '.repeat(100) + 'end', 300).startsWith('…word ')); // still cut between words
 });
