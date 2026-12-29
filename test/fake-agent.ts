@@ -45,6 +45,8 @@ async function lead(prompt: string) {
 }
 
 async function act(prompt: string) {
+  if (prompt.includes('GITPART')) // commits, then the rest of the spec decides; nothing to commit is fine
+    execSync('date +%s%N > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login || true');
   if (prompt.includes('CRASH')) process.exit(3);
   if (prompt.includes('CHATTY')) { // two messages around a tool call, with line breaks and terminal escapes
     const update = (u: object) => send({ method: 'session/update', params: { update: u } });

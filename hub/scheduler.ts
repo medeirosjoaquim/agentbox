@@ -9,7 +9,7 @@ import { NOTE_LIMITS, type Message, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[] };
-type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number };
+type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void> };
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -82,16 +82,18 @@ export class Scheduler {
     this.workers = this.workers.filter((w) => w.cfg.name !== name);
   }
 
-  /** Stop a task for good. A running agent is interrupted. */
-  cancel(taskId: number, reason: string) {
+  /** Stop a task for good. A running agent is interrupted. Resolves once what it committed is collected, as far as that is possible. */
+  cancel(taskId: number, reason: string): Promise<void> {
     const task = this.store.task(taskId);
     if (!task || task.status === 'done' || task.status === 'failed') throw new Error(`Task ${taskId} is not open.`);
     this.store.finish(taskId, 'failed', `Cancelled: ${reason}`, null, 'cancelled');
     const w = this.workers.find((x) => x.cfg.name === task.owner);
-    if (!w) return;
+    if (!w) return Promise.resolve();
     w.mail = []; // the killed turn must not put back mail it read
     this.log(w, `task ${taskId} cancelled`);
+    w.collecting = this.collect(w, taskId); // its failed turn waits for this before it stops the VM
     if (w.busy) { w.cancelled = true; w.acp?.kill(); } // its turn now fails, which is not the agent's fault
+    return w.collecting;
   }
 
   /** What each agent is doing, for the orchestrator. */
@@ -188,10 +190,11 @@ export class Scheduler {
           this.store.markUnread(w.mail);
           if (this.stopped) return; // the hub is shutting down: not the task's fault
           if (!w.cancelled) w.failedAt = Date.now();
-          const halted = this.onError(w, e);
           // Redelivered mail skips the attempt count in nextJob, so a turn that had mail is counted here.
           const task = w.mail.length ? this.store.currentTask(w.cfg.name) : undefined;
           if (task && this.store.addAttempt(task.id) >= this.cfg.maxAttempts) this.giveUp(w, task, 'Turns with new messages failed too many times.');
+          await w.collecting; // before onError stops the VM: a stopped VM cannot be read from
+          const halted = this.onError(w, e);
           await halted; // no new turn while the VM is going down
         })
         .finally(() => { w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); });
@@ -342,6 +345,20 @@ export class Scheduler {
     this.log(w, `task ${task.id} failed: ${why}`);
     this.store.finish(task.id, 'failed', why, null, 'gave_up');
     notify(this.cfg, this.store, `Task ${task.id} "${task.title}" failed: ${why}`, task.id);
+    w.collecting = this.collect(w, task.id);
+  }
+
+  /**
+   * Bring what the agent of a failed task committed to branch task/<id>, as `finish_task` does for a task the agent
+   * ended itself. Only a running VM can be read: one that is gone or stopped leaves the branch at the task's start.
+   * Nothing is thrown, so the hub and the task go on; a task whose branch was never set up is logged as not collected.
+   */
+  private async collect(w: Worker, taskId: number) {
+    if (!this.repo) return;
+    try {
+      const sha = await this.repo.collect(w.cfg, taskId, null, 'failed');
+      if (sha) this.store.setCommit(taskId, sha);
+    } catch (e) { this.log(w, `task ${taskId}: work not collected: ${(e as Error).message}`); }
   }
 
   private maybeSleep(w: Worker) {

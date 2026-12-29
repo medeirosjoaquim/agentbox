@@ -145,9 +145,10 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
   }));
 
   mcp.registerTool('cancel_task', {
-    description: 'Stop an open task and mark it failed. Uncommitted work is stashed in the agent\'s VM.',
+    description: 'Stop an open task and mark it failed. What its agent committed is kept on hub/task/<id> as far as its VM can '
+      + 'still be read. Uncommitted work is stashed in the agent\'s VM.',
     inputSchema: { id, reason: z.string().min(1).max(500) },
-  }, ({ id, reason }) => attempt(() => { scheduler.cancel(id, reason); return `Task ${id} cancelled.`; }));
+  }, ({ id, reason }) => attempt(() => scheduler.cancel(id, reason).then(() => `Task ${id} cancelled.`)));
 
   mcp.registerTool('retry_task', { description: 'Queue a failed task again, from a clean branch.', inputSchema: { id } },
     ({ id }) => attempt(() => { if (!store.retry(id)) throw new Error('Only failed tasks can be retried.'); return `Task ${id} queued.`; }));

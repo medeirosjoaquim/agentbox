@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1397,4 +1397,109 @@ test('the human is told once when the orchestrator is paused and something waits
   const [from, body] = toHuman(store)[1]!;
   assert.equal(from, 'hub');
   assert.match(body!, /^orchestrator-fake reached its limit of 1 turns per hour and is paused\. It resumes about \d\d:\d\d /);
+});
+
+/**
+ * A hub with a project, a mirror and one agent repo in `<dir>/w`. `files` lists a task branch in the mirror.
+ * With `msb`, a stand-in notes every command and, like the real one, reads a VM only while it runs.
+ */
+async function gitHub(runner: 'local' | 'msb' = 'local') {
+  const dir = mkdtempSync(join(tmpdir(), 'keep-'));
+  const sh = (c: string, cwd = dir) => execSync(c, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+  sh('git init -q -b main src && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
+  mkdirSync(join(dir, 'w'));
+  const path = process.env.PATH;
+  if (runner === 'msb') {
+    writeFileSync(join(dir, 'msb'), `#!/bin/bash
+d=$(dirname "$0"); echo "$1" >> "$d/calls"
+case $1 in
+  start) rm -f "$d/stopped";;
+  stop) : > "$d/stopped";;
+  exec) [ ! -e "$d/stopped" ] || exit 1
+        while [ "$1" != -- ]; do case "$1" in -w) cd "$2"; shift 2;; *) shift;; esac; done
+        shift; exec "$@";;
+esac
+`);
+    chmodSync(join(dir, 'msb'), 0o755);
+    process.env.PATH = `${dir}:${path}`;
+  }
+  const { store, scheduler } = await hub({ repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') }, agents: [agent('coder', { cwd: join(dir, 'w'), runner })] });
+  if (runner === 'msb') after(async () => { await scheduler.stop(); process.env.PATH = path; }); // the shutdown still needs the stand-in
+  const task = (spec: string) => store.createTask({ title: 'w', spec, role: 'coder', createdBy: 'human' });
+  /** The message of the last commit the agent made, or `none` before its first. */
+  const last = () => sh('git log -1 --format=%s 2>/dev/null || echo none', join(dir, 'w'));
+  const head = () => sh('git rev-parse HEAD', join(dir, 'w'));
+  const branch = (id: number) => sh(`git --git-dir repo.git for-each-ref '--format=%(objectname)' refs/heads/task/${id}`);
+  const files = (id: number) => sh(`git --git-dir repo.git ls-tree --name-only task/${id}`).split('\n');
+  const main = () => sh('git --git-dir repo.git rev-parse main');
+  const calls = () => (existsSync(join(dir, 'calls')) ? readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n') : []);
+  return { store, scheduler, dir, task, last, head, branch, files, main, calls };
+}
+
+test('a cancelled task keeps what its agent committed on task/<id>; with its agent gone, the branch is where the task started', async () => {
+  const { store, scheduler, dir, task, last, head, branch, files, main } = await gitHub();
+  const a = task('GITPART HANG');
+  await until(() => last() === 'login');
+  await scheduler.cancel(a, 'too slow');
+  assert.equal(store.task(a)!.status, 'failed');
+  assert.equal(store.task(a)!.summary, 'Cancelled: too slow');
+  assert.equal(store.task(a)!.commit_sha, head());
+  assert.deepEqual(files(a), ['README', 'login.txt']);
+
+  const b = task('GITPART HANG'); // the cancelled agent takes new work
+  await until(() => store.task(b)!.prepared === 1);
+  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // the VM is gone, with what was committed in it
+  await scheduler.cancel(b, 'VM removed'); // resolves: it does not throw
+  assert.equal(branch(b), main());
+  assert.deepEqual(files(b), ['README']);
+  assert.equal(store.task(b)!.commit_sha, null);
+});
+
+test('a task that is given up on keeps what its agent committed on task/<id>; with its agent gone, the branch is where the task started', async () => {
+  const { store, dir, task, head, branch, files, main } = await gitHub();
+  const a = task('GITPART LAZY'); // every attempt ends without finish_task
+  await until(() => store.task(a)!.commit_sha !== null);
+  assert.equal(store.task(a)!.status, 'failed');
+  assert.deepEqual(store.taskMetrics().map((m) => [m.turns, m.outcome]), [[2, 'gave_up']]);
+  assert.equal(store.task(a)!.commit_sha, head());
+  assert.deepEqual(files(a), ['README', 'login.txt']);
+
+  const b = task('GITPART LAZY');
+  await until(() => store.task(b)!.prepared === 1);
+  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // the VM is gone, with what was committed in it
+  await until(() => branch(b) !== '');
+  assert.equal(store.task(b)!.status, 'failed');
+  assert.deepEqual(store.taskMetrics().map((m) => m.outcome), ['gave_up', 'gave_up']);
+  assert.equal(branch(b), main());
+  assert.deepEqual(files(b), ['README']);
+  assert.equal(store.task(b)!.commit_sha, null);
+});
+
+test('a task that is given up on because its turns keep failing keeps what its agent committed', async () => {
+  const { store, task, last, head, files } = await gitHub();
+  const a = task('GITPART POLL'); // commits, then waits for mail; every turn that reads the mail dies
+  await until(() => last() === 'login');
+  store.send({ from: 'human', to: 'coder', body: 'CRASH', taskId: a });
+  await until(() => store.task(a)!.commit_sha !== null);
+  assert.deepEqual(store.taskMetrics().map((m) => [m.turns, m.outcome]), [[2, 'gave_up']]);
+  assert.equal(store.task(a)!.commit_sha, head());
+  assert.deepEqual(files(a), ['README', 'login.txt']);
+});
+
+test('what a cancelled or given-up task committed is read from the VM before the hub stops the VM', async () => {
+  const { store, scheduler, task, last, files, calls } = await gitHub('msb');
+  const idle = () => scheduler.progress()[0]!.state !== 'working';
+  const a = task('GITPART HANG');
+  await until(() => last() === 'login');
+  await scheduler.cancel(a, 'too slow');
+  await until(() => calls().includes('stop') && idle());
+  assert.deepEqual(files(a), ['README', 'login.txt']);
+  assert.ok(calls().lastIndexOf('exec') < calls().lastIndexOf('stop'), calls().join(' ')); // the read came first
+
+  const b = task('GITPART POLL'); // commits, then waits for mail; every turn that reads the mail dies
+  await until(() => store.task(b)!.prepared === 1 && last() === 'login');
+  store.send({ from: 'human', to: 'coder', body: 'CRASH', taskId: b });
+  await until(() => calls().filter((c) => c === 'stop').length >= 3 && idle()); // the cancel, then one per crash
+  assert.equal(store.task(b)!.status, 'failed');
+  assert.deepEqual(files(b), ['README', 'login.txt']); // the stand-in refuses to read a stopped VM
 });
