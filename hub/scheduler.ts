@@ -165,6 +165,7 @@ export class Scheduler {
   cancel(taskId: number, reason: string): Promise<void> {
     const task = this.store.task(taskId);
     if (!task || task.status === 'done' || task.status === 'failed') throw new Error(`Task ${taskId} is not open.`);
+    this.store.event('decision', task.owner, `task ${taskId} cancelled: ${reason}`);
     this.store.finish(taskId, 'failed', `Cancelled: ${reason}`, null, 'cancelled');
     const w = this.workers.find((x) => x.cfg.name === task.owner);
     if (!w) return Promise.resolve();
@@ -294,6 +295,14 @@ export class Scheduler {
    * Bring an urgent message to a busy agent at once, where its harness can be steered. It is marked delivered and
    * read, so the next turn does not bring it again. Returns whether it was steered; otherwise it stays queued mail.
    */
+  /** Why an urgent message to `to` cannot be steered into a turn right now, or null when a steer could be tried. */
+  whyNotSteered(to: string): string | null {
+    const w = this.workers.find((x) => x.cfg.name === to);
+    if (!w || !canSteer(w.cfg)) return 'its harness takes no steering, so it reads the message at the end of its turn or at its next turn';
+    if (!w.prompting || w.acp?.exited) return 'it is not in a turn, so it reads the message at its next turn';
+    return null;
+  }
+
   async steer(id: number, to: string, text: string): Promise<boolean> {
     const w = this.workers.find((x) => x.cfg.name === to);
     // Only a prompt in flight can take it. A worker is also busy while it collects a failed task or stops its VM:
@@ -322,6 +331,7 @@ export class Scheduler {
   start() {
     if (this.stopped) return;
     deliverEvents(this.cfg, this.store); // what the last run finished without telling
+    this.store.startHubRun(); // the timeline of this run
     for (const w of this.workers) w.idleSince = this.now(); // not the time spent creating VMs
     this.timer = setInterval(() => this.tick(), this.cfg.tickMs);
     // Also at every start, so findings that went stale while the hub was down are archived before the first prompt.
@@ -357,6 +367,7 @@ export class Scheduler {
   }
 
   private async shutdown(creating: Promise<unknown>) {
+    this.store.endHubRun();
     // A turn still starting its VM would otherwise bring it up after the stop below.
     const pending = Promise.allSettled([creating, ...this.workers.map((w) => w.turn)]);
     if (!(await within(pending, this.cfg.shutdownTimeoutMs))) {
@@ -597,7 +608,7 @@ export class Scheduler {
   private nextJob(w: Worker): Job | null {
     const { name, role } = w.cfg;
     const over = this.store.turnsLastHour(name) >= this.cfg.maxTurnsPerHour;
-    if (over !== w.limited) { w.limited = over; this.log(w, over ? 'hourly turn limit reached, pausing' : 'resuming'); }
+    if (over !== w.limited) { w.limited = over; this.log(w, over ? 'hourly turn limit reached, pausing' : 'resuming'); this.store.event('decision', name, over ? 'paused: hourly turn limit' : 'resumed'); }
     if (over) { this.tellPaused(w); return null; }
 
     const task = this.store.currentTask(name);
@@ -629,10 +640,12 @@ export class Scheduler {
       return { task, prompt: `${task.waiting_on} has not replied. Continue task ${task.id} without an answer, or ask "human".` };
     }
     if (task) { // the last turn ended, or the hub died, without finish_task
-      if (!cutOff && this.store.addAttempt(task.id) >= this.cfg.maxAttempts) {
+      const attempt = cutOff ? 0 : this.store.addAttempt(task.id);
+      if (attempt >= this.cfg.maxAttempts) {
         this.giveUp(w, task, 'Ended without finishing too many times.');
         return null;
       }
+      this.store.event('retry', name, `task ${task.id} still open, attempt ${attempt + 1}`);
       return { task, prompt: `Task ${task.id} is still open.\n\n${this.taskPrompt(task, w)}` };
     }
     const claimed = this.store.claim(name, role);
@@ -667,7 +680,7 @@ export class Scheduler {
   private profileText(w: Worker) {
     const profile = w.cfg.profile ? this.cfg.profiles[w.cfg.profile] : undefined;
     return profile
-      ? `\n\n## Your profile\nName: ${profile.name}\nMission: ${profile.mission}\nWorking style: ${profile.workingStyle}`
+      ? `\n\n## Your profile\nName: ${profile.name}\nMission: ${profile.mission}\nWorking style: ${profile.working_style}`
       : '';
   }
 
@@ -699,7 +712,8 @@ export class Scheduler {
 
   private async turn(w: Worker, job: Job) {
     w.turnId = job.turn ?? this.store.recordTurn(w.cfg.name);
-    const acp = await this.connect(w, job.task);
+    this.store.event('turn', w.cfg.name, `turn started: ${job.task ? `task ${job.task.id}` : job.mail ? 'new messages' : 'no task'}`);
+    const { acp, started } = await this.connect(w, job.task);
     w.output = '';
     let gap = false;
     acp.onBreak = () => { gap = true; this.seen(w); this.observed(w, 'acp', 'tool call or thought'); };
@@ -712,6 +726,7 @@ export class Scheduler {
     };
     if (w.cfg.durable) await this.recover(w, acp);
     await this.request(w, acp, job.prompt, job.task?.id ?? null);
+    this.store.event('turn', w.cfg.name, 'turn ended'); // a failed one is recorded as such by onError
   }
 
   /**
@@ -751,7 +766,7 @@ export class Scheduler {
   }
 
   /** New task => new session, to keep context small. Otherwise carry on where the agent left off. */
-  private async connect(w: Worker, task?: Task): Promise<AgentChannel> {
+  private async connect(w: Worker, task?: Task): Promise<{ acp: AgentChannel; started: boolean }> {
     const fresh = !!task && !task.prepared;
     const running = w.acp && !w.acp.exited;
     if (!running) await startVm(w.cfg, this.abort.signal);
@@ -766,11 +781,12 @@ export class Scheduler {
         : new AcpAgent({ ...spec, hub: { url: hubUrl(w.cfg, this.cfg.port), token: w.token }, cwd: w.cfg.cwd });
       await w.acp.initialize();
     }
-    if (!fresh && w.acp.sessionId) return w.acp;
+    if (!fresh && w.acp.sessionId) return { acp: w.acp, started: false };
     const previous = fresh ? null : this.store.sessionOf(w.cfg.name);
-    if (!previous || !(await w.acp.reopen(previous))) this.store.setSession(w.cfg.name, await w.acp.newSession());
+    const started = !previous || !(await w.acp.reopen(previous));
+    if (started) this.store.setSession(w.cfg.name, await w.acp.newSession());
     if (fresh) this.store.markPrepared(task.id);
-    return w.acp;
+    return { acp: w.acp, started };
   }
 
   private onError(w: Worker, e: Error) {
@@ -779,6 +795,7 @@ export class Scheduler {
       w.lastError = e.message.slice(0, 500);
     }
     w.retryAt = this.now() + 10 * this.cfg.tickMs;
+    this.store.event('turn', w.cfg.name, `turn failed: ${e.message}`);
     // An open task is retried by nextJob, which counts the attempt.
     // A removed agent's VM is being deleted, so there is nothing to stop.
     if (this.workers.includes(w)) return this.halt(w);
@@ -786,6 +803,7 @@ export class Scheduler {
 
   private giveUp(w: Worker, task: Task, why: string) {
     this.log(w, `task ${task.id} failed: ${why}`);
+    this.store.event('decision', w.cfg.name, `task ${task.id} given up: ${why}`);
     this.store.finish(task.id, 'failed', why, null, 'gave_up');
     notify(this.cfg, this.store, `Task ${task.id} "${task.title}" failed: ${why}`, task.id);
     this.store.endRequest(w.cfg.name);
