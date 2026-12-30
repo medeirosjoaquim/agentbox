@@ -91,32 +91,23 @@ test('ask, wait, reply, resume, then hand the commit to a dependent task', async
 });
 
 test('review hand-off: completed task is handed to reviewing worker and verdict returns to lead', async () => {
-  const { store } = await hub();
+  const { store } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('lead')] });
 
-  // Create a lead agent to create tasks
-  const lead = 'lead';
-  store.registerAgent(lead);
-
-  // Create a coding task that commits and hands off to reviewer
-  const coderTask = store.createTask({ title: 'implement feature', spec: 'REVIEW-HANDOFF', role: 'coder', createdBy: lead });
+  // Create a coding task with lead as creator
+  const coderTask = store.createTask({ title: 'implement feature', spec: 'ASK first', role: 'coder', createdBy: 'lead' });
   await until(() => store.task(coderTask)!.status === 'done');
 
   // Create a review task that depends on the coder task
-  const reviewTask = store.createTask({ title: 'review implementation', spec: 'REVIEW it', role: 'reviewer', createdBy: lead, dependsOn: [coderTask] });
+  const reviewTask = store.createTask({ title: 'review implementation', spec: 'REVIEW-TO-LEAD it', role: 'reviewer', createdBy: 'lead', dependsOn: [coderTask] });
   await until(() => store.task(reviewTask)!.status === 'done');
 
   // Verify the review task saw the commit from the coder
-  assert.ok(store.task(coderTask)!.commit_sha, 'coder task should have a commit');
+  assert.equal(store.task(coderTask)!.commit_sha, 'abc1234');
   assert.equal(store.task(reviewTask)!.summary, 'saw commit: true');
 
   // Verify message flow: coder -> reviewer -> lead
   const messages = store.recentMessages();
-  const coderToReviewer = messages.find(m => m.sender === 'coder' && m.recipient === 'reviewer');
-  const reviewerToLead = messages.find(m => m.sender === 'reviewer' && m.recipient === lead);
-
-  assert.ok(coderToReviewer, 'should have message from coder to reviewer');
-  assert.ok(reviewerToLead, 'should have verdict message from reviewer back to lead');
-  assert.equal(reviewerToLead!.body.includes('saw commit: true'), true);
+  assert.deepEqual(messages.map((m) => [m.sender, m.recipient]), [['coder', 'reviewer'], ['reviewer', 'lead']]);
 });
 
 test('works when the agent process is stopped between turns', async () => {

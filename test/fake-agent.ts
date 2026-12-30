@@ -224,19 +224,15 @@ async function act(prompt: string) {
     return;
   }
   if (prompt.includes('ASK')) return void await call('send_message', { to: 'reviewer', body: 'tabs or spaces?', wait_for_reply: true });
-  if (prompt.includes('REVIEW-HANDOFF')) {
-    // Commit, then send the commit hash to the reviewer
-    execSync('echo login > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login');
-    const commitSha = execSync('git rev-parse HEAD').toString().trim();
-    await call('send_message', { to: 'reviewer', body: `review needed, commit: ${commitSha}` });
-    return void await call('finish_task', { status: 'done', summary: 'committed and handed off', commit: commitSha });
-  }
-  if (prompt.includes('REVIEW')) {
-    const sawCommit = prompt.includes('abc1234') || prompt.includes('commit:');
+  if (prompt.includes('REVIEW-TO-LEAD')) {
+    const sawCommit = prompt.includes('abc1234');
     const verdict = `saw commit: ${sawCommit}`;
-    // Send verdict back to the task creator (lead)
     await call('send_message', { to: 'lead', body: verdict });
     return void await call('finish_task', { status: sawCommit ? 'done' : 'failed', summary: verdict });
+  }
+  if (prompt.includes('REVIEW')) {
+    const sawCommit = prompt.includes('abc1234');
+    return void await call('finish_task', { status: sawCommit ? 'done' : 'failed', summary: `saw commit: ${sawCommit}` });
   }
 }
 
