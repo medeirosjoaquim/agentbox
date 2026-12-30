@@ -37,6 +37,8 @@ export type LiveConfig = {
   env?: Record<string, string>;
   /** Prints the adapter version inside the VM, e.g. ['claude', '--version']. */
   versionCommand: string[];
+  /** A Pi agent's starting model, "provider/model". Empty for the other kinds, which have no such field. */
+  model?: string;
 };
 
 export type LiveSpec = {
@@ -64,7 +66,7 @@ export function livePlan(p: { dir: string; port: number; config: LiveConfig; age
     maxTurnsPerHour: 12,
     maxMessagesPerTask: 12,
     repo: { path: join(p.dir, 'repo'), branch: 'main', mirror: join(p.dir, 'repo.git') },
-    agents: [{ name: p.agentName, kind: c.kind, command: c.command, role: 'coder', runner: 'msb', cwd: '/work', secrets: c.secrets, env: c.env ?? {} }],
+    agents: [{ name: p.agentName, kind: c.kind, command: c.command, role: 'coder', runner: 'msb', cwd: '/work', model: c.model, secrets: c.secrets, env: c.env ?? {} }],
   };
 }
 

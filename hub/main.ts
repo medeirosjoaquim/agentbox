@@ -50,6 +50,16 @@ const created = (async () => {
   for (const a of cfg.agents) if (!stopping) await ensureVm(a, cfg, store, scheduler.abort.signal);
 })();
 
+// A test can ask for the interruption a crash leaves behind (#237): the task of the named agent stays open, marked
+// interrupted, and the hub keeps running. The next turn on it does not count as an attempt.
+if (process.env.AGENTBOX_INTERRUPT_MARK) {
+  process.once('SIGUSR1', () => {
+    const name = process.env.AGENTBOX_INTERRUPT_MARK!;
+    const task = store.currentTask(name);
+    if (task) store.markInterrupted(task.id);
+  });
+}
+
 // Registered before the VMs exist, so Ctrl-C during their creation still cleans up.
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => {

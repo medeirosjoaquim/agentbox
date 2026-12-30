@@ -12,7 +12,8 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { agentFromHarness, parseConfig, budgetLimits } from '../hub/config.ts';
+import { agentFromHarness, parseConfig, budgetLimits, profileHash } from '../hub/config.ts';
+import { runLoginLive, skippedLogin } from './login-live.ts';
 import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
@@ -254,8 +255,9 @@ for (const spec of ['HANG', 'HANG-THEN', 'HANG-THEN-HUB']) {
     const alerts = all.filter((m) => m.body.startsWith('coder may be stuck:'));
     const recovered = all.filter((m) => m.body.startsWith('coder is active again'));
     assert.equal(alerts.length, 1, JSON.stringify(all.map((m) => m.body)));
-    assert.match(alerts[0]!.body, new RegExp(`no text or tool call for 0 min while working on task ${id} "silent"`));
+    assert.match(alerts[0]!.body, new RegExp(`no text or tool call for [0-9.]+s while working on task ${id} "silent"`));
     assert.equal(recovered.length, spec === 'HANG' ? 0 : 1, JSON.stringify(all.map((m) => m.body)));
+    if (spec !== 'HANG') assert.match(recovered[0]!.body, /active again after [0-9.]+s without a sign of life/);
     if (spec === 'HANG') assert.equal(store.task(id)!.status, 'failed');
     else assert.equal(store.task(id)!.status, 'done');
     // One alert only, although the stall lasts several ticks; the turn itself ran for its full length, no longer.
@@ -266,6 +268,15 @@ for (const spec of ['HANG', 'HANG-THEN', 'HANG-THEN-HUB']) {
     if (spec !== 'HANG') assert.ok(recovered[0]!.created_at * 1000 >= alerts[0]!.created_at * 1000);
   });
 }
+
+test('a stall alert names the last tool call', async () => {
+  const { store } = await hub({ stallMs: 200, tickMs: 20, turnTimeoutMs: 1500, maxAttempts: 1, agents: [agent('coder')] });
+  const id = store.createTask({ title: 'tool', spec: 'TOOL-SLOW', role: 'coder', createdBy: 'human' });
+  await until(() => ['done', 'failed'].includes(store.task(id)!.status));
+  const alert = store.recentMessages(1000).find((m) => m.sender === 'hub' && m.recipient === 'human' && m.body.startsWith('coder may be stuck:'));
+  assert.ok(alert);
+  assert.match(alert!.body, /last tool call: long build while working on task \d+ "tool"/);
+});
 
 test('an agent that is waiting, paused or asleep is never reported as stuck', async () => {
   const { store } = await hub({ stallMs: 100, tickMs: 20, replyTimeoutMs: 60_000, maxTurnsPerHour: 1, agents: [agent('coder'), agent('planner')] });
@@ -1046,10 +1057,20 @@ test('a profile chosen with spawn_agent is prompt text only, shown as id, name a
 
   // The profile is part of what is remembered about a spawned agent, so a restart gives the agent its mission again.
   assert.deepEqual(store.spawned().map((s) => [s.name, s.profile]), [['coder-1', 'cautious-maintainer'], ['coder-2', null]]);
+  // The profile's content is recorded with the agent, so a later edit of the profile is told apart from what it was given.
+  assert.deepEqual(store.spawned().map((s) => s.profile_hash), [profileHash(profiles['cautious-maintainer']!), null]);
   const restarted = parseConfig({ db: cfg.db, ...led, profiles, agents: [agent('coder'), agent('reviewer')] });
   restoreSpawned(restarted, store);
   assert.equal(restarted.agents.find((a) => a.name === 'coder-1')!.profile, 'cautious-maintainer');
   assert.equal('profile' in restarted.agents.find((a) => a.name === 'coder-2')!, false);
+  // A profile edited since the spawn: the agent keeps it, gets the new text in its next new session, and that is said once.
+  const edited = parseConfig({ db: cfg.db, ...led, profiles: { ...profiles, 'cautious-maintainer': { ...profiles['cautious-maintainer']!, mission: 'Keep it working, above all' } }, agents: [agent('coder'), agent('reviewer')] });
+  const noted: string[] = [];
+  const note = console.warn;
+  console.warn = (m: string) => { noted.push(m); };
+  try { restoreSpawned(edited, store); } finally { console.warn = note; }
+  assert.equal(edited.agents.find((a) => a.name === 'coder-1')!.profile, 'cautious-maintainer');
+  assert.deepEqual(noted, ['[hub] coder-1: profile "cautious-maintainer" changed since it was spawned; its next new task gets the new text']);
   // A profile that left the config is not invented: the agent comes back without one, and says so.
   const gone = parseConfig({ db: cfg.db, ...led, profiles: { 'experimental-profiler': profiles['experimental-profiler'] }, agents: [agent('coder'), agent('reviewer')] });
   const warned: string[] = [];
@@ -4209,6 +4230,73 @@ test('the human answers by message id from the CLI and the MCP client; without i
   assert.equal(store.task(a)!.summary, 'answered');
 });
 
+test('timeline: a scripted run is recorded in order by run and agent, with lead and taskless turns, and no message text', async () => {
+  const { store, scheduler, cfg } = await hub({ ...led, agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const run = store.hubRuns();
+  assert.equal(run.length, 1);
+  assert.equal(run[0]!.stopped_at, null);
+  const events = () => store.timeline();
+  const kinds = () => events().map((e) => e.kind);
+  const dump = () => events().map((e) => `${e.kind} ${e.agent}: ${e.summary}`).join('\n');
+  const matching = (kind: string, agent: string | null, part: string) => events().filter((e) => e.kind === kind && e.agent === agent && e.summary.includes(part));
+  const find = (kind: string, agent: string | null, part: string) => { const m = matching(kind, agent, part); assert.ok(m.length >= 1, `no ${kind} by ${agent} with "${part}" in:\n${dump()}`); return m; };
+  const one = (kind: string, agent: string | null, part: string) => assert.equal(matching(kind, agent, part).length, 1, `${kind} "${part}" in:\n${dump()}`);
+
+  // Dispatch, a wait, its delivery and answer, a result: coder asks reviewer, reviewer answers in a turn of its own.
+  const a = store.createTask({ title: 'build', spec: 'ASK first', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  assert.equal(find('dispatch', 'coder', `task ${a} (coder)`).length, 1);
+  one('wait', 'coder', `task ${a} waits for reviewer`);
+  one('wait', 'coder', `task ${a} answered, resumed`);
+  assert.ok(find('delivery', 'coder', 'to reviewer').length >= 1 && find('delivery', 'reviewer', 'to coder (reply').length >= 1);
+  one('result', 'coder', `task ${a} done commit abc1234`);
+  assert.ok(find('turn', 'reviewer', 'turn started: new messages').length >= 1, 'a turn without a task is on the timeline');
+  one('notify', null, `told orchestrator-fake about task ${a}`);
+
+  // Taskless activity: mail to the planner, and a turn of the lead.
+  store.send({ from: 'human', to: 'planner', body: 'NOTE-WRITE', taskId: null });
+  await until(() => matching('turn', 'planner', 'turn started: new messages').length === 1);
+  store.send({ from: 'human', to: 'orchestrator-fake', body: 'LEADRULES', taskId: null });
+  await until(() => matching('delivery', 'orchestrator-fake', 'to human').length >= 1);
+  await until(() => matching('turn', 'orchestrator-fake', 'turn ended').length >= 1);
+
+  // A retry, then a decision to give up: every attempt ends without finish_task.
+  const b = store.createTask({ title: 'lazy', spec: 'LAZY', role: 'planner', createdBy: 'human' });
+  await until(() => store.task(b)!.status === 'failed');
+  one('retry', 'planner', `task ${b} still open, attempt 2`);
+  one('decision', 'planner', `task ${b} given up`);
+  one('result', 'planner', `task ${b} failed (gave_up)`);
+
+  // In order: ids grow with time, and each turn that started also ended or failed.
+  const all = events();
+  assert.deepEqual(all.map((e) => e.id), all.map((e) => e.id).sort((x, y) => x - y));
+  assert.ok(all.every((e) => e.run === run[0]!.id && e.at >= run[0]!.started_at));
+  assert.ok(all.every((e) => e.summary.length <= 200 && !e.summary.includes('\n')));
+  const started = all.filter((e) => e.summary.startsWith('turn started')).length;
+  assert.equal(all.filter((e) => /^turn (ended|failed)/.test(e.summary)).length, started);
+
+  // No private payload: neither message bodies nor prompts are in the timeline.
+  const text = all.map((e) => e.summary).join('\n');
+  for (const s of ['tabs or spaces?', 'saw commit', 'rules ok', 'NOTE-WRITE', 'LEADRULES', 'ASK first', 'You are one of several agents']) assert.ok(!text.includes(s), s);
+
+  // The hub stopping closes the run.
+  await scheduler.stop();
+  assert.ok(store.hubRuns()[0]!.stopped_at !== null);
+
+  // The CLI prints the newest run, or one by the start of its id, and no run is an error.
+  const dir = mkdtempSync(join(tmpdir(), 'timeline-'));
+  const config = join(dir, 'hub.config.json');
+  writeFileSync(config, JSON.stringify({ ...led, db: cfg.db }));
+  store.close();
+  const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args],
+    { env: { ...process.env, HUB_CONFIG: config }, encoding: 'utf8', input: '', timeout: 20_000 });
+  const out = cli('timeline').stdout;
+  assert.match(out, new RegExp(`run ${run[0]!.id}: \\d\\d:\\d\\d:\\d\\d to \\d\\d:\\d\\d:\\d\\d`));
+  for (const s of ['dispatch', 'wait', 'delivery', 'result', 'retry', 'decision', 'turn ended', 'orchestrator-fake', 'given up']) assert.ok(out.includes(s), `${s} in:\n${out}`);
+  assert.ok(!out.includes('tabs or spaces?'));
+  assert.ok(cli('timeline', run[0]!.id.slice(0, 7)).stdout.includes('turn started: new messages'));
+  assert.equal(cli('timeline', 'nope').status, 1);
+});
 
 /** A hub with one agent on a heartbeat of one minute, whose due time the test sets by hand (nothing is persisted yet). */
 async function heartbeatHub(extra: { purpose?: string; maxTurnsPerRun?: number; hub?: object } = {}, names: string[] = ['triage']) {
@@ -5697,4 +5785,95 @@ test('inbox: the scheduler delivers a full mailbox over several turns, in order,
   assert.deepEqual(store.recentMessages(100).filter((m) => sent.includes(m.id)).map((m) => m.read_at !== null), sent.map(() => true));
   assert.equal(store.turnsLastHour('coder'), 3); // four, four and three messages: no turn without a page
   unlinkSync(pages);
+});
+
+// --- Live sign-in check (test/login-live.ts, #12): skipped unless opted in and a credential is present; never touches msb here ---
+test('the live sign-in check is skipped without opt-in or credentials, and with a credential it stores, records and clears the missing key', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'login-live-'));
+  const cfg = parseConfig({ ...led, db: join(dir, 'hub.db'),
+    harnesses: { ...led.harnesses, cc: { kind: 'claude', secrets: { CLAUDE_CODE_OAUTH_TOKEN: { store: 'claude', hosts: ['api.anthropic.com'] } } } } });
+  const store = new Store(cfg.db);
+  after(() => store.close());
+  assert.equal(missingKeys(keyUsers(cfg), store.storedSecrets()).length, 1); // the claude harness has no stored key
+  const stored: [string, string][] = [];
+  const set = async (name: string, input: NodeJS.ReadableStream) => { for await (const chunk of input) stored.push([name, String(chunk)]); };
+  const run = (env: NodeJS.ProcessEnv) => runLoginLive(env, cfg, store, set);
+
+  const off = await run({ AGENTBOX_CLAUDE_SETUP_TOKEN: 'tok' });
+  assert.equal(off.code, 2); // not opted in: nothing is stored
+  assert.match(skippedLogin({ AGENTBOX_CLAUDE_SETUP_TOKEN: 'tok' }), /opt in explicitly: AGENTBOX_LOGIN_LIVE=1 npm run test:login-live/);
+  const empty = await run({ AGENTBOX_LOGIN_LIVE: '1' });
+  assert.equal(empty.code, 2); // opted in, but no credential: nothing is stored, nothing fails
+  assert.deepEqual(empty.results.map((r) => [r.id, r.state]), [['claude', 'skipped'], ['anthropic', 'skipped']]);
+  assert.match(skippedLogin({ AGENTBOX_LOGIN_LIVE: '1' }), /No credential is present: set AGENTBOX_CLAUDE_SETUP_TOKEN or ANTHROPIC_API_KEY/);
+  assert.deepEqual(stored, []);
+
+  const on = await run({ AGENTBOX_LOGIN_LIVE: '1', AGENTBOX_CLAUDE_SETUP_TOKEN: 'secret-token-value' });
+  assert.equal(on.code, 0);
+  assert.deepEqual(stored, [['claude', 'secret-token-value']]);
+  assert.deepEqual(on.results.map((r) => [r.id, r.state]), [['claude', 'pass'], ['anthropic', 'skipped']]);
+  assert.deepEqual(on.results[0]!.steps, ['stored as "claude" through msb', 'login status: stored', 'missing keys naming claude: none']);
+  assert.equal(missingKeys(keyUsers(cfg), store.storedSecrets()).length, 0);
+  assert.ok(!JSON.stringify(on).includes('secret-token-value'));
+  // A store that refuses is a failure of that credential only, named, with the value kept out of the report.
+  const failing = await runLoginLive({ AGENTBOX_LOGIN_LIVE: '1', ANTHROPIC_API_KEY: 'sk-ant-verysecret' }, cfg, store, async () => { throw new Error('msb: store locked (sk-ant-verysecret)'); });
+  assert.equal(failing.code, 1);
+  assert.deepEqual(failing.results.map((r) => [r.id, r.state]), [['claude', 'skipped'], ['anthropic', 'fail']]);
+  assert.match(failing.results[1]!.error!, /^msb: store locked/);
+  assert.ok(!JSON.stringify(failing).includes('verysecret'));
+});
+
+// --- Urgent updates: a worker without steering (issue #110) ---
+
+test('an urgent message to a worker without steering is said to be queued, with the reason, and goes out at the end of its turn; nothing is lost on restart', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')] }); // neither harness steers
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const r = await coder.callTool({ name, arguments: args });
+    return { error: !!r.isError, text: (r.content as { text: string }[])[0]!.text };
+  };
+  const slow = store.createTask({ title: 'slow', spec: 'HANG-THEN', role: 'reviewer', createdBy: 'human' });
+  await until(() => store.turnsLastHour('reviewer') === 1); // its turn is in flight
+
+  const sent = await call('send_message', { to: 'reviewer', body: 'stop, the benchmark is wrong', urgent: true });
+  assert.ok(!sent.error, sent.text);
+  assert.match(sent.text, /Status: queued: its harness takes no steering, so it reads the message at the end of its turn or at its next turn\. Nothing is lost/);
+  const id = Number(/urgent message (\d+)/.exec(sent.text)![1]);
+  const status = () => call('message_status', { id });
+  assert.deepEqual(JSON.parse((await status()).text), { id, state: 'queued', sent_ms: store.messageState(id)!.sent_ms, delivered_ms: null, latency_ms: null });
+  assert.equal(store.hasUnread('reviewer'), true); // it waits as ordinary unread mail; no second turn is started beside the one in flight
+  assert.equal(store.turnsLastHour('reviewer'), 1);
+
+  // The safe boundary: the turn ends, and the turn after it takes the message.
+  await until(() => store.task(slow)!.status === 'done');
+  await until(() => store.messageState(id)!.delivered_ms !== null);
+  const after = JSON.parse((await status()).text);
+  assert.equal(after.state, 'delivered');
+  assert.ok(after.latency_ms !== null && after.latency_ms >= 0);
+  assert.ok(after.delivered_ms >= store.outcomesOf([slow]).get(slow)!.finished_at - 50, 'delivered after the turn that was in flight had ended');
+  assert.equal(store.hasUnread('reviewer'), false);
+
+  // Only sender and reader may ask; an unknown id is refused.
+  const reviewer = await client(cfg.port, tokens.of('reviewer'));
+  const r = await reviewer.callTool({ name: 'message_status', arguments: { id } });
+  assert.equal(!!r.isError, false);
+  assert.match((await call('message_status', { id: 999_999 })).text, /No message 999999/);
+  await coder.close(); await reviewer.close();
+
+});
+
+test('after a restart an urgent message that was still queued is unread again and goes out once', () => {
+  const db = join(mkdtempSync(join(tmpdir(), 'urgent-')), 'hub.db');
+  const first = new Store(db);
+  const id = first.send({ from: 'coder', to: 'reviewer', body: 'still queued when the hub died', taskId: null, urgent: true });
+  first.close();
+
+  const again = new Store(db); // the next run of the hub
+  assert.equal(again.messageState(id)!.delivered_ms, null); // never reached the reader
+  assert.equal(again.hasUnread('reviewer'), true); // and no turn had claimed it
+  const turn = again.recordTurn('reviewer');
+  assert.deepEqual(again.takeUnread('reviewer', turn).map((m) => m.id), [id]);
+  assert.ok(again.messageState(id)!.delivered_ms !== null); // reading it is delivery
+  assert.deepEqual(again.takeUnread('reviewer', again.recordTurn('reviewer')), []); // once
+  again.close();
 });

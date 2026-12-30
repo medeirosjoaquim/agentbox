@@ -179,7 +179,8 @@ CREATE TABLE IF NOT EXISTS spawned (
   name TEXT PRIMARY KEY,
   harness TEXT NOT NULL,
   role TEXT NOT NULL,
-  profile TEXT -- id in `profiles`, so a restart gives the agent its profile again
+  profile TEXT, -- id in `profiles`, so a restart gives the agent its profile again
+  profile_hash TEXT -- profileHash of the profile as it was when the agent was spawned: a later edit is told apart
 );
 
 -- VMs whose creation has not finished. `id` is also a label on the VM, so only that very VM is ever replaced.
@@ -198,6 +199,25 @@ CREATE TABLE IF NOT EXISTS uncommitted_refused (
 CREATE TABLE IF NOT EXISTS interrupted (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id)
 );
+
+-- One hub process, for the timeline (`npm run cli -- timeline`). Started by the scheduler, never by the CLI.
+CREATE TABLE IF NOT EXISTS hub_runs (
+  id TEXT PRIMARY KEY,
+  started_at INTEGER NOT NULL, -- ms
+  stopped_at INTEGER -- ms, null while the hub runs or after a crash
+);
+
+-- What happened, in order: dispatch, waits, delivery, retries, decisions, results and turns. Never a message body,
+-- a prompt or anything secret: `summary` is a few words by the hub itself, with names and task ids.
+CREATE TABLE IF NOT EXISTS timeline (
+  id INTEGER PRIMARY KEY,
+  run TEXT NOT NULL REFERENCES hub_runs(id),
+  agent TEXT, -- null for the hub itself
+  kind TEXT NOT NULL,
+  at INTEGER NOT NULL, -- ms
+  summary TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS timeline_run ON timeline(run, id);
 
 CREATE TABLE IF NOT EXISTS turns (
   id INTEGER PRIMARY KEY,

@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { oneLine } from './format.ts';
 
@@ -36,6 +36,12 @@ export type Claim = { recipient: string; turn: number; message_id: number; deliv
 export type Activity = { name: string; last_activity_at: number | null; last_progress: string | null };
 /** Bounds the heartbeat columns: a chunk of agent text is free text. */
 export const ACTIVITY = { progress: 200, writeMs: 1000 };
+
+/** A timeline event. `summary` is the hub's own few words, never an agent's text. */
+export type TimelineEvent = { id: number; run: string; agent: string | null; kind: string; at: number; summary: string };
+export type HubRun = { id: string; started_at: number; stopped_at: number | null };
+/** Bounds a timeline summary. */
+export const EVENT_SUMMARY = 200;
 
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
 export type Room = { id: number; name: string; created_by: string; members: string[] };
@@ -74,6 +80,8 @@ const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'],
 
 export class Store {
   private db: DatabaseSync;
+  /** The hub run this process started with `startHubRun`; null in the CLI and before the scheduler starts. */
+  private runId: string | null = null;
   private sends = new Map<string, number[]>(); // send times per agent, ms, for the hourly cap on taskless sends
   /** Transactions nest: an inner one is saved by the outer commit, or undone with its rollback. */
   private depth = 0;
@@ -105,6 +113,36 @@ export class Store {
           PRIMARY KEY (room_id, author, key))`);
     }
   }
+
+  // --- timeline ---
+  /** A new run of the hub process. Every timeline event until `endHubRun` belongs to it. */
+  startHubRun(): string {
+    const started = Date.now();
+    const id = `${new Date(started).toISOString().slice(0, 19)}-${randomBytes(3).toString('hex')}`;
+    this.runId = id;
+    this.run('INSERT INTO hub_runs VALUES (?, ?, NULL)', id, started);
+    return id;
+  }
+  endHubRun() {
+    if (this.runId) this.run('UPDATE hub_runs SET stopped_at = ? WHERE id = ?', Date.now(), this.runId);
+    this.runId = null;
+  }
+  get currentRun() { return this.runId; }
+  /**
+   * Record what happened, in this run. Nothing is recorded outside a run. `summary` is one bounded line; the
+   * caller keeps message bodies, prompts and secrets out of it.
+   */
+  event(kind: string, agent: string | null, summary: string) {
+    if (!this.runId) return;
+    this.run('INSERT INTO timeline (run, agent, kind, at, summary) VALUES (?, ?, ?, ?, ?)', this.runId, agent, kind, Date.now(), oneLine(summary).slice(0, EVENT_SUMMARY));
+  }
+  /** The events of `run`, or the newest run, in order. */
+  /** The timeline of `run`, or the newest hub run, in order. */
+  timeline(run?: string): TimelineEvent[] {
+    const id = run ?? this.get<{ id: string }>('SELECT id FROM hub_runs ORDER BY started_at DESC LIMIT 1')?.id;
+    return id ? this.all<TimelineEvent>('SELECT * FROM timeline WHERE run = ? ORDER BY id', id) : [];
+  }
+  hubRuns(): HubRun[] { return this.all<HubRun>('SELECT * FROM hub_runs ORDER BY started_at'); }
 
   close() { this.db.close(); }
 
@@ -143,15 +181,17 @@ export class Store {
   }
   activity() { return this.all<Activity>('SELECT name, last_activity_at, last_progress FROM agents'); }
 
-  spawned() { return this.all<{ name: string; harness: string; role: string; profile: string | null }>('SELECT * FROM spawned ORDER BY rowid'); }
+  spawned() {
+    return this.all<{ name: string; harness: string; role: string; profile: string | null; profile_hash: string | null }>('SELECT * FROM spawned ORDER BY rowid');
+  }
   /** Picks <role>-<n>. Names are never reused, so a new agent cannot inherit old mail or sessions. */
-  addSpawned(harness: string, role: string, taken: string[], profile?: string): string {
+  addSpawned(harness: string, role: string, taken: string[], profile?: string, profileHash?: string | null): string {
     return this.tx(() => {
       let n = 1;
       while (taken.includes(`${role}-${n}`) || this.get('SELECT 1 FROM agents WHERE name = ?', `${role}-${n}`)) n++;
       const name = `${role}-${n}`;
       this.registerAgent(name);
-      this.run('INSERT INTO spawned (name, harness, role, profile) VALUES (?, ?, ?, ?)', name, harness, role, profile ?? null);
+      this.run('INSERT INTO spawned (name, harness, role, profile, profile_hash) VALUES (?, ?, ?, ?, ?)', name, harness, role, profile ?? null, profileHash ?? null);
       return name;
     });
   }
@@ -369,13 +409,15 @@ export class Store {
   }
   /** Atomically give the oldest unblocked task for this role to the agent. */
   claim(agent: string, role: string) {
-    return this.get<Task>(`
+    const task = this.get<Task>(`
       UPDATE tasks SET status = 'running', owner = ? WHERE id = (
         SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
           SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on
           WHERE d.task_id = t.id AND p.status <> 'done')
         ORDER BY t.id LIMIT 1)
       RETURNING *`, agent, role, agent, agent);
+    if (task) this.event('dispatch', agent, `task ${task.id} (${role})`);
+    return task;
   }
   /** Whether `claim` would find a task for this agent now, without giving it one. */
   claimable(role: string, agent: string) {
@@ -389,11 +431,14 @@ export class Store {
       const task = this.task(taskId)!;
       const id = this.send({ from: task.owner!, to: on, body, taskId: taskId });
       this.run("UPDATE tasks SET status = 'waiting', waiting_on = ?, waiting_for = ?, waiting_since = ? WHERE id = ?", on, id, Date.now(), taskId);
+      this.event('wait', task.owner, `task ${taskId} waits for ${on}`);
       return id;
     });
   }
   resume(agent: string) {
+    const waited = this.all<{ id: number }>("SELECT id FROM tasks WHERE owner = ? AND status = 'waiting'", agent);
     this.run("UPDATE tasks SET status = 'running', waiting_on = NULL, waiting_for = NULL, waiting_since = NULL WHERE owner = ? AND status = 'waiting'", agent);
+    for (const t of waited) this.event('wait', agent, `task ${t.id} answered, resumed`);
   }
   /** Whether `m` is the answer a waiting task waits for: from the one asked, naming its question. */
   isReply(task: Task, m: Message) { return task.status === 'waiting' && m.reply_to !== null && m.reply_to === task.waiting_for && m.sender === task.waiting_on; }
@@ -414,6 +459,8 @@ export class Store {
     this.tx(() => {
       this.run('UPDATE tasks SET status = ?, summary = ?, commit_sha = ? WHERE id = ?', status, summary, commit, id);
       this.run('INSERT OR REPLACE INTO task_outcomes VALUES (?, ?, ?)', id, outcome, Date.now());
+      this.event('result', this.get<{ owner: string | null }>('SELECT owner FROM tasks WHERE id = ?', id)?.owner ?? null,
+        `task ${id} ${status}${outcome !== status ? ` (${outcome})` : ''}${commit ? ` commit ${commit.slice(0, 7)}` : ''}`);
       if (event) this.run('INSERT INTO events (body, task_id, also_human) VALUES (?, ?, ?)', event.body, id, event.alsoHuman ? 1 : 0);
       this.run('DELETE FROM uncommitted_refused WHERE task_id = ?', id);
     });
@@ -440,6 +487,7 @@ export class Store {
     return this.tx(() => {
       const retried = Number(this.run("UPDATE tasks SET status = 'ready', owner = NULL, attempts = 0, prepared = 0 WHERE id = ? AND status = 'failed'", id).changes) > 0;
       if (retried) {
+        this.event('retry', null, `task ${id} requeued`);
         this.run('DELETE FROM task_outcomes WHERE task_id = ?', id);
         this.run('DELETE FROM interrupted WHERE task_id = ?', id); // must not excuse an attempt of the new run
       }
@@ -706,6 +754,8 @@ export class Store {
   /** Returns the new message's id. `urgent` asks for delivery during the recipient's turn, where its harness allows that.
    * A message from the human to an agent ends a reply loop that was stopped between them. */
   send(m: { from: string; to: string; body: string; taskId: number | null; replyTo?: number | null; urgent?: boolean }): number {
+    // Who wrote to whom is the timeline's business; what was written is not.
+    this.event('delivery', m.from, `to ${m.to}${m.taskId ? ` about task ${m.taskId}` : ''}${m.replyTo ? ` (reply ${m.replyTo})` : ''}`);
     if (m.from === 'human') this.run('DELETE FROM reply_stops WHERE a = ? OR b = ?', m.to, m.to);
     return Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to, urgent, sent_ms) VALUES (?, ?, ?, ?, ?, ?, ?)',
       m.from, m.to, m.taskId, m.body, m.replyTo ?? null, m.urgent ? 1 : 0, m.urgent ? Date.now() : null).lastInsertRowid);
@@ -714,6 +764,11 @@ export class Store {
   delivered(id: number) { this.run('UPDATE messages SET delivered_ms = ? WHERE id = ?', Date.now(), id); }
   /** The agent acknowledged it acted on the urgent message. */
   acknowledge(id: number) { this.run('UPDATE messages SET acknowledged_ms = ? WHERE id = ?', Date.now(), id); }
+  /** Whether one message is still queued or has reached its reader, and when. Only sender and recipient may ask. */
+  messageState(id: number) {
+    return this.get<{ id: number; sender: string; recipient: string; urgent: number; sent_ms: number | null; delivered_ms: number | null; read_at: number | null }>(
+      'SELECT id, sender, recipient, urgent, sent_ms, delivered_ms, read_at FROM messages WHERE id = ?', id);
+  }
   /** Urgent messages of this run and earlier ones, newest last, with how long each took to arrive (`null` while queued). */
   urgent(sinceMs: number) {
     return this.all<UrgentMessage>('SELECT id, sender, recipient, task_id, body, sent_ms, delivered_ms, acknowledged_ms FROM messages WHERE urgent = 1 AND sent_ms >= ? ORDER BY id', sinceMs)
@@ -785,7 +840,7 @@ export class Store {
       const mail = this.pageUnread(to, limit, bytes).map(({ id, n }) => {
         const message = this.deliverMessage(id);
         if (turn === null) { this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id); return { ...message, delivery_id: '' }; }
-        this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, now);
+        this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, now, 'claimed');
         return message;
       });
       then?.(mail.map(({ delivery_id: _, ...m }) => m as Message));
