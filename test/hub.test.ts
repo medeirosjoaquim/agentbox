@@ -1895,3 +1895,133 @@ test('a second done with uncommitted changes goes through, and the human and the
   assert.deepEqual(firstLines(toHuman(store)), [warning]);
   assert.deepEqual(firstLines(toLead(store)), [warning, `Task ${a} "insist" done by coder: finished anyway`]);
 });
+
+// --- The human runs the team: CLI and own MCP client, through the running hub ---
+
+const CLI = fileURLToPath(new URL('../hub/cli.ts', import.meta.url));
+const MCP = fileURLToPath(new URL('../hub/mcp.ts', import.meta.url));
+const stateOf = (scheduler: Scheduler, name: string) => scheduler.progress().find((p) => p.name === name)!.state;
+/** The CLI, run to its end with this config, while the hub in this process keeps running. */
+function cliWith(config: string) {
+  return (...args: string[]) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+    const p = spawn(process.execPath, [CLI, ...args], { env: { ...process.env as Record<string, string>, HUB_CONFIG: config } });
+    let stdout = '', stderr = '';
+    p.stdout.on('data', (d) => { stdout += d; });
+    p.stderr.on('data', (d) => { stderr += d; });
+    p.on('close', (code) => resolve({ code, stdout, stderr }));
+  });
+}
+/** The human's own MCP client, on stdio, with this config. `call` returns the first text and whether it is an error. */
+async function humanClient(config: string) {
+  const c = new Client({ name: 'human', version: '0' });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [MCP], stderr: 'ignore',
+    env: { ...process.env as Record<string, string>, HUB_CONFIG: config } }));
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const r = await c.callTool({ name, arguments: args });
+    return { text: (r.content as { text: string }[])[0]!.text, error: !!r.isError };
+  };
+  return { call, names: async () => (await c.listTools()).tools.map((t) => t.name), close: () => c.close() };
+}
+/** Idle, or asleep because a cancel killed its process: either way it has no turn. */
+const resting = (scheduler: Scheduler, name: string) => ['idle', 'asleep'].includes(stateOf(scheduler, name));
+/** A team without an orchestrator: one coder from the config, and harnesses to spawn more from. */
+const solo = { harnesses: led.harnesses, agents: [agent('coder')] };
+/** A hub with its config also in a file, for the CLI and the MCP client. */
+async function filedHub(conf: Record<string, unknown>) {
+  const dir = mkdtempSync(join(tmpdir(), 'filed-'));
+  const file = join(dir, 'c.json');
+  writeFileSync(file, JSON.stringify(conf));
+  const h = await hub({ ...conf, db: join(dir, "hub.db") });
+  return { ...h, file, cli: cliWith(file) };
+}
+
+test('from the CLI: spawn, inspect readiness, pin work, steer, cancel, drain and remove an idle worker', async () => {
+  const { store, cfg, tokens, scheduler, cli } = await filedHub({ ...solo, port: port++, maxSpawned: 3 });
+  const ok = (r: { code: number | null; stdout: string; stderr: string }) => { assert.equal(r.code, 0, r.stderr); return r.stdout; };
+
+  // Spawn returns the name at once; readiness is a separate look, or waited for.
+  assert.match(ok(await cli('spawn', 'fake', 'coder')), /^coder-1: being created\. Run `agents` to see when it is ready\.\n$/);
+  assert.match(ok(await cli('spawn', 'fake', 'coder', '--wait')), /^coder-2: (idle|asleep)\n$/);
+  const list = ok(await cli('agents'));
+  assert.match(list, /coder-1/); assert.match(list, /coder-2/); assert.match(list, /Spawned agents: 2 of 3\./);
+
+  // Pin work to one agent, even by a name the hub gave it: only that agent takes it, and it owns it.
+  const queued = ok(await cli('add', 'coder', 'fix', 'LEAD-', '--agent', 'coder-1'));
+  const id = Number(/task (\d+)/.exec(queued)![1]);
+  assert.equal(store.task(id)!.assignee, 'coder-1');
+  await until(() => store.task(id)!.status === 'done');
+  assert.equal(store.task(id)!.owner, 'coder-1');
+  assert.equal(store.task(id)!.summary, 'ok');
+
+  // Guidance reaches the agent, and is told apart from what the orchestrator says.
+  assert.match(ok(await cli('send', 'coder-2', 'the login must go first')), /^Sent to coder-2\.\n$/);
+  await until(() => !store.hasUnread('coder-2'));
+
+  // Cancel interrupts a hung agent; the task is failed as cancelled and what it committed is kept.
+  const hung = store.createTask({ title: 'hang', spec: 'HANG', role: 'coder', assignee: 'coder-2', createdBy: 'human' });
+  await until(() => store.task(hung)!.prepared === 1);
+  assert.equal(ok(await cli('cancel', String(hung), 'too slow')), `Task ${hung} cancelled.\n`);
+  assert.equal(store.task(hung)!.status, 'failed');
+  assert.equal(store.task(hung)!.summary, 'Cancelled: too slow');
+
+  // Drain: it takes no new work after this. It was idle, so it is paused at once.
+  assert.equal(ok(await cli('drain', 'coder-2')), 'coder-2: paused\n');
+  assert.equal(stateOf(scheduler, 'coder-2'), 'paused');
+  assert.ok(store.isPaused('coder-2'));
+
+  // A busy agent is not removed: its task and name stay its own. Once idle, it goes, and its name is never reused.
+  assert.match(ok(await cli('resume', 'coder-2')), /^coder-2: (idle|asleep)\n$/);
+  const busy = store.createTask({ title: 'busy', spec: 'HANG', role: 'coder', assignee: 'coder-2', createdBy: 'human' });
+  await until(() => stateOf(scheduler, 'coder-2') === 'working');
+  const refused = await cli('remove', 'coder-2');
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, new RegExp(`coder-2 is working on task ${busy}\\. Cancel it first\\.`));
+  assert.equal(store.task(busy)!.owner, 'coder-2');
+  await cli('cancel', String(busy), 'done for today');
+  await until(() => resting(scheduler, 'coder-2'));
+  assert.equal(ok(await cli('remove', 'coder-2')), 'coder-2 removed.\n');
+  assert.deepEqual(store.spawned().map((s) => s.name), ['coder-1']);
+  assert.deepEqual(cfg.agents.map((a) => a.name), ['coder', 'coder-1']);
+  assert.throws(() => tokens.of('coder-2'), /Unknown agent coder-2/);
+  assert.match(ok(await cli('spawn', 'fake', 'coder')), /^coder-3: being created/);
+});
+
+test('from your own MCP client: spawn, inspect, pin, steer, cancel, drain and remove', async () => {
+  const { store, scheduler, file } = await filedHub({ ...solo, port: port++ });
+  const human = await humanClient(file);
+  try {
+  const names = await human.names();
+  for (const t of ['spawn_agent', 'agents', 'pause_agent', 'resume_agent', 'send_message', 'cancel_task', 'drain_agent', 'remove_agent']) assert.ok(names.includes(t), t);
+
+  const made = JSON.parse((await human.call('spawn_agent', { harness: 'fake', role: 'coder', wait: true })).text);
+  assert.equal(made.name, 'coder-1');
+  assert.ok(['idle', 'asleep'].includes(made.state), made.state);
+  const seen = JSON.parse((await human.call('agents')).text);
+  assert.deepEqual(seen.agents.map((a: { name: string; state: string }) => [a.name, a.state]), [['coder', 'asleep'], ['coder-1', made.state]]);
+  assert.deepEqual(seen.capacity, { used: 1, max: 4 });
+  assert.ok(seen.harnesses.some((h: { name: string }) => h.name === 'fake'));
+
+  const queued = JSON.parse((await human.call('add_task', { title: 'fix', spec: 'LEAD-', role: 'coder', agent: 'coder-1' })).text);
+  await until(() => store.task(queued.id)!.status === 'done');
+  assert.equal(store.task(queued.id)!.owner, 'coder-1');
+  assert.match((await human.call('add_task', { title: 'x', spec: 'x', role: 'coder', agent: 'nope' })).text, /No agent "nope" with role "coder"/);
+
+  assert.equal((await human.call('send_message', { to: 'coder-1', body: 'keep the login first' })).text, 'Sent to coder-1.');
+  assert.equal((await human.call('send_message', { to: 'nobody', body: 'x' })).text, 'No agent "nobody".');
+  await until(() => !store.hasUnread('coder-1'));
+
+  const hung = store.createTask({ title: 'hang', spec: 'HANG', role: 'coder', assignee: 'coder-1', createdBy: 'human' });
+  await until(() => store.task(hung)!.prepared === 1);
+  assert.equal((await human.call('cancel_task', { id: hung, reason: 'too slow' })).text, `Task ${hung} cancelled.`);
+  assert.match((await human.call('cancel_task', { id: 99, reason: 'x' })).text, /Task 99 is not open/);
+  await until(() => resting(scheduler, 'coder-1'));
+
+  const drained = JSON.parse((await human.call('drain_agent', { name: 'coder-1' })).text);
+  assert.deepEqual(drained, { name: 'coder-1', state: 'paused' });
+  assert.match((await human.call('drain_agent', { name: 'ghost' })).text, /No agent "ghost"/);
+  await human.call('resume_agent', { name: 'coder-1' });
+  assert.equal((await human.call('remove_agent', { name: 'coder-1' })).text, 'coder-1 removed.');
+  assert.match((await human.call('remove_agent', { name: 'coder' })).text, /not a spawned agent/);
+  assert.deepEqual(store.spawned(), []);
+  } finally { await human.close(); }
+});

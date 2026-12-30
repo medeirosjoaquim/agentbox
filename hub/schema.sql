@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS notes (
 
 CREATE TABLE IF NOT EXISTS agents (
   name TEXT PRIMARY KEY,
-  session_id TEXT
+  session_id TEXT,
+  paused INTEGER NOT NULL DEFAULT 0 -- set by the human; no turn runs until it is cleared
 );
 
 CREATE TABLE IF NOT EXISTS spawned (

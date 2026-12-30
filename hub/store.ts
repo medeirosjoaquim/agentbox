@@ -51,6 +51,10 @@ export class Store {
 
   // --- agents ---
   registerAgent(name: string) { this.run('INSERT OR IGNORE INTO agents (name) VALUES (?)', name); }
+  /** A paused agent gets no turn. Saved, so it stays paused across a hub restart. */
+  setPaused(name: string) { this.run('UPDATE agents SET paused = 1 WHERE name = ?', name); }
+  unpause(name: string) { this.run('UPDATE agents SET paused = 0 WHERE name = ?', name); }
+  isPaused(name: string) { return !!this.get<{ paused: number }>('SELECT paused FROM agents WHERE name = ?', name)?.paused; }
   sessionOf(name: string) {
     return this.get<{ session_id: string | null }>('SELECT session_id FROM agents WHERE name = ?', name)?.session_id ?? null;
   }

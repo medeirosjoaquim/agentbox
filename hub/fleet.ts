@@ -33,6 +33,8 @@ export class Fleet {
 
   capacity() { return { used: this.store.spawned().length, max: this.cfg.maxSpawned }; }
   isCreating(name: string) { return this.creating.has(name); }
+  /** Resolves once the agent's VM is made and it is in the pool. A name that is not being created resolves at once. */
+  ready(name: string) { return this.creating.get(name) ?? Promise.resolve(); }
 
   /** Resolves when no VM is being created. */
   async settled() { await Promise.all(this.creating.values()); }

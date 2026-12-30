@@ -9,7 +9,7 @@ import { NOTE_LIMITS, type Message, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[] };
-type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void> };
+type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void>; paused: boolean; draining?: boolean };
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -74,6 +74,7 @@ export class Scheduler {
     this.workers.push({
       cfg: a, token: this.tokens.of(a.name), acp: null, busy: false, idleSince: Date.now(), retryAt: 0, limited: false, output: '', lastError: null, mail: [],
       up: a.runner === 'msb', // just created, or left running by an earlier run
+      paused: this.store.isPaused(a.name),
     });
   }
 
@@ -98,14 +99,66 @@ export class Scheduler {
     return w.collecting;
   }
 
+  /**
+   * An agent the human paused gets no turn, so mail to it waits. Its current turn ends as it would have: that is
+   * "after its turn". With `now`, the turn is cut off at once: the task is excused that attempt and the mail the turn
+   * had read goes back to unread, so a resume delivers it once. Resolves when the agent is idle.
+   */
+  pause(name: string, now = false): Promise<void> {
+    const w = this.worker(name);
+    this.store.setPaused(name);
+    w.paused = true;
+    w.draining = false;
+    if (!w.busy) return Promise.resolve();
+    if (now) {
+      const task = this.store.currentTask(name);
+      if (task) this.store.markInterrupted(task.id);
+      w.cancelled = !!w.acp && !w.acp.exited;
+      this.log(w, 'paused by the human, its turn cut off');
+      w.acp?.kill();
+    } else this.log(w, 'pausing after its turn');
+    return w.turn ?? Promise.resolve();
+  }
+
+  resume(name: string) {
+    const w = this.worker(name);
+    this.store.unpause(name);
+    w.paused = false;
+    w.idleSince = Date.now();
+  }
+
+  /** The agent finishes its current turn, then is paused: it takes no new work until resumed. Resolves once it is idle. */
+  drain(name: string): Promise<void> {
+    const w = this.worker(name);
+    if (!w.busy) return this.pause(name);
+    w.draining = true;
+    this.log(w, 'draining: no new work after this turn');
+    return w.turn!.then(() => this.pause(name));
+  }
+
+  /** What one agent is doing, for the human. Null for a name that is not known to the hub. */
+  worker(name: string): Worker {
+    const w = this.workers.find((x) => x.cfg.name === name);
+    if (!w) throw new Error(`No agent "${name}".`);
+    return w;
+  }
+
+  /** The state of one agent, in the words of `progress`. */
+  state(w: Worker) {
+    return w.unmade ? 'waiting for its VM' : w.limited ? 'paused (hourly limit)' : w.draining ? 'draining (paused after this turn)'
+      : w.paused ? 'paused' : w.busy ? 'working' : w.acp ? 'idle' : 'asleep';
+  }
+
   /** What each agent is doing, for the orchestrator. */
   progress() {
     return this.workers.map((w) => ({
       name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role,
-      state: w.unmade ? 'waiting for its VM' : w.limited ? 'paused (hourly limit)' : w.busy ? 'working' : w.acp ? 'idle' : 'asleep',
+      state: this.state(w),
       task: this.store.currentTask(w.cfg.name)?.id ?? null,
       turns_last_hour: this.store.turnsLastHour(w.cfg.name),
       last_error: w.lastError,
+      paused: w.paused,
+      unread: this.store.hasUnread(w.cfg.name),
     }));
   }
   /** Mail an agent read during its turn goes back to unread if that turn fails. */
@@ -171,6 +224,7 @@ export class Scheduler {
   private tick() {
     for (const w of this.workers) {
       if (w.busy || Date.now() < w.retryAt) continue;
+      if (w.paused) { this.maybeSleep(w); continue; } // no turn, but its VM may still go down when idle
       // A VM whose creation or setup is not finished may still be removed and made again, with any work done in it.
       const unmade = w.cfg.runner === 'msb' && !!this.store.creation(w.cfg.name);
       if (unmade && !w.unmade) this.log(w, `no turns until its VM is set up. If nothing is creating it, restart the hub or run: npm run cli -- rm ${w.cfg.name}`);
@@ -193,7 +247,8 @@ export class Scheduler {
           if (this.stopped) return; // the hub is shutting down: not the task's fault
           if (!w.cancelled) w.failedAt = Date.now();
           // Redelivered mail skips the attempt count in nextJob, so a turn that had mail is counted here.
-          const task = w.mail.length ? this.store.currentTask(w.cfg.name) : undefined;
+          // Not a turn the human cut off by pausing: that attempt is excused, like one cut off by a shutdown.
+          const task = w.mail.length && !w.cancelled ? this.store.currentTask(w.cfg.name) : undefined;
           if (task && this.store.addAttempt(task.id) >= this.cfg.maxAttempts) this.giveUp(w, task, 'Turns with new messages failed too many times.');
           await w.collecting; // before onError stops the VM: a stopped VM cannot be read from
           const halted = this.onError(w, e);

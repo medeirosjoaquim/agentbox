@@ -1,4 +1,5 @@
-import { createServer, type Server } from 'node:http';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
@@ -6,6 +7,7 @@ import type { AgentConfig, HubConfig } from './config.ts';
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
 import { notify } from './notify.ts';
+import { accepts, newKey, OPERATOR_FILE, runOperator } from './operator.ts';
 import { UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
 import type { Scheduler } from './scheduler.ts';
@@ -178,11 +180,41 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     }));
 }
 
+/** One command from the human, as JSON. Small, so an agent that somehow got here could not flood the hub. */
+const OPERATOR_BODY = 64 * 1024;
+
+/**
+ * The human's commands, checked against the key in `<db>.operator`. Agent tokens are not accepted here, and no
+ * agent is told this key. Answers `{ ok, data }` or `{ ok: false, error }`; 401 for any other key.
+ */
+async function operatorRoute(req: IncomingMessage, res: ServerResponse, deps: HubDeps, key: string) {
+  const reply = (code: number, body: unknown) => res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+  if (!accepts(key, /^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1])) return reply(401, { ok: false, error: 'Not the human.' });
+  if (req.method !== 'POST') return reply(405, { ok: false, error: 'POST only.' });
+  try {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      chunks.push(chunk);
+      if (chunks.reduce((n, c) => n + c.length, 0) > OPERATOR_BODY) return reply(413, { ok: false, error: 'Command too large.' });
+    }
+    const { cmd, args } = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { cmd: string; args?: unknown };
+    reply(200, { ok: true, data: await runOperator(deps, cmd, args) });
+  } catch (e) {
+    reply(200, { ok: false, error: (e as Error).message });
+  }
+}
+
 export function startServer(deps: HubDeps): Promise<Server> {
   const { cfg, tokens } = deps;
+  // Written before anything listens, so a client that connects finds it. A new key per run: one of an earlier run is useless.
+  const key = newKey();
+  const file = OPERATOR_FILE(cfg.db);
+  writeFileSync(`${file}.tmp`, key, { mode: 0o600 });
+  renameSync(`${file}.tmp`, file);
   const http = createServer(async (req, res) => {
     const reject = (code: number) => res.writeHead(code).end();
     try {
+      if (req.url === '/operator') return await operatorRoute(req, res, deps, key);
       if (req.url !== '/mcp') return reject(404);
       const name = tokens.agentFor(/^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '');
       const me = cfg.agents.find((a) => a.name === name);
@@ -201,7 +233,13 @@ export function startServer(deps: HubDeps): Promise<Server> {
     }
   });
   return new Promise((resolve, rejectStart) => {
-    http.once('error', rejectStart);
+    http.once('error', (e) => {
+      // Another hub may own the port and the file: only a key this run wrote is removed.
+      try { if (readFileSync(file, 'utf8') === key) rmSync(file, { force: true }); } catch { /* gone already */ }
+      rejectStart(e);
+    });
     http.listen(cfg.port, '127.0.0.1', () => resolve(http));
+    // With the hub down the key is stale: a client must see the hub is down, not be told it has the wrong key.
+    http.on('close', () => { try { if (readFileSync(file, 'utf8') === key) rmSync(file, { force: true }); } catch { /* gone already */ } });
   });
 }
