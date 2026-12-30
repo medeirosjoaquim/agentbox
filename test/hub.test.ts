@@ -28,7 +28,6 @@ import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs
 import { exportRun, scrub } from '../hub/export.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { gateConfig } from '../scripts/gate-isolation.ts';
-import { NOTE_LIMITS, Store } from '../hub/store.ts';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 import { livePlan, redact } from './kimi-live.ts';
@@ -5563,6 +5562,7 @@ test('two members may use the same key in a room; a key reused for a different m
   assert.throws(() => store.leaveRoom('receipts', 'reviewer'), /You are not a member of room "receipts"\./);
   assert.throws(() => store.leaveRoom('nowhere', 'coder'), /You are not a member of room "nowhere"\./);
   assert.ok(store.isMember('receipts', 'coder'));
+});
 test('kimi-live plan: one kimi VM, tight budgets, disposable repo, PR creation off', () => {
   const plan = livePlan({ dir: '/tmp/kimi-live-x', port: 7791, store: 'kimi', model: 'kimi-k3' });
   const cfg = parseConfig(plan);

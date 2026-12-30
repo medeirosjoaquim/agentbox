@@ -253,8 +253,6 @@ export class Scheduler {
           : this.store.currentTask(w.cfg.name)?.status === 'waiting' ? 'waiting' : w.acp ? 'idle' : 'sleeping VM',
         quiet_ms: w.prompting ? this.quietFor(w) : null,
         stall_ms: this.cfg.stallMs,
-        paused: w.paused,
-        unread: this.store.hasUnread(w.cfg.name),
         task: this.store.currentTask(w.cfg.name)?.id ?? null,
         turns_last_hour: this.store.turnsLastHour(w.cfg.name),
         last_error: w.lastError,
