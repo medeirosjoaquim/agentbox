@@ -1,5 +1,5 @@
 import { ensureVm, listVms, removeVm } from './agents.ts';
-import { CONFIG_PATH, loadConfig } from './config.ts';
+import { CONFIG_PATH, loadConfig, profileSummaries } from './config.ts';
 import { duration } from './format.ts';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
@@ -29,6 +29,7 @@ const USAGE = `usage:
 
   add <role> <title> <spec> [dep,dep]   queue a task
   status                                list tasks, with what each one cost
+  profiles                              the profiles an agent can be given: id, name, mission
   log                                   recent messages
   inbox                                 messages addressed to you
   notes                                 the notes board: id, author, title
@@ -233,6 +234,10 @@ switch (cmd) {
     }));
     break;
   }
+  case 'profiles':
+    if (!Object.keys(cfg.profiles).length) console.log('No profiles in the config. Add them under "profiles" to give agents a mission besides their role.');
+    console.table(profileSummaries(cfg));
+    break;
   case 'log':
     for (const m of store.recentMessages()) console.log(`${m.sender} -> ${m.recipient}: ${printable(m.body)}`);
     break;

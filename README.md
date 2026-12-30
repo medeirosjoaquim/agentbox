@@ -196,6 +196,31 @@ or VM size: those come from `harnesses` in your config. The hub also enforces `m
 It wakes when you write, a task ends or an agent is ready, and after `checkInMs` if work is open but quiet.
 It is also told when you queue or retry a task yourself.
 
+### Profiles
+
+A profile gives an agent a mission and a way of working, besides its role and harness, so two coders can take
+different approaches. The orchestrator lists them with `status` (id, name and mission) and picks one when it spawns:
+`spawn_agent` with `"profile": "cautious-maintainer"`. You see the same list with `npm run cli -- profiles`.
+A listed agent in `agents` takes `"profile"` too.
+
+    "profiles": {
+      "cautious-maintainer": {
+        "name": "Cautious maintainer",
+        "mission": "Keep the code working; change as little as the task allows.",
+        "style": "Small steps, a test for each, and say what you left out.",
+        "communication": "Short reports; name the files you touched.",
+        "expertise": "Legacy code and migrations."
+      },
+      "experimental-profiler": {
+        "name": "Experimental profiler",
+        "mission": "Find out what is slow before changing anything.",
+        "style": "Measure, try boldly, and report numbers."
+      }
+    }
+
+A profile is text for the agent's first task prompt and nothing else. It cannot grant tools or keys, choose hosts,
+change the VM size or override hub limits: those come from the harness and the config, as for any agent.
+
 You always hear back. If a turn that had a message from you sends you nothing, the hub forwards that turn's text.
 If it reaches `maxTurnsPerHour` while something is waiting for it, the hub tells you when it resumes (at most once an hour).
 

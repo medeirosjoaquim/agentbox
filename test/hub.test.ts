@@ -663,6 +663,51 @@ test('hourly turn limit stops new work', async () => {
   assert.equal(store.task(a)!.status, 'ready');
 });
 
+test('a profile is text for the prompt only: it grants no tools, secrets, VM settings or limits', async () => {
+  const profiles = {
+    'cautious-maintainer': { name: 'Cautious maintainer', mission: 'Keep the code working', style: 'Small steps, a test for each', communication: 'Short reports', expertise: 'legacy code' },
+    'experimental-profiler': { name: 'Experimental profiler', mission: 'Find out what is slow', style: 'Try boldly' },
+  };
+  const { cfg, store, tokens, scheduler } = await hub({ ...led, profiles, agents: [agent('coder'), agent('reviewer')], maxTurnsPerHour: 0 });
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const call = (name: string, args: Record<string, unknown>) => lead.callTool({ name, arguments: args });
+  const names = async (token: string) => (await (await client(cfg.port, token)).listTools()).tools.map((t) => t.name).sort();
+
+  // Tools see the id, name and mission; the rest is for the agent's prompt.
+  const status = JSON.parse(((await call('status', {})).content as { text: string }[])[0]!.text) as { profiles: unknown[] };
+  assert.deepEqual(status.profiles, [
+    { id: 'cautious-maintainer', name: 'Cautious maintainer', mission: 'Keep the code working' },
+    { id: 'experimental-profiler', name: 'Experimental profiler', mission: 'Find out what is slow' },
+  ]);
+
+  // Two coders on one harness, one with a profile: the same agent in every way but its name and the profile id.
+  assert.ok(!(await call('spawn_agent', { harness: 'fake', role: 'coder', profile: 'cautious-maintainer' })).isError);
+  assert.ok(!(await call('spawn_agent', { harness: 'fake', role: 'coder' })).isError);
+  const spawned = () => cfg.agents.filter((a) => a.harness && !a.orchestrator);
+  await until(() => spawned().length === 2);
+  const [mine, plain] = spawned();
+  assert.equal(mine!.name, 'coder-1');
+  assert.deepEqual({ profile: mine!.profile }, { profile: 'cautious-maintainer' });
+  const settings = ({ name, profile, ...rest }: { name: string; profile?: string } & Record<string, unknown>) => rest;
+  assert.deepEqual(settings(mine!), settings(plain!));
+  assert.deepEqual(settings(mine!), { ...settings(cfg.agents.find((a) => a.name === 'coder')!), harness: 'fake' });
+  assert.deepEqual(await names(tokens.of('coder-1')), await names(tokens.of('coder-2')));
+  assert.equal(scheduler.progress().find((a) => a.name === 'coder-1')!.profile, 'cautious-maintainer');
+  assert.equal(scheduler.progress().find((a) => a.name === 'coder-2')!.profile, null);
+
+  // The profile goes into the first task prompt as text, and nowhere else that the hub decides.
+  const withProfile = scheduler['profileText']('cautious-maintainer');
+  assert.match(withProfile, /Cautious maintainer \(cautious-maintainer\): Keep the code working\nHow you work: Small steps, a test for each\nHow you communicate: Short reports\nYour expertise: legacy code/);
+  assert.equal(scheduler['profileText'](undefined), '');
+
+  // An unknown profile is refused, and so is a config in which one claims more than text.
+  assert.ok((await call('spawn_agent', { harness: 'fake', role: 'coder', profile: 'no-such-profile' })).isError);
+  assert.equal(scheduler.progress().length, 5);
+  assert.throws(() => parseConfig({ profiles: { p: { name: 'p', mission: 'm', command: ['sh'] } } }), /command/);
+  assert.throws(() => parseConfig({ profiles: { p: { name: 'p', mission: 'm', secrets: {} } } }), /secrets/);
+  assert.throws(() => parseConfig({ ...led, profiles, agents: [agent('coder', { profile: 'no-such-profile' })] }), /profile/);
+});
+
 test('auth, per-agent tools and message limits', async () => {
   const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')], maxMessagesPerTask: 0, maxTurnsPerHour: 0, maxSpawned: 1 });
   await assert.rejects(client(cfg.port, 'wrong'));

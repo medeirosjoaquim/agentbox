@@ -38,12 +38,13 @@ export class Fleet {
   async settled() { await Promise.all(this.creating.values()); }
 
   /** Returns the name at once. The VM is created in the background and the result is announced. */
-  spawn(harness: string, role: string): string {
+  spawn(harness: string, role: string, profile?: string): string {
     if (!this.cfg.harnesses[harness]) throw new Error(`Unknown harness "${harness}". Available: ${Object.keys(this.cfg.harnesses).join(', ')}`);
+    if (profile && !this.cfg.profiles[profile]) throw new Error(`Unknown profile "${profile}". Available: ${Object.keys(this.cfg.profiles).join(', ') || 'none'}`);
     const { used, max } = this.capacity();
     if (used >= max) throw new Error(`Limit of ${max} spawned agents reached. Remove one first.`);
     const name = this.store.addSpawned(harness, role, this.cfg.agents.map((a) => a.name));
-    const agent = agentFromHarness(this.cfg, harness, name, role);
+    const agent = agentFromHarness(this.cfg, harness, name, role, profile);
     const done = ensureVm(agent, this.cfg, this.store, this.scheduler.abort.signal).then(() => {
       this.tokens.add(name);
       this.cfg.agents.push(agent);

@@ -2,7 +2,7 @@ import { createServer, type Server } from 'node:http';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-import type { AgentConfig, HubConfig } from './config.ts';
+import { profileSummaries, type AgentConfig, type HubConfig } from './config.ts';
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
 import { notify } from './notify.ts';
@@ -135,11 +135,12 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
   const id = z.number().int();
   const role = z.string().regex(/^[a-z][a-z0-9-]{0,20}$/).refine((r) => r !== 'orchestrator', 'reserved');
 
-  mcp.registerTool('status', { description: 'Overview: agents and what they are doing, tasks, available harnesses and how many agents you may still spawn.' }, async () => ok({
+  mcp.registerTool('status', { description: 'Overview: agents and what they are doing, tasks, available harnesses and profiles, and how many agents you may still spawn.' }, async () => ok({
     agents: scheduler.progress(),
     creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
     capacity: fleet.capacity(),
     harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind })),
+    profiles: profileSummaries(cfg),
     tasks: store.tasks().slice(-50).map((t) => ({
       id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
       depends_on: store.dependencies(t.id).map((d) => d.id),
@@ -168,9 +169,10 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     ({ id }) => attempt(() => { if (!store.retry(id)) throw new Error('Only failed tasks can be retried.'); return `Task ${id} queued.`; }));
 
   mcp.registerTool('spawn_agent', {
-    description: 'Create an agent in its own VM. Returns its name at once; you are messaged when it is ready.',
-    inputSchema: { harness: z.string(), role },
-  }, ({ harness, role }) => attempt(() => ({ name: fleet.spawn(harness, role) })));
+    description: 'Create an agent in its own VM. Returns its name at once; you are messaged when it is ready. ' +
+      'An optional profile (see status) gives it a mission and a way of working; it changes nothing else.',
+    inputSchema: { harness: z.string(), role, profile: z.string().optional() },
+  }, ({ harness, role, profile }) => attempt(() => ({ name: fleet.spawn(harness, role, profile) })));
 
   mcp.registerTool('remove_agent', { description: 'Delete a spawned agent and its VM. Finished tasks are kept.', inputSchema: { name: z.string() } },
     ({ name }) => attempt(async () => {

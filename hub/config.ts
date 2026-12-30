@@ -3,6 +3,17 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 
+/** What a profile may say: who the agent is and how it works, as text for its prompt. Nothing about tools, secrets or VMs. */
+const Profile = z.object({
+  name: z.string().min(1).max(80),
+  /** What it is here to do, put into its first task prompt. */
+  mission: z.string().min(1).max(2000),
+  /** How it goes about its work, put into its first task prompt. */
+  style: z.string().max(2000).optional(),
+  communication: z.string().max(2000).optional(),
+  expertise: z.string().max(2000).optional(),
+}).strict();
+
 const Agent = z.object({
   name: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
   /** One of the kinds in agents.ts; ignored when `command` is set. */
@@ -14,6 +25,8 @@ const Agent = z.object({
   model: z.string().regex(/^[a-z0-9-]+\/[\w.:-]+$/).optional(),
   /** Set by the hub, from the top-level `orchestrator`. */
   orchestrator: z.literal(false).default(false),
+  /** An id from `profiles`: text for its prompt, nothing else. */
+  profile: z.string().optional(),
   /** msb: inside the microVM called `name`. local: straight on the host, NO isolation. */
   runner: z.enum(['msb', 'local']),
   cwd: z.string().regex(/^\/[\w./-]*$/, 'must be an absolute path without spaces').default('/work'),
@@ -75,6 +88,8 @@ const Config = z.object({
   maxAttempts: z.number().int().default(3),
   maxTurnsPerHour: z.number().int().default(30),
   maxMessagesPerTask: z.number().int().default(30),
+  /** Operator-authored profiles an agent may be given, by id, besides its role and harness. */
+  profiles: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]{0,40}$/), Profile).default({}),
   /** Kinds of agent the orchestrator may spawn. */
   harnesses: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]*$/), Harness).default({}),
   /** Which harness leads. It plans, spawns agents, hands out tasks and reports to you. */
@@ -90,14 +105,19 @@ const Config = z.object({
   .refine((c) => !c.orchestrator || c.harnesses[c.orchestrator], '`orchestrator` must name one of `harnesses`')
   .refine((c) => c.orchestrator || c.agents.length, 'set `orchestrator`, or list at least one agent')
   .refine((c) => c.agents.every((a) => a.kind !== 'custom' || a.command), 'custom agents need a command')
+  .refine((c) => c.agents.every((a) => !a.profile || c.profiles[a.profile]), '`profile` must name one of `profiles`')
   .refine((c) => [...Object.values(c.harnesses), ...c.agents].every(kimiHasModel), 'kimi with KIMI_MODEL_API_KEY also needs `env.KIMI_MODEL_NAME`');
 
 /** `harness` is set by the hub for agents made from a harness; agents listed in `agents` have none. */
 export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean; harness?: string };
 export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: AgentConfig[] };
 
-export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string): AgentConfig =>
-  ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness });
+export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string, profile?: string): AgentConfig =>
+  ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness, ...(profile ? { profile } : {}) });
+
+/** All a profile is to a tool: its id, name and mission. The rest goes into the agent's prompt only. */
+export const profileSummaries = (cfg: HubConfig) =>
+  Object.entries(cfg.profiles).map(([id, p]) => ({ id, name: p.name, mission: p.mission }));
 
 export function parseConfig(raw: unknown): HubConfig {
   const cfg: HubConfig = Config.parse(raw);
