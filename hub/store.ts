@@ -198,6 +198,24 @@ export class Store {
     });
   }
 
+  // --- operations ---
+  /** What an earlier call with this id returned, if the same caller made one. */
+  operation(caller: string, operationId: string) {
+    return this.get<{ action: string; input: string; result: string }>(
+      'SELECT action, input, result FROM operations WHERE caller = ? AND operation_id = ?', caller, operationId) ?? null;
+  }
+  /** Kept for a repeated call. Throws when the id was used for another call. */
+  recordOperation(caller: string, operationId: string, action: string, input: string, result: string) {
+    this.tx(() => {
+      const before = this.operation(caller, operationId);
+      if (before) {
+        if (before.action === action && before.input === input) return;
+        throw new Error(`Operation id "${operationId}" was already used for ${before.action}. Use a new id.`);
+      }
+      this.run('INSERT INTO operations (caller, operation_id, action, input, result) VALUES (?, ?, ?, ?, ?)', caller, operationId, action, input, result);
+    });
+  }
+
   // --- notes ---
   addNote(author: string, title: string, body: string): number {
     return this.tx(() => {

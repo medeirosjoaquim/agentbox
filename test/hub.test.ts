@@ -596,6 +596,41 @@ test('hourly turn limit stops new work', async () => {
   assert.equal(store.task(a)!.status, 'ready');
 });
 
+test('a repeated call with the same operation id returns the first result and acts only once; another call with it is refused', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')], maxTurnsPerHour: 0, maxSpawned: 2 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const call = (c: Client, name: string, args: Record<string, unknown>) => c.callTool({ name, arguments: args });
+  const text = async (c: Client, name: string, args: Record<string, unknown>) => JSON.stringify(await call(c, name, args));
+
+  // A lost response, retried: the same answer, and one message, one agent, one task.
+  const sent = { to: 'reviewer', body: 'once', operationId: 'op-1' };
+  const first = await text(coder, 'send_message', sent);
+  assert.equal(await text(coder, 'send_message', sent), first);
+  assert.equal(store.recentMessages().filter((m) => m.body === 'once').length, 1);
+  const spawned = await text(lead, 'spawn_agent', { harness: 'fake', role: 'coder', operationId: 'op-2' });
+  assert.equal(await text(lead, 'spawn_agent', { harness: 'fake', role: 'coder', operationId: 'op-2' }), spawned);
+  assert.equal(store.spawned().length, 1);
+  const task = { title: 't', spec: 's', role: 'coder', operationId: 'op-3' };
+  const created = await text(lead, 'create_task', task);
+  assert.equal(await text(lead, 'create_task', task), created);
+  assert.equal(store.tasks().length, 1);
+
+  // The id is for one call: another action or other arguments with it is refused, and does nothing.
+  assert.ok((await call(lead, 'create_task', { ...task, spec: 'other' })).isError);
+  assert.ok((await call(lead, 'spawn_agent', { harness: 'fake', role: 'coder', operationId: 'op-3' })).isError);
+  assert.ok((await call(coder, 'send_message', { to: 'reviewer', body: 'again', operationId: 'op-1' })).isError);
+  assert.equal(store.tasks().length, 1);
+  assert.equal(store.spawned().length, 1);
+  assert.equal(store.recentMessages().filter((m) => m.body === 'again').length, 0);
+
+  // Ids are each caller's own, and a refused call keeps the id unused.
+  assert.ok(!(await call(coder, 'send_message', { to: 'reviewer', body: 'mine', operationId: 'op-3' })).isError);
+  await call(lead, 'create_task', { ...task, depends_on: [99], operationId: 'op-4' });
+  assert.ok(!(await call(lead, 'create_task', { ...task, operationId: 'op-4' })).isError);
+  assert.equal(store.tasks().length, 2);
+});
+
 test('auth, per-agent tools and message limits', async () => {
   const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')], maxMessagesPerTask: 0, maxTurnsPerHour: 0, maxSpawned: 1 });
   await assert.rejects(client(cfg.port, 'wrong'));
