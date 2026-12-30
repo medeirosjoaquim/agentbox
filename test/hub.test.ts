@@ -205,6 +205,40 @@ test('mail claimed by a turn the hub died in is delivered again after a restart,
   assert.equal(second.stderr(), '');
 });
 
+test('a committed finish_task survives an immediate hub exit without redelivery', async () => {
+  const { store, scheduler } = await hub();
+  const a = store.createTask({ title: 'x', spec: 'FINISH-HANG', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.prepared === 1);
+  store.send({ from: 'human', to: 'coder', body: 'do it', taskId: null });
+  await until(() => store.task(a)!.status === 'done');
+  await scheduler.stop(); // right after the finish was committed, with the turn still hanging
+  assert.equal(store.task(a)!.summary, 'finished, still hanging');
+  assert.equal(store.hasUnread('coder'), false); // the mail it acted on is settled, even though its turn was cut off
+});
+
+test('a failed turn restores only its own unsettled mail: the orchestrator with no task, and a late inbox reply', async () => {
+  const { store, scheduler } = await hub({ ...led, agents: [agent('coder')] });
+  store.send({ from: 'human', to: 'orchestrator-fake', body: 'CRASH-ONCE', taskId: null });
+  const first = { id: store.lastMessageId() };
+  await until(() => scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.last_error !== null); // the turn failed
+  assert.deepEqual(store.takeUnread('orchestrator-fake').map((m) => m.id), [first.id]); // the same message, not a copy
+  assert.equal(store.hasUnread('coder'), false); // and nobody else's mail was touched
+  // The redelivered turn goes well, with a second message read on the way: neither comes back.
+  store.send({ from: 'human', to: 'orchestrator-fake', body: 'NO-TASK-REPLY', taskId: null });
+  await until(() => store.hasUnread('human'));
+  await until(() => !store.hasUnread('orchestrator-fake') && scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.state !== 'working');
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(store.hasUnread('orchestrator-fake'), false);
+  assert.equal(store.turnsLastHour('orchestrator-fake'), 2);
+
+  // An inbox reply that arrives for a turn that is over belongs to no turn: it is unread again at once.
+  store.send({ from: 'human', to: 'coder', body: 'late', taskId: null });
+  const late = { id: store.lastMessageId() };
+  store.takeUnread('coder');
+  scheduler.delivered('coder', [late.id]);
+  assert.deepEqual(store.takeUnread('coder').map((m) => m.id), [late.id]);
+});
+
 for (const spec of ['HANG', 'HANG-THEN', 'HANG-THEN-HUB']) {
   test(`${spec}: a silent agent is reported once per incident, recovered once, and the turn timeout is unchanged`, async () => {
     const { store } = await hub({ stallMs: 200, tickMs: 20, turnTimeoutMs: 1500, maxAttempts: 1, agents: [agent('coder')] });
@@ -877,6 +911,70 @@ test('a service bot subscribes over the loopback endpoint, receives a request an
   const listed = JSON.parse(((await coder.callTool({ name: 'list_agents', arguments: {} })).content as { text: string }[])[0]!.text);
   assert.ok(listed.some((a: { name: string; bot?: boolean }) => a.name === 'reporter' && a.bot === true));
   await bot.close(); await coder.close();
+});
+
+test('a bot cannot message itself (self-trigger denied)', async () => {
+  const { bots, botHttp } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const token = bots.get('reporter')!.token;
+  const bot = await botClient((botHttp.address() as AddressInfo).port, token);
+  const res = await bot.callTool({ name: 'reply', arguments: { to: 'reporter', body: 'loop' } });
+  assert.ok(res.isError);
+  assert.match((res.content as { text: string }[])[0]!.text, /cannot message yourself/);
+  await bot.close();
+});
+
+test('a bot does not have fleet tools (create_task, spawn_agent, etc.)', async () => {
+  const { bots, botHttp } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const token = bots.get('reporter')!.token;
+  const bot = await botClient((botHttp.address() as AddressInfo).port, token);
+  const fleetTools = ['create_task', 'cancel_task', 'retry_task', 'spawn_agent', 'remove_agent', 'status', 'start_run', 'get_run'];
+  for (const tool of fleetTools) {
+    const res = await bot.callTool({ name: tool, arguments: {} });
+    assert.ok(res.isError, `${tool} should not be available to a bot`);
+    assert.match((res.content as { text: string }[])[0]!.text, /not found/i);
+  }
+  await bot.close();
+});
+
+test('a bot does not have PR tools (open_pr, etc.)', async () => {
+  const { bots, botHttp } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const token = bots.get('reporter')!.token;
+  const bot = await botClient((botHttp.address() as AddressInfo).port, token);
+  const prTools = ['open_pr'];
+  for (const tool of prTools) {
+    const res = await bot.callTool({ name: tool, arguments: {} });
+    assert.ok(res.isError, `${tool} should not be available to a bot`);
+    assert.match((res.content as { text: string }[])[0]!.text, /not found/i);
+  }
+  await bot.close();
+});
+
+test('a bot does not have human MCP access (agent endpoint rejects bot token)', async () => {
+  const { cfg, bots } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const token = bots.get('reporter')!.token;
+  // A bot token must not work on the agent MCP endpoint.
+  const c = new Client({ name: 't', version: '0' });
+  await assert.rejects(
+    c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${cfg.port}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    })),
+    /401|Unauthorized|invalid/i,
+  );
+});
+
+test('a bot cannot impersonate an agent (its token is its identity, not input)', async () => {
+  const { cfg, store, bots, botHttp } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const token = bots.get('reporter')!.token;
+  const bot = await botClient((botHttp.address() as AddressInfo).port, token);
+  // Try to send a message pretending to be the coder agent.
+  const res = await bot.callTool({ name: 'reply', arguments: { to: 'coder', body: 'pretend' } });
+  assert.equal(res.isError, undefined);
+  const sent = Number((res.content as { text: string }[])[0]!.text.match(/message (\d+)/)![1]);
+  // The stored message sender must be the bot's name, not whatever was in the input.
+  const stored = store.message(sent)!;
+  assert.equal(stored.sender, 'reporter');
+  assert.notEqual(stored.sender, 'coder');
+  await bot.close();
 });
 
 test('a bot subscribing to one room leaves mail in another room unread', async () => {

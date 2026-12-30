@@ -96,6 +96,10 @@ async function act(prompt: string) {
   if (prompt.includes('GITPART')) // commits, then the rest of the spec decides; nothing to commit is fine
     execSync('date +%s%N > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login || true');
   if (prompt.includes('CRASH')) process.exit(3);
+  if (prompt.includes('CRASH-ONCE')) { // dies the first time this hub gives it this prompt
+    const marker = `/tmp/agentbox-crashed-${new URL(hub.url).port}`;
+    if (!existsSync(marker)) { writeFileSync(marker, ''); process.exit(3); }
+  }
   if (prompt.includes('FAIL-ONCE')) { // fails, and passes the next time, marked by a file
     const once = join(tmpdir(), 'agentbox-fail-once');
     if (existsSync(once)) return void await call('finish_task', { status: 'done', summary: 'ok now' });
@@ -199,6 +203,11 @@ async function act(prompt: string) {
     await call('finish_task', { status: 'done', summary: 'acted on the mail' });
     process.exit(3);
   }
+  if (prompt.includes('FINISH-HANG')) { // reads mail, finishes the task, then hangs: the hub may exit right after the finish
+    while ((await call('inbox') as any).content[0].text === 'No new messages.') await new Promise((r) => setTimeout(r, 20));
+    await call('finish_task', { status: 'done', summary: 'finished, still hanging' });
+    return void await new Promise(() => {});
+  }
   if (prompt.includes('INBOX-HANG')) { // reads mail, then hangs until cancelled
     while ((await call('inbox') as any).content[0].text === 'No new messages.') await new Promise((r) => setTimeout(r, 20));
     return void await new Promise(() => {});
@@ -219,6 +228,7 @@ async function act(prompt: string) {
     if (q && prompt.includes('tabs or spaces?')) await call('send_message', { to: 'coder', body: 'use tabs', reply_to: Number(q[1]) });
     return;
   }
+  if (prompt.includes('NO-TASK-REPLY')) return void await call('send_message', { to: 'human', body: 'no task, replied' });
   if (/^From reviewer \(.*\):\nuse tabs$/m.test(prompt)) return void await call('finish_task', { status: 'done', summary: 'built with tabs', commit: 'abc1234' });
   const answered = /^From human \(.*re: \d+\):$/m.test(prompt); // the hub delivered the human's answer to its question
   if (prompt.includes('ASK-HUMAN')) { // asks the human, and finishes once the answer resumes the task
