@@ -760,7 +760,7 @@ export class Store {
     if (q.text !== undefined) { where.push('(topic LIKE ? OR body LIKE ? OR evidence_ref LIKE ? OR author LIKE ?)'); args.push(...[q.text, q.text, q.text, q.text].map((t) => `%${t}%`)); }
     if (q.taskId !== undefined) { where.push('task_id = ?'); args.push(q.taskId); }
     if (q.runId !== undefined) { where.push('task_id IN (SELECT task_id FROM run_steps WHERE run_id = ? AND task_id IS NOT NULL)'); args.push(q.runId); }
-    return this.all<Finding>(`SELECT * FROM findings ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`, ...args, q.limit ?? FINDING_LIMITS.search);
+    return this.all<Finding>(`SELECT * FROM findings ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`, ...args, Math.min(q.limit ?? FINDING_LIMITS.search, FINDING_LIMITS.search)); // the cap holds however much is asked for
   }
   /**
    * What a task prompt lists: the current findings of the task, newest first; without any, the newest current findings
