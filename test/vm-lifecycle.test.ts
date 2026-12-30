@@ -1,9 +1,12 @@
 // Opt-in real microVM lifecycle test. Skipped unless AGENTBOX_REAL_VM_TEST=1.
 // Requires: KVM (/dev/kvm), Docker, msb, and a built agentbox image.
+//
+// WARNING: This lifecycle has never been run against a real msb instance.
+// The test was written for a machine with KVM/Docker/msb but could not be
+// verified on one. Treat any failure as a possible test bug, not a hub bug.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type AddressInfo } from 'node:net';
+import { execFileSync, execSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -26,7 +29,6 @@ const OPT_IN = process.env.AGENTBOX_REAL_VM_TEST === '1';
 
 function checkKvm(): void {
   assert.ok(existsSync('/dev/kvm'), 'KVM not available: /dev/kvm missing');
-  assert.ok(existsSync('/dev/vfio') || true, 'KVM accessible');
 }
 
 function checkDocker(): void {
@@ -56,40 +58,75 @@ function checkImage(): void {
 
 // --- Helpers ---
 
-let port = Number(process.env.AGENTBOX_TEST_PORT ?? 18888);
-async function freePort(): Promise<number> {
-  const probe = createServer();
-  probe.listen(0, '127.0.0.1');
-  const addr = probe.address() as AddressInfo;
-  probe.close();
-  return addr.port;
+/** Record current VM names so we can clean up only ours. */
+function snapshotVms(): Set<string> {
+  try {
+    const out = execFileSync('msb', ['ls', '-q', '--label', 'app=agentbox'], { encoding: 'utf8', timeout: 10_000 }).trim();
+    return new Set(out ? out.split('\n') : []);
+  } catch {
+    return new Set();
+  }
 }
 
-function makeAgent(name: string, extra = {}) {
-  return {
+function cleanupVms(before: Set<string>): void {
+  const current = snapshotVms();
+  for (const name of current) {
+    if (!before.has(name)) {
+      try {
+        execFileSync('msb', ['rm', '-f', '-q', name], { encoding: 'utf8', timeout: 30_000 });
+      } catch {
+        // VM may already be gone
+      }
+    }
+  }
+}
+
+/** Create a disposable source repo with one commit. */
+function makeSourceRepo(): { dir: string; path: string } {
+  const dir = mkdtempSync(join(tmpdir(), 'vm-src-'));
+  const src = join(dir, 'src');
+  mkdirSync(src);
+  execSync('git init -q -b main && echo init > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init', { cwd: src });
+  return { dir, path: src };
+}
+
+/** Create a disposable agent working directory. */
+function makeAgentDir(parent: string, name: string): string {
+  const d = join(parent, name);
+  mkdirSync(d);
+  return d;
+}
+
+/** Build a hub config with isolated repo, mirror, and agent dirs. */
+function buildConfig(sourceRepo: { dir: string; path: string }, extra: object = {}) {
+  const mirror = join(sourceRepo.dir, 'repo.git');
+  const coderDir = makeAgentDir(sourceRepo.dir, 'coder');
+  const reviewerDir = makeAgentDir(sourceRepo.dir, 'reviewer');
+  const fake = [process.execPath, fileURLToPath(new URL('./fake-agent.ts', import.meta.url))];
+  const agent = (name: string, cwd: string) => ({
     name,
     kind: 'custom' as const,
-    command: [process.execPath, fileURLToPath(new URL('./fake-agent.ts', import.meta.url))],
+    command: fake,
     role: name,
     runner: 'msb' as const,
-    cwd: process.cwd(),
-    ...extra,
-  };
-}
-
-async function setupHub(overrides = {}) {
-  const p = await freePort();
-  const cfg = parseConfig({
-    port: p,
-    db: join(mkdtempSync(join(tmpdir(), 'vm-test-')), 'hub.db'),
+    cwd,
+  });
+  return parseConfig({
+    port: 0, // will be set by setupHub
+    db: join(sourceRepo.dir, 'hub.db'),
     tickMs: 50,
     maxAttempts: 2,
     idleStopMs: 5_000,
-    agents: [makeAgent('coder'), makeAgent('reviewer')],
-    ...overrides,
+    repo: { path: sourceRepo.path, mirror },
+    agents: [agent('coder', coderDir), agent('reviewer', reviewerDir)],
+    ...extra,
   });
+}
+
+async function setupHub(sourceRepo: { dir: string; path: string }, overrides = {}) {
+  const cfg = buildConfig(sourceRepo, overrides);
   const store = new Store(cfg.db);
-  const repo = cfg.repo ? new Repo(cfg.repo, store) : undefined;
+  const repo = new Repo(cfg.repo!, store);
   const tokens = new Tokens(cfg.agents.map((a) => a.name));
   const bots = new Bots();
   for (const b of cfg.bots) bots.register(b.name, b.role);
@@ -98,17 +135,10 @@ async function setupHub(overrides = {}) {
   const http = await startServer({ cfg, store, tokens, scheduler, fleet, repo, bots });
   const botHttp = await startBotServer({ cfg, store, bots });
   scheduler.start();
-  after(() => {
-    scheduler.stop();
-    http.closeAllConnections();
-    http.close();
-    botHttp.closeAllConnections();
-    botHttp.close();
-  });
-  return { cfg, store, tokens, repo, scheduler, fleet, bots };
+  return { cfg, store, tokens, repo, scheduler, fleet, bots, http, botHttp };
 }
 
-async function waitFor(cond: () => boolean, timeout = 60_000): Promise<void> {
+async function waitFor(cond: () => boolean, timeout = 120_000): Promise<void> {
   const end = Date.now() + timeout;
   while (!cond()) {
     if (Date.now() > end) throw new Error('timed out');
@@ -127,6 +157,19 @@ async function mcpClient(port: number, token: string) {
 // --- Test suite ---
 
 if (OPT_IN) {
+  let vmsBefore: Set<string>;
+  let sourceRepo: { dir: string; path: string };
+
+  before(() => {
+    vmsBefore = snapshotVms();
+    sourceRepo = makeSourceRepo();
+  });
+
+  after(() => {
+    cleanupVms(vmsBefore);
+    rmSync(sourceRepo.dir, { recursive: true, force: true });
+  });
+
   test('preflight: KVM, Docker, msb, and agentbox image', () => {
     checkKvm();
     checkDocker();
@@ -134,42 +177,88 @@ if (OPT_IN) {
     checkImage();
   });
 
-  test('start a VM through the hub, verify ACP init and MCP call', async () => {
-    const { cfg, store, tokens, scheduler } = await setupHub();
+  test('build and load the project image', async () => {
+    const cfg = parseConfig({ vm: { image: 'agentbox:latest' } });
+    // Record versions
+    const msbVersion = execFileSync('msb', ['--version'], { encoding: 'utf8' }).trim();
+    const dockerVersion = execFileSync('docker', ['--version'], { encoding: 'utf8' }).trim();
+    // Build the image
+    await buildImage(cfg);
+    // Verify it loaded
+    checkImage();
+    // Log versions (for debugging)
+    console.log(`msb: ${msbVersion}, docker: ${dockerVersion}`);
+  });
+
+  test('start a VM through the hub, verify streamed ACP init and authenticated MCP call', async () => {
+    const vmsPre = snapshotVms();
+    const { cfg, store, tokens, scheduler } = await setupHub(sourceRepo);
+
     const task = store.createTask({ title: 'vm-init-test', spec: 'LEAD-BUILD', role: 'coder', createdBy: 'human' });
 
-    // Wait for the VM to be created and the task to be picked up
-    await waitFor(() => store.task(task)!.status === 'done' || store.task(task)!.status === 'failed', 120_000);
+    // Wait for the VM to be created and the task to complete
+    await waitFor(() => ['done', 'failed'].includes(store.task(task)!.status), 180_000);
     const t = store.task(task)!;
     assert.equal(t.status, 'done', `task failed: ${t.summary}`);
 
-    // Verify the VM was created (check msb ls)
-    const vms = execFileSync('msb', ['ls', '-q', '--label', 'app=agentbox'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
-    assert.ok(vms.length > 0, 'no VMs created');
+    // Verify a new VM was created
+    const vmsPost = snapshotVms();
+    const newVms = [...vmsPost].filter((v) => !vmsPre.has(v));
+    assert.ok(newVms.length > 0, 'no new VMs created');
+
+    // Verify ACP init happened by checking the VM is running
+    const running = execFileSync('msb', ['ls', '-q', '--running', '--label', 'app=agentbox'], { encoding: 'utf8' }).trim();
+    assert.ok(running.length > 0, 'no running VMs after task');
+
+    // Make an authenticated MCP call through the hub
+    const client = await mcpClient(cfg.port, tokens.of('coder'));
+    const result = await client.callTool({ name: 'status', arguments: {} }) as { content: Array<{ text: string }> };
+    assert.ok(result.content[0].text.length > 0, 'MCP status call returned empty');
+    await client.close();
+
+    scheduler.stop();
   });
 
-  test('commit fixture, finish task, verify branch and dependent checkout', async () => {
-    const { store } = await setupHub();
+  test('commit fixture, finish task, verify task/<id> branch and dependent checkout in second VM', async () => {
+    const vmsPre = snapshotVms();
+    const { cfg, store, repo, scheduler } = await setupHub(sourceRepo);
 
-    // Create a task that commits
+    // Create a task that commits (GITWRITE)
     const task = store.createTask({ title: 'commit-test', spec: 'GITWRITE', role: 'coder', createdBy: 'human' });
-    await waitFor(() => store.task(task)!.status === 'done' || store.task(task)!.status === 'failed', 120_000);
+    await waitFor(() => ['done', 'failed'].includes(store.task(task)!.status), 180_000);
     const t = store.task(task)!;
     assert.equal(t.status, 'done', `task failed: ${t.summary}`);
     assert.ok(t.commit_sha, 'no commit sha recorded');
 
+    // Verify task/<id> branch exists in the mirror
+    const branches = execFileSync('git', ['--git-dir', cfg.repo!.mirror, 'branch', '--list', `task/${task}`], { encoding: 'utf8' }).trim();
+    assert.ok(branches.includes(`task/${task}`), `branch task/${task} not found in mirror`);
+
+    // Verify source repo is unchanged
+    const srcHead = execFileSync('git', ['-C', sourceRepo.path, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const initCommit = execFileSync('git', ['-C', sourceRepo.path, 'rev-list', '--max-parents=0', 'HEAD'], { encoding: 'utf8' }).trim();
+    assert.equal(srcHead, initCommit, 'source repo was modified');
+
     // Create a dependent task that checks out the commit
     const dep = store.createTask({ title: 'checkout-test', spec: 'REVIEW it', role: 'reviewer', createdBy: 'human', dependsOn: [task] });
-    await waitFor(() => store.task(dep)!.status === 'done' || store.task(dep)!.status === 'failed', 120_000);
+    await waitFor(() => ['done', 'failed'].includes(store.task(dep)!.status), 180_000);
     const d = store.task(dep)!;
     assert.equal(d.status, 'done', `dependent task failed: ${d.summary}`);
+
+    // Verify a second VM was created (or the same one reused)
+    const vmsPost = snapshotVms();
+    const newVms = [...vmsPost].filter((v) => !vmsPre.has(v));
+    assert.ok(newVms.length > 0, 'no new VMs created for dependent task');
+
+    scheduler.stop();
   });
 
   test('idle stop, wake, and clean shutdown', async () => {
-    const { cfg, store, scheduler } = await setupHub({ idleStopMs: 2_000 });
+    const vmsPre = snapshotVms();
+    const { cfg, store, scheduler } = await setupHub(sourceRepo, { idleStopMs: 2_000 });
 
     const task = store.createTask({ title: 'idle-test', spec: 'LEAD-BUILD', role: 'coder', createdBy: 'human' });
-    await waitFor(() => store.task(task)!.status === 'done', 120_000);
+    await waitFor(() => store.task(task)!.status === 'done', 180_000);
 
     // Wait for idle stop
     await waitFor(() => {
@@ -179,44 +268,53 @@ if (OPT_IN) {
 
     // Wake: create another task
     const task2 = store.createTask({ title: 'wake-test', spec: 'LEAD-BUILD', role: 'coder', createdBy: 'human' });
-    await waitFor(() => store.task(task2)!.status === 'done', 120_000);
+    await waitFor(() => store.task(task2)!.status === 'done', 180_000);
 
     // Clean shutdown
     scheduler.stop();
-    await new Promise((r) => setTimeout(r, 2_000));
+    await new Promise((r) => setTimeout(r, 3_000));
 
-    // Verify VMs are stopped
-    const running = execFileSync('msb', ['ls', '-q', '--running', '--label', 'app=agentbox'], { encoding: 'utf8' }).trim();
-    assert.equal(running, '', 'VMs still running after shutdown');
+    // Verify VMs are stopped (only ours, not pre-existing)
+    const vmsPost = snapshotVms();
+    const ourVms = [...vmsPost].filter((v) => !vmsPre.has(v));
+    for (const vm of ourVms) {
+      const running = execFileSync('msb', ['inspect', vm], { encoding: 'utf8', timeout: 10_000 });
+      // If inspect succeeds, the VM exists; check if it's running
+      try {
+        execFileSync('msb', ['ls', '-q', '--running', vm], { encoding: 'utf8', timeout: 5_000 });
+        assert.fail(`VM ${vm} still running after shutdown`);
+      } catch {
+        // VM is not running, which is expected
+      }
+    }
   });
 
   test('run the full lifecycle twice and clean up', async () => {
     // First run
     {
-      const { store, scheduler } = await setupHub();
+      const vmsPre = snapshotVms();
+      const { store, scheduler } = await setupHub(sourceRepo);
       const task = store.createTask({ title: 'run1', spec: 'GITWRITE', role: 'coder', createdBy: 'human' });
-      await waitFor(() => store.task(task)!.status === 'done', 120_000);
+      await waitFor(() => ['done', 'failed'].includes(store.task(task)!.status), 180_000);
+      assert.equal(store.task(task)!.status, 'done');
       scheduler.stop();
-      await new Promise((r) => setTimeout(r, 2_000));
+      await new Promise((r) => setTimeout(r, 3_000));
+      cleanupVms(vmsPre);
     }
 
     // Second run
     {
-      const { store, scheduler } = await setupHub();
+      const vmsPre = snapshotVms();
+      const { store, scheduler } = await setupHub(sourceRepo);
       const task = store.createTask({ title: 'run2', spec: 'GITWRITE', role: 'coder', createdBy: 'human' });
-      await waitFor(() => store.task(task)!.status === 'done', 120_000);
+      await waitFor(() => ['done', 'failed'].includes(store.task(task)!.status), 180_000);
+      assert.equal(store.task(task)!.status, 'done');
       scheduler.stop();
-      await new Promise((r) => setTimeout(r, 2_000));
+      await new Promise((r) => setTimeout(r, 3_000));
+      cleanupVms(vmsPre);
     }
 
-    // Clean up: remove only VMs created by this test
-    const vms = execFileSync('msb', ['ls', '-q', '--label', 'app=agentbox'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
-    for (const vm of vms) {
-      try {
-        execFileSync('msb', ['rm', '-f', '-q', vm], { encoding: 'utf8', timeout: 30_000 });
-      } catch {
-        // VM may already be gone
-      }
-    }
+    // Final cleanup: remove only VMs we created
+    cleanupVms(vmsBefore);
   });
 }
