@@ -11,7 +11,12 @@ import type { Tokens } from './tokens.ts';
 export function restoreSpawned(cfg: HubConfig, store: Store) {
   for (const s of store.spawned()) {
     if (cfg.agents.some((a) => a.name === s.name)) continue;
-    if (cfg.harnesses[s.harness]) cfg.agents.push(agentFromHarness(cfg, s.harness, s.name, s.role));
+    if (cfg.harnesses[s.harness]) {
+      // A profile that is gone from the config is not invented: the agent comes back with its harness and role only.
+      const profile = s.profile && cfg.profiles[s.profile] ? s.profile : undefined;
+      if (s.profile && !profile) console.warn(`[hub] ${s.name} has no profile "${s.profile}" any more; it continues without one`);
+      cfg.agents.push(agentFromHarness(cfg, s.harness, s.name, s.role, profile));
+    }
     else console.warn(`[hub] ignoring ${s.name}: harness "${s.harness}" is no longer in the config`);
   }
 }
@@ -43,7 +48,7 @@ export class Fleet {
     if (profile && !this.cfg.profiles[profile]) throw new Error(`Unknown profile "${profile}". Available: ${Object.keys(this.cfg.profiles).join(', ') || 'none'}`);
     const { used, max } = this.capacity();
     if (used >= max) throw new Error(`Limit of ${max} spawned agents reached. Remove one first.`);
-    const name = this.store.addSpawned(harness, role, this.cfg.agents.map((a) => a.name));
+    const name = this.store.addSpawned(harness, role, this.cfg.agents.map((a) => a.name), profile);
     const agent = agentFromHarness(this.cfg, harness, name, role, profile);
     const done = ensureVm(agent, this.cfg, this.store, this.scheduler.abort.signal).then(() => {
       this.tokens.add(name);
