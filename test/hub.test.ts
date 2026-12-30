@@ -689,6 +689,21 @@ test('auth, per-agent tools and message limits', async () => {
   await coder.close(); await lead.close();
 });
 
+test('an idle agent can send only so many messages per hour; the human still can', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')], maxMessagesPerTask: 2 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const send = (c: Client, to: string, body: string) => c.callTool({ name: 'send_message', arguments: { to, body } });
+  const before = store.lastMessageId();
+  for (let i = 0; i < 2; i++) assert.ok(!(await send(coder, 'human', `note ${i}`)).isError);
+  const third = await send(coder, 'orchestrator-fake', 'one too many');
+  assert.ok(third.isError);
+  assert.match((third.content as { text: string }[])[0]!.text, /limit reached.*2 messages without a task in the last hour/);
+  assert.equal(store.lastMessageId(), before + 2); // the third was refused, nothing was sent
+  assert.ok(!(await send(lead, 'coder', 'a reply')).isError); // each sender is counted on its own
+  await coder.close(); await lead.close();
+});
+
 test('a note from one agent is listed in the next task prompt of another, which can read it', async () => {
   const { store } = await hub();
   const a = store.createTask({ title: 'write', spec: 'NOTE-WRITE', role: 'coder', createdBy: 'human' });

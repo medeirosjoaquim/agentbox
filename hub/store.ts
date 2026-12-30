@@ -26,6 +26,7 @@ export const NOTE_LIMITS = { title: 100, body: 4000, count: 100, perAuthor: 20, 
 
 export class Store {
   private db: DatabaseSync;
+  private sends = new Map<string, number[]>(); // send times per agent, ms, for the hourly cap on taskless sends
 
   constructor(path: string) {
     this.db = new DatabaseSync(path);
@@ -242,6 +243,14 @@ export class Store {
     return Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to) VALUES (?, ?, ?, ?, ?)', m.from, m.to, m.taskId, m.body, m.replyTo ?? null).lastInsertRowid);
   }
   message(id: number) { return this.get<Message>('SELECT * FROM messages WHERE id = ?', id); }
+  /** Counts a message an agent sends without a task, and tells how many it sent in the last hour. The limit is per sender; the human and hub events never pass here. */
+  countSend(name: string) {
+    const now = Date.now();
+    const recent = (this.sends.get(name) ?? []).filter((t) => t > now - 3_600_000);
+    recent.push(now);
+    this.sends.set(name, recent);
+    return recent.length;
+  }
   lastMessageId() { return this.get<{ id: number }>('SELECT coalesce(max(id), 0) id FROM messages')!.id; }
   /** The newest of these messages that the human wrote. */
   lastFromHuman(ids: number[]) {
