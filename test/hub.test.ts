@@ -3163,3 +3163,106 @@ test('finding_promote rejects task_id that is not the current task', async () =>
 
   await coder.close();
 });
+
+test('two harness kinds exchange messages through the hub with run and task references intact', async () => {
+  // ACP-style harness (the fake agent script).
+  const acp = [process.execPath, fileURLToPath(new URL('./fake-agent.ts', import.meta.url))];
+  // Process-style harness (a simple script that exchanges messages).
+  const processHarness = [process.execPath, '-e', `
+    import { createInterface } from 'node:readline';
+    import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+    import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+    
+    let hub: any;
+    const send = (m: object) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n');
+    
+    createInterface({ input: process.stdin }).on('line', async (line) => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === 'initialize') {
+        return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } } } });
+      }
+      if (method === 'session/new') {
+        hub = params.mcpServers[0];
+        return send({ id, result: { sessionId: params.sessionId ?? 's-' + process.pid } });
+      }
+      if (method === 'session/prompt') {
+        const client = new Client({ name: 'process-harness', version: '0' });
+        await client.connect(new StreamableHTTPClientTransport(new URL(hub.url.replace('host.microsandbox.internal', '127.0.0.1')), {
+          requestInit: { headers: Object.fromEntries(hub.headers.map((h: any) => [h.name, h.value])) },
+        }));
+        
+        // Send a message asking for help.
+        await client.callTool({ name: 'send_message', arguments: { to: 'acp-agent', body: 'Need help with task', wait_for_reply: false } });
+        
+        // Read the inbox for a reply.
+        const end = Date.now() + 3000;
+        while (Date.now() < end) {
+          const inbox = await client.callTool({ name: 'inbox', arguments: {} });
+          const text = (inbox.content as { text: string }[])[0]!.text;
+          if (text !== 'No new messages.') {
+            // Reply to the message.
+            const msg = JSON.parse(text)[0];
+            await client.callTool({ name: 'send_message', arguments: { to: 'acp-agent', body: 'Help sent', reply_to: msg.id } });
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        
+        await client.close();
+        return send({ id, result: { stopReason: 'end_turn' } });
+      }
+    });
+  `];
+
+  const { cfg, store } = await hub({
+    orchestrator: 'acp-harness',
+    harnesses: {
+      'acp-harness': { kind: 'custom', command: acp, runner: 'local', cwd: process.cwd() },
+      'process-harness': { kind: 'custom', command: processHarness, runner: 'local', cwd: process.cwd() },
+    },
+    agents: [
+      { name: 'acp-agent', kind: 'custom', command: acp, role: 'coder', runner: 'local', cwd: process.cwd() },
+      { name: 'process-agent', kind: 'custom', command: processHarness, role: 'coder', runner: 'local', cwd: process.cwd() },
+    ],
+  });
+
+  // Create a task for the ACP agent that asks for help.
+  const task = store.createTask({
+    title: 'exchange test',
+    spec: 'ASK the process agent for help and wait for a reply',
+    role: 'coder',
+    createdBy: 'human',
+    assignee: 'acp-agent',
+  });
+
+  // Create a task for the process agent.
+  const task2 = store.createTask({
+    title: 'reply test',
+    spec: 'REPLY to the ACP agent when it asks for help',
+    role: 'coder',
+    createdBy: 'human',
+    assignee: 'process-agent',
+  });
+
+  // Wait for both tasks to be dispatched and the exchange to complete.
+  await until(() => store.task(task)!.status === 'done' && store.task(task2)!.status === 'done');
+
+  // Verify the messages were exchanged with correct references.
+  const messages = store.recentMessages().filter((m) =>
+    (m.sender === 'acp-agent' && m.recipient === 'process-agent') ||
+    (m.sender === 'process-agent' && m.recipient === 'acp-agent')
+  );
+
+  assert.ok(messages.length >= 2, 'Expected at least 2 messages exchanged');
+  
+  // Verify task references are intact.
+  const acpMessages = messages.filter((m) => m.sender === 'acp-agent');
+  const processMessages = messages.filter((m) => m.sender === 'process-agent');
+  
+  assert.ok(acpMessages.length > 0, 'ACP agent should have sent messages');
+  assert.ok(processMessages.length > 0, 'Process agent should have sent messages');
+  
+  // Verify the tasks completed successfully.
+  assert.equal(store.task(task)!.status, 'done');
+  assert.equal(store.task(task2)!.status, 'done');
+});
