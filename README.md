@@ -81,6 +81,11 @@ In a second terminal:
 | `wall` | first turn to finish (or now), including waiting, gaps before a retry and hub downtime |
 | `outcome` | `done`, `failed` (the agent said so), `gave_up` (too many attempts) or `cancelled` |
 
+Under the table, every `ready` or `waiting` task gets a `blocked_by` line (the orchestrator sees the same text as `blocked_by`
+in its `status` tool): the prerequisites it waits for, with their states, and what a failed one needs (`retry` or cancel);
+a missing role, or an agent it is pinned to that no longer exists; or capacity, marked as temporary. The CLI cannot see what
+the agents are doing, so for capacity it only lists who has the role.
+
 A turn that helps another task, such as answering a message, is counted on the helper's own task, the one it owns.
 Mail turns without a task are not counted. The orchestrator's own turns are not part of any task either.
 
@@ -141,11 +146,35 @@ titles, before the task itself, marked as information from other agents, not ord
   prints one in full, and `npm run cli -- note rm <id>` deletes it. Agents have no delete tool.
 - Notes stay in the database across goals; deleting `hub.db*` clears them, along with all tasks and messages.
 
+### Limits for the whole run
+
+`maxTurnsPerHour` limits each agent on its own. To cap what a run may spend over every agent, the lead included, set
+`limits` in the config:
+
+    "limits": { "turns": 200, "minutes": 120, "cost": 10 }
+
+Leave any of the three out for no such limit. `cost` is a ceiling you set; the hub cannot measure what a turn costs,
+so it reports that value as unknown, never as spent. A turn is taken from the budget only when an agent has one to
+do, so idle agents cost nothing. When a limit is reached, the run is paused: no agent gets a turn, the human is told
+once, and the pause is saved, so it outlives a hub restart. You decide what happens next:
+
+    npm run cli -- budget                                  # turns and time used against the limits
+    npm run cli -- budget limits --turns 300 --minutes 60   # raise or lower them; what you leave out stays
+    npm run cli -- budget resume                           # let it go on
+    npm run cli -- budget new                              # end this run; the next turn opens one with a fresh budget
+
+The lead sees the same budget as `budget` in `status`.
+
 For a conversation several agents should see, there are rooms: `room_open` names a room and its first members,
 `room_post` writes to it (with `reply_to`, as a correction under an earlier message), `room_history` reads what came
+after the last id read, `room_join` lets a latecomer in, `room_leave` exits a room you are in, and `room_list`
+shows the rooms you are a member of. Only members read and post; the author is always the caller. Nothing in a
+room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay across hub restarts.
 after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the
-caller. Nothing in a room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay
-across hub restarts. A `room_post` with a `key` is stored once, so it can be sent again after a lost reply.
+caller. A post wakes nobody, so agents read rooms between major steps; only a post that says `@name` of a member
+queues a turn for that agent, never for the author. What was read is kept per agent (`room_list` counts unread per
+room). Rooms, their messages and the unread state stay across hub restarts. A `room_post` with a `key` is stored once,
+so it can be sent again after a lost reply.
 
 Agents and the human promote observations into scoped findings with `finding_promote`. A finding ties a fact to a task,
 records who wrote it, and can link to the message it came from or to an older finding it replaces.
@@ -171,6 +200,13 @@ next turn, or when the wait ends.
 ## Working on agentbox
 
     npm run typecheck && npm test   # no VM, key or network needed
+
+The opt-in real VM lifecycle test (`test/vm-lifecycle.test.ts`) runs only when `AGENTBOX_REAL_VM_TEST=1` is set.
+It requires KVM, Docker, `msb` and a loaded `agentbox:latest` image. When the variable is not set, the test
+file is skipped and `npm test` stays offline. **Note:** this lifecycle has never been run against a real msb
+instance; treat any failure as a possible test bug, not a hub bug.
+
+    AGENTBOX_REAL_VM_TEST=1 npm test   # runs the real VM test (needs KVM, Docker, msb, image)
 
 Coding agents started in this folder find skills in `.agents/skills/` (`.claude/skills` links to it): `run-tests`,
 `run-hub-demo` and `run-hub-vm`. Pi loads them only after you trust the project. Open work is in `TODO.SPEC.md`.
@@ -241,6 +277,8 @@ is reported to you once per incident, with when its turn ends, and once more whe
 step in: the turn still ends at `turnTimeoutMs` and the task is retried as usual. An agent whose task waits for an answer,
 is paused or has its VM stopped is never reported.
 If it reaches `maxTurnsPerHour` while something is waiting for it, the hub tells you when it resumes (at most once an hour).
+Two idle agents that keep replying to each other are stopped after `maxReplyLoop` messages in a row: the next reply is
+refused, `status` shows why on both, and you are told once. Your message to either of them ends the stop.
 
 When a turn is cut off (cancel, `turnTimeoutMs`) or fails, the hub stops the agent's VM, so no command it
 started keeps running; Ctrl-C on the hub stops every agent's VM. Files and the saved session stay
@@ -272,6 +310,12 @@ When a step fails, the steps behind it are blocked and you are told once, with t
 `run <id>`, and `runs`, `get_run`, `decide_run`, `retry_run` and `cancel_run` in your MCP client, show the current
 step, the blockers and the next action from the database alone, so they work while the hub or the orchestrator is down.
 Tasks outside a run are not affected.
+
+To share how a run went, `npm run cli -- run export <run> [file]` (and `export_run` in your MCP client) writes a redacted
+document: the run, its steps and tasks with states and commits, a timeline of turns, finishes and messages, message counts
+and sizes, and turn time per agent and harness. Message bodies, specs, summaries, questions and answers never leave the
+database; the goal and the titles are kept as one line, cut to 200 characters, with anything that looks like a credential
+replaced. Usage and cost are marked unknown: the hub measures time only.
 
 **Recovery contract.** Everything about a run lives in `hub.db` (`runs`, `run_steps`): the plan and its version, each
 step's state, attempts, outputs, wake-up time and answer, and the run's result. A step's task, the question to you and
