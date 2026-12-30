@@ -2707,7 +2707,10 @@ test('the sweep removes temp folders of the old naming too, and only those nobod
   const dead = spawnSync('true').pid!;
   const folder = (name: string) => { mkdirSync(join(tmp, name)); return name; };
   const gone = [folder('agentbox-3aFg7h'), folder(`agentbox-${dead}-Zx9yKb`)]; // before the pid was in the name, and of a dead process
-  const kept = [folder(`agentbox-${process.pid}-Qw8rTt`), folder('hub-abc123'), folder('agentbox')];
+  // Not the hub's: a checkout in the temp dir under a similar name, with a file in it the hub never makes (#258).
+  const checkout = folder('agentbox-dev-20261230T171308Z'); writeFileSync(join(tmp, checkout, 'package.json'), '{}');
+  const withOther = folder('agentbox-Zz0Yy1'); writeFileSync(join(tmp, withOther, 'notes.txt'), 'not the hub\'s');
+  const kept = [folder(`agentbox-${process.pid}-Qw8rTt`), folder('hub-abc123'), folder('agentbox'), checkout, withOther];
   process.env.TMPDIR = tmp;
   try { await sweepSecretDirs(); } finally { delete process.env.TMPDIR; }
   assert.deepEqual(readdirSync(tmp).sort(), kept.sort());
