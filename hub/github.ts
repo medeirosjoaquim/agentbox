@@ -33,7 +33,7 @@ export function quote(text: string) {
 
 const section = (t: Task) => `**Task ${t.id}** (${t.role}, ${t.owner}): ${quote(t.title)}\n\n${quote(t.summary ?? '')}`;
 
-/** Push a finished task's branch and open a PR for it. Safe to run again: it returns the existing PR. */
+/** Push a finished task's branch and open a PR for it. Safe to run again: the attempt is recorded first, and a retry returns the PR that may already exist. */
 export async function openPr(cfg: HubConfig, store: Store, repo: Repo, taskId: number, opts: { allowWorkflows?: boolean } = {}): Promise<string> {
   const task = store.task(taskId);
   if (!task) throw new Error(`No task ${taskId}`);
@@ -42,12 +42,15 @@ export async function openPr(cfg: HubConfig, store: Store, repo: Repo, taskId: n
   // A review has no commit of its own. Name the PR after the work it approved.
   const subject = !task.commit_sha && deps.length === 1 ? deps[0]! : task;
 
-  const { url, branch } = await repo.publish(taskId, subject.id, !!opts.allowWorkflows);
+  const { url, branch } = await repo.publish(taskId, subject.id, !!opts.allowWorkflows); // pushes nothing new, but checks the branch again
   const target = cfg.github.repo ?? repoFromUrl(url);
+  const prior = store.prAttempt(taskId);
+  if (prior && prior !== branch) throw new Error(`Task ${taskId} already asked for a PR from ${prior}, not ${branch}.`);
   const existing = await gh(['pr', 'list', '--repo', target, '--head', branch, '--state', 'all', '--json', 'url', '--jq', '.[0].url // ""']);
-  if (existing) return existing;
+  if (existing) return existing; // a retry of a call whose reply was lost, or a PR opened by hand
 
   const body = ['Written by AI agents through agentbox. Review before merging.', section(subject), ...(subject === task ? [] : [section(task)])].join('\n\n');
+  store.recordPrAttempt(taskId, branch); // before gh: if the reply is lost, the retry above finds this PR
   return gh(['pr', 'create', '--repo', target, '--head', branch, '--base', cfg.repo!.branch,
     `--title=${subject.title.replace(/\s+/g, ' ')}`, '--body-file', '-', ...(cfg.github.draft ? ['--draft'] : [])], body);
 }
