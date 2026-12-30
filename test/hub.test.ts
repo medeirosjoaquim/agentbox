@@ -660,7 +660,7 @@ test('the human CLI lists, shows and deletes notes', () => {
   const config = join(dir, 'hub.config.json');
   writeFileSync(config, JSON.stringify({ db, agents: [agent('coder')] }));
   const store = new Store(db);
-  store.addNote('coder', 'build tip', 'run make first\x1b[2J');
+  store.addNote('coder', 'build tip', 'run make first\x1b[2J done\x07');
   store.addNote('reviewer', 'other', 'body two');
   store.close();
 
@@ -675,8 +675,8 @@ test('the human CLI lists, shows and deletes notes', () => {
   const show = cli('note', 'show', '1');
   assert.equal(show.status, 0, show.stderr);
   assert.match(show.stdout, /#1 by coder/);
-  assert.match(show.stdout, /run make first\\u\{1b\}\[2J/, 'control characters are shown as escapes');
-  assert.doesNotMatch(show.stdout, /\x1b/);
+  assert.match(show.stdout, /run make first done\\u\{7\}\n/, 'escape sequences are removed; other control characters are shown as escapes');
+  assert.doesNotMatch(show.stdout, /\x1b|2J/);
 
   assert.equal(cli('note', 'rm', '1').status, 0);
   assert.equal(cli('note', 'rm', '1').status, 1, 'deleting twice fails');
@@ -1399,6 +1399,51 @@ test('the human is told once when the orchestrator is paused and something waits
   assert.equal(from, 'hub');
   assert.match(body!, /^orchestrator-fake reached its limit of 1 turns per hour and is paused\. It resumes about \d\d:\d\d /);
 });
+
+test('log, inbox, chat and status print agent text without terminal commands', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cli-text-'));
+  const config = join(dir, 'hub.config.json');
+  writeFileSync(config, JSON.stringify({ ...led, db: 'hub.db' }));
+  const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args],
+    { env: { ...process.env, HUB_CONFIG: config }, encoding: 'utf8', input: '', timeout: 20_000 });
+  const store = new Store(join(dir, 'hub.db'));
+  // Colour, a window title and a hyperlink, then control characters outside any sequence.
+  const body = 'plain \x1b[31mred\x1b[0m\n\x1b]0;pwned\x07\x1b]8;;http://evil\x1b\\link\x1b]8;;\x1b\\ end \x07\r\u202e';
+  const shown = 'plain red\nlink end \\u{7}\\u{d}\\u{202e}';
+  const safe = (out: string, what: string) => {
+    assert.doesNotMatch(out, /\\u\{1b\}|\[31m|\[0m|pwned|evil/, `${what}: escape sequences are removed`);
+    assert.doesNotMatch(out.replaceAll('\n', ''), /\p{C}/u, `${what}: no control or invisible character reaches the terminal`);
+  };
+  const send = () => store.send({ from: 'orchestrator-fake', to: 'human', body, taskId: null });
+
+  send();
+  const log = cli('log');
+  assert.equal(log.status, 0, log.stderr);
+  assert.ok(log.stdout.includes(`orchestrator-fake -> human: ${shown}\n`), JSON.stringify(log.stdout));
+  safe(log.stdout, 'log');
+  store.takeUnread('human'); // `log` leaves mail unread, and `inbox` prints all that is
+
+  send(); // `inbox` marks what it prints as read, so each command gets its own message
+  const inbox = cli('inbox');
+  assert.equal(inbox.status, 0, inbox.stderr);
+  assert.equal(inbox.stdout, `orchestrator-fake: ${shown}\n`);
+  safe(inbox.stdout, 'inbox');
+
+  send();
+  const chat = cli('chat');
+  assert.equal(chat.status, 0, chat.stderr);
+  assert.ok(chat.stdout.includes('Talking to orchestrator-fake.'), chat.stdout);
+  assert.ok(chat.stdout.includes(`orchestrator-fake: ${shown}\n`), JSON.stringify(chat.stdout));
+  safe(chat.stdout, 'chat');
+
+  store.createTask({ title: 'Fix \x1b[2J\x1b[31mlogin\x1b[0m\x1b]0;pwned\x07 now', spec: 'x', role: 'coder', createdBy: 'orchestrator-fake' });
+  store.close();
+  const status = cli('status');
+  assert.equal(status.status, 0, status.stderr);
+  assert.ok(status.stdout.includes('Fix login now'), JSON.stringify(status.stdout));
+  safe(status.stdout, 'status');
+});
+
 
 /** A project repo with one commit, a folder for the coder's own repo and one for the orchestrator's. */
 function gitProject() {
