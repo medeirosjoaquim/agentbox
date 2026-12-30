@@ -78,7 +78,7 @@ pull request and on every push to `main`.
 
 - **New agent kind:** add it to `KINDS` in `hub/agents.ts` and to the enum in `hub/config.ts`, then pin its CLI
   in `template/Dockerfile`. Check over ACP that it reports `mcpCapabilities.http`; if not, it needs a `setup`
-  command like Pi's.
+  command like Pi's. Set `steer: true` only once you have checked over ACP that it answers `session/steer` during an open turn.
 - **New hub tool:** register it in `toolsFor` in `hub/server.ts` (`leadTools` if only the orchestrator may use it) and cover it in `test/hub.test.ts`.
 - **New `msb` flag:** confirm it with `msb <command> --help`. The CLI is beta and its flags change.
 

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AcpAgent, type AgentChannel } from './acp.ts';
 import { DurableAgent } from './durable.ts';
-import { hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
+import { canSteer, hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
 import type { AgentConfig, HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
 import { checkBlockers } from './blockers.ts';
@@ -14,6 +14,8 @@ import type { Tokens } from './tokens.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[] };
 type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void> };
+    /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
+    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean };
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -51,6 +53,40 @@ The project's main branch is checked out here for reading. Task branches are ava
 - Answer every message from the human with send_message to "human": the human does not see your turn text.
 - Also tell the human when a goal is finished, or when you need a decision, the same way.`;
 
+const clock = (hhmm: string) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3));
+const two = (n: number) => String(n).padStart(2, '0');
+/** "HH:MM" of `ms` in the heartbeat's zone, or the host's. */
+const zoneTime = (ms: number, tz?: string) => {
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(ms));
+  const get = (type: string) => parts.find((p) => p.type === type)!.value;
+  return { text: `${get('hour')}:${get('minute')}`, minutes: Number(get('hour')) * 60 + Number(get('minute')) };
+};
+
+/**
+ * When the next heartbeat turn of `a` would be due, counting from `now`; null without a `heartbeat`.
+ * A due time inside the quiet hours moves to their end. In memory only: nothing is scheduled yet (1/3 of #67).
+ */
+export function nextHeartbeat(a: AgentConfig, now = Date.now()): number | null {
+  const h = a.heartbeat;
+  if (!h) return null;
+  let due = now + h.intervalMinutes * 60_000;
+  if (h.quietHours) {
+    const from = clock(h.quietHours.from);
+    const to = clock(h.quietHours.to);
+    const local = zoneTime(due, h.timezone).minutes;
+    // Quiet from `from` up to, not including, `to`; a window that passes midnight wraps.
+    const inside = from < to ? local >= from && local < to : local >= from || local < to;
+    if (inside) due += ((to - local + 1440) % 1440) * 60_000;
+  }
+  return due;
+}
+
+/** For `status`: "next heartbeat at HH:MM" in the heartbeat's zone, or "disabled". */
+export function heartbeatStatus(a: AgentConfig, now = Date.now()): string {
+  const due = nextHeartbeat(a, now);
+  return due === null ? 'disabled' : `next heartbeat at ${zoneTime(due, a.heartbeat?.timezone).text}${a.heartbeat?.timezone ? ` (${a.heartbeat.timezone})` : ''}`;
+}
+
 const formatMail = (mail: Message[]) =>
   mail.map((m) => {
     const details = [`message ${m.id}`, m.task_id ? `task ${m.task_id}` : '', m.reply_to ? `re: ${m.reply_to}` : ''].filter(Boolean).join(', ');
@@ -82,7 +118,7 @@ export class Scheduler {
     this.store.registerAgent(a.name);
     this.workers.push({
       cfg: a, token: this.tokens.of(a.name), acp: null, busy: false, idleSince: Date.now(), retryAt: 0, limited: false, output: '', lastError: null, mail: [],
-      up: a.runner === 'msb', // just created, or left running by an earlier run
+      lastActivity: 0, turnStarted: 0, prompting: false, stalled: false, up: a.runner === 'msb', // just created, or left running by an earlier run
     });
   }
 
@@ -121,7 +157,22 @@ export class Scheduler {
       task: this.store.currentTask(w.cfg.name)?.id ?? null,
       turns_last_hour: this.store.turnsLastHour(w.cfg.name),
       last_error: w.lastError,
+      heartbeat: heartbeatStatus(w.cfg),
     }));
+  }
+  /**
+   * Bring an urgent message to a busy agent at once, where its harness can be steered. It is marked delivered and
+   * read, so the next turn does not bring it again. Returns whether it was steered; otherwise it stays queued mail.
+   */
+  async steer(id: number, to: string, text: string): Promise<boolean> {
+    const w = this.workers.find((x) => x.cfg.name === to);
+    if (!w?.busy || !w.acp || w.acp.exited || !canSteer(w.cfg)) return false;
+    try { await w.acp.steer(text); }
+    catch (e) { this.log(w, `urgent message ${id} not steered, it waits for the next turn: ${(e as Error).message}`); return false; }
+    this.store.delivered(id);
+    this.store.markRead(id);
+    this.log(w, `urgent message ${id} steered into the turn`);
+    return true;
   }
   /** Mail an agent read during its turn goes back to unread if that turn fails. */
   delivered(name: string, ids: number[]) { this.workers.find((w) => w.cfg.name === name)?.mail.push(...ids); }
@@ -188,6 +239,7 @@ export class Scheduler {
     try { checkBlockers(this.cfg, this.store); } catch (e) { console.log(`[hub] blockers not checked: ${(e as Error).message}`); }
     try { advanceRuns(this.cfg, this.store); } catch (e) { console.log(`[hub] runs not advanced: ${(e as Error).message}`); }
     for (const w of this.workers) {
+      this.checkStall(w);
       if (w.busy || Date.now() < w.retryAt) continue;
       // A VM whose creation or setup is not finished may still be removed and made again, with any work done in it.
       const unmade = w.cfg.runner === 'msb' && !!this.store.creation(w.cfg.name);
@@ -219,6 +271,34 @@ export class Scheduler {
         })
         .finally(() => { w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); w.collecting = undefined; }); // a later turn must not wait on this one's collection
     }
+  }
+
+  /** The agent called a hub tool: a sign of life. */
+  activity(name: string) {
+    const w = this.workers.find((x) => x.cfg.name === name);
+    if (w) this.seen(w);
+  }
+  /** The agent was seen doing something: text or a tool call over ACP, or a hub tool. Ends a stall incident. */
+  private seen(w: Worker) {
+    w.lastActivity = Date.now();
+    if (!w.stalled) return;
+    w.stalled = false;
+    this.store.send({ from: 'hub', to: 'human', taskId: this.store.currentTask(w.cfg.name)?.id ?? null,
+      body: `${w.cfg.name} is active again after ${Math.round(this.cfg.stallMs / 60_000)} min without a sign of life.` });
+  }
+  /** One alert per incident. Waiting, paused and sleeping agents have no open turn, so they are never suspect. */
+  private checkStall(w: Worker) {
+    if (w.stalled) return;
+    if (!w.prompting) { w.lastActivity = Date.now(); return; } // nothing is expected from it
+    if (Date.now() - w.lastActivity < this.cfg.stallMs) return;
+    w.stalled = true;
+    const task = this.store.currentTask(w.cfg.name);
+    const minutes = Math.round(this.cfg.stallMs / 60_000);
+    const ends = new Date(w.turnStarted + this.cfg.turnTimeoutMs).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
+    this.log(w, `no activity for ${minutes} min: telling the human once`);
+    this.store.send({ from: 'hub', to: 'human', taskId: task?.id ?? null,
+      body: `${w.cfg.name} may be stuck: no text or tool call for ${minutes} min while working on ${task ? `task ${task.id} "${task.title}"` : 'its turn'}. `
+        + `The hub waits: the turn is ended at ${ends} and its task retried as usual. Cancel the task if it should not go on. You are told when it is active again.` });
   }
 
   /** Record a turn spent on a task. Returns the function that ends it. Database errors are logged, never thrown. */
@@ -313,8 +393,9 @@ export class Scheduler {
     const acp = await this.connect(w, job.task);
     w.output = '';
     let gap = false;
-    acp.onBreak = () => { gap = true; };
+    acp.onBreak = () => { gap = true; this.seen(w); };
     acp.onText = (t) => {
+      this.seen(w);
       w.output = (w.output + (gap && w.output ? ' | ' : '') + t).slice(-4000);
       gap = false;
     };
@@ -336,7 +417,13 @@ export class Scheduler {
   private async request(w: Worker, acp: AgentChannel, prompt: string, taskId: number | null, requestId: string = randomUUID()) {
     if (w.cfg.durable) this.store.beginRequest(w.cfg.name, requestId, taskId, prompt);
     const before = this.store.lastMessageId();
-    const reason = await acp.prompt(prompt, this.cfg.turnTimeoutMs, requestId);
+    // The prompt started: the turn has turnTimeoutMs left from now, whatever happens. A sign of life never extends it.
+    w.turnStarted = Date.now();
+    w.prompting = true;
+    this.seen(w);
+    let reason = '';
+    try { reason = await acp.prompt(prompt, this.cfg.turnTimeoutMs, requestId); }
+    finally { w.prompting = false; w.stalled = false; } // the incident ended with the turn
     if (w.cfg.durable) this.store.endRequest(w.cfg.name);
     this.log(w, `turn ended (${reason}) ${tail(oneLine(w.output), 300)}`);
     w.lastError = null;

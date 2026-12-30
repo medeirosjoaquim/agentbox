@@ -15,9 +15,15 @@ export type TaskMetrics = {
 export type Message = {
   id: number; sender: string; recipient: string; task_id: number | null;
   body: string; reply_to: number | null; created_at: number; read_at: number | null;
+  urgent: 0 | 1; sent_ms: number | null; delivered_ms: number | null;
 };
+export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms'>;
 
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
+export type Finding = {
+  id: number; author: string; task_id: number | null; topic: string; body: string;
+  evidence_ref: string | null; supersedes: number | null; created_at: number; archived_at: number | null;
+};
 export type RunStatus = 'active' | 'waiting' | 'blocked' | 'done' | 'cancelled';
 export type StepKind = 'work' | 'review' | 'decision' | 'timer';
 export type StepStatus = 'pending' | 'queued' | 'running' | 'waiting' | 'fixing' | 'done' | 'failed' | 'blocked' | 'cancelled';
@@ -40,6 +46,7 @@ export const NOTE_LIMITS = { title: 100, body: 4000, count: 100, perAuthor: 20, 
 
 export class Store {
   private db: DatabaseSync;
+  private sends = new Map<string, number[]>(); // send times per agent, ms, for the hourly cap on taskless sends
   /** Transactions nest: an inner one is saved by the outer commit, or undone with its rollback. */
   private depth = 0;
 
@@ -333,12 +340,52 @@ export class Store {
   /** Human only: the CLI calls this; no agent tool does. */
   deleteNote(id: number) { return Number(this.run('DELETE FROM notes WHERE id = ?', id).changes) > 0; }
 
+  // --- findings ---
+  /**
+   * Promote a finding. `author` is always the token owner (never from tool input).
+   * `body` must already be checked for DM privacy by the caller (server.ts).
+   * Returns the new finding's id.
+   */
+  addFinding(f: {
+    author: string; taskId: number | null; topic: string; body: string;
+    evidenceRef?: string | null; supersedes?: number | null;
+  }): number {
+    return Number(this.run(
+      'INSERT INTO findings (author, task_id, topic, body, evidence_ref, supersedes) VALUES (?, ?, ?, ?, ?, ?)',
+      f.author, f.taskId, f.topic, f.body, f.evidenceRef ?? null, f.supersedes ?? null).lastInsertRowid);
+  }
+  finding(id: number) { return this.get<Finding>('SELECT * FROM findings WHERE id = ?', id); }
+  /** Active findings for a task (not archived), newest first, up to `limit`. */
+  findingsFor(taskId: number, limit = 20) {
+    return this.all<Finding>(
+      'SELECT * FROM findings WHERE task_id = ? AND archived_at IS NULL ORDER BY id DESC LIMIT ?', taskId, limit);
+  }
+  archiveFinding(id: number) {
+    return Number(this.run('UPDATE findings SET archived_at = unixepoch() WHERE id = ? AND archived_at IS NULL', id).changes) > 0;
+  }
+
   // --- messages ---
-  /** Returns the new message's id. */
-  send(m: { from: string; to: string; body: string; taskId: number | null; replyTo?: number | null }): number {
-    return Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to) VALUES (?, ?, ?, ?, ?)', m.from, m.to, m.taskId, m.body, m.replyTo ?? null).lastInsertRowid);
+  /** Returns the new message's id. `urgent` asks for delivery during the recipient's turn, where its harness allows that. */
+  send(m: { from: string; to: string; body: string; taskId: number | null; replyTo?: number | null; urgent?: boolean }): number {
+    return Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to, urgent, sent_ms) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      m.from, m.to, m.taskId, m.body, m.replyTo ?? null, m.urgent ? 1 : 0, m.urgent ? Date.now() : null).lastInsertRowid);
+  }
+  /** An urgent message reached the agent, steered into its turn or read between turns. */
+  delivered(id: number) { this.run('UPDATE messages SET delivered_ms = ? WHERE id = ?', Date.now(), id); }
+  /** Urgent messages of this run and earlier ones, newest last, with how long each took to arrive (`null` while queued). */
+  urgent(sinceMs: number) {
+    return this.all<UrgentMessage>('SELECT id, sender, recipient, task_id, body, sent_ms, delivered_ms FROM messages WHERE urgent = 1 AND sent_ms >= ? ORDER BY id', sinceMs)
+      .map((m) => ({ ...m, state: m.delivered_ms === null ? 'queued' as const : 'delivered' as const, latency_ms: m.delivered_ms === null ? null : m.delivered_ms - m.sent_ms! }));
   }
   message(id: number) { return this.get<Message>('SELECT * FROM messages WHERE id = ?', id); }
+  /** Counts a message an agent sends without a task, and tells how many it sent in the last hour. The limit is per sender; the human and hub events never pass here. */
+  countSend(name: string) {
+    const now = Date.now();
+    const recent = (this.sends.get(name) ?? []).filter((t) => t > now - 3_600_000);
+    recent.push(now);
+    this.sends.set(name, recent);
+    return recent.length;
+  }
   lastMessageId() { return this.get<{ id: number }>('SELECT coalesce(max(id), 0) id FROM messages')!.id; }
   /** The newest of these messages that the human wrote. */
   lastFromHuman(ids: number[]) {
@@ -356,12 +403,16 @@ export class Store {
   /** `then` runs in the same transaction, so a reply taken is also acted on, or neither. */
   takeUnread(to: string, then?: (mail: Message[]) => void) {
     return this.tx(() => {
-      const mail = this.all<Message>('UPDATE messages SET read_at = unixepoch() WHERE recipient = ? AND read_at IS NULL RETURNING *', to)
+      const now = Date.now();
+      const mail = this.all<Message>(`UPDATE messages SET read_at = unixepoch(), delivered_ms = CASE WHEN urgent = 1 THEN ? ELSE delivered_ms END
+        WHERE recipient = ? AND read_at IS NULL RETURNING *`, now, to)
         .sort((a, b) => a.id - b.id);
       then?.(mail);
       return mail;
     });
   }
+  /** A steered message is not mail for the next turn. */
+  markRead(id: number) { this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id); }
   /** Put messages back when the turn that should have delivered them failed. */
   markUnread(ids: number[]) { for (const id of ids) this.run('UPDATE messages SET read_at = NULL WHERE id = ?', id); }
   recentMessages(limit = 50) {
