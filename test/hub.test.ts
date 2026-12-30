@@ -3076,3 +3076,55 @@ test('a profile is in the first prompt of a new session only: a changed one appl
   assert.equal(second.store.task(c)!.summary, 'new PROFILEV2'); // a new session again, not the one of task b
   await second.stop();
 });
+
+test('two coders on one harness with different profiles each get their own instructions in the first task, in a mail-only turn, and in a new session after a restart', async () => {
+  const db = join(mkdtempSync(join(tmpdir(), 'profiles-')), 'hub.db');
+  const conf = (p: number) => ({ ...led, port: p, db, tickMs: 20, orchestrator: 'quiet',
+    harnesses: { ...led.harnesses, quiet: { kind: 'custom', command: [...fake, 'PASSIVE'], runner: 'local', cwd: process.cwd() } },
+    profiles: {
+      cautious: { name: 'Cautious maintainer', mission: 'Change as little as possible.' },
+      bold: { name: 'Experimental profiler', mission: 'Try the fastest design that passes the tests.' },
+    } });
+  const start = async (p: number) => {
+    const cfg = parseConfig(conf(p));
+    const store = new Store(cfg.db);
+    restoreSpawned(cfg, store); // what the hub does at startup, before tokens and workers exist
+    const tokens = new Tokens(cfg.agents.map((a) => a.name));
+    const orch = new Scheduler(cfg, store, tokens);
+    const fleet = new Fleet(cfg, store, tokens, orch);
+    const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet, bots: new Bots() });
+    orch.start();
+    after(() => { void orch.stop(); http.closeAllConnections(); http.close(); });
+    return { cfg, store, tokens, fleet, http,
+      stop: async () => { await orch.stop(); http.closeAllConnections(); http.close(); store.close(); } };
+  };
+  const first = await start(port++);
+  const leadClient = await client(first.cfg.port, first.tokens.of('orchestrator-quiet'));
+  const lead = { call: async (name: string, args: Record<string, unknown> = {}) => JSON.parse(((await leadClient.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text) };
+  const one = (await lead.call('spawn_agent', { harness: 'fake', role: 'coder', profile: 'cautious' })).name as string;
+  const two = (await lead.call('spawn_agent', { harness: 'fake', role: 'coder', profile: 'bold' })).name as string;
+  await until(() => first.store.recentMessages(1000).filter((m) => m.body.includes('is ready.')).length === 2);
+
+  // A mail-only turn is each coder's first session: the profile is there, and it is their own.
+  first.store.send({ from: 'human', to: one, body: 'PROBE mail', taskId: null });
+  first.store.send({ from: 'human', to: two, body: 'PROBE mail', taskId: null });
+  await until(() => toHuman(first.store).filter(([, b]) => b.startsWith('probe ')).length === 2);
+  const mailProbes = toHuman(first.store).filter(([, b]) => b.startsWith('probe ')).map(([, b]) => b);
+  assert.deepEqual(mailProbes.sort(), ['probe new bold', 'probe new cautious']);
+
+  // The first task opens a new session too, with the coder's own profile, not the other one's.
+  const t1 = first.store.createTask({ title: 'PROBE first', spec: 'x', role: 'coder', assignee: one, createdBy: 'human' });
+  const t2 = first.store.createTask({ title: 'PROBE second', spec: 'x', role: 'coder', assignee: two, createdBy: 'human' });
+  await until(() => first.store.task(t1)!.status === 'done' && first.store.task(t2)!.status === 'done');
+  assert.equal(first.store.task(t1)!.summary, 'probe new cautious');
+  assert.equal(first.store.task(t2)!.summary, 'probe new bold');
+  await first.stop();
+
+  // After a restart a fresh task opens a new session, and the profile is told again.
+  const second = await start(port++);
+  const t3 = second.store.createTask({ title: 'PROBE after restart', spec: 'x', role: 'coder', assignee: one, createdBy: 'human' });
+  await until(() => second.store.task(t3)!.status === 'done');
+  assert.equal(second.store.task(t3)!.summary, 'probe new cautious');
+  await leadClient.close();
+  await second.stop();
+});

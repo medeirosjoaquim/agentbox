@@ -149,8 +149,8 @@ export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orches
 export type BotConfig = z.infer<typeof Config>['bots'][number];
 export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: AgentConfig[] };
 
-export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string): AgentConfig =>
-  ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness });
+export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string, profile?: string): AgentConfig =>
+  ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness, ...(profile ? { profile } : {}) });
 
 export function parseConfig(raw: unknown): HubConfig {
   let cfg: HubConfig;

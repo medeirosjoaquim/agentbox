@@ -11,7 +11,7 @@ import type { Tokens } from './tokens.ts';
 export function restoreSpawned(cfg: HubConfig, store: Store) {
   for (const s of store.spawned()) {
     if (cfg.agents.some((a) => a.name === s.name)) continue;
-    if (cfg.harnesses[s.harness]) cfg.agents.push(agentFromHarness(cfg, s.harness, s.name, s.role));
+    if (cfg.harnesses[s.harness]) cfg.agents.push(agentFromHarness(cfg, s.harness, s.name, s.role, s.profile ?? undefined));
     else console.warn(`[hub] ignoring ${s.name}: harness "${s.harness}" is no longer in the config`);
   }
 }
@@ -38,12 +38,13 @@ export class Fleet {
   async settled() { await Promise.all(this.creating.values()); }
 
   /** Returns the name at once. The VM is created in the background and the result is announced. */
-  spawn(harness: string, role: string): string {
+  spawn(harness: string, role: string, profile?: string): string {
     if (!this.cfg.harnesses[harness]) throw new Error(`Unknown harness "${harness}". Available: ${Object.keys(this.cfg.harnesses).join(', ')}`);
+    if (profile && !this.cfg.profiles[profile]) throw new Error(`Unknown profile "${profile}". Available: ${Object.keys(this.cfg.profiles).join(', ') || 'none'}`);
     const { used, max } = this.capacity();
     if (used >= max) throw new Error(`Limit of ${max} spawned agents reached. Remove one first.`);
-    const name = this.store.addSpawned(harness, role, this.cfg.agents.map((a) => a.name));
-    const agent = agentFromHarness(this.cfg, harness, name, role);
+    const name = this.store.addSpawned(harness, role, this.cfg.agents.map((a) => a.name), profile);
+    const agent = agentFromHarness(this.cfg, harness, name, role, profile);
     const done = ensureVm(agent, this.cfg, this.store, this.scheduler.abort.signal).then(() => {
       this.tokens.add(name);
       this.cfg.agents.push(agent);

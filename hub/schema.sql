@@ -98,7 +98,8 @@ CREATE TABLE IF NOT EXISTS requests (
 CREATE TABLE IF NOT EXISTS spawned (
   name TEXT PRIMARY KEY,
   harness TEXT NOT NULL,
-  role TEXT NOT NULL
+  role TEXT NOT NULL,
+  profile TEXT -- the profile it was spawned with, so a restart restores the same instructions
 );
 
 -- VMs whose creation has not finished. `id` is also a label on the VM, so only that very VM is ever replaced.

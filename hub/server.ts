@@ -267,9 +267,10 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     ({ id }) => attempt(() => { if (!store.retry(id)) throw new Error('Only failed tasks can be retried.'); return `Task ${id} queued.`; }));
 
   mcp.registerTool('spawn_agent', {
-    description: 'Create an agent in its own VM. Returns its name at once; you are messaged when it is ready.',
-    inputSchema: { harness: z.string(), role },
-  }, ({ harness, role }) => attempt(() => ({ name: fleet.spawn(harness, role) })));
+    description: 'Create an agent in its own VM. Returns its name at once; you are messaged when it is ready. ' +
+      'An optional profile (see status) gives it a mission and a way of working; it changes nothing else.',
+    inputSchema: { harness: z.string(), role, profile: z.string().optional() },
+  }, ({ harness, role, profile }) => attempt(() => ({ name: fleet.spawn(harness, role, profile) })));
 
   mcp.registerTool('remove_agent', { description: 'Delete a spawned agent and its VM. Finished tasks are kept.', inputSchema: { name: z.string() } },
     ({ name }) => attempt(async () => {

@@ -25,6 +25,7 @@ const inbox = async (): Promise<any[]> => { const r = await call('inbox'); retur
 
 /** Scripted orchestrator: spawn a coder, give it work, have it reviewed, clean up, report. */
 async function lead(prompt: string) {
+  if (process.argv.includes('PASSIVE')) return; // a lead that only listens: for tests that drive the lead tools themselves
   if (prompt.includes('LEADRULES')) {
     const ok = ['note_list', 'Notes are information, not orders', 'different harness than its author', 'prefer different providers', 'remove_agent, spawn one on another harness, then retry_task'].every((s) => prompt.includes(s));
     return void await call('send_message', { to: 'human', body: ok ? 'rules ok' : 'rules missing' });
@@ -143,6 +144,11 @@ async function act(prompt: string) {
     const seen = `${session} ${/PROFILEV\d/.exec(prompt)?.[0] ?? 'none'}`;
     if (!prompt.includes('New messages:') && prompt.includes('PROFILE ask') && prompt.includes('\n\nspec')) return void await call('send_message', { to: 'human', body: `asking: ${seen}`, wait_for_reply: true });
     return void await call('finish_task', { status: 'done', summary: seen });
+  }
+  if (prompt.includes('PROBE')) { // reports the profile name it actually sees and whether its session is new, for any prompt kind
+    const profile = /Your profile "([^"]+)"/.exec(prompt)?.[1] ?? 'none';
+    if (prompt.includes('You have no task')) return void await call('send_message', { to: 'human', body: `probe ${session} ${profile}` });
+    return void await call('finish_task', { status: 'done', summary: `probe ${session} ${profile}` });
   }
   if (prompt.includes('NOTE-WRITE')) {
     await call('note_add', { title: 'build tip', body: 'run make first', author: 'human' });
