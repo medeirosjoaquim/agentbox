@@ -18,14 +18,17 @@ export function blockerOf(cfg: { agents: AgentConfig[] }, store: Store, t: Task)
 const fixFor = (reason: string) => reason.endsWith(' failed') ? ' Retry it, or cancel what waits on it.'
   : reason.includes('role') ? ' Add an agent with that role.' : ' Retry or remove the task.';
 
-/** Records blockers of ready tasks and clears the ones that are gone; each change is one message to the lead and the human. */
+/** Records blockers of ready tasks and clears the ones that are gone; each change is one message to the lead and the human, except a blocker that goes with its task. */
 export function checkBlockers(cfg: HubConfig, store: Store) {
   const say = (body: string, taskId: number) => notify(cfg, store, body, taskId, { alsoHuman: true });
   for (const t of store.tasks()) {
     const known = store.blocker(t.id);
     const now = t.status === 'ready' ? blockerOf(cfg, store, t) : null;
     if (known && known.reason !== now) {
-      store.setBlocker(t.id, null, () => say(`Task ${t.id} "${t.title}" can start again: ${known.reason} is no longer in the way.`, t.id));
+      // Said only when the task is still ready and nothing lasting holds it: a task that was cancelled or ended
+      // will never start, so its blocker is dropped without a word.
+      const cleared = t.status === 'ready';
+      store.setBlocker(t.id, null, cleared ? () => say(`Task ${t.id} "${t.title}" can start again: ${known.reason} is no longer in the way.`, t.id) : () => {});
     }
     if (!known && now) {
       store.setBlocker(t.id, now, () => say(`Task ${t.id} "${t.title}" cannot start: ${now}.${fixFor(now)}`, t.id));
