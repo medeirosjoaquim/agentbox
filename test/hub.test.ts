@@ -3010,6 +3010,8 @@ test('finding supersedes links are stored and readable', async () => {
   const f = store.finding(sup)!;
   assert.equal(f.supersedes, old);
   assert.equal(store.finding(old)!.supersedes, null);
+});
+
 // --- profiles (hub/config.ts, hub/scheduler.ts): named at config load, in the first prompt of a new session only ---
 const PROFILE_HELP = (where: string, id: string) => `${where} names profile "${id}", which is not under "profiles". Remove "profile" there or add it to "profiles".`;
 
