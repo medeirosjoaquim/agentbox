@@ -180,7 +180,7 @@ export class Scheduler {
     return this.workers.map((w) => {
       const loop = this.store.replyStop(w.cfg.name);
       return {
-        name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role,
+        name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role, profile: w.cfg.profile ?? null,
         state: w.unmade ? 'waiting for its VM' : loop ? `stopped (reply loop with ${loop.with})` : w.runPaused ? 'paused (run limit)' : w.limited ? 'paused (hourly limit)'
           : w.busy ? 'working' : w.acp ? 'idle' : 'asleep',
         task: this.store.currentTask(w.cfg.name)?.id ?? null,

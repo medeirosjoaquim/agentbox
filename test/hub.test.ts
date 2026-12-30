@@ -982,6 +982,60 @@ test('findings older than the retention window are archived by the sweep at star
   assert.deepEqual(kept.store.openFindings().map((f) => f.id), [ancient]);
 });
 
+test('a profile chosen with spawn_agent is prompt text only, shown as id, name and mission, and kept across a restart', async () => {
+  const profiles = {
+    'cautious-maintainer': { id: 'cautious-maintainer', name: 'Cautious maintainer', mission: 'Keep the code working', workingStyle: 'Small steps, a test for each' },
+    'experimental-profiler': { id: 'experimental-profiler', name: 'Experimental profiler', mission: 'Find out what is slow', workingStyle: 'Try boldly' },
+  };
+  const { cfg, store, tokens, scheduler } = await hub({ ...led, profiles, agents: [agent('coder'), agent('reviewer')], maxTurnsPerHour: 0 });
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const call = (name: string, args: Record<string, unknown>) => lead.callTool({ name, arguments: args });
+  const names = async (token: string) => (await (await client(cfg.port, token)).listTools()).tools.map((t) => t.name).sort();
+
+  // Tools see the id, name and mission; the working style is for the agent's prompt.
+  const status = JSON.parse(((await call('status', {})).content as { text: string }[])[0]!.text) as { profiles: unknown[] };
+  assert.deepEqual(status.profiles, [
+    { id: 'cautious-maintainer', name: 'Cautious maintainer', mission: 'Keep the code working' },
+    { id: 'experimental-profiler', name: 'Experimental profiler', mission: 'Find out what is slow' },
+  ]);
+
+  // Two coders on one harness, one with a profile: the same agent in every way but its name and the profile id.
+  assert.ok(!(await call('spawn_agent', { harness: 'fake', role: 'coder', profile: 'cautious-maintainer' })).isError);
+  assert.ok(!(await call('spawn_agent', { harness: 'fake', role: 'coder' })).isError);
+  const spawned = () => cfg.agents.filter((a) => a.harness && !a.orchestrator);
+  await until(() => spawned().length === 2);
+  const [mine, plain] = spawned();
+  assert.equal(mine!.name, 'coder-1');
+  assert.deepEqual({ profile: mine!.profile }, { profile: 'cautious-maintainer' });
+  const settings = ({ name, profile, ...rest }: { name: string; profile?: string } & Record<string, unknown>) => rest;
+  assert.deepEqual(settings(mine!), settings(plain!));
+  assert.deepEqual(await names(tokens.of('coder-1')), await names(tokens.of('coder-2')));
+  assert.equal(scheduler.progress().find((a) => a.name === 'coder-1')!.profile, 'cautious-maintainer');
+  assert.equal(scheduler.progress().find((a) => a.name === 'coder-2')!.profile, null);
+
+  // The profile is part of what is remembered about a spawned agent, so a restart gives the agent its mission again.
+  assert.deepEqual(store.spawned().map((s) => [s.name, s.profile]), [['coder-1', 'cautious-maintainer'], ['coder-2', null]]);
+  const restarted = parseConfig({ db: cfg.db, ...led, profiles, agents: [agent('coder'), agent('reviewer')] });
+  restoreSpawned(restarted, store);
+  assert.equal(restarted.agents.find((a) => a.name === 'coder-1')!.profile, 'cautious-maintainer');
+  assert.equal('profile' in restarted.agents.find((a) => a.name === 'coder-2')!, false);
+  // A profile that left the config is not invented: the agent comes back without one, and says so.
+  const gone = parseConfig({ db: cfg.db, ...led, profiles: { 'experimental-profiler': profiles['experimental-profiler'] }, agents: [agent('coder'), agent('reviewer')] });
+  const warned: string[] = [];
+  const warn = console.warn;
+  console.warn = (m: string) => { warned.push(m); };
+  try { restoreSpawned(gone, store); } finally { console.warn = warn; }
+  assert.equal('profile' in gone.agents.find((a) => a.name === 'coder-1')!, false);
+  assert.deepEqual(warned, [`[hub] coder-1 has no profile "cautious-maintainer" any more; it continues without one`]);
+
+  // An unknown profile is refused, and so is a profile that claims more than text.
+  assert.ok((await call('spawn_agent', { harness: 'fake', role: 'coder', profile: 'no-such-profile' })).isError);
+  assert.equal(scheduler.progress().length, 5);
+  assert.throws(() => parseConfig({ profiles: { p: { id: 'p', name: 'p', mission: 'm', workingStyle: 'w', command: ['sh'] } } }), /command/);
+  assert.throws(() => parseConfig({ profiles: { p: { id: 'p', name: 'p', mission: 'm', workingStyle: 'w', secrets: {} } } }), /secrets/);
+  assert.throws(() => parseConfig({ ...led, profiles, agents: [agent('coder', { profile: 'no-such-profile' })] }), /profile/);
+});
+
 test('auth, per-agent tools and message limits', async () => {
   const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')], maxMessagesPerTask: 0, maxTurnsPerHour: 0, maxSpawned: 1 });
   await assert.rejects(client(cfg.port, 'wrong'));
