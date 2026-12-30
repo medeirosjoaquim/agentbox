@@ -340,8 +340,7 @@ export class Scheduler {
     if (this.store.hasUnread(name)) {
       const turn = this.store.recordTurn(name); // before the claim, so the claim names this turn
       // Only the answer to what the task waits for resumes it; other mail leaves the wait and its deadline as they are.
-      const mail = this.store.takeUnread(name, turn);
-      if (task && mail.some((x) => this.store.isReply(task, x))) this.store.resume(name);
+      const mail = this.store.takeUnread(name, turn, (m) => { if (task && m.some((x) => this.store.isReply(task, x))) this.store.resume(name); });
       const now = this.store.currentTask(name); // read after the reply may have resumed it
       return {
         turn,
