@@ -466,7 +466,8 @@ export function startServer(deps: HubDeps): Promise<Server> {
   writeFileSync(`${file}.tmp`, key, { mode: 0o600 });
   renameSync(`${file}.tmp`, file);
   const http = createServer(async (req, res) => {
-    const reject = (code: number) => res.writeHead(code).end();
+    // A body with the reason, so a client that never got a response body cannot tell a refused token from a dead hub.
+    const reject = (code: number) => res.writeHead(code, { 'content-type': 'text/plain' }).end(code === 401 ? 'Unauthorized: unknown token' : '');
     try {
       if (req.url === '/operator') return await operatorRoute(req, res, deps, key);
       if (req.url !== '/mcp') return reject(404);
