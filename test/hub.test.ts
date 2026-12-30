@@ -422,7 +422,7 @@ for (const runner of ['local', 'msb']) {
   test(`commits travel between separate agent repos (${runner})`, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'git-'));
     const sh = (c: string) => execSync(c, { cwd: dir, encoding: 'utf8' }).trim();
-    sh('git init -q -b main src && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
+    sh('git init -q src && git -C src symbolic-ref HEAD refs/heads/main && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
     for (const n of ['w1', 'w2', 'bin']) mkdirSync(join(dir, n));
     writeFileSync(join(dir, 'w1', 'README'), 'baked into the image'); // must not block the checkout
     writeFileSync(join(dir, 'bin', 'msb'), `#!/bin/bash
@@ -494,7 +494,7 @@ function collecting() {
     sh(`echo ${file} > ${file} && git add ${file} && git -c user.name=t -c user.email=t@t commit -q ${flags} -m ${file}`, cwd);
     return sh('git rev-parse HEAD', cwd);
   };
-  sh('git init -q -b main', 'src');
+  sh('git init -q && git symbolic-ref HEAD refs/heads/main', 'src');
   commit('init', 'src');
   const store = new Store(join(dir, 'hub.db'));
   const repo = new Repo({ path: join(dir, 'src'), mirror: join(dir, 'repo.git'), branch: 'main' }, store);
@@ -858,7 +858,7 @@ test('msb exec streams, so ACP and git get replies while the pipe is open', () =
 test('approved work becomes a draft PR; unsafe or unapproved work does not', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pr-'));
   const sh = (c: string) => execSync(c, { cwd: dir, encoding: 'utf8' }).trim();
-  sh('git init -q --bare -b main origin.git && git init -q -b main src && cd src && git remote add origin ../origin.git');
+  sh('git init -q --bare origin.git && git -C origin.git symbolic-ref HEAD refs/heads/main && git init -q src && git -C src symbolic-ref HEAD refs/heads/main && cd src && git remote add origin ../origin.git');
   const commit = (m: string) => sh(`cd src && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m ${m}`);
   commit('init');
   sh(`cd src && git remote set-url origin ${join(dir, 'origin.git')} && git push -q origin main`);
@@ -912,7 +912,7 @@ elif [ -e ${dir}/created ]; then echo https://example.test/pr/1; fi
 test('a PR call whose reply is lost is reconciled on retry, never opened twice', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'prlost-'));
   const sh = (c: string) => execSync(c, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
-  sh('git init -q --bare -b main origin.git && git init -q -b main src && cd src && git remote add origin ../origin.git');
+  sh('git init -q --bare origin.git && git -C origin.git symbolic-ref HEAD refs/heads/main && git init -q src && git -C src symbolic-ref HEAD refs/heads/main && cd src && git remote add origin ../origin.git');
   sh(`cd src && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init`);
   sh(`cd src && git remote set-url origin ${join(dir, 'origin.git')} && git push -q origin main`);
   for (const n of ['w1', 'bin']) mkdirSync(join(dir, n));
@@ -2493,7 +2493,7 @@ test('`up` says each missing key once, however many agents run on the harness', 
 async function gitHub(runner: 'local' | 'msb' = 'local') {
   const dir = mkdtempSync(join(tmpdir(), 'keep-'));
   const sh = (c: string, cwd = dir) => execSync(c, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
-  sh('git init -q -b main src && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
+  sh('git init -q src && git -C src symbolic-ref HEAD refs/heads/main && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
   mkdirSync(join(dir, 'w'));
   const path = process.env.PATH;
   if (runner === 'msb') {
@@ -2928,7 +2928,7 @@ test('recovery releases every claim still claimed at start, including one no tur
 function gitProject() {
   const dir = mkdtempSync(join(tmpdir(), 'uncommitted-'));
   const sh = (c: string) => execSync(c, { cwd: dir, encoding: 'utf8' }).trim();
-  sh('git init -q -b main src && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
+  sh('git init -q src && git -C src symbolic-ref HEAD refs/heads/main && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
   for (const n of ['w1', 'lead']) mkdirSync(join(dir, n));
   const files = (id: number) => sh(`git --git-dir repo.git ls-tree --name-only task/${id}`).split('\n');
   return { dir, sh, repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') }, files };
@@ -3458,7 +3458,7 @@ function project() {
   const dir = mkdtempSync(join(tmpdir(), 'block-'));
   mkdirSync(join(dir, 'w-coder'));
   const sh = (c: string, cwd = dir) => execSync(c, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
-  sh('git init -q -b main src && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
+  sh('git init -q src && git -C src symbolic-ref HEAD refs/heads/main && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
   const agents = ['coder', 'reviewer', 'planner'].map((role) => {
     const cwd = join(dir, `w-${role}`);
     mkdirSync(cwd, { recursive: true });

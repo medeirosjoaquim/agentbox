@@ -82,7 +82,7 @@ function makeSourceRepo(): { dir: string; path: string } {
   const dir = mkdtempSync(join(tmpdir(), 'vm-src-'));
   const src = join(dir, 'src');
   mkdirSync(src);
-  execSync('git init -q -b main && echo init > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init', { cwd: src });
+  execSync('git init -q && git symbolic-ref HEAD refs/heads/main && echo init > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init', { cwd: src });
   return { dir, path: src };
 }
 

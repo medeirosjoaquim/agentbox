@@ -128,7 +128,8 @@ Variables: AGENTBOX_KIMI_STORE (default "kimi"), AGENTBOX_KIMI_MODEL (default "$
   const vms = new Set<string>();
   try {
     mkdirSync(cfg.repo!.path, { recursive: true });
-    sh('git', ['-C', cfg.repo!.path, 'init', '-q', '-b', 'main']);
+    sh('git', ['-C', cfg.repo!.path, 'init', '-q']);
+    sh('git', ['-C', cfg.repo!.path, 'symbolic-ref', 'HEAD', 'refs/heads/main']); // git 2.25 has no init -b
     writeFileSync(join(cfg.repo!.path, 'README.md'), 'disposable repo for the live kimi check\n');
     sh('git', ['-C', cfg.repo!.path, '-c', 'user.name=live', '-c', 'user.email=live@agentbox', 'add', 'README.md']);
     sh('git', ['-C', cfg.repo!.path, '-c', 'user.name=live', '-c', 'user.email=live@agentbox', 'commit', '-qm', 'seed']);
