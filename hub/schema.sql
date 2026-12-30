@@ -42,6 +42,15 @@ CREATE TABLE IF NOT EXISTS messages (
   delivered_ms INTEGER -- when an urgent message reached the agent
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
+
+-- Tracks what each bot has processed, so it can resume after reconnection.
+CREATE TABLE IF NOT EXISTS bot_cursors (
+  bot_name TEXT PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  last_message_id INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  PRIMARY KEY (bot_name, task_id)
+);
 CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to IS NOT NULL;
 
 -- Two agents that replied to each other in a loop, ended by the hub. last_id: the newest message of that loop. A human message to either clears it.
@@ -79,8 +88,12 @@ CREATE TABLE IF NOT EXISTS claims (
   message_id INTEGER NOT NULL REFERENCES messages(id),
   delivery_id TEXT NOT NULL,
   claimed_at INTEGER NOT NULL, -- ms
+  -- claimed: the turn has it; settled: that turn finished its task, so it is read for good; released: the turn failed or
+  -- was cut off, so the message is unread again and is delivered again under the same delivery id.
+  state TEXT NOT NULL DEFAULT 'claimed' CHECK (state IN ('claimed', 'settled', 'released')),
   PRIMARY KEY (recipient, message_id)
 );
+CREATE INDEX IF NOT EXISTS claims_state ON claims (recipient, state);
 CREATE INDEX IF NOT EXISTS claims_turn ON claims (recipient, turn);
 
 
@@ -127,7 +140,9 @@ CREATE TABLE IF NOT EXISTS notes (
 
 CREATE TABLE IF NOT EXISTS agents (
   name TEXT PRIMARY KEY,
-  session_id TEXT
+  session_id TEXT,
+  last_activity_at INTEGER, -- ms, set by the hub from any ACP or tool event; not by hub timers
+  last_progress TEXT -- "<source>: <text>", bounded, from the agent's last event
 );
 
 -- A notification still to send, committed together with the change that caused it. Sent once at the next start (#58).
@@ -148,16 +163,19 @@ CREATE TABLE IF NOT EXISTS requests (
 );
 
 -- When each agent's next heartbeat turn is due, in ms. Survives a restart, so a hub that was down does not fire
--- one per interval it missed (#67).
+-- one per interval it missed (#67). `last_run` and `occurrences` track opt-in heartbeat turns for non-lead agents.
 CREATE TABLE IF NOT EXISTS heartbeats (
   name TEXT PRIMARY KEY,
-  due_at INTEGER NOT NULL
+  due_at INTEGER NOT NULL,
+  last_run INTEGER,
+  occurrences INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS spawned (
   name TEXT PRIMARY KEY,
   harness TEXT NOT NULL,
-  role TEXT NOT NULL
+  role TEXT NOT NULL,
+  profile TEXT -- id in `profiles`, so a restart gives the agent its profile again
 );
 
 -- VMs whose creation has not finished. `id` is also a label on the VM, so only that very VM is ever replaced.
