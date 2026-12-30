@@ -215,7 +215,9 @@ switch (cmd) {
     if (!role || !title || !spec || (pinned >= 0 && !args[pinned + 1])) die(USAGE);
     const dependsOn = deps ? deps.split(',').map(Number) : [];
     const agent = pinned < 0 ? undefined : args[pinned + 1];
-    if (!agent && !cfg.agents.some((a) => a.role === role)) die(`No agent has the role "${role}"`);
+    if (agent ? !cfg.agents.some((a) => a.name === agent && a.role === role) : !cfg.agents.some((a) => a.role === role)) {
+      die(agent ? `No agent "${agent}" with role "${role}"` : `No agent has the role "${role}"`);
+    }
     const id = store.createTask({ role: role!, title: title!, spec: spec!, assignee: agent, createdBy: 'human', dependsOn });
     tellLead(cfg, store, `The human queued task ${id} "${title}" for role ${role}${agent ? `, pinned to ${agent}` : ''}.`, id);
     console.log(`task ${id}`);

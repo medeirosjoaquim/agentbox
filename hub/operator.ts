@@ -7,7 +7,6 @@ import { readFileSync } from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { HubConfig } from './config.ts';
-import { tellLead } from './notify.ts';
 import type { HubDeps } from './server.ts';
 
 const name = z.string().regex(/^[a-z0-9][a-z0-9-]*$/);
@@ -23,10 +22,6 @@ export const OPERATOR = {
   cancel: z.strictObject({ id: z.number().int(), reason: z.string().min(1).max(500) }),
   drain: z.strictObject({ name }),
   remove: z.strictObject({ name }),
-  add: z.strictObject({
-    title: z.string().min(1).max(200), spec: z.string().min(1).max(20_000), role, agent: name.optional(),
-    depends_on: z.array(z.number().int()).default([]),
-  }),
 };
 export type OperatorCommand = keyof typeof OPERATOR;
 type Parsed<C extends OperatorCommand> = z.output<(typeof OPERATOR)[C]>;
@@ -38,7 +33,7 @@ const commands = {
       creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
       capacity: fleet.capacity(),
       harnesses: Object.entries(cfg.harnesses).map(([n, h]) => ({ name: n, kind: h.kind })),
-      tasks: store.tasks().slice(-50).map((t) => ({ id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, assignee: t.assignee })),
+      tasks: store.tasks().slice(-50).map((t) => ({ id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on })),
     };
   },
 
@@ -83,15 +78,6 @@ const commands = {
     const unpinned = await fleet.remove(agent);
     return `${agent} removed.` + (unpinned.length ? ` Tasks ${unpinned.join(', ')} were pinned to it; any agent with their role can now take them.` : '');
   },
-
-  /** Queue a task, pinned to one agent if `agent` is given: one still being made can be pinned too. */
-  add: ({ cfg, store }: HubDeps, { title, spec, role: taskRole, agent, depends_on }: Parsed<'add'>) => {
-    const known = cfg.agents.some((a) => a.name === agent && a.role === taskRole) || store.spawned().some((s) => s.name === agent && s.role === taskRole);
-    if (agent && !known) throw new Error(`No agent "${agent}" with role "${taskRole}".`);
-    const id = store.createTask({ title, spec, role: taskRole, assignee: agent, createdBy: 'human', dependsOn: depends_on });
-    tellLead(cfg, store, `The human queued task ${id} "${title}" for role ${taskRole}${agent ? `, pinned to ${agent}` : ''}.`, id);
-    return { id, ...(known ? {} : { warning: `No agent has the role "${taskRole}" yet. Spawn one.` }) };
-  },
 } satisfies { [C in OperatorCommand]: (deps: HubDeps, args: Parsed<C>) => Promise<unknown> | unknown };
 
 export type OperatorStatus = Awaited<ReturnType<(typeof commands)['status']>>;
@@ -128,10 +114,14 @@ export async function operator<C extends OperatorCommand>(cfg: HubConfig, cmd: C
     });
   } catch (e) {
     const code = (e as { cause?: { code?: string } }).cause?.code;
-    throw new Error(code === 'ECONNREFUSED' ? NOT_RUNNING : `Could not reach the hub on port ${cfg.port}: ${(e as Error).message}`);
+    if (code === 'ECONNREFUSED') throw new Error(NOT_RUNNING);
+    // Reached, but not answered like a hub: another program on the port, as a rule.
+    throw new Error(`Something is wrong on port ${cfg.port}: ${code ?? (e as Error).message}. Is the hub there, or another program? Check "port" in the config.`);
   }
   if (res.status === 401) throw new Error(`The hub on port ${cfg.port} does not accept this hub's key. Is it another hub?`);
-  const body = await res.json() as { ok: boolean; data?: unknown; error?: string };
+  const body = await res.json().catch(() => null) as { ok?: boolean; data?: unknown; error?: string } | null;
+  // Anything can listen on a port; only the hub answers like this.
+  if (typeof body?.ok !== 'boolean') throw new Error(`Something answers on port ${cfg.port}, but it is not an agentbox hub. Check "port" in the config.`);
   if (!body.ok) throw new Error(body.error ?? 'The hub did not say why.');
   return body.data as Result<C>;
 }
