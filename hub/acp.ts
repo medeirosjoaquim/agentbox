@@ -4,8 +4,31 @@ import { createInterface } from 'node:readline';
 type Json = Record<string, any>;
 type Pending = { resolve: (v: any) => void; reject: (e: Error) => void };
 
+/**
+ * How the scheduler talks to one agent, whichever protocol it speaks: AcpAgent, or DurableAgent for a durable worker.
+ * A session ID is opaque to the hub: the agent opens it again, or says it no longer has it.
+ */
+export interface AgentChannel {
+  sessionId: string | null;
+  exited: boolean;
+  onText: (text: string) => void;
+  onBreak: () => void;
+  initialize(): Promise<void>;
+  newSession(): Promise<string>;
+  /** Reopen an earlier session. Returns false if the agent no longer has it. */
+  reopen(sessionId: string): Promise<boolean>;
+  /** `requestId` is for durable workers: the same ID always gets the same run. Returns the stop reason. */
+  prompt(text: string, timeoutMs: number, requestId?: string): Promise<string>;
+  kill(): void;
+  /** Durable workers only: after `initialize`, the runs the storage holds that no turn finished, and how to end them. */
+  unfinished?: number;
+  abort?(): Promise<number>;
+  /** Kinds whose ACP agent can be steered: bring a message into the running turn. */
+  steer?(text: string): Promise<void>;
+}
+
 /** Minimal Agent Client Protocol (v1) client: newline-delimited JSON-RPC over stdio. */
-export class AcpAgent {
+export class AcpAgent implements AgentChannel {
   private proc: ChildProcessWithoutNullStreams;
   private pending = new Map<number, Pending>();
   private nextId = 1;
@@ -115,6 +138,11 @@ export class AcpAgent {
     catch (e) { if (this.exited) throw e; return false; }
     this.sessionId = sessionId;
     return true;
+  }
+
+  /** Bring a message into the open turn. Fails when the agent does not take it; the turn itself is never touched. */
+  async steer(text: string): Promise<void> {
+    await this.request('session/steer', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] }, 10_000);
   }
 
   async prompt(text: string, timeoutMs: number): Promise<string> {
