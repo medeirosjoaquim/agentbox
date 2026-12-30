@@ -19,9 +19,9 @@ export interface AgentChannel {
   reopen(sessionId: string): Promise<boolean>;
   /** `requestId` is for durable workers: the same ID always gets the same run. Returns the stop reason. */
   prompt(text: string, timeoutMs: number, requestId?: string): Promise<string>;
-  kill(): void;
-  /** Harnesses that can be steered: bring a message to a running turn at once. Others leave it to the next turn. */
+  /** ACP agents only: bring a text into the prompt in flight. */
   steer?(text: string): Promise<void>;
+  kill(): void;
   /** Durable workers only: after `initialize`, the runs the storage holds that no turn finished, and how to end them. */
   unfinished?: number;
   abort?(): Promise<number>;
