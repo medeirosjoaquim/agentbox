@@ -343,6 +343,10 @@ switch (cmd) {
     for (const { at, agent, kind, summary } of store.timeline(shown.id)) console.log(`${clock(at)}  ${(agent ?? 'hub').padEnd(20)} ${kind.padEnd(9)} ${printable(summary)}`);
     break;
   }
+  case 'profiles':
+    if (!Object.keys(cfg.profiles).length) console.log('No profiles in the config. Add them under "profiles" to give agents a mission besides their role.');
+    console.table(profileSummaries(cfg));
+    break;
   case 'log':
     for (const m of store.recentMessages()) console.log(`${m.sender} -> ${m.recipient}: ${printable(m.body)}`);
     break;

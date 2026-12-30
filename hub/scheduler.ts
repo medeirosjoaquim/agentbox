@@ -680,7 +680,7 @@ export class Scheduler {
   private profileText(w: Worker) {
     const profile = w.cfg.profile ? this.cfg.profiles[w.cfg.profile] : undefined;
     return profile
-      ? `\n\n## Your profile\nName: ${profile.name}\nMission: ${profile.mission}\nWorking style: ${profile.workingStyle}`
+      ? `\n\n## Your profile\nName: ${profile.name}\nMission: ${profile.mission}\nWorking style: ${profile.working_style}`
       : '';
   }
 
@@ -713,7 +713,7 @@ export class Scheduler {
   private async turn(w: Worker, job: Job) {
     w.turnId = job.turn ?? this.store.recordTurn(w.cfg.name);
     this.store.event('turn', w.cfg.name, `turn started: ${job.task ? `task ${job.task.id}` : job.mail ? 'new messages' : 'no task'}`);
-    const acp = await this.connect(w, job.task);
+    const { acp, started } = await this.connect(w, job.task);
     w.output = '';
     let gap = false;
     acp.onBreak = () => { gap = true; this.seen(w); this.observed(w, 'acp', 'tool call or thought'); };
@@ -766,7 +766,7 @@ export class Scheduler {
   }
 
   /** New task => new session, to keep context small. Otherwise carry on where the agent left off. */
-  private async connect(w: Worker, task?: Task): Promise<AgentChannel> {
+  private async connect(w: Worker, task?: Task): Promise<{ acp: AgentChannel; started: boolean }> {
     const fresh = !!task && !task.prepared;
     const running = w.acp && !w.acp.exited;
     if (!running) await startVm(w.cfg, this.abort.signal);
@@ -781,11 +781,12 @@ export class Scheduler {
         : new AcpAgent({ ...spec, hub: { url: hubUrl(w.cfg, this.cfg.port), token: w.token }, cwd: w.cfg.cwd });
       await w.acp.initialize();
     }
-    if (!fresh && w.acp.sessionId) return w.acp;
+    if (!fresh && w.acp.sessionId) return { acp: w.acp, started: false };
     const previous = fresh ? null : this.store.sessionOf(w.cfg.name);
-    if (!previous || !(await w.acp.reopen(previous))) this.store.setSession(w.cfg.name, await w.acp.newSession());
+    const started = !previous || !(await w.acp.reopen(previous));
+    if (started) this.store.setSession(w.cfg.name, await w.acp.newSession());
     if (fresh) this.store.markPrepared(task.id);
-    return w.acp;
+    return { acp: w.acp, started };
   }
 
   private onError(w: Worker, e: Error) {

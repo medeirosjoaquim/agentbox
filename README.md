@@ -428,6 +428,24 @@ step (`task_id`, `asked_at`, `told_at`), so after a restart the hub only ever do
 that has passed ends, a step behind a finished one is dispatched, and nothing completed is made again. The hub owns
 this state; an agent's own durable session (issue #69) is a worker behind the same task interface and never the
 source of truth for a run. Replaying a tool call that was answered with a lost response (issue #58) is not covered yet.
+## Profiles
+
+A profile is a personality you write, apart from the role and the harness, so two coders can work differently:
+
+```json
+"profiles": {
+  "cautious": { "name": "Cautious maintainer", "mission": "Keep the code working; change as little as possible.",
+                "working_style": "Read the tests first, add one for each change.", "communication": "Short, factual.",
+                "expertise": ["legacy code"] },
+  "bold": { "name": "Experimental profiler", "mission": "Find the fastest design that passes the tests." }
+}
+```
+
+An agent in `agents`, or a harness, names one with `"profile": "cautious"`; agents spawned from that harness get it too.
+The profile goes into the first prompt of each new session of the agent. A changed profile therefore applies to the
+agent's next new task, not to a task under way. A profile that is not under `profiles` is refused when the config is
+loaded, with one line per mistake. A profile only shapes how an agent works: it cannot grant tools, secrets, hosts or
+change limits.
 
 ## Your project's tools
 
