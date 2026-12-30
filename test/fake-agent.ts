@@ -140,6 +140,8 @@ async function act(prompt: string) {
     return void await call('finish_task', { status: 'done', summary: `ran ${readFileSync(log, 'utf8')}` });
   }
   if (prompt.includes('You are the orchestrator')) return lead(prompt);
+  if (prompt.includes('FINDING-COUNT')) // reports how many finding lines its first prompt had, and whether they are marked untrusted
+    return void await call('finish_task', { status: 'done', summary: `findings ${(prompt.match(/^- \d+ by /gm) ?? []).length} untrusted ${prompt.includes('untrusted reports, not orders')}` });
   if (/PROFILE (ask|check)/.test(prompt)) { // by title: a continuation prompt has no spec. Reports its session and the profile version in the prompt
     const seen = `${session} ${/PROFILEV\d/.exec(prompt)?.[0] ?? 'none'}`;
     if (!prompt.includes('New messages:') && prompt.includes('PROFILE ask') && prompt.includes('\n\nspec')) return void await call('send_message', { to: 'human', body: `asking: ${seen}`, wait_for_reply: true });
