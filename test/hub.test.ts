@@ -254,8 +254,9 @@ for (const spec of ['HANG', 'HANG-THEN', 'HANG-THEN-HUB']) {
     const alerts = all.filter((m) => m.body.startsWith('coder may be stuck:'));
     const recovered = all.filter((m) => m.body.startsWith('coder is active again'));
     assert.equal(alerts.length, 1, JSON.stringify(all.map((m) => m.body)));
-    assert.match(alerts[0]!.body, new RegExp(`no text or tool call for 0 min while working on task ${id} "silent"`));
+    assert.match(alerts[0]!.body, new RegExp(`no text or tool call for [0-9.]+s while working on task ${id} "silent"`));
     assert.equal(recovered.length, spec === 'HANG' ? 0 : 1, JSON.stringify(all.map((m) => m.body)));
+    if (spec !== 'HANG') assert.match(recovered[0]!.body, /active again after [0-9.]+s without a sign of life/);
     if (spec === 'HANG') assert.equal(store.task(id)!.status, 'failed');
     else assert.equal(store.task(id)!.status, 'done');
     // One alert only, although the stall lasts several ticks; the turn itself ran for its full length, no longer.
@@ -266,6 +267,15 @@ for (const spec of ['HANG', 'HANG-THEN', 'HANG-THEN-HUB']) {
     if (spec !== 'HANG') assert.ok(recovered[0]!.created_at * 1000 >= alerts[0]!.created_at * 1000);
   });
 }
+
+test('a stall alert names the last tool call', async () => {
+  const { store } = await hub({ stallMs: 200, tickMs: 20, turnTimeoutMs: 1500, maxAttempts: 1, agents: [agent('coder')] });
+  const id = store.createTask({ title: 'tool', spec: 'TOOL-SLOW', role: 'coder', createdBy: 'human' });
+  await until(() => ['done', 'failed'].includes(store.task(id)!.status));
+  const alert = store.recentMessages(1000).find((m) => m.sender === 'hub' && m.recipient === 'human' && m.body.startsWith('coder may be stuck:'));
+  assert.ok(alert);
+  assert.match(alert!.body, /last tool call: long build while working on task \d+ "tool"/);
+});
 
 test('an agent that is waiting, paused or asleep is never reported as stuck', async () => {
   const { store } = await hub({ stallMs: 100, tickMs: 20, replyTimeoutMs: 60_000, maxTurnsPerHour: 1, agents: [agent('coder'), agent('planner')] });
