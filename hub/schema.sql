@@ -45,6 +45,38 @@ CREATE TABLE IF NOT EXISTS stored_secrets (
   name TEXT PRIMARY KEY
 );
 
+-- Rooms: persistent conversation beside the DMs. Members read and post; messages keep their order by id, so a
+-- reader asks for what came after the last id it saw, across hub restarts. `thread` is the message answered.
+CREATE TABLE IF NOT EXISTS rooms (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS room_members (
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  agent TEXT NOT NULL,
+  PRIMARY KEY (room_id, agent)
+);
+
+CREATE TABLE IF NOT EXISTS room_messages (
+  id INTEGER PRIMARY KEY,
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  author TEXT NOT NULL,
+  thread INTEGER REFERENCES room_messages(id),
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX IF NOT EXISTS room_messages_room ON room_messages (room_id, id);
+-- A post the sender may send twice (a lost reply): the same key in the same room is stored once.
+CREATE TABLE IF NOT EXISTS room_receipts (
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  key TEXT NOT NULL,
+  message_id INTEGER NOT NULL REFERENCES room_messages(id),
+  PRIMARY KEY (room_id, key)
+);
+
 CREATE TABLE IF NOT EXISTS notes (
   id INTEGER PRIMARY KEY,
   author TEXT NOT NULL,
