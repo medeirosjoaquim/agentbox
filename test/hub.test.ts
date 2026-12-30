@@ -2282,25 +2282,27 @@ test('heartbeat: quiet hours across a DST jump move the due time to the first va
   // Quiet hours 00:30-02:30, now 2025-03-29T23:00Z (00:00 local before DST), interval 30 min.
   // Due 23:30Z = 00:30 local (before DST), inside the quiet window.
   // The end of the window is 02:30 local, which is skipped by DST (01:59 -> 03:00).
-  // The first valid local time after the jump is 03:00 local = 01:00Z.
+  // Step forward minute by minute: 00:31, 00:32, ..., 01:59, then 03:00 (after jump).
+  // At 03:00 local = 01:00Z, we exit the window (03:00 >= 02:30).
   assert.equal(h({ quietHours: { from: '00:30', to: '02:30' }, timezone: 'Europe/Paris' }, '2025-03-29T23:00:00Z'), at('2025-03-30T01:00:00Z'));
   // Quiet hours 01:00-04:00: now 01:00Z = 02:00 local (before DST), interval 30 min.
   // Due 01:30Z = 02:30 local (skipped by DST), inside quiet hours.
-  // End of window is 04:00 local = 02:00Z (valid after DST, since 03:00 local = 01:00Z after jump).
+  // Step forward: 01:31, 01:32, ..., 01:59, then 03:00 (after jump = 01:00Z).
+  // At 03:00 local = 01:00Z, still inside (03:00 >= 01:00 and 03:00 < 04:00).
+  // Continue: 03:01, 03:02, ..., 03:59, then 04:00 local = 02:00Z.
+  // At 04:00 local = 02:00Z, we exit the window (04:00 >= 04:00).
   assert.equal(h({ quietHours: { from: '01:00', to: '04:00' }, timezone: 'Europe/Paris' }, '2025-03-30T01:00:00Z'), at('2025-03-30T02:00:00Z'));
 });
 
 test('heartbeat: a window end inside a DST repeated hour (fall back) keeps the earlier local time', () => {
   const h = (extra: object, now: string) => nextHeartbeat(parseConfig({ agents: [agent('triage', { heartbeat: heartbeat(extra) })] }).agents[0]!, at(now));
-  // Fall back in Europe/Paris: 2025-10-26 02:00 -> 01:00 (clocks repeat 01:00-01:59).
-  // Quiet hours 23:30-01:30, now 2025-10-26T22:00Z (00:00 local before fall back), interval 30 min.
-  // Due 22:30Z = 00:30 local (before fall back), inside quiet hours.
-  // End of window is 01:30 local, which is in the repeated hour (01:00-01:59 occurs twice).
-  // The code keeps the earlier local time (first occurrence, before fall back).
-  // 01:30 local before fall back = 23:30Z on 2025-10-25 (CET), but we need the first occurrence on 2025-10-26.
-  // Actually: 01:30 local on 2025-10-26 occurs at 23:30Z on 2025-10-25 (first, before fall) and 00:30Z on 2025-10-26 (second, after fall).
-  // The code should pick the first occurrence: 23:30Z on 2025-10-25.
-  assert.equal(h({ quietHours: { from: '23:30', to: '01:30' }, timezone: 'Europe/Paris' }, '2025-10-26T22:00:00Z'), at('2025-10-25T23:30:00Z'));
+  // Fall back in Europe/Paris: 2025-10-26 02:00 -> 01:00 (clocks repeat 02:00-02:59, not 01:00-01:59).
+  // Quiet hours 01:00-02:30, now 2025-10-25T23:20Z (01:20 CEST), interval 30 min.
+  // Due 23:50Z = 01:50 CEST (before fall back), inside quiet hours.
+  // End of window is 02:30 local, which is in the repeated hour (02:00-02:59 occurs twice).
+  // The code keeps the earlier local time (first occurrence, before fall back = CEST).
+  // 02:30 CEST on 2025-10-26 = 00:30Z on 2025-10-26.
+  assert.equal(h({ quietHours: { from: '01:00', to: '02:30' }, timezone: 'Europe/Paris' }, '2025-10-25T23:20:00Z'), at('2025-10-26T00:30:00Z'));
 });
 
 // --- goal runs (hub/runs.ts) ---
