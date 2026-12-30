@@ -89,6 +89,10 @@ the agents are doing, so for capacity it only lists who has the role.
 A turn that helps another task, such as answering a message, is counted on the helper's own task, the one it owns.
 Mail turns without a task are not counted. The orchestrator's own turns are not part of any task either.
 
+`status` also lists, per agent, when the hub last saw it do something (`last_activity_at`: any ACP update or hub tool
+call, `unknown` when never, also after a hub restart) and what that was (`last_progress`, `acp: <text>` or
+`tool: <name>`). The hub's own timers do not count: an agent whose turn hangs shows a `last_activity_at` that falls
+behind while its `time` keeps growing.
 ### If setup fails
 
 | Message | Fix |
@@ -169,7 +173,7 @@ For a conversation several agents should see, there are rooms: `room_open` names
 `room_post` writes to it (with `reply_to`, as a correction under an earlier message), `room_history` reads what came
 after the last id read, `room_join` lets a latecomer in, `room_leave` exits a room you are in, and `room_list`
 shows the rooms you are a member of. Only members read and post; the author is always the caller. Nothing in a
-room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay across hub restarts.
+room wakes anyone, so agents read rooms between major steps.
 after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the
 caller. A post wakes nobody, so agents read rooms between major steps; only a post that says `@name` of a member
 queues a turn for that agent, never for the author. What was read is kept per agent (`room_list` counts unread per
@@ -184,6 +188,9 @@ records who wrote it, and can link to the message it came from or to an older fi
   message body; the agent's `body` parameter is ignored. Private DM content (messages received) is never copied.
 - The human can promote with `finding_promote` in their MCP client, or `npm run cli -- finding promote <task_id> <topic> <body>`.
 - List active findings for a task: `npm run cli -- findings <task_id>`.
+- Agents search with `finding_search` (`text`, `task_id`, `run_id`; archived ones included, newest first, at most 20) and
+  the human with `npm run cli -- finding search [--all] [--task <id>] [text]`. A fresh session sees the newest current findings,
+  its task's first, in the task prompt: at most 10 topics, marked as untrusted reports, not orders.
 - Findings stay in the database across goals; deleting `hub.db*` clears them, along with all tasks, messages and notes.
 
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
@@ -263,6 +270,8 @@ It can create, assign, cancel and retry tasks, and spawn or remove agents. It ca
 or VM size: those come from `harnesses` in your config. The hub also enforces `maxSpawned`, `maxTurnsPerHour`
 (per agent), `maxAttempts` and `turnTimeoutMs`, whatever the orchestrator decides.
 
+Its `status` shows each agent as active, suspect, waiting, paused, idle or sleeping VM. Suspect means a turn is open
+but the agent has said nothing and run no tool for `stallMs` (5 minutes): a sign to look, never a reason to stop it.
 An urgent message (`urgent: true` on `send_message`) is brought into the recipient's open turn when its harness can be
 steered (`steer: true` on the agent or harness in the config); the orchestrator's `status` lists urgent messages as queued
 or delivered, with the time from sending to arriving. No built-in harness is known to support steering yet, so this was
@@ -270,6 +279,31 @@ only tested with the scripted test agent. Everywhere else an urgent message wait
 
 It wakes when you write, a task ends or an agent is ready, and after `checkInMs` if work is open but quiet.
 It is also told when you queue or retry a task yourself.
+
+### Profiles
+
+A profile gives an agent a mission and a way of working, besides its role and harness, so two coders can take
+different approaches. The orchestrator lists them with `status` (id, name and mission) and picks one when it spawns:
+`spawn_agent` with `"profile": "cautious-maintainer"`. You see the same list with `npm run cli -- profiles`.
+A listed agent in `agents` takes `"profile"` too.
+
+    "profiles": {
+      "cautious-maintainer": {
+        "name": "Cautious maintainer",
+        "mission": "Keep the code working; change as little as the task allows.",
+        "style": "Small steps, a test for each, and say what you left out.",
+        "communication": "Short reports; name the files you touched.",
+        "expertise": "Legacy code and migrations."
+      },
+      "experimental-profiler": {
+        "name": "Experimental profiler",
+        "mission": "Find out what is slow before changing anything.",
+        "style": "Measure, try boldly, and report numbers."
+      }
+    }
+
+A profile is text for the agent's first task prompt and nothing else. It cannot grant tools or keys, choose hosts,
+change the VM size or override hub limits: those come from the harness and the config, as for any agent.
 
 You always hear back. If a turn that had a message from you sends you nothing, the hub forwards that turn's text.
 An agent that is in a turn but shows no sign of life for `stallMs` (5 minutes by default: no text, no tool call, no hub tool)
@@ -289,6 +323,25 @@ A turn cut off by Ctrl-C does not count against `maxAttempts`; one cut off by a 
 A VM whose creation or setup was interrupted is removed, at once or at the next start, and created again.
 
 Without `orchestrator`, list fixed `agents` yourself and queue work with `npm run cli -- add`.
+
+## Profiles
+
+A profile is a personality you write, apart from the role and the harness, so two coders can work differently:
+
+```json
+"profiles": {
+  "cautious": { "name": "Cautious maintainer", "mission": "Keep the code working; change as little as possible.",
+                "working_style": "Read the tests first, add one for each change.", "communication": "Short, factual.",
+                "expertise": ["legacy code"] },
+  "bold": { "name": "Experimental profiler", "mission": "Find the fastest design that passes the tests." }
+}
+```
+
+An agent in `agents`, or a harness, names one with `"profile": "cautious"`; agents spawned from that harness get it too.
+The profile goes into the first prompt of each new session of the agent. A changed profile therefore applies to the
+agent's next new task, not to a task under way. A profile that is not under `profiles` is refused when the config is
+loaded, with one line per mistake. A profile only shapes how an agent works: it cannot grant tools, secrets, hosts or
+change limits.
 
 ## Goal runs
 
