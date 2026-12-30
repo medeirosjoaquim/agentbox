@@ -93,3 +93,10 @@ CREATE TABLE IF NOT EXISTS task_outcomes (
   outcome TEXT NOT NULL CHECK (outcome IN ('done', 'failed', 'cancelled', 'gave_up')),
   finished_at INTEGER NOT NULL -- ms
 );
+
+-- A PR attempt whose gh call may have succeeded without the hub hearing back. A retry looks for that PR before another is opened.
+CREATE TABLE IF NOT EXISTS pr_attempts (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+  branch TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
