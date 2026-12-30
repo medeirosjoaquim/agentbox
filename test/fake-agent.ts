@@ -1,6 +1,7 @@
 // A scripted ACP agent. It drives the real hub over real MCP, without an LLM.
 import { execSync } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -95,7 +96,7 @@ async function act(prompt: string) {
     if (!existsSync(marker)) { writeFileSync(marker, ''); process.exit(3); }
   }
   if (prompt.includes('FAIL-ONCE')) { // fails, and passes the next time, marked by a file
-    const once = join('.fail-once');
+    const once = join(tmpdir(), 'agentbox-fail-once');
     if (existsSync(once)) return void await call('finish_task', { status: 'done', summary: 'ok now' });
     writeFileSync(once, 'x');
     return void await call('finish_task', { status: 'failed', summary: 'broken' });
@@ -234,6 +235,12 @@ async function act(prompt: string) {
     return;
   }
   if (prompt.includes('ASK')) return void await call('send_message', { to: 'reviewer', body: 'tabs or spaces?', wait_for_reply: true });
+  if (prompt.includes('REVIEW-TO-LEAD')) {
+    const sawCommit = prompt.includes('abc1234');
+    const verdict = `saw commit: ${sawCommit}`;
+    await call('send_message', { to: 'lead', body: verdict });
+    return void await call('finish_task', { status: sawCommit ? 'done' : 'failed', summary: verdict });
+  }
   if (prompt.includes('REVIEW')) {
     const sawCommit = prompt.includes('abc1234');
     return void await call('finish_task', { status: sawCommit ? 'done' : 'failed', summary: `saw commit: ${sawCommit}` });
