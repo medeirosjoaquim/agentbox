@@ -832,7 +832,7 @@ export class Store {
       const mail = this.pageUnread(to, limit, bytes).map(({ id, n }) => {
         const message = this.deliverMessage(id);
         if (turn === null) { this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id); return { ...message, delivery_id: '' }; }
-        this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, now);
+        this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, now, 'claimed');
         return message;
       });
       then?.(mail.map(({ delivery_id: _, ...m }) => m as Message));
