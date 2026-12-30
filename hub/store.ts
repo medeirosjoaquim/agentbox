@@ -470,7 +470,8 @@ export class Store {
         return mail;
       });
     }
-    return this.tx(() => this.all<{ id: number }>(`SELECT m.id FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
+    return this.tx(() => {
+      const mail = this.all<{ id: number }>(`SELECT m.id FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id) ORDER BY m.id`, to)
       .map(({ id }) => {
         // A message put back keeps the id it was delivered under, so a repeated delivery can be told apart from a new one.
@@ -480,7 +481,10 @@ export class Store {
         const { delivery_id, ...message } = row;
         this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?)', to, turn, id, delivery_id, Date.now());
         return { ...message, delivery_id };
-      }));
+      });
+      if (mail.length) then?.(mail.map(({ delivery_id: _, ...m }) => m as Message));
+      return mail;
+    });
   }
   /** What `to` holds under `turn`, oldest message first. */
   claims(to: string, turn: number) {
@@ -513,7 +517,15 @@ export class Store {
   /** A steered message is not mail for the next turn. */
   markRead(id: number) { this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id); }
   /** Put messages back when the turn that should have delivered them failed, under their earlier delivery id. */
-  markUnread(ids: number[]) { for (const id of ids) { this.run('DELETE FROM claims WHERE message_id = ?', id); this.run('UPDATE messages SET read_at = NULL WHERE id = ?', id); } }
+  markUnread(ids: number[]) {
+    // Only put back messages that are still claimed; a settled message (no claims) stays read.
+    for (const id of ids) {
+      const claimed = this.get<{ n: number }>('SELECT COUNT(*) as n FROM claims WHERE message_id = ?', id);
+      if (!claimed || claimed.n === 0) continue;
+      this.run('DELETE FROM claims WHERE message_id = ?', id);
+      this.run('UPDATE messages SET read_at = NULL WHERE id = ?', id);
+    }
+  }
   recentMessages(limit = 50) {
     return this.all<Message>('SELECT * FROM messages ORDER BY id DESC LIMIT ?', limit).reverse();
   }
