@@ -9,7 +9,9 @@ import { NOTE_LIMITS, type Message, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[] };
-type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void> };
+type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void>;
+    /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
+    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean };
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -77,7 +79,7 @@ export class Scheduler {
     this.store.registerAgent(a.name);
     this.workers.push({
       cfg: a, token: this.tokens.of(a.name), acp: null, busy: false, idleSince: Date.now(), retryAt: 0, limited: false, output: '', lastError: null, mail: [],
-      up: a.runner === 'msb', // just created, or left running by an earlier run
+      lastActivity: 0, turnStarted: 0, prompting: false, stalled: false, up: a.runner === 'msb', // just created, or left running by an earlier run
     });
   }
 
@@ -174,6 +176,7 @@ export class Scheduler {
   /** Plain code decides who runs next. Each worker does at most one turn at a time. */
   private tick() {
     for (const w of this.workers) {
+      this.checkStall(w);
       if (w.busy || Date.now() < w.retryAt) continue;
       // A VM whose creation or setup is not finished may still be removed and made again, with any work done in it.
       const unmade = w.cfg.runner === 'msb' && !!this.store.creation(w.cfg.name);
@@ -205,6 +208,34 @@ export class Scheduler {
         })
         .finally(() => { w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); w.collecting = undefined; }); // a later turn must not wait on this one's collection
     }
+  }
+
+  /** The agent called a hub tool: a sign of life. */
+  activity(name: string) {
+    const w = this.workers.find((x) => x.cfg.name === name);
+    if (w) this.seen(w);
+  }
+  /** The agent was seen doing something: text or a tool call over ACP, or a hub tool. Ends a stall incident. */
+  private seen(w: Worker) {
+    w.lastActivity = Date.now();
+    if (!w.stalled) return;
+    w.stalled = false;
+    this.store.send({ from: 'hub', to: 'human', taskId: this.store.currentTask(w.cfg.name)?.id ?? null,
+      body: `${w.cfg.name} is active again after ${Math.round(this.cfg.stallMs / 60_000)} min without a sign of life.` });
+  }
+  /** One alert per incident. Waiting, paused and sleeping agents have no open turn, so they are never suspect. */
+  private checkStall(w: Worker) {
+    if (w.stalled) return;
+    if (!w.prompting) { w.lastActivity = Date.now(); return; } // nothing is expected from it
+    if (Date.now() - w.lastActivity < this.cfg.stallMs) return;
+    w.stalled = true;
+    const task = this.store.currentTask(w.cfg.name);
+    const minutes = Math.round(this.cfg.stallMs / 60_000);
+    const ends = new Date(w.turnStarted + this.cfg.turnTimeoutMs).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
+    this.log(w, `no activity for ${minutes} min: telling the human once`);
+    this.store.send({ from: 'hub', to: 'human', taskId: task?.id ?? null,
+      body: `${w.cfg.name} may be stuck: no text or tool call for ${minutes} min while working on ${task ? `task ${task.id} "${task.title}"` : 'its turn'}. `
+        + `The hub waits: the turn is ended at ${ends} and its task retried as usual. Cancel the task if it should not go on. You are told when it is active again.` });
   }
 
   /** Record a turn spent on a task. Returns the function that ends it. Database errors are logged, never thrown. */
@@ -299,13 +330,20 @@ export class Scheduler {
     const acp = await this.connect(w, job.task);
     w.output = '';
     let gap = false;
-    acp.onBreak = () => { gap = true; };
+    acp.onBreak = () => { gap = true; this.seen(w); };
     acp.onText = (t) => {
+      this.seen(w);
       w.output = (w.output + (gap && w.output ? ' | ' : '') + t).slice(-4000);
       gap = false;
     };
     const before = this.store.lastMessageId();
-    const reason = await acp.prompt(job.prompt, this.cfg.turnTimeoutMs);
+    // The prompt started: the turn has turnTimeoutMs left from now, whatever happens. A sign of life never extends it.
+    w.turnStarted = Date.now();
+    w.prompting = true;
+    this.seen(w);
+    let reason = '';
+    try { reason = await acp.prompt(job.prompt, this.cfg.turnTimeoutMs); }
+    finally { w.prompting = false; w.stalled = false; } // the incident ended with the turn
     this.log(w, `turn ended (${reason}) ${tail(oneLine(w.output), 300)}`);
     w.lastError = null;
     if (w.cfg.orchestrator) this.answerHuman(w, before);

@@ -65,6 +65,8 @@ const Config = z.object({
   }).prefault({}),
   tickMs: z.number().default(500),
   turnTimeoutMs: z.number().default(30 * 60_000),
+  /** During an open turn, no text, tool call or hub tool for this long makes an agent suspect: the human is told once, and again once it is active. The turn still ends at turnTimeoutMs. */
+  stallMs: z.number().default(5 * 60_000),
   /** How long `msb create` may take for one VM. Pulling a large image is slow: raise it if a creation is cut short. */
   vmCreateTimeoutMs: z.number().default(30 * 60_000),
   /** On Ctrl-C, how long to wait for turns and VM creations before ending them and stopping the VMs. */

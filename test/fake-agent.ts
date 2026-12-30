@@ -108,6 +108,11 @@ async function act(prompt: string) {
   }
   if (prompt.includes('RULESCHECK'))
     return void await call('finish_task', { status: prompt.includes('Call inbox between major steps and before finish_task') ? 'done' : 'failed', summary: 'rules' });
+  if (prompt.includes('HANG-THEN')) { // silent for a while, then finishes; HANG-THEN-HUB does one hub tool call first
+    if (prompt.includes('HANG-THEN-HUB')) await call('get_task');
+    await new Promise((r) => setTimeout(r, 700));
+    return void await call('finish_task', { status: 'done', summary: 'slow but fine' });
+  }
   if (prompt.includes('HANG')) return void await new Promise(() => {});
   if (prompt.includes('LAZY')) return;
   if (prompt.includes('has not replied')) return void await call('finish_task', { status: 'done', summary: 'went ahead alone' });
