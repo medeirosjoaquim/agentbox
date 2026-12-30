@@ -114,6 +114,22 @@ Checked in real VMs with Pi 1.12.0 and msb 0.8.7: `zai/glm-5.4` answers, and run
 host. `minimax/MiniMax-M4` contacts only `api.minimax.io`, but the test account had used up its MiniMax Token Plan
 (HTTP 429), so no MiniMax answer has been seen yet. The Claude subscription sign-in is not verified either.
 
+## Heartbeat
+
+An agent with a `heartbeat` block in its config gets turns of its own between tasks. The block requires
+`intervalMinutes` and `purpose`; `quietHours` and `timezone` are optional.
+
+**Quiet hours.** No heartbeat turn starts between `from` and `to` (clock times in the configured `timezone`;
+the host's zone when omitted). A due time inside the window moves to `to`. A window that passes midnight
+wraps (e.g. `from: "22:00", to: "07:00"`). When `from` equals `to`, the window covers the whole day: the
+next due time is the end of the window the next day.
+
+**DST changes.** A due time that falls in a skipped hour (spring forward) moves to the first valid local
+time. A due time that falls in a repeated hour (fall back) keeps the earlier local time.
+
+**Disabling.** There is no `disabled` flag. The only way to disable heartbeat is to remove the `heartbeat`
+block from the agent's config. The status line shows `disabled` for an agent without heartbeat config.
+
 ## Shared notes and messages
 
 Agents keep facts for later tasks with `note_add`, and read them with `note_list`. New task prompts list the newest 20
@@ -129,7 +145,7 @@ For a conversation several agents should see, there are rooms: `room_open` names
 `room_post` writes to it (with `reply_to`, as a correction under an earlier message), `room_history` reads what came
 after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the
 caller. Nothing in a room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay
-across hub restarts.
+across hub restarts. A `room_post` with a `key` is stored once, so it can be sent again after a lost reply.
 
 Agents and the human promote observations into scoped findings with `finding_promote`. A finding ties a fact to a task,
 records who wrote it, and can link to the message it came from or to an older finding it replaces.
@@ -155,6 +171,13 @@ next turn, or when the wait ends.
 ## Working on agentbox
 
     npm run typecheck && npm test   # no VM, key or network needed
+
+The opt-in real VM lifecycle test (`test/vm-lifecycle.test.ts`) runs only when `AGENTBOX_REAL_VM_TEST=1` is set.
+It requires KVM, Docker, `msb` and a loaded `agentbox:latest` image. When the variable is not set, the test
+file is skipped and `npm test` stays offline. **Note:** this lifecycle has never been run against a real msb
+instance; treat any failure as a possible test bug, not a hub bug.
+
+    AGENTBOX_REAL_VM_TEST=1 npm test   # runs the real VM test (needs KVM, Docker, msb, image)
 
 Coding agents started in this folder find skills in `.agents/skills/` (`.claude/skills` links to it): `run-tests`,
 `run-hub-demo` and `run-hub-vm`. Pi loads them only after you trust the project. Open work is in `TODO.SPEC.md`.
