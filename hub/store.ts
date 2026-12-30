@@ -37,6 +37,8 @@ export type Activity = { name: string; last_activity_at: number | null; last_pro
 /** Bounds the heartbeat columns: a chunk of agent text is free text. */
 export const ACTIVITY = { progress: 200, writeMs: 1000 };
 
+/** What an agent is doing, as `Scheduler.progress()` and the CLI report it. */
+export type WorkerState = { name: string; role: string; state: string };
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
 export type Room = { id: number; name: string; created_by: string; members: string[] };
 export type RoomMessage = { id: number; room_id: number; author: string; thread: number | null; body: string; created_at: number };

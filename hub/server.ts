@@ -303,8 +303,10 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
   const role = z.string().regex(/^[a-z][a-z0-9-]{0,20}$/).refine((r) => r !== 'orchestrator', 'reserved');
 
   mcp.registerTool('status', { description: 'Overview: agents and what they are doing, tasks, available harnesses and how many agents you may still spawn. '
-      + 'blocked_by says why a ready or waiting task is not running: a failed prerequisite needs retry_task or cancel_task; capacity clears by itself.' }, async () => ok({
-    agents: scheduler.progress(), // read per call: agents come and go, and what they do changes
+      + 'blocked_by says why a ready or waiting task is not running: a failed prerequisite needs retry_task or cancel_task; capacity clears by itself.' }, async () => {
+    const agents = scheduler.progress(); // read per call: agents come and go, and what they do changes
+    return ok({
+    agents,
     creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
     capacity: fleet.capacity(),
     budget: scheduler.budget(),
@@ -312,6 +314,15 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     profiles: profileSummaries(cfg), // id, name and mission; the rest is for the prompt
     // Urgent messages of the last hour: queued, or delivered with the time from sending to arriving.
     urgent: store.urgent(Date.now() - 3_600_000),
+    tasks: (() => {
+      const all = store.tasks().slice(-50);
+      const ctx = all.some((t) => t.status === 'ready' || t.status === 'waiting') ? store.blockerContext(scheduler.progress(), Object.keys(cfg.harnesses)) : undefined;
+      return all.map((t) => ({
+        id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
+        depends_on: store.dependencies(t.id).map((d) => d.id),
+        blocked_by: ctx && (t.status === 'ready' || t.status === 'waiting') ? store.blockers(t, ctx) : null,
+      }));
+    })(),
     findings: {
       current: store.openFindingCount(), archived: store.searchFindings().length - store.openFindingCount(),
       max_current: cfg.maxFindings, retention_days: cfg.findingsRetentionDays || null,
@@ -330,7 +341,8 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     })(),
     runs: runsSummary(store).filter((r) => r.status !== 'done' && r.status !== 'cancelled').map(({ id, goal, status, current, blockers, next_action }) =>
       ({ id, goal, status, current, blockers, next_action })),
-  }));
+    });
+  });
 
   mcp.registerTool('create_task', {
     description: 'Queue a task for a role. It starts once every task in depends_on is done. Set agent to give it to one specific agent.',
