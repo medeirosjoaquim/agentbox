@@ -685,3 +685,16 @@ check passed; 2 means skipped (not opted in).
 
 `"runner": "local"` runs an agent on this machine with your permissions and **no isolation**.
 The hub approves every permission request once, so use `local` only for trusted tests.
+
+## A real run, ending in a pull request
+
+`npm run test:real-run` checks only its own plan. The real thing is opt-in: it spends a key, starts VMs and opens a draft
+pull request on a repository you may push to.
+
+    AGENTBOX_REAL_RUN=1 AGENTBOX_REAL_RUN_REPO=/path/to/your/project npm run test:real-run
+
+It clones that repository (your checkout is only read), runs a coder and a reviewer of one harness in real VMs on one
+small goal, and opens a draft PR from an `agentbox/*` branch once the review is done. Optional: `AGENTBOX_REAL_RUN_HARNESS`
+(`claude`, `codex`, `kimi` or `pi`), `AGENTBOX_REAL_RUN_LOGIN` (a login from `npm run cli -- login` of that kind),
+`AGENTBOX_REAL_RUN_SPEC` and `AGENTBOX_REAL_RUN_MINUTES`. It needs msb with the agentbox image, the key in msb's store and
+`gh` signed in. What happened is written to `real-run-results.json` next to the hub database, never with a credential in it.

@@ -18,7 +18,8 @@
     "test:codex-live": "node test/codex-live.ts",
     "test:cross-provider-live": "node test/cross-provider-live.ts",
     "test:pi-live": "node test/pi-live.ts",
-    "test:login-live": "node test/login-live.ts"
+    "test:login-live": "node test/login-live.ts",
+    "test:real-run": "node --test test/real-run.test.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
