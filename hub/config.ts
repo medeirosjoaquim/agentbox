@@ -16,6 +16,15 @@ export const Heartbeat = z.object({
   /** An IANA zone such as "Europe/Paris" that quiet hours are read in. The host's zone when omitted. */
   timezone: timezone.optional(),
 }).strict();
+/** An operator-written personality: how an agent works, never what it may do. */
+const Profile = z.object({
+  name: z.string().min(1).max(60).regex(/^[^\p{C}\p{Zl}\p{Zp}]+$/u, 'must be one line'),
+  mission: z.string().min(1).max(2000),
+  working_style: z.string().max(2000).default(''),
+  communication: z.string().max(1000).default(''),
+  expertise: z.array(z.string().min(1).max(100)).max(20).default([]),
+}).strict();
+const profileId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/);
 
 const Agent = z.object({
   heartbeat: Heartbeat.optional(),
@@ -31,6 +40,8 @@ const Agent = z.object({
   model: z.string().regex(/^[a-z0-9-]+\/[\w.:-]+$/).optional(),
   /** Set by the hub, from the top-level `orchestrator`. */
   orchestrator: z.literal(false).default(false),
+  /** An entry under `profiles`. It goes into the first prompt of each new session; it grants nothing. */
+  profile: profileId.optional(),
   /**
    * Durable worker protocol instead of ACP: the agent commits each step of a run to storage it keeps, and a turn cut
    * off by a crash continues from there. Needs `command`, as no built-in kind has a durable worker yet (AGENTS.md).
@@ -111,6 +122,8 @@ const Config = z.object({
   agents: z.array(Agent).default([]),
   /** Service bots: scripts that read their inbox and reply over the loopback bot endpoint (hub/bots.ts). */
   bots: z.array(z.object({ name: z.string().regex(/^[a-z][a-z0-9-]{0,20}$/), role: z.string().regex(/^[a-z][a-z0-9-]{0,20}$/) })).default([]),
+  /** Personalities agents and harnesses may name in `profile`. */
+  profiles: z.record(profileId, Profile).default({}),
 }).refine((c) => new Set(c.agents.map((a) => a.name)).size === c.agents.length, 'agent names must be unique')
   .refine((c) => !c.agents.some((a) => a.name === 'human' || a.name === 'hub'), '"human" and "hub" are reserved names')
   .refine((c) => new Set(c.bots.map((b) => b.name)).size === c.bots.length, 'bot names must be unique')
@@ -120,7 +133,16 @@ const Config = z.object({
   .refine((c) => c.orchestrator || c.agents.length, 'set `orchestrator`, or list at least one agent')
   .refine((c) => c.agents.every((a) => a.kind !== 'custom' || a.command), 'custom agents need a command')
   .refine((c) => c.agents.every((a) => !a.durable || a.command), 'durable agents need a command')
-  .refine((c) => [...Object.values(c.harnesses), ...c.agents].every(kimiHasModel), 'kimi with KIMI_MODEL_API_KEY also needs `env.KIMI_MODEL_NAME`');
+  .refine((c) => [...Object.values(c.harnesses), ...c.agents].every(kimiHasModel), 'kimi with KIMI_MODEL_API_KEY also needs `env.KIMI_MODEL_NAME`')
+  // Every profile an agent or harness names must exist: a typo would otherwise silently give no personality.
+  .superRefine((c, add) => {
+    const users: [string, { name?: string; profile?: string }][] = [
+      ...c.agents.map((a) => [`agent "${a.name}"`, a] as [string, typeof a]),
+      ...Object.entries(c.harnesses).map(([n, h]) => [`harness "${n}"`, h] as [string, typeof h])];
+    for (const [where, a] of users) {
+      if (a.profile && !c.profiles[a.profile]) add.addIssue({ code: 'custom', message: `${where} names profile "${a.profile}", which is not under "profiles". Remove "profile" there or add it to "profiles".` });
+    }
+  });
 
 /** `harness` is set by the hub for agents made from a harness; agents listed in `agents` have none. */
 export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean; harness?: string };
@@ -131,7 +153,13 @@ export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, 
   ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness });
 
 export function parseConfig(raw: unknown): HubConfig {
-  const cfg: HubConfig = Config.parse(raw);
+  let cfg: HubConfig;
+  try { cfg = Config.parse(raw); }
+  catch (e) {
+    // One line per problem, as an operator reads it; not the parser's JSON.
+    if (!(e instanceof z.ZodError)) throw e;
+    throw new Error(`Invalid config:${e.issues.map((i) => `\n  ${[...i.path].join('.')}: ${i.message}`).join('')}`);
+  }
   if (cfg.orchestrator) {
     // The harness is part of the name, so switching harness gives you a new VM and session.
     cfg.agents.unshift({ ...agentFromHarness(cfg, cfg.orchestrator, `orchestrator-${cfg.orchestrator}`, 'orchestrator'), orchestrator: true });
