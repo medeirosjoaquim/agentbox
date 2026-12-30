@@ -3,15 +3,6 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 
-/** An operator-written personality: how an agent works, never what it may do. */
-const Profile = z.object({
-  name: z.string().min(1).max(60).regex(/^[^\p{C}\p{Zl}\p{Zp}]+$/u, 'must be one line'),
-  mission: z.string().min(1).max(2000),
-  working_style: z.string().max(2000).default(''),
-  communication: z.string().max(1000).default(''),
-  expertise: z.array(z.string().min(1).max(100)).max(20).default([]),
-}).strict();
-const profileId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/);
 /** "HH:MM", 00:00 to 23:59. */
 const Clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
 const timezone = z.string().min(1).refine((tz) => { try { new Intl.DateTimeFormat('en-GB', { timeZone: tz }); return true; } catch { return false; } }, 'unknown time zone');
@@ -25,6 +16,19 @@ export const Heartbeat = z.object({
   /** An IANA zone such as "Europe/Paris" that quiet hours are read in. The host's zone when omitted. */
   timezone: timezone.optional(),
 }).strict();
+
+const Profile = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
+  name: z.string().min(1).max(100),
+  mission: z.string().min(1).max(500),
+  workingStyle: z.string().min(1).max(500),
+  /** How the agent writes: to the human and to other agents. */
+  communication: z.string().max(1000).default(''),
+  /** What it knows well, as short labels. */
+  expertise: z.array(z.string().min(1).max(100)).max(20).default([]),
+}).strict();
+
+const profileId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/);
 
 const Agent = z.object({
   heartbeat: Heartbeat.optional(),
@@ -110,18 +114,31 @@ const Config = z.object({
   replyTimeoutMs: z.number().default(15 * 60_000),
   maxAttempts: z.number().int().default(3),
   maxTurnsPerHour: z.number().int().default(30),
+  /** What one run may spend, counted over every agent, lead included. Omitted means no limit. `cost` is kept as a ceiling
+   * the hub cannot measure: it is reported as unknown, never as spent. */
+  limits: z.object({
+    turns: z.number().int().positive().optional(),
+    minutes: z.number().positive().optional(),
+    cost: z.number().positive().optional(),
+  }).strict().optional(),
   maxMessagesPerTask: z.number().int().default(30),
+  /** Taskless messages two agents send each other in a row, each a reply to the previous one, before the hub ends the loop. */
+  maxReplyLoop: z.number().int().default(6),
   /** Kinds of agent the orchestrator may spawn. */
   harnesses: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]*$/), Harness).default({}),
   /** Which harness leads. It plans, spawns agents, hands out tasks and reports to you. */
   orchestrator: z.string().optional(),
   maxSpawned: z.number().int().default(4),
+  /** How long a finding stays in the prompts. After that the hub archives it; it stays searchable. 0 keeps them all. */
+  findingsRetentionDays: z.number().int().min(0).default(30),
+  /** Current findings at most. Archived ones are not counted: they take no room in a prompt. */
+  maxFindings: z.number().int().min(1).default(200),
   /** Wake the orchestrator if work is open and nothing has happened for this long. */
   checkInMs: z.number().default(20 * 60_000),
+  /** Operators may define personality profiles here. Each agent may reference one by id. */
+  profiles: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]*$/), Profile).default({}),
   /** Agents that always exist, besides the orchestrator. */
   agents: z.array(Agent).default([]),
-  /** Personalities agents and harnesses may name in `profile`. */
-  profiles: z.record(profileId, Profile).default({}),
   /** Service bots: scripts that read their inbox and reply over the loopback bot endpoint (hub/bots.ts). */
   bots: z.array(z.object({ name: z.string().regex(/^[a-z][a-z0-9-]{0,20}$/), role: z.string().regex(/^[a-z][a-z0-9-]{0,20}$/) })).default([]),
 }).refine((c) => new Set(c.agents.map((a) => a.name)).size === c.agents.length, 'agent names must be unique')
@@ -147,7 +164,10 @@ const Config = z.object({
 /** `harness` is set by the hub for agents made from a harness; agents listed in `agents` have none. */
 export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean; harness?: string };
 export type BotConfig = z.infer<typeof Config>['bots'][number];
+export type ProfileConfig = z.infer<typeof Profile>;
 export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: AgentConfig[] };
+export const budgetLimits = (cfg: HubConfig): import('./store.ts').RunLimits =>
+  ({ turns: cfg.limits?.turns ?? null, timeMs: cfg.limits?.minutes === undefined ? null : Math.round(cfg.limits.minutes * 60_000), cost: cfg.limits?.cost ?? null });
 
 export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string): AgentConfig =>
   ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness });
