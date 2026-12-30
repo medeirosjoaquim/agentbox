@@ -153,10 +153,16 @@ export class Store {
   }
   /** Recorded before the request is sent; a crash in between is covered because the ID goes with the next attempt. */
   beginRequest(name: string, id: string, taskId: number | null, prompt: string) {
-    this.run('INSERT OR REPLACE INTO requests VALUES (?, ?, ?, ?)', name, id, taskId, prompt);
+    this.run('INSERT OR REPLACE INTO requests (agent, id, task_id, prompt) VALUES (?, ?, ?, ?)', name, id, taskId, prompt);
   }
   /** Answered, or no longer waited for: cancelled or given up. */
   endRequest(name: string) { this.run('DELETE FROM requests WHERE agent = ?', name); }
+
+  // --- heartbeats ---
+  heartbeatDue(name: string) { return this.get<{ due_at: number }>('SELECT due_at FROM heartbeats WHERE name = ?', name)?.due_at ?? null; }
+  setHeartbeatDue(name: string, at: number) { this.run('INSERT OR REPLACE INTO heartbeats (name, due_at) VALUES (?, ?)', name, at); }
+  /** The agent is gone for good: drop its due time, so a name is never held by a stale row. */
+  removeHeartbeatDue(name: string) { this.run('DELETE FROM heartbeats WHERE name = ?', name); }
 
   // --- VM creation ---
   creation(name: string) { return this.get<{ id: string; pid: number }>('SELECT id, pid FROM creating WHERE name = ?', name); }
