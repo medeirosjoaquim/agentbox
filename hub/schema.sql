@@ -35,7 +35,10 @@ CREATE TABLE IF NOT EXISTS messages (
   body TEXT NOT NULL,
   reply_to INTEGER REFERENCES messages(id), -- the message this answers, if any
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-  read_at INTEGER
+  read_at INTEGER,
+  urgent INTEGER NOT NULL DEFAULT 0, -- sent with urgent: delivered during a turn where the harness can be steered
+  sent_ms INTEGER, -- when it was sent, in ms: for the send-to-delivery time of urgent messages
+  delivered_ms INTEGER -- when an urgent message reached the agent
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
 CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to IS NOT NULL;

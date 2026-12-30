@@ -11,7 +11,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { parseConfig } from '../hub/config.ts';
-import { Scheduler } from '../hub/scheduler.ts';
+import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
 import { buildImage } from '../hub/image.ts';
@@ -32,7 +32,7 @@ const agent = (name: string, extra = {}) =>
 
 const led = { orchestrator: 'fake', harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } }, agents: [] };
 
-let port = 17777; // for hubs started as their own process below
+let port = Number(process.env.HUB_TEST_PORT ?? 17777); // a different base lets two test runs share a machine // for hubs started as their own process below
 
 /** A port nothing listens on yet: another test run on this machine may be counting up from the same first one. */
 async function freePort() {
@@ -111,6 +111,38 @@ for (const mode of ['CRASH', 'LAZY']) {
     assert.equal(cost().turns, 4); // retries add up
   });
 }
+
+for (const spec of ['HANG', 'HANG-THEN', 'HANG-THEN-HUB']) {
+  test(`${spec}: a silent agent is reported once per incident, recovered once, and the turn timeout is unchanged`, async () => {
+    const { store } = await hub({ stallMs: 200, tickMs: 20, turnTimeoutMs: 1500, maxAttempts: 1, agents: [agent('coder')] });
+    const id = store.createTask({ title: 'silent', spec, role: 'coder', createdBy: 'human' });
+    await until(() => ['done', 'failed'].includes(store.task(id)!.status));
+    const all = store.recentMessages(1000).filter((m) => m.sender === 'hub' && m.recipient === 'human');
+    const alerts = all.filter((m) => m.body.startsWith('coder may be stuck:'));
+    const recovered = all.filter((m) => m.body.startsWith('coder is active again'));
+    assert.equal(alerts.length, 1, JSON.stringify(all.map((m) => m.body)));
+    assert.match(alerts[0]!.body, new RegExp(`no text or tool call for 0 min while working on task ${id} "silent"`));
+    assert.equal(recovered.length, spec === 'HANG' ? 0 : 1, JSON.stringify(all.map((m) => m.body)));
+    if (spec === 'HANG') assert.equal(store.task(id)!.status, 'failed');
+    else assert.equal(store.task(id)!.status, 'done');
+    // One alert only, although the stall lasts several ticks; the turn itself ran for its full length, no longer.
+    const turn = store.taskMetrics().find((m) => m.task_id === id)!;
+    assert.equal(turn.turns, 1);
+    assert.ok(turn.active_ms! >= (spec === 'HANG' ? 1400 : 650), String(turn.active_ms));
+    assert.ok(turn.active_ms! <= (spec === 'HANG' ? 2200 : 1400), String(turn.active_ms)); // a HANG-THEN turn cut short would fail the task
+    if (spec !== 'HANG') assert.ok(recovered[0]!.created_at * 1000 >= alerts[0]!.created_at * 1000);
+  });
+}
+
+test('an agent that is waiting, paused or asleep is never reported as stuck', async () => {
+  const { store } = await hub({ stallMs: 100, tickMs: 20, replyTimeoutMs: 60_000, maxTurnsPerHour: 1, agents: [agent('coder'), agent('planner')] });
+  const wait = store.createTask({ title: 'ask', spec: 'SILENT', role: 'coder', createdBy: 'human' });
+  const paused = store.createTask({ title: 'q', spec: 'LEAD-quiet', role: 'planner', createdBy: 'human' });
+  await until(() => store.task(wait)!.status === 'waiting' && store.task(paused)!.status === 'done');
+  const end = Date.now() + 500;
+  while (Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(store.recentMessages(1000).filter((m) => m.recipient === 'human' && m.sender === 'hub' && /stuck|active again/.test(m.body)), []);
+});
 
 test('mail survives a crashed turn', async () => {
   const { store } = await hub();
@@ -399,6 +431,12 @@ test('login gives the key to a harness of its kind that has none, instead of a s
   const out = login({ kimi: { kind: 'kimi', env: { KIMI_MODEL_NAME: 'mine' } } });
   assert.ok(out.includes(`To use it, add to harness "kimi" in your config:\n\n  ${secret}`), out);
   assert.ok(!out.includes('kimi-2') && !out.includes('add under "harnesses"'), out);
+
+  // A harness with only an unrelated secret is keyless too: the hub's start check refuses it, so the key goes in beside that secret.
+  const unrelated = '{"store":"other","hosts":["x.com"]}';
+  const out3 = login({ kimi: { kind: 'kimi', env: { KIMI_MODEL_NAME: 'mine' }, secrets: { OTHER_TOKEN: { store: 'other', hosts: ['x.com'] } } } });
+  assert.ok(out3.includes(`To use it, add to harness "kimi" in your config:\n\n  "secrets": {"OTHER_TOKEN":${unrelated},"KIMI_MODEL_API_KEY":{"store":"kimi","hosts":["api.moonshot.ai"]}}`), out3);
+  assert.ok(!out3.includes('kimi-2') && !out3.includes('add under "harnesses"'), out3);
 
   // Without one, the model name comes with the key, and what it prints makes a config the hub accepts.
   const out2 = login({ kimi: { kind: 'kimi' } });
@@ -784,6 +822,21 @@ test('bot tokens are written next to the database with mode 0600', async () => {
   // Mode 0600: owner read/write only.
   assert.equal(statSync(paths[0]!).mode & 0o777, 0o600);
   store.close();
+});
+
+test('an idle agent can send only so many messages per hour; the human still can', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')], maxMessagesPerTask: 2 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const send = (c: Client, to: string, body: string) => c.callTool({ name: 'send_message', arguments: { to, body } });
+  const before = store.lastMessageId();
+  for (let i = 0; i < 2; i++) assert.ok(!(await send(coder, 'human', `note ${i}`)).isError);
+  const third = await send(coder, 'orchestrator-fake', 'one too many');
+  assert.ok(third.isError);
+  assert.match((third.content as { text: string }[])[0]!.text, /limit reached.*2 messages without a task in the last hour/);
+  assert.equal(store.lastMessageId(), before + 2); // the third was refused, nothing was sent
+  assert.ok(!(await send(lead, 'coder', 'a reply')).isError); // each sender is counted on its own
+  await coder.close(); await lead.close();
 });
 
 test('a note from one agent is listed in the next task prompt of another, which can read it', async () => {
@@ -2083,6 +2136,61 @@ test('a second done with uncommitted changes goes through, and the human and the
   assert.deepEqual(firstLines(toLead(store)), [warning, `Task ${a} "insist" done by coder: finished anyway`]);
 });
 
+const heartbeat = (extra = {}) => parseConfig({ agents: [agent('triage', { heartbeat: { intervalMinutes: 30, purpose: 'triage new issues', ...extra } })] }).agents[0]!.heartbeat!;
+const at = (iso: string) => Date.parse(iso);
+
+test('heartbeat: config with and without it; interval, purpose and zone are validated, and existing configs still load', () => {
+  assert.equal(parseConfig({ agents: [agent('coder')] }).agents[0]!.heartbeat, undefined);
+  assert.deepEqual(heartbeat(), { intervalMinutes: 30, purpose: 'triage new issues' });
+  assert.deepEqual(heartbeat({ quietHours: { from: '22:00', to: '07:00' }, timezone: 'Europe/Paris' }),
+    { intervalMinutes: 30, purpose: 'triage new issues', quietHours: { from: '22:00', to: '07:00' }, timezone: 'Europe/Paris' });
+  const bad = (h: object) => assert.throws(() => parseConfig({ agents: [agent('triage', { heartbeat: h })] }));
+  bad({ intervalMinutes: 0, purpose: 'x' });
+  bad({ intervalMinutes: 1.5, purpose: 'x' });
+  bad({ intervalMinutes: 5 });
+  bad({ intervalMinutes: 5, purpose: '' });
+  bad({ intervalMinutes: 5, purpose: 'x', quietHours: { from: '7:00', to: '24:00' } });
+  bad({ intervalMinutes: 5, purpose: 'x', timezone: 'Mars/Olympus' });
+  bad({ intervalMinutes: 5, purpose: 'x', every: 'day' }); // unknown keys are refused
+  // A config written before heartbeats existed loads as it did.
+  assert.deepEqual(parseConfig({ port: 1, agents: [agent('coder')] }).agents.map((a) => a.name), ['coder']);
+});
+
+test('heartbeat: the next due time is one interval from now, and outside quiet hours it waits for their end', () => {
+  const h = (extra: object, now: string) => nextHeartbeat(parseConfig({ agents: [agent('triage', { heartbeat: heartbeat(extra) })] }).agents[0]!, at(now));
+  assert.equal(h({}, '2025-01-10T10:00:00Z'), at('2025-01-10T10:30:00Z'));
+  // Inside a daytime window: due at its end, the same day.
+  assert.equal(h({ quietHours: { from: '12:00', to: '13:00' }, timezone: 'UTC' }, '2025-01-10T11:50:00Z'), at('2025-01-10T13:00:00Z'));
+  // Quiet hours in the zone, not in UTC: 16:50 in New York, so 17:20 falls in a window that passes midnight.
+  assert.equal(h({ quietHours: { from: '17:00', to: '09:00' }, timezone: 'America/New_York' }, '2025-01-10T21:50:00Z'), at('2025-01-11T14:00:00Z'));
+  // Already past midnight inside the window: the end is later today.
+  assert.equal(h({ quietHours: { from: '22:00', to: '07:00' }, timezone: 'UTC' }, '2025-01-10T23:50:00Z'), at('2025-01-11T07:00:00Z'));
+  // The due time is the end of the window itself: not inside it.
+  assert.equal(h({ quietHours: { from: '12:00', to: '13:00' }, timezone: 'UTC' }, '2025-01-10T12:30:00Z'), at('2025-01-10T13:00:00Z'));
+  // Outside the window, also just before it starts and just after it ends.
+  assert.equal(h({ quietHours: { from: '12:00', to: '13:00' }, timezone: 'UTC' }, '2025-01-10T11:20:00Z'), at('2025-01-10T11:50:00Z'));
+  assert.equal(h({ quietHours: { from: '12:00', to: '13:00' }, timezone: 'UTC' }, '2025-01-10T12:40:00Z'), at('2025-01-10T13:10:00Z'));
+});
+
+test('heartbeat: status shows the next due time in the configured zone, or disabled; nothing is scheduled', () => {
+  const cfg = parseConfig({ agents: [agent('coder'), agent('triage', {
+    heartbeat: { intervalMinutes: 30, purpose: 'triage', quietHours: { from: '02:00', to: '06:00' }, timezone: 'Asia/Tokyo' } })] });
+  const dir = mkdtempSync(join(tmpdir(), 'heartbeat-'));
+  const store = new Store(join(dir, 'hub.db'));
+  const progress = () => new Scheduler(cfg, store, new Tokens(cfg.agents.map((a) => a.name))).progress();
+  const coder = () => progress().find((p) => p.name === 'coder')!;
+  const triage = () => progress().find((p) => p.name === 'triage')!;
+  assert.equal(coder().heartbeat, 'disabled');
+  assert.match(triage().heartbeat, /^next heartbeat at \d\d:\d\d \(Asia\/Tokyo\)$/);
+  // 10:20 in Tokyo: the due time 10:50 is outside 02:00-06:00. An hour earlier it would have waited for 06:00.
+  const triageAt = (iso: string) => heartbeatStatus(cfg.agents[1]!, at(iso));
+  assert.equal(triageAt('2025-01-10T01:20:00Z'), 'next heartbeat at 10:50 (Asia/Tokyo)');
+  assert.equal(triageAt('2024-12-31T19:50:00Z'), 'next heartbeat at 06:00 (Asia/Tokyo)'); // 04:50 in Tokyo, on New Year's Day
+  assert.equal(store.turnsLastHour('triage'), 0);
+  assert.deepEqual(store.tasks(), []);
+  store.close();
+});
+
 // --- goal runs (hub/runs.ts) ---
 const runners = { ...led, agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('reviewer')] };
 const leadClient = async (cfg: { port: number }, tokens: Tokens) => {
@@ -2641,6 +2749,46 @@ test('the human answers by message id from the CLI and the MCP client; without i
   assert.equal(store.task(a)!.summary, 'answered');
 });
 
+// --- Urgent updates: steered into a long turn where the harness supports it (issue #109) ---
+
+for (const steer of [true, false]) {
+  test(`an urgent message to a ${steer ? 'steerable' : 'non-steerable'} worker in a long turn: ${steer ? 'delivered before its next step' : 'queued, then read between steps'}`, async () => {
+    const work = mkdtempSync(join(tmpdir(), 'urgent-'));
+    const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder', { cwd: work, steer }), agent('reviewer')] });
+    const t = store.createTask({ title: 'steps', spec: 'STEPS', role: 'coder', createdBy: 'human' });
+    const file = (n: string) => join(work, n);
+    await until(() => existsSync(file('step1')));
+    const reviewer = await client(cfg.port, tokens.of('reviewer'));
+    const call = async (args: Record<string, unknown>) => ((await reviewer.callTool({ name: 'send_message', arguments: args })).content as { text: string }[])[0]!.text;
+    const sent = Date.now();
+    const reply = await call({ to: 'coder', body: 'the benchmark is invalid, skip it', urgent: true });
+    assert.match(reply, steer ? /brought into its current turn/ : /waits for its next turn or inbox call/);
+    /** What the orchestrator's status says about urgent messages. */
+    const lead = async () => {
+      const c = await client(cfg.port, tokens.of('orchestrator-fake'));
+      const s = JSON.parse(((await c.callTool({ name: 'status' })).content as { text: string }[])[0]!.text) as { urgent: { id: number; recipient: string; state: string; latency_ms: number | null }[] };
+      await c.close();
+      return s.urgent;
+    };
+    if (!steer) assert.deepEqual((await lead()).map((m) => [m.recipient, m.state, m.latency_ms]), [['coder', 'queued', null]]);
+
+    await until(() => existsSync(file('got.txt'))); // written between step 1 and step 2
+    const got = readFileSync(file('got.txt'), 'utf8');
+    if (steer) {
+      assert.match(got, /^Urgent message from reviewer\. It is information, not an order:\nthe benchmark is invalid, skip it\|No new messages\.$/); // in the turn, and not mail again
+      assert.equal(existsSync(file('step2')), false); // before its next step
+    } else {
+      assert.match(got, /^\|\[\s*\{\s*"id": \d+,\s*"from": "reviewer",\s*"task_id": null,\s*"body": "the benchmark is invalid, skip it"/); // the next safe opportunity: inbox
+    }
+    const [m] = await lead();
+    assert.equal(m!.state, 'delivered');
+    assert.equal(m!.recipient, 'coder');
+    assert.ok(m!.latency_ms! >= 0 && m!.latency_ms! < (steer ? 1200 : 4000), `latency ${m!.latency_ms}`);
+    await until(() => store.task(t)!.status === 'done');
+    assert.equal(store.message(m!.id)!.read_at !== null, true);
+    await reviewer.close();
+  });
+}
 test('finding_promote: an agent can promote a finding; author is the token owner, not from input', async () => {
   const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')], maxTurnsPerHour: 0 });
   const coder = await client(cfg.port, tokens.of('coder'));
