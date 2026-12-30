@@ -18,8 +18,8 @@ export const MSB_TIMEOUTS = { start: 2 * 60_000, exec: 60_000, stop: 45_000, for
 const msb = (args: string[], timeout: number, signal?: AbortSignal) =>
   run('msb', args, { timeout, signal, killSignal: 'SIGKILL' });
 
-/** `acp`: starts the agent as an ACP server on stdio. `setup`: runs once in a new VM. */
-const KINDS: Record<string, { acp: string[]; setup?: string }> = {
+/** `acp`: starts the agent as an ACP server on stdio. `setup`: runs once in a new VM. `steer`: see `canSteer`. */
+const KINDS: Record<string, { acp: string[]; setup?: string; steer?: boolean }> = {
   claude: { acp: ['claude-agent-acp'] },
   // Stores the placeholder, not the key: the real value is swapped in on the host.
   codex: { acp: ['codex-acp'], setup: 'printf %s "$OPENAI_API_KEY" | codex login --with-api-key' },
@@ -33,6 +33,13 @@ if [ -n "$AGENT_MODEL" ]; then node -e '
   fs.writeFileSync(file, JSON.stringify({ ...old, defaultProvider, defaultModel }));
 '; fi` },
 };
+
+/**
+ * Whether a running agent takes an `session/steer` request (ACP) into its open turn, so an urgent message arrives
+ * before its next step. Set per kind here, or as `steer` on an agent or harness in the config. No built-in kind is
+ * known to support it yet; agents without it get urgent messages at their next turn or inbox call, like any mail.
+ */
+export const canSteer = (a: { kind: string; steer?: boolean }): boolean => a.steer ?? !!KINDS[a.kind]?.steer;
 
 export const hubUrl = (a: AgentConfig, port: number) =>
   `http://${a.runner === 'msb' ? 'host.microsandbox.internal' : '127.0.0.1'}:${port}/mcp`;
@@ -51,7 +58,8 @@ export async function inAgent(a: AgentConfig, script: string, signal?: AbortSign
 
 export function launchSpec(a: AgentConfig, port: number, token: string): { argv: string[]; env: Record<string, string>; stdin?: string } {
   const command = a.command ?? KINDS[a.kind]!.acp;
-  if (a.runner === 'local') return { argv: command, env: { HUB_URL: hubUrl(a, port), HUB_TOKEN: token } };
+  // The hub's own variables come last, so an agent's `env` cannot replace them.
+  if (a.runner === 'local') return { argv: command, env: { ...a.env, HUB_URL: hubUrl(a, port), HUB_TOKEN: token } };
   // The token goes in as the first line of stdin, because `msb exec -e` would show it in the host's process list.
   const wrapper = 'IFS= read -r HUB_TOKEN; export HUB_TOKEN; exec "$@"';
   return {

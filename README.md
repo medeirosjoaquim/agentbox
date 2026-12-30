@@ -114,6 +114,22 @@ Checked in real VMs with Pi 1.12.0 and msb 0.8.7: `zai/glm-5.4` answers, and run
 host. `minimax/MiniMax-M4` contacts only `api.minimax.io`, but the test account had used up its MiniMax Token Plan
 (HTTP 429), so no MiniMax answer has been seen yet. The Claude subscription sign-in is not verified either.
 
+## Heartbeat
+
+An agent with a `heartbeat` block in its config gets turns of its own between tasks. The block requires
+`intervalMinutes` and `purpose`; `quietHours` and `timezone` are optional.
+
+**Quiet hours.** No heartbeat turn starts between `from` and `to` (clock times in the configured `timezone`;
+the host's zone when omitted). A due time inside the window moves to `to`. A window that passes midnight
+wraps (e.g. `from: "22:00", to: "07:00"`). When `from` equals `to`, the window covers the whole day: the
+next due time is the end of the window the next day.
+
+**DST changes.** A due time that falls in a skipped hour (spring forward) moves to the first valid local
+time. A due time that falls in a repeated hour (fall back) keeps the earlier local time.
+
+**Disabling.** There is no `disabled` flag. The only way to disable heartbeat is to remove the `heartbeat`
+block from the agent's config. The status line shows `disabled` for an agent without heartbeat config.
+
 ## Shared notes and messages
 
 Agents keep facts for later tasks with `note_add`, and read them with `note_list`. New task prompts list the newest 20
@@ -125,7 +141,25 @@ titles, before the task itself, marked as information from other agents, not ord
   prints one in full, and `npm run cli -- note rm <id>` deletes it. Agents have no delete tool.
 - Notes stay in the database across goals; deleting `hub.db*` clears them, along with all tasks and messages.
 
+For a conversation several agents should see, there are rooms: `room_open` names a room and its first members,
+`room_post` writes to it (with `reply_to`, as a correction under an earlier message), `room_history` reads what came
+after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the
+caller. Nothing in a room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay
+across hub restarts. A `room_post` with a `key` is stored once, so it can be sent again after a lost reply.
+
+Agents and the human promote observations into scoped findings with `finding_promote`. A finding ties a fact to a task,
+records who wrote it, and can link to the message it came from or to an older finding it replaces.
+
+- Agents call `finding_promote` with `topic`, `body`, and optionally `task_id`, `source_message_id`, `supersedes`.
+  The author is always the token owner. When `source_message_id` names a message the agent sent, the stored body is the
+  message body; the agent's `body` parameter is ignored. Private DM content (messages received) is never copied.
+- The human can promote with `finding_promote` in their MCP client, or `npm run cli -- finding promote <task_id> <topic> <body>`.
+- List active findings for a task: `npm run cli -- findings <task_id>`.
+- Findings stay in the database across goals; deleting `hub.db*` clears them, along with all tasks, messages and notes.
+
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
+An idle agent that has no task is limited to `maxMessagesPerTask` taskless sends per hour; the cap is per hub process
+and resets on restart. The human and hub events are never counted.
 Every message has an id, shown by `inbox` and in the mail a turn starts with. An agent that cannot continue without an answer
 sends a message with `wait_for_reply` and ends its turn; it is resumed only by a reply that sets `reply_to` to that message's id,
 from the agent it asked. Other mail reaches it in a turn of its own, without ending the wait or moving its deadline. After `replyTimeoutMs`
@@ -137,6 +171,13 @@ next turn, or when the wait ends.
 ## Working on agentbox
 
     npm run typecheck && npm test   # no VM, key or network needed
+
+The opt-in real VM lifecycle test (`test/vm-lifecycle.test.ts`) runs only when `AGENTBOX_REAL_VM_TEST=1` is set.
+It requires KVM, Docker, `msb` and a loaded `agentbox:latest` image. When the variable is not set, the test
+file is skipped and `npm test` stays offline. **Note:** this lifecycle has never been run against a real msb
+instance; treat any failure as a possible test bug, not a hub bug.
+
+    AGENTBOX_REAL_VM_TEST=1 npm test   # runs the real VM test (needs KVM, Docker, msb, image)
 
 Coding agents started in this folder find skills in `.agents/skills/` (`.claude/skills` links to it): `run-tests`,
 `run-hub-demo` and `run-hub-vm`. Pi loads them only after you trust the project. Open work is in `TODO.SPEC.md`.
@@ -225,10 +266,19 @@ It can create, assign, cancel and retry tasks, and spawn or remove agents. It ca
 or VM size: those come from `harnesses` in your config. The hub also enforces `maxSpawned`, `maxTurnsPerHour`
 (per agent), `maxAttempts` and `turnTimeoutMs`, whatever the orchestrator decides.
 
+An urgent message (`urgent: true` on `send_message`) is brought into the recipient's open turn when its harness can be
+steered (`steer: true` on the agent or harness in the config); the orchestrator's `status` lists urgent messages as queued
+or delivered, with the time from sending to arriving. No built-in harness is known to support steering yet, so this was
+only tested with the scripted test agent. Everywhere else an urgent message waits for the next turn or inbox call, like any mail.
+
 It wakes when you write, a task ends or an agent is ready, and after `checkInMs` if work is open but quiet.
 It is also told when you queue or retry a task yourself.
 
 You always hear back. If a turn that had a message from you sends you nothing, the hub forwards that turn's text.
+An agent that is in a turn but shows no sign of life for `stallMs` (5 minutes by default: no text, no tool call, no hub tool)
+is reported to you once per incident, with when its turn ends, and once more when it is active again. The hub does not
+step in: the turn still ends at `turnTimeoutMs` and the task is retried as usual. An agent whose task waits for an answer,
+is paused or has its VM stopped is never reported.
 If it reaches `maxTurnsPerHour` while something is waiting for it, the hub tells you when it resumes (at most once an hour).
 
 When a turn is cut off (cancel, `turnTimeoutMs`) or fails, the hub stops the agent's VM, so no command it
@@ -240,6 +290,35 @@ A turn cut off by Ctrl-C does not count against `maxAttempts`; one cut off by a 
 A VM whose creation or setup was interrupted is removed, at once or at the next start, and created again.
 
 Without `orchestrator`, list fixed `agents` yourself and queue work with `npm run cli -- add`.
+
+## Goal runs
+
+A goal with several steps is a **run**: the orchestrator plans it with `start_run` (you can read it with `get_run`),
+and the hub carries it along from then on, whatever happens to the orchestrator's session or the hub process.
+Each step becomes one task, so it gets its own branch (`hub/task/<id>`) and any agent can run it:
+
+- `work` and `review`: a spec for a role. A failed review gets up to `max_fixes` fix tasks, then fails.
+- `decision`: a question for you. The run waits until you answer.
+- `timer`: a pause of `wait_seconds`.
+
+`depends_on` names steps that must be done first; steps without dependencies run in parallel, and a step that waits for
+several is the join. Agents message each other as on any task. The hub enforces the limits: at most 10 open runs,
+20 steps per plan, 3 fixes per review, an hour per timer, one line per title. `revise_run` replaces the steps that
+have not started.
+
+When a step fails, the steps behind it are blocked and you are told once, with the command to retry it
+(`npm run cli -- run retry <run> <step>`) or to stop the run (`run cancel <run>`). `npm run cli -- runs` and
+`run <id>`, and `runs`, `get_run`, `decide_run`, `retry_run` and `cancel_run` in your MCP client, show the current
+step, the blockers and the next action from the database alone, so they work while the hub or the orchestrator is down.
+Tasks outside a run are not affected.
+
+**Recovery contract.** Everything about a run lives in `hub.db` (`runs`, `run_steps`): the plan and its version, each
+step's state, attempts, outputs, wake-up time and answer, and the run's result. A step's task, the question to you and
+the failure report are written in the same transaction as the step change that causes them, and each is marked on the
+step (`task_id`, `asked_at`, `told_at`), so after a restart the hub only ever does what is not yet recorded: a timer
+that has passed ends, a step behind a finished one is dispatched, and nothing completed is made again. The hub owns
+this state; an agent's own durable session (issue #69) is a worker behind the same task interface and never the
+source of truth for a run. Replaying a tool call that was answered with a lost response (issue #58) is not covered yet.
 
 ## Your project's tools
 
@@ -261,9 +340,10 @@ Each step of `build` (Docker build, save, `msb load`) is ended after an hour. Cr
 
 The hub keeps a bare mirror (`repo.git`) and runs git through `msb exec`, so VMs need no git credentials.
 Each task gets a branch `task/<id>`, starting from the task it depends on, or from your main branch.
-A cancelled or given-up task keeps on it what its agent had committed, as long as the agent's VM could still be
-read. A VM that was already stopped adds nothing: a new branch is where the task started, and the branch of a retried
-task keeps what an earlier run left.
+A cancelled or given-up task keeps on it what its agent had committed. To read it, the hub starts the agent's VM if it
+was stopped, by a failed turn or an idle stop, and stops it again; a VM that is gone, or does not start, adds nothing:
+a new branch is where the task started, and the branch of a retried task keeps what an earlier run left.
+Starting a stopped VM to read it is tested against a stand-in `msb` only.
 Your own working copy is only read.
 
 An agent that finishes a task as `done` with uncommitted changes in its working tree is refused once and told to

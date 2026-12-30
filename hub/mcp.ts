@@ -12,6 +12,7 @@ import { openPr } from './github.ts';
 import { NOT_RUNNING, operator, operatorTools, type OperatorStatus } from './operator.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
+import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
 import { Store } from './store.ts';
 
 const store = new Store(loadConfig(CONFIG_PATH).db);
@@ -118,6 +119,65 @@ mcp.registerTool('open_pr', {
   if (!cfg.repo) throw new Error('"repo" is not set in the config.');
   return openPr(cfg, store, new Repo(cfg.repo, store), id);
 }));
+
+mcp.registerTool('finding_promote', {
+  description: 'Promote a message or observation into a scoped finding tied to a task. ' +
+    'The author is always the human. Provide a topic and body; optionally reference the source message id.',
+  inputSchema: {
+    topic: z.string().min(1).max(200),
+    body: z.string().min(1).max(4000),
+    task_id: z.number().int().optional(),
+    source_message_id: z.number().int().optional(),
+    supersedes: z.number().int().optional(),
+  },
+}, ({ topic, body, task_id, source_message_id, supersedes }) => attempt(() => {
+  let storedBody = body;
+  let evidenceRef: string | null = null;
+  if (source_message_id !== undefined) {
+    const msg = store.message(source_message_id);
+    if (!msg) throw new Error(`Message ${source_message_id} not found.`);
+    evidenceRef = `message:${source_message_id}`;
+    storedBody = msg.body;
+  }
+  const id = store.addFinding({
+    author: 'human',
+    taskId: task_id ?? null,
+    topic,
+    body: storedBody,
+    evidenceRef,
+    supersedes: supersedes ?? null,
+  });
+  return `Finding ${id} created.`;
+}));
+
+// --- goal runs: shown from the database, so they are there even while the hub or the orchestrator is not ---
+const runId = z.number().int();
+mcp.registerTool('runs', { description: 'Every run of a goal: its current step, blockers and next action, from the database (the hub need not be running).' },
+  () => attempt(() => {
+    const all = runsSummary(store);
+    return all.length ? all : 'No runs.';
+  }));
+
+mcp.registerTool('get_run', { description: 'One run in full: every step with its task and result, what is current, what blocks it and the next action.', inputSchema: { id: runId } },
+  ({ id }) => attempt(() => {
+    const run = store.getRun(id);
+    if (!run) throw new Error(`No run ${id}.`);
+    return runView(store, run);
+  }));
+
+mcp.registerTool('decide_run', {
+  description: 'Answer the decision step a run waits for. The run goes on with the next step.',
+  inputSchema: { id: runId, answer: z.string().min(1).max(4000) },
+}, ({ id, answer }) => attempt(async () => {
+  decideRun(store, config(), id, answer);
+  return runView(store, store.getRun(id)!);
+}));
+
+mcp.registerTool('retry_run', { description: 'Queue a failed step\'s task again (all failed steps without a step number); what waited on it starts.', inputSchema: { id: runId, step: runId.optional() } },
+  ({ id, step }) => attempt(() => { retryRun(store, config(), id, step); return runView(store, store.getRun(id)!); }));
+
+mcp.registerTool('cancel_run', { description: 'Stop a run for good: its open tasks are cancelled. A running task stops when the hub next sees it.', inputSchema: { id: runId } },
+  ({ id }) => attempt(async () => { await cancelRun(store, config(), id); return runView(store, store.getRun(id)!); }));
 
 // Run the team yourself: spawn, look, steer, pause, retire. Each tool says when the hub is down.
 operatorTools(mcp, config);
