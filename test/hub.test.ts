@@ -11,7 +11,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { parseConfig } from '../hub/config.ts';
-import { Scheduler } from '../hub/scheduler.ts';
+import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
 import { buildImage } from '../hub/image.ts';
@@ -1900,4 +1900,59 @@ test('a second done with uncommitted changes goes through, and the human and the
   assert.match(toHuman(store)[0]![1]!, new RegExp(`${warning}\n\\?\\? late\\.txt\n`));
   assert.deepEqual(firstLines(toHuman(store)), [warning]);
   assert.deepEqual(firstLines(toLead(store)), [warning, `Task ${a} "insist" done by coder: finished anyway`]);
+});
+
+const heartbeat = (extra = {}) => parseConfig({ agents: [agent('triage', { heartbeat: { intervalMinutes: 30, purpose: 'triage new issues', ...extra } })] }).agents[0]!.heartbeat!;
+const at = (iso: string) => Date.parse(iso);
+
+test('heartbeat: config with and without it; interval, purpose and zone are validated, and existing configs still load', () => {
+  assert.equal(parseConfig({ agents: [agent('coder')] }).agents[0]!.heartbeat, undefined);
+  assert.deepEqual(heartbeat(), { intervalMinutes: 30, purpose: 'triage new issues' });
+  assert.deepEqual(heartbeat({ quietHours: { from: '22:00', to: '07:00' }, timezone: 'Europe/Paris' }),
+    { intervalMinutes: 30, purpose: 'triage new issues', quietHours: { from: '22:00', to: '07:00' }, timezone: 'Europe/Paris' });
+  const bad = (h: object) => assert.throws(() => parseConfig({ agents: [agent('triage', { heartbeat: h })] }));
+  bad({ intervalMinutes: 0, purpose: 'x' });
+  bad({ intervalMinutes: 1.5, purpose: 'x' });
+  bad({ intervalMinutes: 5 });
+  bad({ intervalMinutes: 5, purpose: '' });
+  bad({ intervalMinutes: 5, purpose: 'x', quietHours: { from: '7:00', to: '24:00' } });
+  bad({ intervalMinutes: 5, purpose: 'x', timezone: 'Mars/Olympus' });
+  bad({ intervalMinutes: 5, purpose: 'x', every: 'day' }); // unknown keys are refused
+  // A config written before heartbeats existed loads as it did.
+  assert.deepEqual(parseConfig({ port: 1, agents: [agent('coder')] }).agents.map((a) => a.name), ['coder']);
+});
+
+test('heartbeat: the next due time is one interval from now, and outside quiet hours it waits for their end', () => {
+  const h = (extra: object, now: string) => nextHeartbeat(parseConfig({ agents: [agent('triage', { heartbeat: heartbeat(extra) })] }).agents[0]!, at(now));
+  assert.equal(h({}, '2025-01-10T10:00:00Z'), at('2025-01-10T10:30:00Z'));
+  // Inside a daytime window: due at its end, the same day.
+  assert.equal(h({ quietHours: { from: '12:00', to: '13:00' }, timezone: 'UTC' }, '2025-01-10T11:50:00Z'), at('2025-01-10T13:00:00Z'));
+  // Quiet hours in the zone, not in UTC: 16:50 in New York, so 17:20 falls in a window that passes midnight.
+  assert.equal(h({ quietHours: { from: '17:00', to: '09:00' }, timezone: 'America/New_York' }, '2025-01-10T21:50:00Z'), at('2025-01-11T14:00:00Z'));
+  // Already past midnight inside the window: the end is later today.
+  assert.equal(h({ quietHours: { from: '22:00', to: '07:00' }, timezone: 'UTC' }, '2025-01-10T23:50:00Z'), at('2025-01-11T07:00:00Z'));
+  // The due time is the end of the window itself: not inside it.
+  assert.equal(h({ quietHours: { from: '12:00', to: '13:00' }, timezone: 'UTC' }, '2025-01-10T12:30:00Z'), at('2025-01-10T13:00:00Z'));
+  // Outside the window, also just before it starts and just after it ends.
+  assert.equal(h({ quietHours: { from: '12:00', to: '13:00' }, timezone: 'UTC' }, '2025-01-10T11:20:00Z'), at('2025-01-10T11:50:00Z'));
+  assert.equal(h({ quietHours: { from: '12:00', to: '13:00' }, timezone: 'UTC' }, '2025-01-10T12:40:00Z'), at('2025-01-10T13:10:00Z'));
+});
+
+test('heartbeat: status shows the next due time in the configured zone, or disabled; nothing is scheduled', () => {
+  const cfg = parseConfig({ agents: [agent('coder'), agent('triage', {
+    heartbeat: { intervalMinutes: 30, purpose: 'triage', quietHours: { from: '02:00', to: '06:00' }, timezone: 'Asia/Tokyo' } })] });
+  const dir = mkdtempSync(join(tmpdir(), 'heartbeat-'));
+  const store = new Store(join(dir, 'hub.db'));
+  const progress = () => new Scheduler(cfg, store, new Tokens(cfg.agents.map((a) => a.name))).progress();
+  const coder = () => progress().find((p) => p.name === 'coder')!;
+  const triage = () => progress().find((p) => p.name === 'triage')!;
+  assert.equal(coder().heartbeat, 'disabled');
+  assert.match(triage().heartbeat, /^next heartbeat at \d\d:\d\d \(Asia\/Tokyo\)$/);
+  // 10:20 in Tokyo: the due time 10:50 is outside 02:00-06:00. An hour earlier it would have waited for 06:00.
+  const triageAt = (iso: string) => heartbeatStatus(cfg.agents[1]!, at(iso));
+  assert.equal(triageAt('2025-01-10T01:20:00Z'), 'next heartbeat at 10:50 (Asia/Tokyo)');
+  assert.equal(triageAt('2024-12-31T19:50:00Z'), 'next heartbeat at 06:00 (Asia/Tokyo)'); // 04:50 in Tokyo, on New Year's Day
+  assert.equal(store.turnsLastHour('triage'), 0);
+  assert.deepEqual(store.tasks(), []);
+  store.close();
 });
