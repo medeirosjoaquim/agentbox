@@ -6,7 +6,7 @@ import { oneLine } from './format.ts';
 export type Task = {
   id: number; title: string; spec: string; role: string; assignee: string | null;
   status: 'ready' | 'running' | 'waiting' | 'done' | 'failed';
-  owner: string | null; waiting_on: string | null; waiting_for: number | null; waiting_since: number | null; attempts: number; prepared: 0 | 1; created_by: string;
+  owner: string | null; waiting_on: string | null; waiting_for: number | null; waiting_since: number | null; attempts: number; prepared: 0 | 1; profile_text: string | null; created_by: string;
   summary: string | null; commit_sha: string | null;
 };
 export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
@@ -446,7 +446,8 @@ export class Store {
     return !!this.get(`SELECT 1 FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
       SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done') LIMIT 1`, role, agent, agent);
   }
-  markPrepared(id: number) { this.run('UPDATE tasks SET prepared = 1 WHERE id = ?', id); }
+  /** `profileText` is kept with the task, so a profile changed later never reaches a session that is under way. */
+  markPrepared(id: number, profileText: string | null = null) { this.run('UPDATE tasks SET prepared = 1, profile_text = ? WHERE id = ?', profileText, id); }
   /** Ask `on` for the task's owner and wait for the answer. The question and the wait are saved together. Returns the message id. */
   ask(taskId: number, on: string, body: string): number {
     return this.tx(() => {
@@ -507,7 +508,7 @@ export class Store {
   /** Turns already spent stay counted; only the outcome is cleared. */
   retry(id: number) {
     return this.tx(() => {
-      const retried = Number(this.run("UPDATE tasks SET status = 'ready', owner = NULL, attempts = 0, prepared = 0 WHERE id = ? AND status = 'failed'", id).changes) > 0;
+      const retried = Number(this.run("UPDATE tasks SET status = 'ready', owner = NULL, attempts = 0, prepared = 0, profile_text = NULL WHERE id = ? AND status = 'failed'", id).changes) > 0;
       if (retried) {
         this.event('retry', null, `task ${id} requeued`);
         this.run('DELETE FROM task_outcomes WHERE task_id = ?', id);

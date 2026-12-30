@@ -4545,11 +4545,12 @@ test('a profile is in the first prompt of a new session only: a changed one appl
   await until(() => toHuman(first.store).some(([, b]) => b === 'asking: new PROFILEV1'))
   assert.equal(first.store.task(a)!.status, 'waiting');
   await first.stop();
-  // The profile changed. The waiting task goes on in the session it started: nothing of the new profile reaches it.
+  // The profile changed. The waiting task goes on in the session it started: its mail turn carries the profile that
+  // session began with, and nothing of the new one reaches it.
   const second = await start(conf(2));
   second.store.send({ from: 'human', to: 'coder', body: 'go on', taskId: a, replyTo: 1 }); // the answer to what the task waits for
   await until(() => second.store.task(a)!.status === 'done')
-  assert.equal(second.store.task(a)!.summary, 'load none');
+  assert.equal(second.store.task(a)!.summary, 'load PROFILEV1');
   // The next tasks start new sessions, with the profile as it is now.
   const b = second.store.createTask({ title: 'PROFILE check', spec: 'check', role: 'coder', createdBy: 'human' });
   await until(() => second.store.task(b)!.status === 'done');
@@ -5381,8 +5382,8 @@ test('a service bot reading a room leaves claimed messages to the live turn, rea
 test('two agents with different profiles get their own profile text in the task prompt', async () => {
   const h = await hub({
     profiles: {
-      'alpha': { id: 'alpha', name: 'Alpha', mission: 'Build fast', workingStyle: 'Iterate quickly' },
-      'beta': { id: 'beta', name: 'Beta', mission: 'Build correctly', workingStyle: 'Test first' },
+      'alpha': { name: 'Alpha', mission: 'Build fast', workingStyle: 'Iterate quickly' },
+      'beta': { name: 'Beta', mission: 'Build correctly', workingStyle: 'Test first' },
     },
     agents: [
       agent('coder-alpha', { profile: 'alpha', role: 'coder' }),
@@ -5421,7 +5422,7 @@ test('two agents with different profiles get their own profile text in the task 
 
 test('a profile reaches the agent on the mail turn that resumes its task, not only the first task prompt', async () => {
   const { store } = await hub({
-    profiles: { 'alpha': { id: 'alpha', name: 'Alpha', mission: 'Build fast', workingStyle: 'Iterate quickly' } },
+    profiles: { 'alpha': { name: 'Alpha', mission: 'Build fast', workingStyle: 'Iterate quickly' } },
     agents: [agent('coder', { profile: 'alpha' }), agent('reviewer')],
   });
   const a = store.createTask({ title: 'PROFILE-MAIL', spec: 'PROFILE-MAIL', role: 'coder', createdBy: 'human' });
@@ -5575,8 +5576,8 @@ test('a hub restart resumes a task session from the persisted cursor and does no
 test('list_profiles shows available profiles', async () => {
   const { cfg, store, tokens } = await hub({
     profiles: {
-      'alpha': { id: 'alpha', name: 'Alpha', mission: 'Build fast', workingStyle: 'Iterate quickly' },
-      'beta': { id: 'beta', name: 'Beta', mission: 'Build correctly', workingStyle: 'Test first' },
+      'alpha': { name: 'Alpha', mission: 'Build fast', workingStyle: 'Iterate quickly' },
+      'beta': { name: 'Beta', mission: 'Build correctly', workingStyle: 'Test first' },
     },
     agents: [agent('coder', { profile: 'alpha' })],
   });

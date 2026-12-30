@@ -20,13 +20,18 @@ export const Heartbeat = z.object({
   timezone: timezone.optional(),
 }).strict();
 /** An operator-written personality: how an agent works, never what it may do. */
-const Profile = z.object({
+/** `workingStyle`, as the README writes it, is the same key as `working_style`. */
+const Profile = z.preprocess((p) => {
+  if (typeof p !== 'object' || p === null || !('workingStyle' in p)) return p;
+  const { workingStyle, ...rest } = p as Record<string, unknown>;
+  return { ...rest, working_style: workingStyle };
+}, z.object({
   name: z.string().min(1).max(60).regex(/^[^\p{C}\p{Zl}\p{Zp}]+$/u, 'must be one line'),
   mission: z.string().min(1).max(2000),
   working_style: z.string().max(2000).default(''),
   communication: z.string().max(1000).default(''),
   expertise: z.array(z.string().min(1).max(100)).max(20).default([]),
-}).strict();
+}).strict());
 const profileId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/);
 
 const Agent = z.object({
