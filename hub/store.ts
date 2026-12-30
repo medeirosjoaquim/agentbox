@@ -103,6 +103,17 @@ export class Store {
     });
   }
 
+  // --- durable requests ---
+  pendingRequest(name: string) {
+    return this.get<{ id: string; task_id: number | null; prompt: string }>('SELECT id, task_id, prompt FROM requests WHERE agent = ?', name) ?? null;
+  }
+  /** Recorded before the request is sent; a crash in between is covered because the ID goes with the next attempt. */
+  beginRequest(name: string, id: string, taskId: number | null, prompt: string) {
+    this.run('INSERT OR REPLACE INTO requests VALUES (?, ?, ?, ?)', name, id, taskId, prompt);
+  }
+  /** Answered, or no longer waited for: cancelled or given up. */
+  endRequest(name: string) { this.run('DELETE FROM requests WHERE agent = ?', name); }
+
   // --- VM creation ---
   creation(name: string) { return this.get<{ id: string; pid: number }>('SELECT id, pid FROM creating WHERE name = ?', name); }
   /** Returns the pid of another live process that is creating this VM; then nothing is recorded. */

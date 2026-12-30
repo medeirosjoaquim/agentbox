@@ -58,6 +58,15 @@ CREATE TABLE IF NOT EXISTS agents (
   session_id TEXT
 );
 
+-- The request of the turn a durable worker did not answer, one per agent. Sent again with the same ID after a
+-- crash, so the worker continues that run instead of running the input twice.
+CREATE TABLE IF NOT EXISTS requests (
+  agent TEXT PRIMARY KEY,
+  id TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  prompt TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS spawned (
   name TEXT PRIMARY KEY,
   harness TEXT NOT NULL,

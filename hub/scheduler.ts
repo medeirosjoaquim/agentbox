@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { AcpAgent } from './acp.ts';
+import { AcpAgent, type AgentChannel } from './acp.ts';
+import { DurableAgent } from './durable.ts';
 import { hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
 import type { AgentConfig, HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
@@ -10,7 +12,7 @@ import { NOTE_LIMITS, type Message, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[] };
-type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void> };
+type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void> };
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -96,11 +98,17 @@ export class Scheduler {
     const w = this.workers.find((x) => x.cfg.name === task.owner);
     if (!w) return Promise.resolve();
     w.mail = []; // the killed turn must not put back mail it read
+    // Nothing waits for the request any more: its run is aborted, not continued at the next turn.
+    this.store.endRequest(w.cfg.name);
     this.log(w, `task ${taskId} cancelled`);
     w.collecting = this.collect(w, taskId); // its failed turn waits for this before it stops the VM
     // Its turn now fails, which is not the agent's fault. A worker still connecting has no agent to kill yet, so
     // a failure there has a cause of its own, which must be seen.
-    if (w.busy) { w.cancelled = !!w.acp && !w.acp.exited; w.acp?.kill(); }
+    if (w.busy && w.acp?.abort && !w.acp.exited) {
+      // The worker records the abort before it is killed, so the run is not continued at the next turn.
+      w.cancelled = true;
+      w.acp.abort().catch(() => {}).finally(() => w.acp?.kill());
+    } else if (w.busy) { w.cancelled = !!w.acp && !w.acp.exited; w.acp?.kill(); }
     return w.collecting;
   }
 
@@ -307,8 +315,26 @@ export class Scheduler {
       w.output = (w.output + (gap && w.output ? ' | ' : '') + t).slice(-4000);
       gap = false;
     };
+    if (w.cfg.durable) await this.recover(w, acp);
+    await this.request(w, acp, job.prompt, job.task?.id ?? null);
+  }
+
+  /**
+   * A durable worker keeps what a crash cut off. The hub decides what goes on: the request it still holds is sent
+   * again with its ID, so the worker answers it from its committed state and nothing committed runs twice. Any other
+   * run is aborted, because nothing waits for it. The turn then goes on with its own prompt.
+   */
+  private async recover(w: Worker, acp: AgentChannel) {
+    const pending = this.store.pendingRequest(w.cfg.name);
+    if (pending) await this.request(w, acp, pending.prompt, pending.task_id ?? null, pending.id);
+    else if (acp.abort && (acp.unfinished ?? 0) > 0) this.log(w, `aborting ${await acp.abort()} run(s) nothing waits for`);
+  }
+
+  private async request(w: Worker, acp: AgentChannel, prompt: string, taskId: number | null, requestId: string = randomUUID()) {
+    if (w.cfg.durable) this.store.beginRequest(w.cfg.name, requestId, taskId, prompt);
     const before = this.store.lastMessageId();
-    const reason = await acp.prompt(job.prompt, this.cfg.turnTimeoutMs);
+    const reason = await acp.prompt(prompt, this.cfg.turnTimeoutMs, requestId);
+    if (w.cfg.durable) this.store.endRequest(w.cfg.name);
     this.log(w, `turn ended (${reason}) ${tail(oneLine(w.output), 300)}`);
     w.lastError = null;
     if (w.cfg.orchestrator) this.answerHuman(w, before);
@@ -324,7 +350,7 @@ export class Scheduler {
   }
 
   /** New task => new session, to keep context small. Otherwise carry on where the agent left off. */
-  private async connect(w: Worker, task?: Task): Promise<AcpAgent> {
+  private async connect(w: Worker, task?: Task): Promise<AgentChannel> {
     const fresh = !!task && !task.prepared;
     const running = w.acp && !w.acp.exited;
     if (!running) await startVm(w.cfg, this.abort.signal);
@@ -333,7 +359,10 @@ export class Scheduler {
     if (this.stopped) throw new Error('the hub is shutting down');
     if (!w.acp || !running) {
       const { argv, env, stdin } = launchSpec(w.cfg, this.cfg.port, w.token);
-      w.acp = new AcpAgent({ argv, env, stdin, hub: { url: hubUrl(w.cfg, this.cfg.port), token: w.token }, cwd: w.cfg.cwd, spawnCwd: w.cfg.runner === 'local' ? w.cfg.cwd : undefined });
+      const spec = { argv, env, stdin, spawnCwd: w.cfg.runner === 'local' ? w.cfg.cwd : undefined };
+      w.acp = w.cfg.durable
+        ? new DurableAgent(spec)
+        : new AcpAgent({ ...spec, hub: { url: hubUrl(w.cfg, this.cfg.port), token: w.token }, cwd: w.cfg.cwd });
       await w.acp.initialize();
     }
     if (!fresh && w.acp.sessionId) return w.acp;
@@ -358,6 +387,7 @@ export class Scheduler {
     this.log(w, `task ${task.id} failed: ${why}`);
     this.store.finish(task.id, 'failed', why, null, 'gave_up');
     notify(this.cfg, this.store, `Task ${task.id} "${task.title}" failed: ${why}`, task.id);
+    this.store.endRequest(w.cfg.name);
     w.collecting = this.collect(w, task.id);
   }
 
