@@ -140,6 +140,13 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
     capacity: fleet.capacity(),
     harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind })),
+    findings: {
+      current: store.openFindingCount(), archived: store.searchFindings().length - store.openFindingCount(),
+      max_current: cfg.maxFindings, retention_days: cfg.findingsRetentionDays || null,
+      policy: cfg.findingsRetentionDays
+        ? `Findings older than ${cfg.findingsRetentionDays} days are archived: kept and searchable, no longer shown in prompts. At most ${cfg.maxFindings} current findings.`
+        : `Findings are never archived. At most ${cfg.maxFindings} current findings.`,
+    },
     tasks: store.tasks().slice(-50).map((t) => ({
       id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
       depends_on: store.dependencies(t.id).map((d) => d.id),

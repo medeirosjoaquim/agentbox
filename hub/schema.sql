@@ -40,6 +40,21 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
 CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to IS NOT NULL;
 
+-- Facts worth keeping between sessions, promoted from a thread or message (author, task, evidence). Archived ones
+-- stay searchable but leave the prompts; see findingsRetentionDays in the config.
+CREATE TABLE IF NOT EXISTS findings (
+  id INTEGER PRIMARY KEY,
+  author TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  topic TEXT NOT NULL,
+  evidence TEXT NOT NULL,
+  body TEXT NOT NULL,
+  supersedes INTEGER REFERENCES findings(id),
+  created_at INTEGER NOT NULL, -- ms
+  archived_at INTEGER -- ms; null while it is current
+);
+CREATE INDEX IF NOT EXISTS findings_current ON findings (archived_at) WHERE archived_at IS NULL;
+
 -- Names of keys stored through this hub's CLI, never values. msb cannot list its store, so this is all we know.
 CREATE TABLE IF NOT EXISTS stored_secrets (
   name TEXT PRIMARY KEY

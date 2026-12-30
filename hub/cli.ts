@@ -32,6 +32,7 @@ const USAGE = `usage:
   log                                   recent messages
   inbox                                 messages addressed to you
   notes                                 the notes board: id, author, title
+  findings [--all] [--task <id>] [text]  findings; --all includes archived ones, which leave the prompts
   note show <id>                        print one note in full
   note rm <id>                          delete a note (only the human can)
   send <agent> [--reply <id>] <text>   message an agent; --reply answers its message <id>
@@ -239,6 +240,18 @@ switch (cmd) {
   case 'inbox':
     showInbox();
     break;
+  case 'findings': {
+    const all = args.includes('--all');
+    const task = args.indexOf('--task');
+    const text = args.filter((a, i) => !a.startsWith('--') && i !== task + 1).join(' ');
+    const found = store.searchFindings({ text: text || undefined, taskId: task >= 0 ? Number(args[task + 1]) : undefined })
+      .filter((f) => all || f.archived_at === null);
+    console.log(`Findings retention: ${cfg.findingsRetentionDays ? `${cfg.findingsRetentionDays} days, then archived` : 'never archived'}. ${store.openFindingCount()} current of at most ${cfg.maxFindings}.`);
+    if (!found.length) console.log(all ? 'No findings.' : 'No current findings. --all includes archived ones.');
+    else console.table(found.map(({ id, author, task_id, topic, archived_at }) =>
+      ({ id, author, task: task_id, topic: printable(topic), archived: archived_at ? new Date(archived_at).toISOString().slice(0, 10) : '' })));
+    break;
+  }
   case 'notes': {
     const notes = store.noteTitles();
     if (!notes.length) console.log('No notes.');

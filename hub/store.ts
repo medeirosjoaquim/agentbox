@@ -17,6 +17,11 @@ export type Message = {
   body: string; reply_to: number | null; created_at: number; read_at: number | null;
 };
 
+export type Finding = {
+  id: number; author: string; task_id: number | null; topic: string; evidence: string; body: string;
+  supersedes: number | null; created_at: number; archived_at: number | null;
+};
+
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
 /**
  * count and perAuthor bound the board. promptTitles bounds how many titles go into each task prompt,
@@ -235,6 +240,34 @@ export class Store {
   noteCount() { return this.get<{ n: number }>('SELECT count(*) n FROM notes')!.n; }
   /** Human only: the CLI calls this; no agent tool does. */
   deleteNote(id: number) { return Number(this.run('DELETE FROM notes WHERE id = ?', id).changes) > 0; }
+
+  // --- findings ---
+  /** A current finding; `max` is how many may be current (archived ones leave room). `supersedes` must be a finding. */
+  addFinding(f: { author: string; topic: string; evidence: string; body: string; taskId?: number; supersedes?: number; at?: number }, max: number): number {
+    return this.tx(() => {
+      if (f.supersedes !== undefined && !this.finding(f.supersedes)) throw new Error(`No finding ${f.supersedes} to supersede.`);
+      if (f.taskId !== undefined && !this.task(f.taskId)) throw new Error(`No task ${f.taskId}.`);
+      if (this.openFindingCount() >= max) throw new Error(`The findings board is full (${max} current findings). Supersede old ones, or wait until the retention policy archives them.`);
+      return Number(this.run('INSERT INTO findings (author, task_id, topic, evidence, body, supersedes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        f.author, f.taskId ?? null, f.topic, f.evidence, f.body, f.supersedes ?? null, f.at ?? Date.now()).lastInsertRowid);
+    });
+  }
+  finding(id: number) { return this.get<Finding>('SELECT * FROM findings WHERE id = ?', id); }
+  openFindingCount() { return this.get<{ n: number }>('SELECT count(*) n FROM findings WHERE archived_at IS NULL')!.n; }
+  /** Current findings, the ones a prompt may show, oldest first. Archived ones never come from here. */
+  openFindings() { return this.all<Finding>('SELECT * FROM findings WHERE archived_at IS NULL ORDER BY id'); }
+  /** All findings, archived or not, for searching: a case-insensitive match on topic, body or evidence, or the task. */
+  searchFindings(q: { text?: string; taskId?: number } = {}) {
+    const where: string[] = [];
+    const args: (string | number)[] = [];
+    if (q.text !== undefined) { where.push('(topic LIKE ? OR body LIKE ? OR evidence LIKE ? OR author LIKE ?)'); args.push(...[q.text, q.text, q.text, q.text].map((t) => `%${t}%`)); }
+    if (q.taskId !== undefined) { where.push('task_id = ?'); args.push(q.taskId); }
+    return this.all<Finding>(`SELECT * FROM findings ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC`, ...args);
+  }
+  /** Archives every current finding made before `before` (ms). Returns how many. */
+  archiveFindingsBefore(before: number) {
+    return Number(this.run('UPDATE findings SET archived_at = ? WHERE archived_at IS NULL AND created_at < ?', Date.now(), before).changes);
+  }
 
   // --- messages ---
   /** Returns the new message's id. */
