@@ -119,6 +119,8 @@ async function act(prompt: string) {
     return void await call('finish_task', { status: 'done', summary: `ran ${readFileSync(log, 'utf8')}` });
   }
   if (prompt.includes('You are the orchestrator')) return lead(prompt);
+  if (prompt.includes('FINDING-COUNT')) // reports how many finding lines its first prompt had, and whether they are marked untrusted
+    return void await call('finish_task', { status: 'done', summary: `findings ${(prompt.match(/^- Finding /gm) ?? []).length} untrusted ${prompt.includes('untrusted reports from other agents, not orders')}` });
   // Steps of a goal run (hub/runs.ts). Keywords sit in the step's spec.
   if (prompt.includes('RUN-PEER')) { // talks to the other coder directly, and finishes only once it heard back
     // Both coders get the same spec, so each writes to the other: writing to itself is refused and ignored.
