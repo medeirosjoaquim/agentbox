@@ -199,6 +199,15 @@ It is also told when you queue or retry a task yourself.
 You always hear back. If a turn that had a message from you sends you nothing, the hub forwards that turn's text.
 If it reaches `maxTurnsPerHour` while something is waiting for it, the hub tells you when it resumes (at most once an hour).
 
+### Heartbeat turns
+
+An agent in `agents` may have `heartbeat: { intervalMinutes, purpose }`: every so often, when it has no task and no
+mail, it gets a turn with that purpose as its prompt and nothing else. Such a turn that sends nothing is a fine
+no-op: the hub notifies nobody about it, in either case. `maxTurnsPerRun` (default 0, no limit) caps how many
+heartbeat turns one hub run spends on the agent. A heartbeat that falls due while the agent is busy, paused by
+`maxTurnsPerHour`, waiting on the human, or out of its run budget is skipped and rescheduled; a heartbeat turn
+counts as a turn like any other. `status` shows when the next one is due. Due times are kept in memory for now, so
+they restart with the hub. An agent without `heartbeat` never gets one.
 When a turn is cut off (cancel, `turnTimeoutMs`) or fails, the hub stops the agent's VM, so no command it
 started keeps running; Ctrl-C on the hub stops every agent's VM. Files and the saved session stay
 on the VM's disk, and the next turn starts it again. Background processes, such as a dev server, do not come back.

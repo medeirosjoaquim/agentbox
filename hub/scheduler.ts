@@ -9,7 +9,7 @@ import { NOTE_LIMITS, type Message, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[] };
-type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void> };
+type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number };
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -112,6 +112,7 @@ export class Scheduler {
     this.workers.push({
       cfg: a, token: this.tokens.of(a.name), acp: null, busy: false, idleSince: Date.now(), retryAt: 0, limited: false, output: '', lastError: null, mail: [],
       up: a.runner === 'msb', // just created, or left running by an earlier run
+      heartbeatDue: nextHeartbeat(a) ?? undefined, heartbeats: 0, // in memory: nothing is persisted yet (2/3 of #67)
     });
   }
 
@@ -155,7 +156,7 @@ export class Scheduler {
 
   start() {
     if (this.stopped) return;
-    for (const w of this.workers) w.idleSince = Date.now(); // not the time spent creating VMs
+    for (const w of this.workers) { w.idleSince = Date.now(); w.heartbeatDue = nextHeartbeat(w.cfg) ?? undefined; } // not the time spent creating VMs
     this.timer = setInterval(() => this.tick(), this.cfg.tickMs);
   }
   /** The part of shutdown that cannot wait: no new turns, and the running ones are cut off and excused. */
@@ -209,7 +210,9 @@ export class Scheduler {
   /** Plain code decides who runs next. Each worker does at most one turn at a time. */
   private tick() {
     for (const w of this.workers) {
-      if (w.busy || Date.now() < w.retryAt) continue;
+      // A heartbeat that falls due mid-turn is rescheduled, not queued: one turn at a time.
+      if (w.busy) { this.heartbeatFellDue(w); continue; }
+      if (Date.now() < w.retryAt) continue;
       // A VM whose creation or setup is not finished may still be removed and made again, with any work done in it.
       const unmade = w.cfg.runner === 'msb' && !!this.store.creation(w.cfg.name);
       if (unmade && !w.unmade) this.log(w, `no turns until its VM is set up. If nothing is creating it, restart the hub or run: npm run cli -- rm ${w.cfg.name}`);
@@ -217,7 +220,17 @@ export class Scheduler {
       if (unmade) continue;
       if (w.cfg.orchestrator) this.checkIn(w);
       const job = this.nextJob(w);
-      if (!job) { if (!w.busy) this.maybeSleep(w); continue; } // busy: a give-up is reading its VM
+      if (!job) {
+        if (this.heartbeatDue(w)) continue;
+        if (!w.busy) this.maybeSleep(w); // busy: a give-up is reading its VM
+        continue;
+      }
+      this.launch(w, job);
+    }
+  }
+
+  /** One turn: a task, mail, or a heartbeat. Its failure is handled the same for each. */
+  private launch(w: Worker, job: Job) {
       w.busy = true;
       w.cancelled = false;
       w.mail = job.mail ?? [];
@@ -239,7 +252,37 @@ export class Scheduler {
           await halted; // no new turn while the VM is going down
         })
         .finally(() => { w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); w.collecting = undefined; }); // a later turn must not wait on this one's collection
-    }
+  }
+
+  /** A heartbeat turn fell due while the agent was busy: it is rescheduled, never queued. Returns whether it did. */
+  private heartbeatFellDue(w: Worker): boolean {
+    if (!w.heartbeatDue || Date.now() < w.heartbeatDue) return false;
+    w.heartbeatDue = nextHeartbeat(w.cfg) ?? undefined;
+    this.log(w, 'heartbeat skipped: busy');
+    return true;
+  }
+
+  /**
+   * A heartbeat turn for an agent that has nothing else to do. A due heartbeat that may not run now is skipped and
+   * rescheduled: paused by the hourly limit, waiting on the human, its run budget spent, or its VM not set up.
+   * A heartbeat counts as a turn like any other, so the hourly limit applies to it.
+   */
+  private heartbeatDue(w: Worker): boolean {
+    if (!w.heartbeatDue || Date.now() < w.heartbeatDue || !w.cfg.heartbeat) return false;
+    const { name } = w.cfg;
+    const task = this.store.currentTask(name);
+    const budget = w.cfg.heartbeat.maxTurnsPerRun;
+    const why = w.unmade ? 'waiting for its VM'
+      : this.store.turnsLastHour(name) >= this.cfg.maxTurnsPerHour ? 'paused (hourly limit)'
+      : task?.status === 'waiting' && task.waiting_on === 'human' ? 'waiting on the human'
+      : budget > 0 && w.heartbeats >= budget ? 'run budget spent' : null;
+    // In memory only (2/3 of #67): missed ticks come back as one, since one due time stands for all of them.
+    w.heartbeatDue = nextHeartbeat(w.cfg) ?? undefined;
+    if (why) { this.log(w, `heartbeat skipped: ${why}`); return false; }
+    w.heartbeats++;
+    // A heartbeat that sends nothing is a valid no-op: the hub notifies nobody about it, either way.
+    this.launch(w, { prompt: `${RULES}\n\nHeartbeat check: ${w.cfg.heartbeat.purpose}\nThis is a scheduled check, not a task. If there is nothing to do, end your turn without sending anything.` });
+    return true;
   }
 
   /** Record a turn spent on a task. Returns the function that ends it. Database errors are logged, never thrown. */
