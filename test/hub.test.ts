@@ -582,6 +582,45 @@ elif [ -e ${dir}/created ]; then echo https://example.test/pr/1; fi
   } finally { process.env.PATH = path; }
 });
 
+test('a PR call whose reply is lost is reconciled on retry, never opened twice', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'prlost-'));
+  const sh = (c: string) => execSync(c, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
+  sh('git init -q --bare -b main origin.git && git init -q -b main src && cd src && git remote add origin ../origin.git');
+  sh(`cd src && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init`);
+  sh(`cd src && git remote set-url origin ${join(dir, 'origin.git')} && git push -q origin main`);
+  for (const n of ['w1', 'bin']) mkdirSync(join(dir, n));
+  // Stand-in gh: the first `pr create` opens the PR and then its reply is lost; afterwards `pr list` reports it.
+  writeFileSync(join(dir, 'bin', 'gh'), `#!/bin/bash
+echo "$*" >> ${dir}/gh.log
+if [ "$2" = create ]; then cat > /dev/null
+  if [ ! -e ${dir}/lost ]; then touch ${dir}/lost; echo "gh: lost" >&2; exit 1; fi
+  touch ${dir}/created; echo https://example.test/pr/1
+elif [ -e ${dir}/lost ]; then echo https://example.test/pr/1; fi
+`);
+  chmodSync(join(dir, 'bin', 'gh'), 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${join(dir, 'bin')}:${path}`;
+  try {
+    const { cfg, store, repo } = await hub({
+      repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') },
+      github: { repo: 'me/app', autoPrAfter: 'coder' },
+      agents: [agent('coder', { cwd: join(dir, 'w1') })],
+    });
+    const id = store.createTask({ title: 'Add login', spec: 'GITWRITE', role: 'coder', createdBy: 'human' });
+    let told: string[] = [];
+    await until(() => { told = store.takeUnread('human').map((m) => m.body); return told.some((b) => /No PR for task/.test(b)); });
+    assert.match(told.find((b) => /No PR for task/.test(b))!, /No PR for task \d+: gh: gh: lost/);
+    // The attempt is on record before gh was called, so the retry knows which branch to look for.
+    assert.equal(store.prAttempt(id), `agentbox/task-${id}`);
+    assert.equal(readFileSync(join(dir, 'gh.log'), 'utf8').match(/pr create/g)!.length, 1);
+
+    assert.equal(await openPr(cfg, store, repo!, id), 'https://example.test/pr/1');
+    const log = readFileSync(join(dir, 'gh.log'), 'utf8').trim().split('\n');
+    assert.equal(log.filter((l) => l.startsWith('pr create')).length, 1); // the only PR is the one from the lost call
+    assert.match(log.at(-1)!, new RegExp(`^pr list --repo me/app --head agentbox/task-${id} --state all`));
+  } finally { process.env.PATH = path; }
+});
+
 test('GitHub repo names and quoting', () => {
   for (const u of ['git@github.com:me/app.git', 'https://github.com/me/app', 'https://x@github.com/me/app.git', 'ssh://git@github.com:22/me/app.git']) assert.equal(repoFromUrl(u), 'me/app');
   assert.equal(repoFromUrl('git@ghe.corp.com:me/app.git'), 'ghe.corp.com/me/app');
