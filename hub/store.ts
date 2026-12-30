@@ -821,4 +821,19 @@ export class Store {
       this.run('INSERT INTO operations (caller, operation_id, action, input, result) VALUES (?, ?, ?, ?, ?)', caller, operationId, action, input, result);
     });
   }
+
+  // --- bot cursors ---
+  /** Returns the last message ID the bot has processed in this task, or 0 if none. */
+  botCursor(botName: string, taskId: number): number {
+    const row = this.get<{ last_message_id: number }>(
+      'SELECT last_message_id FROM bot_cursors WHERE bot_name = ? AND task_id = ?', botName, taskId);
+    return row?.last_message_id ?? 0;
+  }
+  /** Updates the bot's cursor to the given message ID. */
+  updateBotCursor(botName: string, taskId: number, messageId: number): void {
+    this.run(
+      'INSERT INTO bot_cursors (bot_name, task_id, last_message_id, updated_at) VALUES (?, ?, ?, unixepoch()) ' +
+      'ON CONFLICT(bot_name, task_id) DO UPDATE SET last_message_id = ?, updated_at = unixepoch()',
+      botName, taskId, messageId, messageId);
+  }
 }

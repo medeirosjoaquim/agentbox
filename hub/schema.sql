@@ -42,6 +42,15 @@ CREATE TABLE IF NOT EXISTS messages (
   delivered_ms INTEGER -- when an urgent message reached the agent
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
+
+-- Tracks what each bot has processed, so it can resume after reconnection.
+CREATE TABLE IF NOT EXISTS bot_cursors (
+  bot_name TEXT PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  last_message_id INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  PRIMARY KEY (bot_name, task_id)
+);
 CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to IS NOT NULL;
 
 -- Two agents that replied to each other in a loop, ended by the hub. last_id: the newest message of that loop. A human message to either clears it.
