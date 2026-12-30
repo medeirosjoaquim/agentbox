@@ -9,13 +9,13 @@ import { checkBlockers } from './blockers.ts';
 import { deliverEvents, notify } from './notify.ts';
 import type { Repo } from './repo.ts';
 import { advanceRuns } from './runs.ts';
-import { FINDING_LIMITS, NOTE_LIMITS, type Budget, type Delivery, type Store, type Task } from './store.ts';
+import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, type Budget, type Delivery, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
 type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>;
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
-    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; dueAt: number; runPaused?: boolean };
+    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; dueAt: number; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -177,6 +177,7 @@ export class Scheduler {
 
   /** What each agent is doing, for the orchestrator. */
   progress() {
+    const activity = new Map(this.store.activity().map((a) => [a.name, a]));
     return this.workers.map((w) => {
       const loop = this.store.replyStop(w.cfg.name);
       return {
@@ -186,6 +187,8 @@ export class Scheduler {
         task: this.store.currentTask(w.cfg.name)?.id ?? null,
         turns_last_hour: this.store.turnsLastHour(w.cfg.name),
         last_error: w.lastError,
+        last_activity_at: activity.get(w.cfg.name)?.last_activity_at ?? null,
+        last_progress: activity.get(w.cfg.name)?.last_progress ?? 'unknown',
         heartbeat: heartbeatStatus(w.cfg),
       };
     });
@@ -196,6 +199,26 @@ export class Scheduler {
       this.log(w, `reply loop with ${w.cfg.name === name ? other : name} stopped by the hub; it stays stopped until the human writes`);
     }
   }
+  /**
+   * The agent showed life: an ACP update or a hub tool call. Saved as one write, at most one per `ACTIVITY.writeMs`;
+   * a later event within that time is written when it ends, so the last one is kept too. Never thrown.
+   */
+  private observed(w: Worker, source: 'acp' | 'tool', text: string) {
+    const save = () => {
+      w.beatAt = Date.now();
+      try { this.store.setActivity(w.cfg.name, `${source}: ${text || source}`); } catch (e) { this.log(w, `activity not saved: ${(e as Error).message}`); }
+    };
+    const now = Date.now();
+    if (now - (w.beatAt ?? 0) >= ACTIVITY.writeMs) { clearTimeout(w.beat?.timer); w.beat = undefined; return save(); }
+    clearTimeout(w.beat?.timer);
+    w.beat = { timer: setTimeout(() => { w.beat = undefined; save(); }, ACTIVITY.writeMs - (now - w.beatAt!)) };
+  }
+  /** A hub tool call by the named agent. */
+  tooled(name: string, tool: string) {
+    const w = this.workers.find((x) => x.cfg.name === name);
+    if (w) this.observed(w, 'tool', tool);
+  }
+
   /**
    * Bring an urgent message to a busy agent at once, where its harness can be steered. It is marked delivered and
    * read, so the next turn does not bring it again. Returns whether it was steered; otherwise it stays queued mail.
@@ -524,11 +547,12 @@ export class Scheduler {
     const acp = await this.connect(w, job.task);
     w.output = '';
     let gap = false;
-    acp.onBreak = () => { gap = true; this.seen(w); };
+    acp.onBreak = () => { gap = true; this.seen(w); this.observed(w, 'acp', 'tool call or thought'); };
     acp.onText = (t) => {
       this.seen(w);
       w.output = (w.output + (gap && w.output ? ' | ' : '') + t).slice(-4000);
       gap = false;
+      this.observed(w, 'acp', t);
     };
     if (w.cfg.durable) await this.recover(w, acp);
     await this.request(w, acp, job.prompt, job.task?.id ?? null);

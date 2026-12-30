@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { oneLine } from './format.ts';
 
 export type Task = {
   id: number; title: string; spec: string; role: string; assignee: string | null;
@@ -30,6 +31,11 @@ export type Delivery = Message & { delivery_id: string };
 
 type ClaimState = 'claimed' | 'settled' | 'released';
 export type Claim = { recipient: string; turn: number; message_id: number; delivery_id: string; claimed_at: number; state: ClaimState };
+
+/** What the hub last saw an agent do. Null when it never saw anything, also after a hub restart. */
+export type Activity = { name: string; last_activity_at: number | null; last_progress: string | null };
+/** Bounds the heartbeat columns: a chunk of agent text is free text. */
+export const ACTIVITY = { progress: 200, writeMs: 1000 };
 
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
 export type Room = { id: number; name: string; created_by: string; members: string[] };
@@ -115,6 +121,11 @@ export class Store {
     return this.get<{ session_id: string | null }>('SELECT session_id FROM agents WHERE name = ?', name)?.session_id ?? null;
   }
   setSession(name: string, id: string) { this.run('UPDATE agents SET session_id = ? WHERE name = ?', id, name); }
+  /** One write per observed event. `progress` is `<source>: <text>`, kept to `ACTIVITY.progress` characters. */
+  setActivity(name: string, progress: string) {
+    this.run('UPDATE agents SET last_activity_at = ?, last_progress = ? WHERE name = ?', Date.now(), oneLine(progress).slice(0, ACTIVITY.progress) || null, name);
+  }
+  activity() { return this.all<Activity>('SELECT name, last_activity_at, last_progress FROM agents'); }
 
   spawned() { return this.all<{ name: string; harness: string; role: string; profile: string | null }>('SELECT * FROM spawned ORDER BY rowid'); }
   /** Picks <role>-<n>. Names are never reused, so a new agent cannot inherit old mail or sessions. */

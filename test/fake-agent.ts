@@ -106,6 +106,8 @@ async function act(prompt: string) {
     for (const line of text.split('|')) await call('room_post', { room, body: line });
     return void await call('finish_task', { status: 'done', summary: 'posted' });
   }
+  if (prompt.includes('MUTTER')) // one chunk of text, then the rest of the spec decides
+    send({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working on it' } } } });
   if (prompt.includes('CRASH')) process.exit(3);
   if (prompt.includes('CRASH-ONCE')) { // dies the first time this hub gives it this prompt
     const marker = `/tmp/agentbox-crashed-${new URL(hub.url).port}`;

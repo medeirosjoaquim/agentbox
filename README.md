@@ -89,6 +89,10 @@ the agents are doing, so for capacity it only lists who has the role.
 A turn that helps another task, such as answering a message, is counted on the helper's own task, the one it owns.
 Mail turns without a task are not counted. The orchestrator's own turns are not part of any task either.
 
+`status` also lists, per agent, when the hub last saw it do something (`last_activity_at`: any ACP update or hub tool
+call, `unknown` when never, also after a hub restart) and what that was (`last_progress`, `acp: <text>` or
+`tool: <name>`). The hub's own timers do not count: an agent whose turn hangs shows a `last_activity_at` that falls
+behind while its `time` keeps growing.
 ### If setup fails
 
 | Message | Fix |

@@ -30,6 +30,10 @@ const value = (r: Result) => { const t = r.content[0]!.text; try { return JSON.p
 
 function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo, bots }: HubDeps) {
   const mcp = new McpServer({ name: 'hub', version: '0.1.0' });
+  // Every tool call is a sign of life, saved before the tool runs.
+  const register = mcp.registerTool.bind(mcp) as unknown as (name: string, config: object, cb: (args: never, extra: never) => unknown) => unknown;
+  mcp.registerTool = ((name: string, config: object, cb: (args: never, extra: never) => unknown) =>
+    register(name, config, (args: never, extra: never) => { scheduler.tooled(me.name, name); return cb(args, extra); })) as unknown as McpServer['registerTool'];
   const once = operationOnce(store, tokens, me.name);
 
   mcp.registerTool('list_agents', { description: 'List the agents and bots you can message, with their roles.' }, async () =>

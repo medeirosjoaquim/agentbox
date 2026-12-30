@@ -140,7 +140,9 @@ CREATE TABLE IF NOT EXISTS notes (
 
 CREATE TABLE IF NOT EXISTS agents (
   name TEXT PRIMARY KEY,
-  session_id TEXT
+  session_id TEXT,
+  last_activity_at INTEGER, -- ms, set by the hub from any ACP or tool event; not by hub timers
+  last_progress TEXT -- "<source>: <text>", bounded, from the agent's last event
 );
 
 -- A notification still to send, committed together with the change that caused it. Sent once at the next start (#58).
