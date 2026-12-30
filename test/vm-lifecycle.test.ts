@@ -5,7 +5,7 @@
 // The test was written for a machine with KVM/Docker/msb but could not be
 // verified on one. Treat any failure as a possible test bug, not a hub bug.
 import assert from 'node:assert/strict';
-import { execFileSync, execSync } from 'node:child_process';
+import { execFileSync, execSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -159,6 +159,40 @@ async function waitFor(cond: () => boolean, timeout = 120_000): Promise<void> {
   }
 }
 
+/** Write a hub config file for a subprocess hub. Paths are absolute; the db file is reused across restarts. */
+function writeHubConfig(sourceRepo: { dir: string; path: string }, dbPath: string, port: number, extra: object = {}): string {
+  const mirror = join(sourceRepo.dir, `repo-${Date.now()}.git`);
+  const coderDir = makeAgentDir(sourceRepo.dir, `coder-${Date.now()}`);
+  const reviewerDir = makeAgentDir(sourceRepo.dir, `reviewer-${Date.now()}`);
+  const fake = [process.execPath, fileURLToPath(new URL('./fake-agent.ts', import.meta.url))];
+  const cfg = {
+    port,
+    db: dbPath,
+    tickMs: 50,
+    maxAttempts: 3,
+    idleStopMs: 5_000,
+    repo: { path: sourceRepo.path, mirror },
+    agents: [
+      { name: 'coder', kind: 'custom', command: fake, role: 'coder', runner: 'msb', cwd: coderDir },
+      { name: 'reviewer', kind: 'custom', command: fake, role: 'reviewer', runner: 'msb', cwd: reviewerDir },
+    ],
+    ...extra,
+  };
+  const file = join(sourceRepo.dir, `hub-config-${Date.now()}.json`);
+  writeFileSync(file, JSON.stringify(cfg, null, 2));
+  return file;
+}
+
+/** Start the hub as a subprocess (node hub/main.ts) with HUB_CONFIG pointed at a config file. */
+function startHubProcess(configFile: string, env: Record<string, string> = {}) {
+  const main = fileURLToPath(new URL('../hub/main.ts', import.meta.url));
+  const child = spawn(process.execPath, [main], {
+    env: { ...process.env, HUB_CONFIG: configFile, ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return child;
+}
+
 async function mcpClient(port: number, token: string) {
   const c = new Client({ name: 'vm-test', version: '0' });
   await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
@@ -283,6 +317,55 @@ if (OPT_IN) {
     await waitFor(() => store.task(task2)!.status === 'done', 180_000);
 
     // Clean shutdown is handled by the after() hook registered in setupHub
+  });
+
+  test('interrupt a running task with SIGKILL, restart the hub, and the task recovers', async () => {
+    // A task whose turn the hub died in the middle of must be picked up again after a restart. The agent uses
+    // CRASH-ONCE: it exits the first time, then passes on the retry, so the task eventually reaches done.
+    const { dir, path } = sourceRepo;
+    const dbPath = join(dir, `interrupt-${Date.now()}.db`);
+    // Fixed port so the restarted hub listens on the same one; the fake agent reads HUB_URL from its env.
+    const probe = execFileSync(process.execPath, ['-e', 'const s=require("net").createServer();s.listen(0,()=>{const p=s.address().port;s.close(()=>console.log(p))})'], { encoding: 'utf8' }).trim();
+    const port = Number(probe);
+    const cfgFile = writeHubConfig({ dir, path }, dbPath, port);
+
+    // First hub run: create a task the agent will die on (CRASH-ONCE exits the agent process mid-turn).
+    let hub = startHubProcess(cfgFile, { AGENTBOX_INTERRUPT_MARK: 'coder' });
+    try {
+      // Wait for the hub to listen.
+      await waitFor(() => {
+        try { execFileSync('msb', ['ls', '-q'], { encoding: 'utf8', timeout: 5_000 }); return true; } catch { return false; }
+      }, 30_000);
+
+      const store = new Store(dbPath);
+      const task = store.createTask({ title: 'interrupt-test', spec: 'CRASH-ONCE', role: 'coder', createdBy: 'human' });
+
+      // Wait until the task is running (claimed by the agent).
+      await waitFor(() => store.task(task)?.status === 'running', 60_000);
+
+      // Kill the hub hard: the task stays 'running' with no shutdown handling.
+      hub.kill('SIGKILL');
+      await new Promise((r) => hub.once('exit', r));
+
+      // The task is still running in the db. Restart the hub.
+      const store2 = new Store(dbPath);
+      assert.equal(store2.task(task)?.status, 'running', 'task should still be running after SIGKILL');
+
+      hub = startHubProcess(cfgFile, { AGENTBOX_INTERRUPT_MARK: 'coder' });
+      await waitFor(() => {
+        try { execFileSync('msb', ['ls', '-q'], { encoding: 'utf8', timeout: 5_000 }); return true; } catch { return false; }
+      }, 30_000);
+
+      // The restarted hub must pick the task up again. CRASH-ONCE makes the agent exit the first time, then
+      // pass on the retry, so the task should eventually reach done.
+      await waitFor(() => ['done', 'failed'].includes(store2.task(task)?.status ?? ''), 180_000);
+      const t = store2.task(task)!;
+      assert.equal(t.status, 'done', `task should recover and finish, got ${t.status}: ${t.summary}`);
+      assert.ok(t.attempts >= 1, `attempts should be at least 1 after a retry, got ${t.attempts}`);
+    } finally {
+      try { hub.kill('SIGKILL'); } catch { /* already dead */ }
+      cleanupVms(snapshotVms());
+    }
   });
 
   test('run the full lifecycle twice and clean up', async () => {
