@@ -11,6 +11,8 @@ export const Heartbeat = z.object({
   intervalMinutes: z.number().int().min(1),
   /** What such a turn is for, in one line: it becomes the prompt once turns are scheduled. */
   purpose: z.string().min(1).max(500),
+  /** Heartbeat turns this hub run may spend on the agent; 0, the default, is no limit. */
+  maxTurnsPerRun: z.number().int().min(0).default(0),
   /** No heartbeat turn starts between these clock times; the next one waits until `to`. */
   quietHours: z.object({ from: Clock, to: Clock }).strict().optional(),
   /** An IANA zone such as "Europe/Paris" that quiet hours are read in. The host's zone when omitted. */
@@ -169,8 +171,12 @@ export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: Agent
 export const budgetLimits = (cfg: HubConfig): import('./store.ts').RunLimits =>
   ({ turns: cfg.limits?.turns ?? null, timeMs: cfg.limits?.minutes === undefined ? null : Math.round(cfg.limits.minutes * 60_000), cost: cfg.limits?.cost ?? null });
 
-export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string): AgentConfig =>
-  ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness });
+/** All a profile is to a tool: its id, name and mission. The working style goes into the agent's prompt only. */
+export const profileSummaries = (cfg: HubConfig) =>
+  Object.entries(cfg.profiles).map(([id, p]) => ({ id, name: p.name, mission: p.mission }));
+
+export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string, profile?: string): AgentConfig =>
+  ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness, ...(profile ? { profile } : {}) });
 
 export function parseConfig(raw: unknown): HubConfig {
   let cfg: HubConfig;

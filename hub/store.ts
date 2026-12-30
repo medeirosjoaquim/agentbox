@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { oneLine } from './format.ts';
 
 export type Task = {
   id: number; title: string; spec: string; role: string; assignee: string | null;
@@ -30,6 +31,11 @@ export type Delivery = Message & { delivery_id: string };
 
 type ClaimState = 'claimed' | 'settled' | 'released';
 export type Claim = { recipient: string; turn: number; message_id: number; delivery_id: string; claimed_at: number; state: ClaimState };
+
+/** What the hub last saw an agent do. Null when it never saw anything, also after a hub restart. */
+export type Activity = { name: string; last_activity_at: number | null; last_progress: string | null };
+/** Bounds the heartbeat columns: a chunk of agent text is free text. */
+export const ACTIVITY = { progress: 200, writeMs: 1000 };
 
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
 export type Room = { id: number; name: string; created_by: string; members: string[] };
@@ -86,6 +92,18 @@ export class Store {
     for (const [column, type] of ADDED) {
       if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
     }
+    // Receipts from before the author was part of their key would match another member's post: they are only a
+    // guard against a doubled send, so such a database starts them over.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'room_receipts'")
+      && !this.all<{ name: string }>('PRAGMA table_info(room_receipts)').some((c) => c.name === 'author')) {
+      this.db.exec(`DROP TABLE room_receipts;
+        CREATE TABLE room_receipts (
+          room_id INTEGER NOT NULL REFERENCES rooms(id),
+          author TEXT NOT NULL,
+          key TEXT NOT NULL,
+          message_id INTEGER NOT NULL REFERENCES room_messages(id),
+          PRIMARY KEY (room_id, author, key))`);
+    }
   }
 
   close() { this.db.close(); }
@@ -119,16 +137,21 @@ export class Store {
     return this.get<{ session_id: string | null }>('SELECT session_id FROM agents WHERE name = ?', name)?.session_id ?? null;
   }
   setSession(name: string, id: string) { this.run('UPDATE agents SET session_id = ? WHERE name = ?', id, name); }
+  /** One write per observed event. `progress` is `<source>: <text>`, kept to `ACTIVITY.progress` characters. */
+  setActivity(name: string, progress: string) {
+    this.run('UPDATE agents SET last_activity_at = ?, last_progress = ? WHERE name = ?', Date.now(), oneLine(progress).slice(0, ACTIVITY.progress) || null, name);
+  }
+  activity() { return this.all<Activity>('SELECT name, last_activity_at, last_progress FROM agents'); }
 
-  spawned() { return this.all<{ name: string; harness: string; role: string }>('SELECT * FROM spawned ORDER BY rowid'); }
+  spawned() { return this.all<{ name: string; harness: string; role: string; profile: string | null }>('SELECT * FROM spawned ORDER BY rowid'); }
   /** Picks <role>-<n>. Names are never reused, so a new agent cannot inherit old mail or sessions. */
-  addSpawned(harness: string, role: string, taken: string[]): string {
+  addSpawned(harness: string, role: string, taken: string[], profile?: string): string {
     return this.tx(() => {
       let n = 1;
       while (taken.includes(`${role}-${n}`) || this.get('SELECT 1 FROM agents WHERE name = ?', `${role}-${n}`)) n++;
       const name = `${role}-${n}`;
       this.registerAgent(name);
-      this.run('INSERT INTO spawned VALUES (?, ?, ?)', name, harness, role);
+      this.run('INSERT INTO spawned (name, harness, role, profile) VALUES (?, ?, ?, ?)', name, harness, role, profile ?? null);
       return name;
     });
   }
@@ -167,7 +190,7 @@ export class Store {
 
   // --- heartbeats ---
   heartbeatDue(name: string) { return this.get<{ due_at: number }>('SELECT due_at FROM heartbeats WHERE name = ?', name)?.due_at ?? null; }
-  setHeartbeatDue(name: string, at: number) { this.run('INSERT OR REPLACE INTO heartbeats (name, due_at) VALUES (?, ?)', name, at); }
+  setHeartbeatDue(name: string, at: number) { this.run('INSERT INTO heartbeats (name, due_at) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET due_at = excluded.due_at', name, at); }
   /** The agent is gone for good: drop its due time, so a name is never held by a stale row. */
   removeHeartbeatDue(name: string) { this.run('DELETE FROM heartbeats WHERE name = ?', name); }
 
@@ -195,6 +218,19 @@ export class Store {
   turnFreeAt(name: string, max: number) {
     return this.get<{ t: number }>(`SELECT started_at + 3600 t FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600
       ORDER BY started_at DESC LIMIT 1 OFFSET ?`, name, max - 1)?.t;
+  }
+
+  // --- heartbeats (opt-in turn tracking) ---
+  /** The persisted heartbeat state of `name`, or null before its first turn. `due_at` is ms. */
+  heartbeatOf(name: string) {
+    return this.get<{ due_at: number | null; last_run: number | null; occurrences: number }>(
+      'SELECT due_at, last_run, occurrences FROM heartbeats WHERE name = ?', name);
+  }
+  /** Record that `name`'s heartbeat ran at `now` (ms): advance the schedule and count one occurrence. */
+  recordHeartbeatRun(name: string, now: number, dueAt: number) {
+    this.run(`INSERT INTO heartbeats (name, due_at, last_run, occurrences)
+      VALUES (?, ?, ?, 1) ON CONFLICT(name) DO UPDATE SET due_at = excluded.due_at, last_run = excluded.last_run, occurrences = occurrences + 1`,
+      name, dueAt, now);
   }
 
   // --- secrets ---
@@ -570,7 +606,11 @@ export class Store {
   }
   /** Membership changes take effect at once: a member who left reads nothing more and can post nothing. */
   joinRoom(name: string, agent: string) { this.run('INSERT OR IGNORE INTO room_members SELECT id, ? FROM rooms WHERE name = ?', agent, name); }
-  leaveRoom(name: string, agent: string) { this.run('DELETE FROM room_members WHERE agent = ? AND room_id = (SELECT id FROM rooms WHERE name = ?)', agent, name); }
+  /** Leaving a room one is not in (or that does not exist) is a mistake, not a silent success. */
+  leaveRoom(name: string, agent: string) {
+    if (!this.isMember(name, agent)) throw new Error(`You are not a member of room "${name}".`);
+    this.run('DELETE FROM room_members WHERE agent = ? AND room_id = (SELECT id FROM rooms WHERE name = ?)', agent, name);
+  }
   /** Post to a room as one of its members. `thread` names the message in the room this answers. Returns the message id. */
   post(name: string, author: string, body: string, thread: number | null = null, key: string | null = null): number {
     if (!body.trim()) throw new Error('An empty message.');
@@ -578,11 +618,17 @@ export class Store {
     return this.tx(() => {
       if (!this.isMember(name, author)) throw new Error(`You are not a member of room "${name}".`);
       // The same key sent again is the same post: it was delivered once, whatever came of the first reply.
-      const again = key === null ? undefined : this.get<{ message_id: number }>('SELECT message_id FROM room_receipts WHERE room_id = (SELECT id FROM rooms WHERE name = ?) AND key = ?', name, key);
-      if (again) return again.message_id;
+      const again = key === null ? undefined : this.get<{ message_id: number; body: string; thread: number | null }>(
+        `SELECT r.message_id, m.body, m.thread FROM room_receipts r JOIN room_messages m ON m.id = r.message_id
+         WHERE r.room_id = (SELECT id FROM rooms WHERE name = ?) AND r.author = ? AND r.key = ?`, name, author, key);
+      if (again) {
+        // The same key is the same post only if it says the same thing; otherwise the key is misused, and that is said.
+        if (again.body !== body || again.thread !== thread) throw new Error(`Key ${JSON.stringify(key)} was already used in room "${name}" for a different message.`);
+        return again.message_id;
+      }
       if (thread !== null && !this.get('SELECT 1 FROM room_messages WHERE id = ? AND room_id = (SELECT id FROM rooms WHERE name = ?)', thread, name)) throw new Error(`Message ${thread} is not in room "${name}".`);
       const id = Number(this.run('INSERT INTO room_messages (room_id, author, thread, body) VALUES ((SELECT id FROM rooms WHERE name = ?), ?, ?, ?)', name, author, thread, body).lastInsertRowid);
-      if (key !== null) this.run('INSERT INTO room_receipts VALUES ((SELECT id FROM rooms WHERE name = ?), ?, ?)', name, key, id);
+      if (key !== null) this.run('INSERT INTO room_receipts VALUES ((SELECT id FROM rooms WHERE name = ?), ?, ?, ?)', name, author, key, id);
       return id;
     });
   }

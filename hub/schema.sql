@@ -45,7 +45,7 @@ CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at
 
 -- Tracks what each bot has processed, so it can resume after reconnection.
 CREATE TABLE IF NOT EXISTS bot_cursors (
-  bot_name TEXT PRIMARY KEY,
+  bot_name TEXT NOT NULL,
   task_id INTEGER NOT NULL REFERENCES tasks(id),
   last_message_id INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
@@ -122,12 +122,14 @@ CREATE TABLE IF NOT EXISTS room_messages (
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX IF NOT EXISTS room_messages_room ON room_messages (room_id, id);
--- A post the sender may send twice (a lost reply): the same key in the same room is stored once.
+-- A post the sender may send twice (a lost reply): the same key, in the same room, by the same author is stored once.
+-- The author is part of the key, so two members may each use a key string of their own.
 CREATE TABLE IF NOT EXISTS room_receipts (
   room_id INTEGER NOT NULL REFERENCES rooms(id),
+  author TEXT NOT NULL,
   key TEXT NOT NULL,
   message_id INTEGER NOT NULL REFERENCES room_messages(id),
-  PRIMARY KEY (room_id, key)
+  PRIMARY KEY (room_id, author, key)
 );
 
 CREATE TABLE IF NOT EXISTS notes (
@@ -141,7 +143,9 @@ CREATE TABLE IF NOT EXISTS notes (
 CREATE TABLE IF NOT EXISTS agents (
   name TEXT PRIMARY KEY,
   session_id TEXT,
-  paused INTEGER NOT NULL DEFAULT 0 -- set by the human; no turn runs until it is cleared
+  paused INTEGER NOT NULL DEFAULT 0 , -- set by the human; no turn runs until it is cleared
+  last_activity_at INTEGER, -- ms, set by the hub from any ACP or tool event; not by hub timers
+  last_progress TEXT -- "<source>: <text>", bounded, from the agent's last event
 );
 
 -- A notification still to send, committed together with the change that caused it. Sent once at the next start (#58).
@@ -162,16 +166,19 @@ CREATE TABLE IF NOT EXISTS requests (
 );
 
 -- When each agent's next heartbeat turn is due, in ms. Survives a restart, so a hub that was down does not fire
--- one per interval it missed (#67).
+-- one per interval it missed (#67). `last_run` and `occurrences` track opt-in heartbeat turns for non-lead agents.
 CREATE TABLE IF NOT EXISTS heartbeats (
   name TEXT PRIMARY KEY,
-  due_at INTEGER NOT NULL
+  due_at INTEGER NOT NULL,
+  last_run INTEGER,
+  occurrences INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS spawned (
   name TEXT PRIMARY KEY,
   harness TEXT NOT NULL,
-  role TEXT NOT NULL
+  role TEXT NOT NULL,
+  profile TEXT -- id in `profiles`, so a restart gives the agent its profile again
 );
 
 -- VMs whose creation has not finished. `id` is also a label on the VM, so only that very VM is ever replaced.
@@ -292,4 +299,5 @@ CREATE TABLE IF NOT EXISTS operations (
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   PRIMARY KEY (caller, operation_id)
 );
+-- Current findings only, for the prompt and the capacity count.
 CREATE INDEX IF NOT EXISTS findings_current ON findings (archived_at) WHERE archived_at IS NULL;
