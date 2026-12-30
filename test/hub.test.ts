@@ -2595,3 +2595,108 @@ for (const steer of [true, false]) {
     await reviewer.close();
   });
 }
+test('finding_promote: an agent can promote a finding; author is the token owner, not from input', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')], maxTurnsPerHour: 0 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const r = await coder.callTool({ name, arguments: args });
+    return { error: !!r.isError, text: (r.content as { text: string }[])[0]!.text };
+  };
+
+  // The tool is available to agents.
+  const names = (await coder.listTools()).tools.map((t) => t.name);
+  assert.ok(names.includes('finding_promote'));
+
+  // Basic promote without a source message.
+  const r1 = await call('finding_promote', { topic: 'build tip', body: 'run make first' });
+  assert.ok(!r1.error, r1.text);
+  assert.match(r1.text, /Finding 1 created/);
+  const f1 = store.finding(1)!;
+  assert.equal(f1.author, 'coder'); // author is the token owner
+  assert.equal(f1.topic, 'build tip');
+  assert.equal(f1.body, 'run make first');
+  assert.equal(f1.task_id, null);
+  assert.equal(f1.evidence_ref, null);
+  assert.equal(f1.supersedes, null);
+  assert.equal(f1.archived_at, null);
+
+  // Author cannot be overridden.
+  const r2 = await call('finding_promote', { topic: 't', body: 'b', author: 'human' });
+  assert.ok(!r2.error);
+  assert.equal(store.finding(2)!.author, 'coder');
+
+  await coder.close();
+});
+
+test('finding_promote: private DM content is not copied unless the author is the sender', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')], maxTurnsPerHour: 0 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const reviewer = await client(cfg.port, tokens.of('reviewer'));
+  const call = async (c: typeof coder, name: string, args: Record<string, unknown> = {}) => {
+    const r = await c.callTool({ name, arguments: args });
+    return { error: !!r.isError, text: (r.content as { text: string }[])[0]!.text };
+  };
+
+  // reviewer sends a private DM to coder.
+  const msgId = store.send({ from: 'reviewer', to: 'coder', body: 'private secret', taskId: null });
+
+  // coder promotes that message: the body is private (coder is the recipient, not the sender).
+  // The stored body should be what coder provided, NOT the private message body.
+  const r = await call(coder, 'finding_promote', {
+    topic: 'leak test', body: 'my own words', source_message_id: msgId,
+  });
+  assert.ok(!r.error, r.text);
+  const f = store.finding(1)!;
+  assert.equal(f.author, 'coder');
+  assert.equal(f.body, 'my own words'); // private DM body is NOT copied
+  assert.doesNotMatch(f.body, /private secret/);
+  assert.equal(f.evidence_ref, `message:${msgId}`);
+
+  // coder promotes a message they SENT: the body is not private, so the message body is used.
+  const sentId = store.send({ from: 'coder', to: 'reviewer', body: 'public info', taskId: null });
+  const r2 = await call(coder, 'finding_promote', {
+    topic: 'public', body: 'ignored', source_message_id: sentId,
+  });
+  assert.ok(!r2.error, r2.text);
+  const f2 = store.finding(2)!;
+  assert.equal(f2.body, 'public info'); // sender's own message: body is used
+
+  // Unknown message id fails.
+  const r3 = await call(coder, 'finding_promote', {
+    topic: 't', body: 'b', source_message_id: 9999,
+  });
+  assert.ok(r3.error);
+  assert.match(r3.text, /not found/);
+
+  await coder.close(); await reviewer.close();
+});
+
+test('findingsFor returns active findings for a task; archiveFinding removes them from the list', async () => {
+  const { store } = await hub();
+  const task = store.createTask({ title: 't', spec: 's', role: 'coder', createdBy: 'human' });
+
+  store.addFinding({ author: 'coder', taskId: task, topic: 'a', body: 'first' });
+  store.addFinding({ author: 'coder', taskId: task, topic: 'b', body: 'second' });
+  store.addFinding({ author: 'reviewer', taskId: null, topic: 'c', body: 'other task' });
+
+  const active = store.findingsFor(task);
+  assert.equal(active.length, 2);
+  assert.deepEqual(active.map((f) => f.topic), ['b', 'a']); // newest first
+
+  // Archive the first one.
+  assert.ok(store.archiveFinding(1));
+  assert.equal(store.findingsFor(task).length, 1);
+  assert.equal(store.finding(1)!.archived_at !== null, true);
+
+  // Archiving again does nothing.
+  assert.ok(!store.archiveFinding(1));
+});
+
+test('finding supersedes links are stored and readable', async () => {
+  const { store } = await hub();
+  const old = store.addFinding({ author: 'coder', taskId: null, topic: 'old', body: 'old finding' });
+  const sup = store.addFinding({ author: 'coder', taskId: null, topic: 'new', body: 'new finding', supersedes: old });
+  const f = store.finding(sup)!;
+  assert.equal(f.supersedes, old);
+  assert.equal(store.finding(old)!.supersedes, null);
+});

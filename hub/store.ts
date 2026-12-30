@@ -20,6 +20,10 @@ export type Message = {
 export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms'>;
 
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
+export type Finding = {
+  id: number; author: string; task_id: number | null; topic: string; body: string;
+  evidence_ref: string | null; supersedes: number | null; created_at: number; archived_at: number | null;
+};
 export type RunStatus = 'active' | 'waiting' | 'blocked' | 'done' | 'cancelled';
 export type StepKind = 'work' | 'review' | 'decision' | 'timer';
 export type StepStatus = 'pending' | 'queued' | 'running' | 'waiting' | 'fixing' | 'done' | 'failed' | 'blocked' | 'cancelled';
@@ -323,6 +327,30 @@ export class Store {
   noteCount() { return this.get<{ n: number }>('SELECT count(*) n FROM notes')!.n; }
   /** Human only: the CLI calls this; no agent tool does. */
   deleteNote(id: number) { return Number(this.run('DELETE FROM notes WHERE id = ?', id).changes) > 0; }
+
+  // --- findings ---
+  /**
+   * Promote a finding. `author` is always the token owner (never from tool input).
+   * `body` must already be checked for DM privacy by the caller (server.ts).
+   * Returns the new finding's id.
+   */
+  addFinding(f: {
+    author: string; taskId: number | null; topic: string; body: string;
+    evidenceRef?: string | null; supersedes?: number | null;
+  }): number {
+    return Number(this.run(
+      'INSERT INTO findings (author, task_id, topic, body, evidence_ref, supersedes) VALUES (?, ?, ?, ?, ?, ?)',
+      f.author, f.taskId, f.topic, f.body, f.evidenceRef ?? null, f.supersedes ?? null).lastInsertRowid);
+  }
+  finding(id: number) { return this.get<Finding>('SELECT * FROM findings WHERE id = ?', id); }
+  /** Active findings for a task (not archived), newest first, up to `limit`. */
+  findingsFor(taskId: number, limit = 20) {
+    return this.all<Finding>(
+      'SELECT * FROM findings WHERE task_id = ? AND archived_at IS NULL ORDER BY id DESC LIMIT ?', taskId, limit);
+  }
+  archiveFinding(id: number) {
+    return Number(this.run('UPDATE findings SET archived_at = unixepoch() WHERE id = ? AND archived_at IS NULL', id).changes) > 0;
+  }
 
   // --- messages ---
   /** Returns the new message's id. `urgent` asks for delivery during the recipient's turn, where its harness allows that. */
