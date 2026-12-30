@@ -47,7 +47,8 @@ pull request and on every push to `main`.
   constructor parameter properties. Import local files with the `.ts` extension.
 - ESM only. Prefer Node built-ins; ask before adding a dependency.
 - Pass external commands as argument arrays. Never build a shell string from config, task or agent input.
-- There are no database migrations. After changing `schema.sql`, delete your local `hub.db*`.
+- There are no database migrations, except the columns `ADDED` in `hub/store.ts` adds to an existing `messages` table.
+  After any other change to `schema.sql`, delete your local `hub.db*`.
 
 ## Rules that keep it safe
 
