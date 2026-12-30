@@ -1670,6 +1670,21 @@ test('what a cancelled or given-up task committed is read from the VM before the
   assert.deepEqual(files(b), ['README', 'login.txt']); // the stand-in refuses to read a stopped VM
 });
 
+test('a task given up on after its turns crashed keeps what its agent committed: its stopped VM is started to be read, then stopped', async () => {
+  const { store, scheduler, dir, task, head, files, calls } = await gitHub('msb');
+  // Every attempt commits, then dies, which stops the VM. The give-up comes on the next tick, with the VM down.
+  const a = task('GITPART CRASH');
+  await until(() => store.task(a)!.commit_sha !== null);
+  assert.equal(store.task(a)!.status, 'failed');
+  assert.deepEqual(store.taskMetrics().map((m) => [m.turns, m.outcome]), [[2, 'gave_up']]);
+  assert.equal(store.task(a)!.commit_sha, head());
+  assert.deepEqual(files(a), ['README', 'login.txt']);
+  await until(() => scheduler.progress()[0]!.state !== 'working' && existsSync(join(dir, 'stopped')));
+  const c = calls();
+  const last = (x: string) => c.lastIndexOf(x);
+  assert.ok(last('start') < last('exec') && c.slice(last('exec') + 1).length > 0 && c.slice(last('exec') + 1).every((x) => x === 'stop'), c.join(' '));
+});
+
 test('a retried task that is cancelled with its VM gone keeps on task/<id> what its earlier run left', async () => {
   const { store, scheduler, dir, task, last, head, branch, files } = await gitHub();
   const a = task('GITPART HANG');
