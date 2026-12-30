@@ -589,6 +589,31 @@ reference (`AGENTBOX_KIMI_STORE`, default `kimi`) and writes a sanitized report 
 the image, adapter and model versions, no credentials and no transcripts — to `AGENTBOX_KIMI_LIVE_REPORT`
 (default `kimi-live-results.json`). Exit code 0 means every check passed.
 
+## Live Codex check
+
+`npm test` never needs a VM, a key or the network. To verify the Codex harness against the real thing — a real
+`codex-acp` in a real microVM, driven over ACP and the hub MCP tools — run the opt-in live check:
+
+    npm run cli -- login openai    # store the OpenAI key and build the image first
+    AGENTBOX_CODEX_LIVE=1 npm run test:codex-live
+
+It is written for issue #77, with the shared body of the live checks (`test/live-harness.ts`, see the Claude Code
+check above). The one configuration, the OpenAI API key, is set up in a clean VM by the hub's
+`codex login --with-api-key` from the host store reference, so no interactive login is needed. With a small turn and
+time budget (one VM, a few short tasks, one turn per task, minutes-long turn cap, idle stop on) it checks that:
+
+- ACP initializes, a session opens, and the model calls `list_agents`, sends a unique message to the human and finishes
+  a small task whose commit is collected in the mirror;
+- a task waiting on the human resumes after the idle stop (recording whether the session reopened or a fresh one fell
+  back; the VM was down in between, so this is also a model request after a VM restart without interactive login), and a
+  second task starts on a fresh session.
+
+Pull-request creation is off (the live plan has no `github` section). The run needs the operator-provisioned store
+reference (`AGENTBOX_CODEX_LIVE_STORE_APIKEY`, default `openai`) and writes a sanitized report — pass/fail/blocked per
+check with the image, adapter and `msb` versions, no credentials and no transcripts — to `AGENTBOX_CODEX_LIVE_REPORT`
+(default `codex-live-results.json`). Exit code 0 means every check passed; 2 means skipped (not opted in). The ChatGPT
+subscription sign-in is not covered here (tracked in #11).
+
 ## Runners
 
 `"runner": "local"` runs an agent on this machine with your permissions and **no isolation**.
