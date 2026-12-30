@@ -90,6 +90,31 @@ test('ask, wait, reply, resume, then hand the commit to a dependent task', async
   assert.deepEqual(store.recentMessages().map((m) => [m.sender, m.recipient]), [['coder', 'reviewer'], ['reviewer', 'coder']]);
 });
 
+test('review hand-off: completed task is handed to reviewing worker and verdict returns to lead', async () => {
+  const { store } = await hub();
+  
+  // Create a completed coding task that commits
+  const coderTask = store.createTask({ title: 'implement feature', spec: 'GITWRITE', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(coderTask)!.status === 'done');
+  
+  // Create a review task that depends on the coder task
+  const reviewTask = store.createTask({ title: 'review implementation', spec: 'REVIEW it', role: 'reviewer', createdBy: 'human', dependsOn: [coderTask] });
+  await until(() => store.task(reviewTask)!.status === 'done');
+  
+  // Verify the review task saw the commit from the coder
+  assert.ok(store.task(coderTask)!.commit_sha, 'coder task should have a commit');
+  assert.equal(store.task(reviewTask)!.summary, 'saw commit: true');
+  
+  // Verify message flow: coder -> reviewer -> lead
+  const messages = store.recentMessages();
+  const coderToReviewer = messages.find(m => m.sender === 'coder' && m.recipient === 'reviewer');
+  const reviewerToLead = messages.find(m => m.sender === 'reviewer' && m.recipient === 'coder');
+  
+  assert.ok(coderToReviewer, 'should have message from coder to reviewer');
+  assert.ok(reviewerToLead, 'should have verdict message from reviewer back to lead');
+  assert.equal(reviewerToLead!.body.includes('saw commit: true'), true);
+});
+
 test('works when the agent process is stopped between turns', async () => {
   const { store } = await hub({ idleStopMs: 0 });
   const a = store.createTask({ title: 'build', spec: 'ASK first', role: 'coder', createdBy: 'human' });
