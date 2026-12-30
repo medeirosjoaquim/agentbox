@@ -31,7 +31,7 @@ const agent = (name: string, extra = {}) =>
 
 const led = { orchestrator: 'fake', harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } }, agents: [] };
 
-let port = Number(process.env.HUB_TEST_PORT ?? 17777); // a different base lets two test runs share a machine // for hubs started as their own process below
+let port = 17777; // for hubs started as their own process below
 
 /** A port nothing listens on yet: another test run on this machine may be counting up from the same first one. */
 async function freePort() {
@@ -2563,12 +2563,18 @@ for (const steer of [true, false]) {
     const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder', { cwd: work, steer }), agent('reviewer')] });
     const t = store.createTask({ title: 'steps', spec: 'STEPS', role: 'coder', createdBy: 'human' });
     const file = (n: string) => join(work, n);
-    await until(() => existsSync(file('step1')));
     const reviewer = await client(cfg.port, tokens.of('reviewer'));
     const call = async (args: Record<string, unknown>) => ((await reviewer.callTool({ name: 'send_message', arguments: args })).content as { text: string }[])[0]!.text;
+    // Steered: once step 1 is written the prompt is in flight. Queued: sent before step 1, so the inbox call cannot beat it.
+    if (steer) await until(() => existsSync(file('step1')));
+    else await until(() => store.task(t)!.prepared === 1);
     const sent = Date.now();
     const reply = await call({ to: 'coder', body: 'the benchmark is invalid, skip it', urgent: true });
     assert.match(reply, steer ? /brought into its current turn/ : /waits for its next turn or inbox call/);
+    // An urgent message is neither a question nor an answer: both are refused before anything is sent.
+    assert.match(await call({ to: 'coder', body: 'and answer me', urgent: true, wait_for_reply: true }), /exclude each other/);
+    assert.match(await call({ to: 'coder', body: 're', urgent: true, reply_to: 1 }), /not an answer/);
+    assert.equal(store.recentMessages().length, 1);
     /** What the orchestrator's status says about urgent messages. */
     const lead = async () => {
       const c = await client(cfg.port, tokens.of('orchestrator-fake'));
@@ -2699,4 +2705,27 @@ test('finding supersedes links are stored and readable', async () => {
   const f = store.finding(sup)!;
   assert.equal(f.supersedes, old);
   assert.equal(store.finding(old)!.supersedes, null);
+});
+
+test('a database made before urgent messages existed keeps working: the new columns are added on open', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'olddb-'));
+  const db = join(dir, 'hub.db');
+  const old = new DatabaseSync(db);
+  old.exec(`CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, spec TEXT NOT NULL, role TEXT NOT NULL, assignee TEXT,
+    status TEXT NOT NULL, owner TEXT, waiting_on TEXT, waiting_since INTEGER, attempts INTEGER NOT NULL DEFAULT 0, prepared INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL, summary TEXT, commit_sha TEXT);
+    CREATE TABLE messages (id INTEGER PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, task_id INTEGER REFERENCES tasks(id), body TEXT NOT NULL,
+    reply_to INTEGER REFERENCES messages(id), created_at INTEGER NOT NULL DEFAULT (unixepoch()), read_at INTEGER);`);
+  old.prepare('INSERT INTO messages (sender, recipient, body) VALUES (?, ?, ?)').run('planner', 'coder', 'old mail');
+  old.close();
+
+  const store = new Store(db);
+  const id = store.send({ from: 'planner', to: 'coder', body: 'new', taskId: null, urgent: true });
+  assert.deepEqual(store.takeUnread('coder').map((m) => [m.id, m.body, m.urgent]), [[1, 'old mail', 0], [id, 'new', 1]]);
+  assert.equal(store.urgent(0).length, 1);
+  store.delivered(id);
+  const again = new Store(db); // opening it a second time adds nothing twice
+  assert.equal(again.message(id)!.delivered_ms !== null, true);
+  again.close();
+  store.close();
 });

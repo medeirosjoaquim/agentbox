@@ -44,6 +44,9 @@ const STEP_FIELDS = new Set(['version', 'title', 'spec', 'kind', 'role', 'depend
  */
 export const NOTE_LIMITS = { title: 100, body: 4000, count: 100, perAuthor: 20, promptTitles: 20 };
 
+/** Columns a later version added to `messages`, with their type as in schema.sql. */
+const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER']] as const;
+
 export class Store {
   private db: DatabaseSync;
   /** Transactions nest: an inner one is saved by the outer commit, or undone with its rollback. */
@@ -56,6 +59,12 @@ export class Store {
     // and tests open a database the hub is writing to all the time.
     if (!this.get('SELECT 1 FROM sqlite_master WHERE name = ?', 'run_steps')) {
       this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+      // A database from before `messages` grew these columns gets them here, under the same write lock.
+      for (const [column, type] of ADDED) {
+        if (!this.all<{ name: string }>('PRAGMA table_info(messages)').some((c) => c.name === column)) {
+          this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
+        }
+      }
     }
   }
 

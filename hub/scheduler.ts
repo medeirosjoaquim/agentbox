@@ -12,7 +12,7 @@ import { NOTE_LIMITS, type Message, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[] };
-type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void> };
+type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void>; prompting?: AgentChannel | null };
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -128,8 +128,10 @@ export class Scheduler {
    */
   async steer(id: number, to: string, text: string): Promise<boolean> {
     const w = this.workers.find((x) => x.cfg.name === to);
-    if (!w?.busy || !w.acp || w.acp.exited || !canSteer(w.cfg)) return false;
-    try { await w.acp.steer(text); }
+    // Only a prompt in flight can take it: a worker that is collecting or stopping is busy, but not listening.
+    const acp = w?.prompting;
+    if (!acp || acp.exited || !acp.steer || !canSteer(w.cfg)) return false;
+    try { await acp.steer(text); }
     catch (e) { this.log(w, `urgent message ${id} not steered, it waits for the next turn: ${(e as Error).message}`); return false; }
     this.store.delivered(id);
     this.store.markRead(id);
@@ -347,7 +349,8 @@ export class Scheduler {
   private async request(w: Worker, acp: AgentChannel, prompt: string, taskId: number | null, requestId: string = randomUUID()) {
     if (w.cfg.durable) this.store.beginRequest(w.cfg.name, requestId, taskId, prompt);
     const before = this.store.lastMessageId();
-    const reason = await acp.prompt(prompt, this.cfg.turnTimeoutMs, requestId);
+    w.prompting = acp; // only now may an urgent message be steered in
+    const reason = await acp.prompt(prompt, this.cfg.turnTimeoutMs, requestId).finally(() => { w.prompting = null; });
     if (w.cfg.durable) this.store.endRequest(w.cfg.name);
     this.log(w, `turn ended (${reason}) ${tail(oneLine(w.output), 300)}`);
     w.lastError = null;
