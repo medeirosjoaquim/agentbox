@@ -117,3 +117,35 @@ CREATE TABLE IF NOT EXISTS pr_attempts (
   branch TEXT NOT NULL,
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
+
+-- Bot tokens for service bots. Tokens are validated on each request; revoked tokens fail immediately.
+CREATE TABLE IF NOT EXISTS bot_tokens (
+  token TEXT PRIMARY KEY,
+  bot_name TEXT NOT NULL UNIQUE,
+  revoked INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  revoked_at INTEGER
+);
+
+-- Durable cursor per bot: the last event ID this bot has seen. Used for resume and replay detection.
+CREATE TABLE IF NOT EXISTS bot_cursors (
+  bot_name TEXT PRIMARY KEY,
+  last_event_id INTEGER NOT NULL DEFAULT 0
+);
+
+-- Events published by bots. Each event has a unique ID for cursor tracking and replay detection.
+CREATE TABLE IF NOT EXISTS bot_events (
+  id INTEGER PRIMARY KEY,
+  room TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bot_events_room ON bot_events (room, id);
+
+-- Rate limiting per bot: tracks send count in a time window.
+CREATE TABLE IF NOT EXISTS bot_rate_limits (
+  bot_name TEXT PRIMARY KEY,
+  window_start INTEGER NOT NULL,
+  count INTEGER NOT NULL
+);

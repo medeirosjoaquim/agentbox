@@ -23,6 +23,7 @@ import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
+import { BotsStore, startBotServer } from '../hub/bots.ts';
 
 const fake = [process.execPath, fileURLToPath(new URL('./fake-agent.ts', import.meta.url))];
 const agent = (name: string, extra = {}) =>
@@ -2283,4 +2284,204 @@ test('the human answers by message id from the CLI and the MCP client; without i
   assert.equal(answer.stdout, '');
   await until(() => store.task(a)!.status === 'done');
   assert.equal(store.task(a)!.summary, 'answered');
+});
+
+// --- Bot tests for issue #114 ---
+
+test('bots: resume from durable cursor after reconnect', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bots-'));
+  const dbPath = join(dir, 'bots.db');
+  const store = new BotsStore(dbPath);
+  
+  store.createBot('test-bot', 'token123');
+  store.addEvent('room1', 'event1', JSON.stringify({ data: 'first' }));
+  store.addEvent('room1', 'event2', JSON.stringify({ data: 'second' }));
+  
+  // First connection: get events from cursor 0
+  const events1 = store.getEventsSinceForBot('room1', 0, 100, 'test-bot');
+  assert.equal(events1.length, 2);
+  store.setCursor('test-bot', events1[1].id);
+  
+  // Simulate reconnect: cursor should be persisted
+  const cursor = store.getCursor('test-bot');
+  assert.ok(cursor > 0);
+  
+  // Add more events
+  store.addEvent('room1', 'event3', JSON.stringify({ data: 'third' }));
+  
+  // Reconnect: should get only new events
+  const events2 = store.getEventsSinceForBot('room1', cursor, 100, 'test-bot');
+  assert.equal(events2.length, 1);
+  assert.equal(events2[0].event_type, 'event3');
+  
+  store.close();
+});
+
+test('bots: replay of same event is ignored', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bots-'));
+  const dbPath = join(dir, 'bots.db');
+  const store = new BotsStore(dbPath);
+  
+  store.createBot('test-bot', 'token123');
+  const eventId = store.addEvent('room1', 'event1', JSON.stringify({ data: 'test' }));
+  
+  // First read: get the event
+  const events1 = store.getEventsSinceForBot('room1', 0, 100, 'test-bot');
+  assert.equal(events1.length, 1);
+  store.setCursor('test-bot', events1[0].id);
+  
+  // Second read with same cursor: should get no events (replay ignored)
+  const events2 = store.getEventsSinceForBot('room1', store.getCursor('test-bot'), 100, 'test-bot');
+  assert.equal(events2.length, 0);
+  
+  store.close();
+});
+
+test('bots: revoked token stops working immediately', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bots-'));
+  const dbPath = join(dir, 'bots.db');
+  const store = new BotsStore(dbPath);
+  
+  store.createBot('test-bot', 'token123');
+  
+  // Token works initially
+  let info = store.validateToken('token123');
+  assert.ok(info);
+  assert.equal(info.bot_name, 'test-bot');
+  assert.equal(info.revoked, false);
+  
+  // Revoke the token
+  store.revokeBot('test-bot');
+  
+  // Token should now be marked as revoked
+  info = store.validateToken('token123');
+  assert.ok(info);
+  assert.equal(info.revoked, true);
+  
+  store.close();
+});
+
+test('bots: sends are rate limited per bot', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bots-'));
+  const dbPath = join(dir, 'bots.db');
+  const store = new BotsStore(dbPath);
+  
+  store.createBot('test-bot', 'token123');
+  
+  // First few sends should succeed
+  assert.equal(store.checkRateLimit('test-bot', 3, 60), true);
+  assert.equal(store.checkRateLimit('test-bot', 3, 60), true);
+  assert.equal(store.checkRateLimit('test-bot', 3, 60), true);
+  
+  // Fourth send should be rate limited
+  assert.equal(store.checkRateLimit('test-bot', 3, 60), false);
+  
+  store.close();
+});
+
+test('bots: adapter listens on 127.0.0.1 only', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bots-'));
+  const dbPath = join(dir, 'bots.db');
+  const store = new BotsStore(dbPath);
+  
+  const port = await freePort();
+  const server = await startBotServer({ store, port });
+  
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  assert.equal(addr.address, '127.0.0.1');
+  
+  server.close();
+  store.close();
+});
+
+test('bots: HTTP API works end-to-end', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bots-'));
+  const dbPath = join(dir, 'bots.db');
+  const store = new BotsStore(dbPath);
+  
+  const port = await freePort();
+  const server = await startBotServer({ store, port });
+  
+  store.createBot('api-bot', 'apitoken');
+  
+  // Send an event
+  const sendRes = await fetch(`http://127.0.0.1:${port}/api/send`, {
+    method: 'POST',
+    headers: { 'Authorization': 'Bearer apitoken', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ room: 'test', event_type: 'ping', payload: { msg: 'hello' } })
+  });
+  assert.equal(sendRes.status, 200);
+  const sendData = await sendRes.json();
+  assert.ok(sendData.event_id > 0);
+  
+  // Receive events
+  const eventsRes = await fetch(`http://127.0.0.1:${port}/api/events?room=test`, {
+    headers: { 'Authorization': 'Bearer apitoken' }
+  });
+  assert.equal(eventsRes.status, 200);
+  const eventsData = await eventsRes.json();
+  assert.ok(eventsData.events.length > 0);
+  
+  // Unauthorized request should fail
+  const unauthorizedRes = await fetch(`http://127.0.0.1:${port}/api/events?room=test`, {
+    headers: { 'Authorization': 'Bearer wrongtoken' }
+  });
+  assert.equal(unauthorizedRes.status, 401);
+  
+  server.close();
+  store.close();
+});
+
+test('bots: revoked token returns 403 via HTTP', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bots-'));
+  const dbPath = join(dir, 'bots.db');
+  const store = new BotsStore(dbPath);
+  
+  const port = await freePort();
+  const server = await startBotServer({ store, port });
+  
+  store.createBot('revoked-bot', 'revtok');
+  store.revokeBot('revoked-bot');
+  
+  const res = await fetch(`http://127.0.0.1:${port}/api/events?room=test`, {
+    headers: { 'Authorization': 'Bearer revtok' }
+  });
+  assert.equal(res.status, 403);
+  
+  server.close();
+  store.close();
+});
+
+test('bots: rate limit returns 429 via HTTP', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bots-'));
+  const dbPath = join(dir, 'bots.db');
+  const store = new BotsStore(dbPath);
+  
+  const port = await freePort();
+  const server = await startBotServer({ store, port });
+  
+  store.createBot('limited-bot', 'limtok');
+  
+  // Make requests until rate limited
+  for (let i = 0; i < 10; i++) {
+    const res = await fetch(`http://127.0.0.1:${port}/api/send`, {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer limtok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ room: 'test', event_type: 'ping', payload: {} })
+    });
+    assert.ok(res.status === 200 || res.status === 429);
+    if (res.status === 429) break;
+  }
+  
+  // Next request should be rate limited
+  const res = await fetch(`http://127.0.0.1:${port}/api/send`, {
+    method: 'POST',
+    headers: { 'Authorization': 'Bearer limtok', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ room: 'test', event_type: 'ping', payload: {} })
+  });
+  assert.equal(res.status, 429);
+  
+  server.close();
+  store.close();
 });
