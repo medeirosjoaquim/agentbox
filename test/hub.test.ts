@@ -12,6 +12,8 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { agentFromHarness, parseConfig, budgetLimits } from '../hub/config.ts';
+import { runLoginLive, skippedLogin } from './login-live.ts';
 import { agentFromHarness, parseConfig, budgetLimits, profileHash } from '../hub/config.ts';
 import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
@@ -5786,6 +5788,43 @@ test('inbox: the scheduler delivers a full mailbox over several turns, in order,
   unlinkSync(pages);
 });
 
+<<<<<<< HEAD
+// --- Live sign-in check (test/login-live.ts, #12): skipped unless opted in and a credential is present; never touches msb here ---
+test('the live sign-in check is skipped without opt-in or credentials, and with a credential it stores, records and clears the missing key', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'login-live-'));
+  const cfg = parseConfig({ ...led, db: join(dir, 'hub.db'),
+    harnesses: { ...led.harnesses, cc: { kind: 'claude', secrets: { CLAUDE_CODE_OAUTH_TOKEN: { store: 'claude', hosts: ['api.anthropic.com'] } } } } });
+  const store = new Store(cfg.db);
+  after(() => store.close());
+  assert.equal(missingKeys(keyUsers(cfg), store.storedSecrets()).length, 1); // the claude harness has no stored key
+  const stored: [string, string][] = [];
+  const set = async (name: string, input: NodeJS.ReadableStream) => { for await (const chunk of input) stored.push([name, String(chunk)]); };
+  const run = (env: NodeJS.ProcessEnv) => runLoginLive(env, cfg, store, set);
+
+  const off = await run({ AGENTBOX_CLAUDE_SETUP_TOKEN: 'tok' });
+  assert.equal(off.code, 2); // not opted in: nothing is stored
+  assert.match(skippedLogin({ AGENTBOX_CLAUDE_SETUP_TOKEN: 'tok' }), /opt in explicitly: AGENTBOX_LOGIN_LIVE=1 npm run test:login-live/);
+  const empty = await run({ AGENTBOX_LOGIN_LIVE: '1' });
+  assert.equal(empty.code, 2); // opted in, but no credential: nothing is stored, nothing fails
+  assert.deepEqual(empty.results.map((r) => [r.id, r.state]), [['claude', 'skipped'], ['anthropic', 'skipped']]);
+  assert.match(skippedLogin({ AGENTBOX_LOGIN_LIVE: '1' }), /No credential is present: set AGENTBOX_CLAUDE_SETUP_TOKEN or ANTHROPIC_API_KEY/);
+  assert.deepEqual(stored, []);
+
+  const on = await run({ AGENTBOX_LOGIN_LIVE: '1', AGENTBOX_CLAUDE_SETUP_TOKEN: 'secret-token-value' });
+  assert.equal(on.code, 0);
+  assert.deepEqual(stored, [['claude', 'secret-token-value']]);
+  assert.deepEqual(on.results.map((r) => [r.id, r.state]), [['claude', 'pass'], ['anthropic', 'skipped']]);
+  assert.deepEqual(on.results[0]!.steps, ['stored as "claude" through msb', 'login status: stored', 'missing keys naming claude: none']);
+  assert.equal(missingKeys(keyUsers(cfg), store.storedSecrets()).length, 0);
+  assert.ok(!JSON.stringify(on).includes('secret-token-value'));
+  // A store that refuses is a failure of that credential only, named, with the value kept out of the report.
+  const failing = await runLoginLive({ AGENTBOX_LOGIN_LIVE: '1', ANTHROPIC_API_KEY: 'sk-ant-verysecret' }, cfg, store, async () => { throw new Error('msb: store locked (sk-ant-verysecret)'); });
+  assert.equal(failing.code, 1);
+  assert.deepEqual(failing.results.map((r) => [r.id, r.state]), [['claude', 'skipped'], ['anthropic', 'fail']]);
+  assert.match(failing.results[1]!.error!, /^msb: store locked/);
+  assert.ok(!JSON.stringify(failing).includes('verysecret'));
+});
+=======
 // --- Urgent updates: a worker without steering (issue #110) ---
 
 test('an urgent message to a worker without steering is said to be queued, with the reason, and goes out at the end of its turn; nothing is lost on restart', async () => {
@@ -5841,3 +5880,4 @@ test('after a restart an urgent message that was still queued is unread again an
   again.close();
 });
 
+>>>>>>> origin/dev
