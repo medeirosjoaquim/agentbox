@@ -225,6 +225,12 @@ async function act(prompt: string) {
     return;
   }
   if (prompt.includes('ASK')) return void await call('send_message', { to: 'reviewer', body: 'tabs or spaces?', wait_for_reply: true });
+  if (prompt.includes('REVIEW-TO-LEAD')) {
+    const sawCommit = prompt.includes('abc1234');
+    const verdict = `saw commit: ${sawCommit}`;
+    await call('send_message', { to: 'lead', body: verdict });
+    return void await call('finish_task', { status: sawCommit ? 'done' : 'failed', summary: verdict });
+  }
   if (prompt.includes('REVIEW')) {
     const sawCommit = prompt.includes('abc1234');
     return void await call('finish_task', { status: sawCommit ? 'done' : 'failed', summary: `saw commit: ${sawCommit}` });
