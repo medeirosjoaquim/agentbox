@@ -90,6 +90,26 @@ test('ask, wait, reply, resume, then hand the commit to a dependent task', async
   assert.deepEqual(store.recentMessages().map((m) => [m.sender, m.recipient]), [['coder', 'reviewer'], ['reviewer', 'coder']]);
 });
 
+test('review hand-off: completed task is handed to reviewing worker and verdict returns to lead', async () => {
+  const { store } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('lead')] });
+
+  // Create a coding task with lead as creator
+  const coderTask = store.createTask({ title: 'implement feature', spec: 'ASK first', role: 'coder', createdBy: 'lead' });
+  await until(() => store.task(coderTask)!.status === 'done');
+
+  // Create a review task that depends on the coder task
+  const reviewTask = store.createTask({ title: 'review implementation', spec: 'REVIEW-TO-LEAD it', role: 'reviewer', createdBy: 'lead', dependsOn: [coderTask] });
+  await until(() => store.task(reviewTask)!.status === 'done');
+
+  // Verify the review task saw the commit from the coder
+  assert.equal(store.task(coderTask)!.commit_sha, 'abc1234');
+  assert.equal(store.task(reviewTask)!.summary, 'saw commit: true');
+
+  // Verify message flow: coder -> reviewer -> lead
+  const messages = store.recentMessages();
+  assert.deepEqual(messages.map((m) => [m.sender, m.recipient]), [['coder', 'reviewer'], ['reviewer', 'lead']]);
+});
+
 test('works when the agent process is stopped between turns', async () => {
   const { store } = await hub({ idleStopMs: 0 });
   const a = store.createTask({ title: 'build', spec: 'ASK first', role: 'coder', createdBy: 'human' });
@@ -2825,7 +2845,7 @@ test('the human answers by message id from the CLI and the MCP client; without i
 });
 
 // --- blockers (hub/blockers.ts): one notice when a ready task cannot start, one when it can again ---
-const BLOCKER_MARKER = join(process.cwd(), '.fail-once');
+const BLOCKER_MARKER = join(tmpdir(), 'agentbox-fail-once');
 const notices = (store: Store, prefix: string) => toHuman(store).filter(([, b]) => b.startsWith(prefix));
 
 test('a task behind a failed prerequisite is announced once, not on every pass, and again once when a retry clears it', async () => {
@@ -2879,6 +2899,20 @@ test('a cancelled prerequisite blocks its dependents; a role nobody has blocks a
   assert.equal(notices(store, `Task ${ghostTask} "ghost work"`).length, 2);
   await lead.close();
   rmSync(BLOCKER_MARKER, { force: true });
+});
+
+test('cancelling a blocked task drops its blocker without a can-start-again notice', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')] });
+  const ghost = store.createTask({ title: 'ghost work', spec: 'LEAD-OK', role: 'ghost', createdBy: 'human' });
+  await until(() => notices(store, `Task ${ghost} "ghost work" cannot start`).length === 1);
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  await lead.callTool({ name: 'cancel_task', arguments: { id: ghost, reason: 'not needed' } });
+  await until(() => store.blocker(ghost) === undefined);
+  await pause(300);
+  assert.equal(notices(store, `Task ${ghost} "ghost work" cannot start`).length, 1);
+  assert.equal(notices(store, `Task ${ghost} "ghost work" can start again`).length, 0);
+  assert.equal(store.task(ghost)!.status, 'failed');
+  await lead.close();
 });
 
 // --- Rooms: findings and corrections shared without the lead, kept across restarts ---
