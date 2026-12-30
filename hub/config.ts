@@ -14,6 +14,11 @@ const Agent = z.object({
   model: z.string().regex(/^[a-z0-9-]+\/[\w.:-]+$/).optional(),
   /** Set by the hub, from the top-level `orchestrator`. */
   orchestrator: z.literal(false).default(false),
+  /**
+   * Durable worker protocol instead of ACP: the agent commits each step of a run to storage it keeps, and a turn cut
+   * off by a crash continues from there. Needs `command`, as no built-in kind has a durable worker yet (AGENTS.md).
+   */
+  durable: z.boolean().default(false),
   /** msb: inside the microVM called `name`. local: straight on the host, NO isolation. */
   runner: z.enum(['msb', 'local']),
   cwd: z.string().regex(/^\/[\w./-]*$/, 'must be an absolute path without spaces').default('/work'),
@@ -35,7 +40,8 @@ const Agent = z.object({
 const Harness = Agent.omit({ name: true, role: true, orchestrator: true, ports: true })
   .extend({ runner: z.enum(['msb', 'local']).default('msb') }).strict()
   .refine((h) => h.kind !== 'custom' || h.command, 'custom harnesses need a command')
-  .refine((h) => !h.model || h.kind === 'pi', '`model` only works for pi harnesses');
+  .refine((h) => !h.model || h.kind === 'pi', '`model` only works for pi harnesses')
+  .refine((h) => !h.durable || h.command, 'durable harnesses need a command');
 
 /** Without a model name kimi ignores its key, and every turn fails with "Authentication required". */
 const kimiHasModel = (a: { kind: string; command?: string[]; secrets: object; env: Record<string, string> }) =>
@@ -94,6 +100,7 @@ const Config = z.object({
   .refine((c) => !c.orchestrator || c.harnesses[c.orchestrator], '`orchestrator` must name one of `harnesses`')
   .refine((c) => c.orchestrator || c.agents.length, 'set `orchestrator`, or list at least one agent')
   .refine((c) => c.agents.every((a) => a.kind !== 'custom' || a.command), 'custom agents need a command')
+  .refine((c) => c.agents.every((a) => !a.durable || a.command), 'durable agents need a command')
   .refine((c) => [...Object.values(c.harnesses), ...c.agents].every(kimiHasModel), 'kimi with KIMI_MODEL_API_KEY also needs `env.KIMI_MODEL_NAME`');
 
 /** `harness` is set by the hub for agents made from a harness; agents listed in `agents` have none. */

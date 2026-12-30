@@ -1,5 +1,5 @@
-PRAGMA journal_mode = WAL;
 PRAGMA busy_timeout = 5000;
+PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -58,6 +58,15 @@ CREATE TABLE IF NOT EXISTS agents (
   session_id TEXT
 );
 
+-- The request of the turn a durable worker did not answer, one per agent. Sent again with the same ID after a
+-- crash, so the worker continues that run instead of running the input twice.
+CREATE TABLE IF NOT EXISTS requests (
+  agent TEXT PRIMARY KEY,
+  id TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  prompt TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS spawned (
   name TEXT PRIMARY KEY,
   harness TEXT NOT NULL,
@@ -96,6 +105,46 @@ CREATE TABLE IF NOT EXISTS task_turns (
   ended_at INTEGER NOT NULL -- ms, moved forward while the turn runs, so a hub crash keeps it
 );
 
+-- A plan for one goal. Steps map to tasks; the hub moves them on from the database alone, so a restart resumes them.
+CREATE TABLE IF NOT EXISTS runs (
+  id INTEGER PRIMARY KEY,
+  goal TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL, -- ms
+  version INTEGER NOT NULL DEFAULT 1, -- the plan version; each revision of its pending steps adds one
+  status TEXT NOT NULL DEFAULT 'active'
+    CHECK (status IN ('active', 'waiting', 'blocked', 'done', 'cancelled')),
+  result TEXT
+);
+
+CREATE TABLE IF NOT EXISTS run_steps (
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  n INTEGER NOT NULL, -- position in the plan, from 1
+  version INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  spec TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('work', 'review', 'decision', 'timer')),
+  role TEXT, -- null for decision and timer steps
+  depends_on TEXT NOT NULL, -- JSON array of step numbers
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'queued', 'running', 'waiting', 'fixing', 'done', 'failed', 'blocked', 'cancelled')),
+  task_id INTEGER REFERENCES tasks(id),
+  fix_task_id INTEGER REFERENCES tasks(id), -- set while a fix task runs after a failed review
+  attempts INTEGER NOT NULL DEFAULT 0, -- rounds the step ran: a review runs again after each fix
+  fixes INTEGER NOT NULL DEFAULT 0,
+  max_fixes INTEGER NOT NULL DEFAULT 0,
+  wait_seconds INTEGER, -- timer
+  wake_at INTEGER, -- ms; timer
+  question TEXT, -- decision
+  answer TEXT, -- decision
+  asked_at INTEGER, -- ms: the human was asked, once
+  told_at INTEGER, -- ms: the step's failure was reported, once
+  output TEXT,
+  commit_sha TEXT,
+  updated_at INTEGER NOT NULL, -- ms
+  PRIMARY KEY (run_id, n)
+);
+
 CREATE TABLE IF NOT EXISTS task_outcomes (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
   outcome TEXT NOT NULL CHECK (outcome IN ('done', 'failed', 'cancelled', 'gave_up')),
@@ -107,4 +156,17 @@ CREATE TABLE IF NOT EXISTS pr_attempts (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
   branch TEXT NOT NULL,
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+-- Findings promoted from messages or threads. Scoped to a task; supersedes links to an older finding it replaces.
+CREATE TABLE IF NOT EXISTS findings (
+  id INTEGER PRIMARY KEY,
+  author TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  topic TEXT NOT NULL,
+  body TEXT NOT NULL,
+  evidence_ref TEXT, -- free-text reference to the source (e.g. message id or commit)
+  supersedes INTEGER REFERENCES findings(id),
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  archived_at INTEGER -- set when archived; NULL while active
 );
