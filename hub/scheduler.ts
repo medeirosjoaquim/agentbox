@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AcpAgent, type AgentChannel } from './acp.ts';
 import { DurableAgent } from './durable.ts';
-import { hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
+import { canSteer, hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
 import type { AgentConfig, HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
 import { notify } from './notify.ts';
@@ -156,6 +156,20 @@ export class Scheduler {
       last_error: w.lastError,
       heartbeat: heartbeatStatus(w.cfg),
     }));
+  }
+  /**
+   * Bring an urgent message to a busy agent at once, where its harness can be steered. It is marked delivered and
+   * read, so the next turn does not bring it again. Returns whether it was steered; otherwise it stays queued mail.
+   */
+  async steer(id: number, to: string, text: string): Promise<boolean> {
+    const w = this.workers.find((x) => x.cfg.name === to);
+    if (!w?.busy || !w.acp || w.acp.exited || !canSteer(w.cfg)) return false;
+    try { await w.acp.steer(text); }
+    catch (e) { this.log(w, `urgent message ${id} not steered, it waits for the next turn: ${(e as Error).message}`); return false; }
+    this.store.delivered(id);
+    this.store.markRead(id);
+    this.log(w, `urgent message ${id} steered into the turn`);
+    return true;
   }
   /** Mail an agent read during its turn goes back to unread if that turn fails. */
   delivered(name: string, ids: number[]) { this.workers.find((w) => w.cfg.name === name)?.mail.push(...ids); }

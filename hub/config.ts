@@ -25,6 +25,8 @@ const Agent = z.object({
   /** ACP command for `custom` agents, or to override a built-in kind. */
   command: z.array(z.string()).min(1).optional(),
   role: z.string(),
+  /** The agent answers ACP `session/steer` requests during a turn, so urgent messages reach it at once. See agents.ts. */
+  steer: z.boolean().optional(),
   /** The model a Pi agent starts with, as "provider/model". */
   model: z.string().regex(/^[a-z0-9-]+\/[\w.:-]+$/).optional(),
   /** Set by the hub, from the top-level `orchestrator`. */
