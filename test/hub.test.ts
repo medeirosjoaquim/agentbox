@@ -23,6 +23,7 @@ import type { AgentConfig } from '../hub/config.ts';
 import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
+import { gateConfig } from '../scripts/gate-isolation.ts';
 import { NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 
@@ -337,6 +338,33 @@ shift; exec "$@"
     } finally { process.env.PATH = path; }
   });
 }
+
+// The isolation gate's config (scripts/gate-isolation.ts, issue #75) must keep the hub's
+// guarantees on its own: deny-by-default egress, one permitted endpoint and no other, secrets as
+// store references only, and the hub token entering the VM through stdin.
+test('gate isolation config: deny-by-default egress, one permitted host, reference-only secrets', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gate-'));
+  const cfg = parseConfig(gateConfig({ port: 17801, db: join(dir, 'hub.db'), gwIp: '192.0.2.1', image: 'agentbox:latest' }));
+  assert.deepEqual(missingKeys(keyUsers(cfg), new Set(['gate-test'])), []); // the recorded synthetic secret passes the hub's preflight
+  for (const a of cfg.agents) {
+    const args = createArgs(a, cfg, join(dir, 'secrets.yaml'), 'creation-id');
+    assert.ok(args.includes('--net-default-egress') && args.includes('deny'));
+    assert.ok(args.includes('--tls-intercept'));
+    const rule = args[args.indexOf('--net-rule') + 1]!; // one comma-joined element
+    assert.ok(rule.includes('allow@dns'));
+    assert.ok(rule.includes(`allow@host:tcp:${cfg.port}`)); // the hub itself
+    assert.ok(rule.includes('allow@192.0.2.1:tcp:443')); // the permitted endpoint, and only 443
+    assert.ok(!rule.includes('8443')); // the unlisted endpoint has no rule
+    assert.ok(args.includes('--secret-conf'));
+    const conf = JSON.parse(secretConf(a));
+    assert.equal(conf.GATE_KEY.value.store, 'agentbox/gate-test'); // a reference, never a value
+    assert.deepEqual(conf.GATE_KEY.allow, ['192.0.2.1']);
+    const spec = launchSpec(a, cfg.port, 'gate-token-xyz');
+    assert.ok(spec.stdin!.includes('gate-token-xyz')); // the token enters through stdin
+    assert.ok(!spec.argv.join(' ').includes('gate-token-xyz')); // never in the visible argument list
+    assert.deepEqual(spec.env, {});
+  }
+});
 
 /** A project, a mirror and one agent repo, to drive `prepare` and `collect` without a hub. */
 function collecting() {

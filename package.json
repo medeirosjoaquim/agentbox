@@ -9,7 +9,8 @@
     "start": "node hub/main.ts",
     "cli": "node hub/cli.ts",
     "test": "node --test test/hub.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "gate:isolation": "node scripts/gate-isolation.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

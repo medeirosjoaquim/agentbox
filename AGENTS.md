@@ -37,6 +37,8 @@ pull request and on every push to `main`.
 | `hub/github.ts` | Opens PRs with the user's own `gh` login |
 | `hub/image.ts` | Builds the VM image and loads it into microsandbox |
 | `hub/cli.ts` | Human CLI; opens the database directly |
+| `scripts/gate-isolation.ts` | Isolation gate for #75: two real VMs, a controlled endpoint and a synthetic credential; `npm run gate:isolation` |
+| `scripts/gate-worker.mjs` | Scripted ACP agent the gate injects into the VMs; runs the checks and reports through `finish_task` |
 | `template/Dockerfile` | Base VM image with pinned agent CLIs |
 | `test/fake-agent.ts` | Scripted ACP agent; keywords in a task's spec select its behaviour |
 | `test/fake-durable.ts` | Scripted durable worker for the protocol in `hub/durable.ts`, with a JSONL journal as its storage |
