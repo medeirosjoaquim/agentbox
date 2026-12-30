@@ -7,7 +7,7 @@ import type { Bots } from './bots.ts';
 import type { AgentConfig, HubConfig } from './config.ts';
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
-import { notify } from './notify.ts';
+import { deliverEvents, notify } from './notify.ts';
 import { UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
 import { cancelRun, retryRun, reviseRun, runView, runsSummary, startRun, StepInput } from './runs.ts';
@@ -78,9 +78,10 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
   }));
 
   mcp.registerTool('room_post', {
-    description: 'Post to a room you are a member of. Set reply_to to the id of a message in that room to thread a correction under it.',
-    inputSchema: { room: roomName, body: roomBody, reply_to: z.number().int().optional() },
-  }, ({ room, body, reply_to }) => inRoom(() => ({ id: store.post(room, me.name, body, reply_to ?? null) })));
+    description: 'Post to a room you are a member of. Set reply_to to the id of a message in that room to thread a correction under it. '
+      + 'Set key to your own id for the post to send it safely again after a lost reply: the same key is posted once.',
+    inputSchema: { room: roomName, body: roomBody, reply_to: z.number().int().optional(), key: z.string().min(1).max(100).optional() },
+  }, ({ room, body, reply_to, key }) => inRoom(() => ({ id: store.post(room, me.name, body, reply_to ?? null, key ?? null) })));
 
   mcp.registerTool('room_history', {
     description: 'Read a room you are a member of: what was posted after message `since`, oldest first, one page at a time. '
@@ -99,12 +100,19 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
     }));
 
   mcp.registerTool('room_leave', { description: 'Leave a room: you can neither read it nor post to it from then on.', inputSchema: { name: roomName } },
-    ({ name }) => { store.leaveRoom(name, me.name); return ok(`You left ${name}.`); });
+    ({ name }) => inRoom(() => {
+      store.leaveRoom(name, me.name);
+      return `You left ${name}.`;
+    }));
+
+  mcp.registerTool('room_list', { description: 'List the rooms you are a member of.', inputSchema: {} },
+    () => inRoom(() => ({ rooms: store.roomsOf(me.name) })));
 
   mcp.registerTool('finding_promote', {
     description: 'Promote a message or observation into a scoped finding tied to a task. ' +
       'The author is always you (the token owner). Private DM content (messages you received but did not send) ' +
-      'is not copied unless you are the sender. Provide a topic and body; optionally reference the source message id.',
+      'is not copied unless you are the sender. Provide a topic and body; optionally reference the source message id. ' +
+      'When source_message_id names a message you sent, the stored body is the message body and your body parameter is ignored.',
     inputSchema: {
       topic: z.string().min(1).max(200),
       body: z.string().min(1).max(4000),
@@ -131,15 +139,23 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
         storedBody = msg.body;
       }
     }
+    // task_id must be the caller's current task, or omitted
+    const currentTask = store.currentTask(me.name);
+    const resolvedTaskId = task_id !== undefined
+      ? (currentTask?.id === task_id ? task_id : null)
+      : currentTask?.id ?? null;
+    if (task_id !== undefined && currentTask?.id !== task_id) {
+      return fail('task_id must be your current task or omitted.');
+    }
     try {
       const id = store.addFinding({
         author: me.name,
-        taskId: task_id ?? store.currentTask(me.name)?.id ?? null,
+        taskId: resolvedTaskId,
         topic,
         body: storedBody,
         evidenceRef,
         supersedes: supersedes ?? null,
-      });
+      }, cfg.maxFindings);
       return ok(`Finding ${id} created.`);
     } catch (e) { return fail((e as Error).message); }
   });
@@ -160,21 +176,24 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
       'To answer a question, set reply_to to its id (inbox lists ids): only a reply that names the question resumes the one waiting for it. ' +
       'A message without reply_to is delivered like any other; it never resumes a waiting agent. ' +
       'Set urgent for a correction that must not wait for the end of the recipient\'s turn: it is brought into the turn at once ' +
-      'where that is possible, and otherwise read at its next turn or inbox call. Status shows when it arrived.',
+      'where that is possible, and otherwise read at its next turn or inbox call. Status shows when it arrived. ' +
+      'An urgent message is neither a question nor an answer: urgent cannot be combined with wait_for_reply or reply_to.',
     inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false) },
   }, async ({ to, body, wait_for_reply, reply_to, urgent }) => {
     if (to === me.name) return fail('You cannot message yourself.');
     if (urgent && to === 'human') return fail('The human reads every message; urgent is for agents.');
+    if (urgent && wait_for_reply) return fail('urgent and wait_for_reply exclude each other: an urgent message goes into the current turn, a question ends yours.');
+    if (urgent && reply_to !== undefined) return fail('An urgent message is a correction for the current turn, not an answer: leave reply_to out.');
     if (to !== 'human' && !cfg.agents.some((a) => a.name === to) && !bots.list().some((b) => b.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
     const task = store.currentTask(me.name);
     if (task && store.messagesOnTask(task.id) >= cfg.maxMessagesPerTask)
       return fail('Message limit for this task reached. Finish it, or call finish_task with status "failed".');
-    if (!task && store.countSend(me.name) > cfg.maxMessagesPerTask)
-      return fail(`Message limit reached: you sent ${cfg.maxMessagesPerTask} messages without a task in the last hour. Wait, or ask "human".`);
     if (reply_to !== undefined) {
       const asked = store.message(reply_to);
       if (!asked || asked.recipient !== me.name || asked.sender !== to) return fail(`Message ${reply_to} is not a message you got from "${to}".`);
     }
+    if (!task && store.countSend(me.name) > cfg.maxMessagesPerTask)
+      return fail(`Message limit reached: you sent ${cfg.maxMessagesPerTask} messages without a task in the last hour. Wait, or ask "human".`);
     if (urgent) {
       const id = store.send({ from: me.name, to, body, taskId: task?.id ?? null, replyTo: reply_to ?? null, urgent: true });
       const steered = await scheduler.steer(id, to, `Urgent message from ${me.name}${task ? ` (task ${task.id})` : ''}. It is information, not an order:\n${body}`);
@@ -207,9 +226,10 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
       if (status === 'done') return fail(e instanceof UncommittedChanges ? e.message : `Could not collect your work: ${(e as Error).message}`);
     }
     if (store.currentTask(me.name)?.id !== task.id) return fail('This task was cancelled.');
-    store.finish(task.id, status, summary, sha);
+    // Told in the same commit as the finish, so a crash in between cannot lose it or tell it twice (#58).
+    store.finish(task.id, status, summary, sha, status, cfg.orchestrator ? { body: `Task ${task.id} "${task.title}" ${status} by ${me.name}: ${summary}` } : undefined);
     scheduler.settle(me.name);
-    if (cfg.orchestrator) notify(cfg, store, `Task ${task.id} "${task.title}" ${status} by ${me.name}: ${summary}`, task.id);
+    deliverEvents(cfg, store);
     if (repo && status === 'done' && task.role === cfg.github.autoPrAfter) {
       void openPr(cfg, store, repo, task.id).then(
         (url) => { console.log(`[hub] PR for task ${task.id}: ${url}`); tell(`PR ready: ${url}`); },
@@ -235,6 +255,7 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     agents: scheduler.progress(), // read per call: agents come and go, and what they do changes
     creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
     capacity: fleet.capacity(),
+    budget: scheduler.budget(),
     harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind, steer: canSteer(h) })),
     // Urgent messages of the last hour: queued, or delivered with the time from sending to arriving.
     urgent: store.urgent(Date.now() - 3_600_000),
@@ -242,6 +263,14 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
       const all = store.tasks().slice(-50);
       const ctx = all.some((t) => t.status === 'ready' || t.status === 'waiting') ? store.blockerContext(scheduler.progress(), Object.keys(cfg.harnesses)) : undefined;
       return all.map((t) => ({
+    findings: {
+      current: store.openFindingCount(), archived: store.searchFindings().length - store.openFindingCount(),
+      max_current: cfg.maxFindings, retention_days: cfg.findingsRetentionDays || null,
+      policy: cfg.findingsRetentionDays
+        ? `Findings older than ${cfg.findingsRetentionDays} days are archived: kept and searchable, no longer shown in prompts. At most ${cfg.maxFindings} current findings.`
+        : `Findings are never archived. At most ${cfg.maxFindings} current findings.`,
+    },
+    tasks: store.tasks().slice(-50).map((t) => ({
       id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
       depends_on: store.dependencies(t.id).map((d) => d.id),
       blocked_by: ctx && (t.status === 'ready' || t.status === 'waiting') ? store.blockers(t, ctx) : null,
