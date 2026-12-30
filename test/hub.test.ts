@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { parseConfig, budgetLimits } from '../hub/config.ts';
+import { agentFromHarness, parseConfig, budgetLimits } from '../hub/config.ts';
 import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
@@ -2716,6 +2716,69 @@ test('log, inbox, chat and status print agent text without terminal commands', (
 });
 
 
+/** A store with mail for two recipients. */
+function inboxes() {
+  const dir = mkdtempSync(join(tmpdir(), 'claims-'));
+  const path = join(dir, 'hub.db');
+  const store = new Store(path);
+  const send = (to: string, body: string) => { store.send({ from: 'human', to, body, taskId: null }); return store.lastMessageId(); };
+  return { path, store, send };
+}
+
+test('taking unread mail claims it for the inbox turn instead of marking it read', () => {
+  const { store, send } = inboxes();
+  const one = send('coder', 'one');
+  send('coder', 'two');
+  send('lead', 'for the lead');
+  const turn = store.recordTurn('coder');
+  const [first, second] = store.takeUnread('coder', turn);
+  assert.deepEqual([first!.id, second!.id], [one, one + 1]);
+  assert.ok(first!.delivery_id && second!.delivery_id && first!.delivery_id !== second!.delivery_id);
+  assert.equal(store.hasUnread('coder'), false); // claimed, not read: the row is kept, not a read mark
+  assert.equal(store.message(first!.id)!.read_at, null);
+  assert.deepEqual(store.claims('coder', turn).map((c) => [c.message_id, c.state]), [[one, 'claimed'], [one + 1, 'claimed']]);
+  assert.deepEqual(store.takeUnread('coder', turn), []); // not delivered again in this turn
+  assert.equal(store.hasUnread('lead'), true); // another recipient's inbox is its own
+});
+
+test('a failed turn releases its claims, and the mail comes back under the same delivery id', () => {
+  const { store, send } = inboxes();
+  const id = send('coder', 'again');
+  const [claim] = store.takeUnread('coder', store.recordTurn('coder'));
+  store.markUnread([id]);
+  assert.equal(store.hasUnread('coder'), true);
+  const [again] = store.takeUnread('coder', store.recordTurn('coder')); // taken again, in the next turn
+  assert.equal(again!.id, id);
+  assert.equal(again!.delivery_id, claim!.delivery_id); // at-least-once: the same delivery
+  assert.equal(store.hasUnread('coder'), false);
+});
+
+test('settlement keeps what a finished turn claimed, also across a restart, and a failure restores only unsettled mail', () => {
+  const { path, store, send } = inboxes();
+  const settled = send('coder', 'acted on');
+  const turn = store.recordTurn('coder');
+  store.takeUnread('coder', turn);
+  store.settle('coder', turn); // what finish_task does
+  const later = send('coder', 'arrived after');
+  const next = store.recordTurn('coder');
+  store.takeUnread('coder', next);
+  store.markUnread([settled, later]); // the turn that read both fails
+  const reopened = new Store(path); // as after a hub restart
+  assert.equal(reopened.recoverClaims(), 0); // nothing is still claimed: the finished turn is not delivered again
+  assert.deepEqual(reopened.takeUnread('coder', reopened.recordTurn('coder')).map((m) => m.id), [later]);
+});
+
+test('recovery releases every claim still claimed at start, including one no turn will ever settle', () => {
+  const { path, store, send } = inboxes();
+  const a = send('coder', 'cut off');
+  send('coder', 'also cut off');
+  store.takeUnread('coder', store.recordTurn('coder'));
+  const reopened = new Store(path);
+  assert.equal(reopened.recoverClaims(), 2);
+  assert.equal(reopened.recoverClaims(), 0); // once
+  assert.deepEqual(reopened.takeUnread('coder', reopened.recordTurn('coder')).map((m) => m.id), [a, a + 1]);
+});
+
 /** A project repo with one commit, a folder for the coder's own repo and one for the orchestrator's. */
 function gitProject() {
   const dir = mkdtempSync(join(tmpdir(), 'uncommitted-'));
@@ -3578,6 +3641,70 @@ test('the human answers by message id from the CLI and the MCP client; without i
   assert.equal(answer.stdout, '');
   await until(() => store.task(a)!.status === 'done');
   assert.equal(store.task(a)!.summary, 'answered');
+});
+
+// --- profiles (hub/config.ts, hub/scheduler.ts): named at config load, in the first prompt of a new session only ---
+const PROFILE_HELP = (where: string, id: string) => `${where} names profile "${id}", which is not under "profiles". Remove "profile" there or add it to "profiles".`;
+
+test('an agent or harness that names a profile that does not exist is refused at config load, one line per problem', async () => {
+  assert.throws(() => parseConfig({ ...led, agents: [agent('coder', { profile: 'ghost' })] }),
+    (e: Error) => e.message === `Invalid config:\n  : ${PROFILE_HELP('agent "coder"', 'ghost')}`);
+  const two = parseConfig.bind(null, { ...led, agents: [agent('coder', { profile: 'ghost' })],
+    harnesses: { ...led.harnesses, bold: { ...led.harnesses.fake, profile: 'ghost' }, quick: { ...led.harnesses.fake, profile: 'vivid' } } });
+  assert.throws(two, (e: Error) => e.message === `Invalid config:\n  : ${PROFILE_HELP('agent "coder"', 'ghost')}\n  : ${PROFILE_HELP('harness "bold"', 'ghost')}\n  : ${PROFILE_HELP('harness "quick"', 'vivid')}`);
+  // The hub and the CLI say the same and do nothing else.
+  const dir = mkdtempSync(join(tmpdir(), 'profiles-'));
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ ...led, db: 'hub.db', agents: [agent('coder', { profile: 'ghost' })] }));
+  const run = hubProcess(dir, process.env.PATH!);
+  await exitsSoon(run);
+  await until(() => run.stderr().endsWith('\n'));
+  assert.equal(run.code(), 1);
+  assert.ok(run.stderr().includes(PROFILE_HELP('agent "coder"', 'ghost')), run.stderr());
+  assert.equal(existsSync(join(dir, 'hub.db')), false); // nothing was opened
+  const cli = spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'status'],
+    { env: { ...process.env as Record<string, string>, HUB_CONFIG: join(dir, 'hub.config.json') }, encoding: 'utf8' });
+  assert.equal(cli.status, 1);
+  assert.ok(cli.stderr.includes(PROFILE_HELP('agent "coder"', 'ghost')), cli.stderr);
+  // Existing configurations work unchanged, and a harness's profile is what a spawned agent gets.
+  const cfg = parseConfig({ ...led, profiles: { cautious: { name: 'Cautious maintainer', mission: 'change little' } },
+    harnesses: { ...led.harnesses, slow: { ...led.harnesses.fake, profile: 'cautious' } } });
+  assert.deepEqual(cfg.profiles.cautious, { name: 'Cautious maintainer', mission: 'change little', working_style: '', communication: '', expertise: [] });
+  assert.equal(cfg.agents.find((a) => a.name === 'coder')?.profile, undefined);
+  assert.equal(agentFromHarness(cfg, 'slow', 'coder-9', 'coder').profile, 'cautious');
+});
+
+test('a profile is in the first prompt of a new session only: a changed one applies to the next new task, which never continues an earlier session', async () => {
+  const db = join(mkdtempSync(join(tmpdir(), 'profiles-')), 'hub.db');
+  const conf = (v: number) => ({ ...led, port: port++, db, tickMs: 20, agents: [agent('coder', { profile: 'cautious' })],
+    profiles: { cautious: { name: 'Cautious maintainer', mission: `PROFILEV${v}: change as little as possible`, workingStyle: 'tests first' } } });
+  const start = async (raw: object) => {
+    const cfg = parseConfig(raw);
+    const store = new Store(cfg.db);
+    const tokens = new Tokens(cfg.agents.map((a) => a.name));
+    const orch = new Scheduler(cfg, store, tokens);
+    const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet: new Fleet(cfg, store, tokens, orch), bots: new Bots() });
+    orch.start();
+    after(() => { void orch.stop(); http.closeAllConnections(); http.close(); });
+    return { store, stop: async () => { await orch.stop(); http.closeAllConnections(); http.close(); store.close(); } };
+  };
+  const first = await start(conf(1));
+  const a = first.store.createTask({ title: 'PROFILE ask', spec: 'spec', role: 'coder', createdBy: 'human' });
+  await until(() => toHuman(first.store).some(([, b]) => b === 'asking: new PROFILEV1'))
+  assert.equal(first.store.task(a)!.status, 'waiting');
+  await first.stop();
+  // The profile changed. The waiting task goes on in the session it started: nothing of the new profile reaches it.
+  const second = await start(conf(2));
+  second.store.send({ from: 'human', to: 'coder', body: 'go on', taskId: a, replyTo: 1 }); // the answer to what the task waits for
+  await until(() => second.store.task(a)!.status === 'done')
+  assert.equal(second.store.task(a)!.summary, 'load none');
+  // The next tasks start new sessions, with the profile as it is now.
+  const b = second.store.createTask({ title: 'PROFILE check', spec: 'check', role: 'coder', createdBy: 'human' });
+  await until(() => second.store.task(b)!.status === 'done');
+  assert.equal(second.store.task(b)!.summary, 'new PROFILEV2');
+  const c = second.store.createTask({ title: 'PROFILE check again', spec: 'check', role: 'coder', createdBy: 'human' });
+  await until(() => second.store.task(c)!.status === 'done');
+  assert.equal(second.store.task(c)!.summary, 'new PROFILEV2'); // a new session again, not the one of task b
+  await second.stop();
 });
 
 // --- Run-wide limits: one budget for every agent, with a saved pause ---
@@ -4527,6 +4654,53 @@ test('a hub restart resumes a task session from the persisted cursor and does no
   assert.equal(peek((s) => s.task(a)!.prepared), 1);
   await run.signal('SIGINT');
   assert.equal(run.stderr(), '');
+});
+
+test('a bot reconnects and resumes from its durable cursor', async () => {
+  // Issue #64: a bot can reconnect after disconnecting and resume from where it left off.
+  const { cfg, store, tokens, bots, botHttp } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const task = store.createTask({ title: 'build', spec: 's', role: 'coder', createdBy: 'human' });
+  store.claim('coder', 'coder');
+
+  // Send two messages to the bot
+  const coder = await client(cfg.port, tokens.of('coder'));
+  await coder.callTool({ name: 'send_message', arguments: { to: 'reporter', body: 'first', task_id: task } });
+  await coder.callTool({ name: 'send_message', arguments: { to: 'reporter', body: 'second', task_id: task } });
+
+  const token = bots.get('reporter')!.token;
+  const port = (botHttp.address() as AddressInfo).port;
+
+  // First connection: take messages
+  const bot1 = await botClient(port, token);
+  const inbox1 = await bot1.callTool({ name: 'subscribe', arguments: { task_id: task } });
+  const mail1 = JSON.parse((inbox1.content as { text: string }[])[0]!.text);
+  assert.equal(mail1.length, 2);
+  await bot1.close();
+
+  // Cursor should be set to the last message ID
+  const cursor = store.botCursor('reporter', task);
+  assert.equal(cursor, mail1[1].id);
+
+  // Send a third message
+  await coder.callTool({ name: 'send_message', arguments: { to: 'reporter', body: 'third', task_id: task } });
+
+  // Second connection: should only see the new message (cursor resumed)
+  const bot2 = await botClient(port, token);
+  const inbox2 = await bot2.callTool({ name: 'subscribe', arguments: { task_id: task } });
+  const mail2 = JSON.parse((inbox2.content as { text: string }[])[0]!.text);
+  assert.equal(mail2.length, 1);
+  assert.equal(mail2[0].body, 'third');
+  await bot2.close();
+
+  // Acknowledge tool updates the cursor
+  const bot3 = await botClient(port, token);
+  const ack = await bot3.callTool({ name: 'acknowledge', arguments: { task_id: task, message_id: mail2[0].id } });
+  assert.equal(ack.isError, undefined);
+  const newCursor = store.botCursor('reporter', task);
+  assert.equal(newCursor, mail2[0].id);
+  await bot3.close();
+
+  await coder.close();
 });
 
 test('kimi-live plan: one kimi VM, tight budgets, disposable repo, PR creation off', () => {

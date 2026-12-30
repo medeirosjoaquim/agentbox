@@ -169,7 +169,7 @@ For a conversation several agents should see, there are rooms: `room_open` names
 `room_post` writes to it (with `reply_to`, as a correction under an earlier message), `room_history` reads what came
 after the last id read, `room_join` lets a latecomer in, `room_leave` exits a room you are in, and `room_list`
 shows the rooms you are a member of. Only members read and post; the author is always the caller. Nothing in a
-room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay across hub restarts.
+room wakes anyone, so agents read rooms between major steps.
 after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the
 caller. A post wakes nobody, so agents read rooms between major steps; only a post that says `@name` of a member
 queues a turn for that agent, never for the author. What was read is kept per agent (`room_list` counts unread per
@@ -292,6 +292,25 @@ A turn cut off by Ctrl-C does not count against `maxAttempts`; one cut off by a 
 A VM whose creation or setup was interrupted is removed, at once or at the next start, and created again.
 
 Without `orchestrator`, list fixed `agents` yourself and queue work with `npm run cli -- add`.
+
+## Profiles
+
+A profile is a personality you write, apart from the role and the harness, so two coders can work differently:
+
+```json
+"profiles": {
+  "cautious": { "name": "Cautious maintainer", "mission": "Keep the code working; change as little as possible.",
+                "working_style": "Read the tests first, add one for each change.", "communication": "Short, factual.",
+                "expertise": ["legacy code"] },
+  "bold": { "name": "Experimental profiler", "mission": "Find the fastest design that passes the tests." }
+}
+```
+
+An agent in `agents`, or a harness, names one with `"profile": "cautious"`; agents spawned from that harness get it too.
+The profile goes into the first prompt of each new session of the agent. A changed profile therefore applies to the
+agent's next new task, not to a task under way. A profile that is not under `profiles` is refused when the config is
+loaded, with one line per mistake. A profile only shapes how an agent works: it cannot grant tools, secrets, hosts or
+change limits.
 
 ## Goal runs
 
