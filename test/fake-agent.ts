@@ -46,6 +46,22 @@ async function lead(prompt: string) {
   }
 }
 
+let steered = ''; // the text of the last session/steer request, for STEPS below
+
+/** A long turn of costly steps with quiet gaps: a correction should arrive before the next step. */
+async function steps() {
+  for (const step of [1, 2]) {
+    execSync(`date +%s%N > step${step}`);
+    if (step === 1) {
+      // What the hub brought in meanwhile: steered, or read with inbox between the steps.
+      const mail = (await call('inbox') as any).content[0].text;
+      writeFileSync('got.txt', `${steered}|${mail}`);
+    }
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+  return void await call('finish_task', { status: 'done', summary: 'steps done' });
+}
+
 async function act(prompt: string) {
   const OPEN = /^ROOM-OPEN (\S+) (\S+) (.*)$/m.exec(prompt), OTHER = /^ROOM-(THREAD|READ) (\S+) ?(.*)$/m.exec(prompt);
   if (OPEN || OTHER) {
@@ -70,6 +86,7 @@ async function act(prompt: string) {
     for (const line of text.split('|')) await call('room_post', { room, body: line });
     return void await call('finish_task', { status: 'done', summary: 'posted' });
   }
+    if (prompt.includes('STEPS')) return void await steps();
   if (prompt.includes('GITPART')) // commits, then the rest of the spec decides; nothing to commit is fine
     execSync('date +%s%N > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login || true');
   if (prompt.includes('CRASH')) process.exit(3);
@@ -165,6 +182,11 @@ async function act(prompt: string) {
   }
   if (prompt.includes('RULESCHECK'))
     return void await call('finish_task', { status: prompt.includes('Call inbox between major steps and before finish_task') ? 'done' : 'failed', summary: 'rules' });
+  if (prompt.includes('HANG-THEN')) { // silent for a while, then finishes; HANG-THEN-HUB does one hub tool call first
+    if (prompt.includes('HANG-THEN-HUB')) await call('get_task');
+    await new Promise((r) => setTimeout(r, 700));
+    return void await call('finish_task', { status: 'done', summary: 'slow but fine' });
+  }
   if (prompt.includes('HANG')) return void await new Promise(() => {});
   if (prompt.includes('LAZY')) return;
   if (prompt.includes('has not replied')) return void await call('finish_task', { status: 'done', summary: 'went ahead alone' });
@@ -213,5 +235,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     case 'session/prompt':
       await act(params.prompt[0].text);
       return send({ id, result: { stopReason: 'end_turn' } });
+    case 'session/steer': // only agents configured with steer: true should be asked; this one takes it
+      steered = params.prompt[0].text;
+      return send({ id, result: {} });
   }
 });

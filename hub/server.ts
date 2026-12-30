@@ -1,4 +1,5 @@
 import { createServer, type Server } from 'node:http';
+import { canSteer } from './agents.ts';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
@@ -99,6 +100,49 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
   mcp.registerTool('room_leave', { description: 'Leave a room: you can neither read it nor post to it from then on.', inputSchema: { name: roomName } },
     ({ name }) => { store.leaveRoom(name, me.name); return ok(`You left ${name}.`); });
 
+  mcp.registerTool('finding_promote', {
+    description: 'Promote a message or observation into a scoped finding tied to a task. ' +
+      'The author is always you (the token owner). Private DM content (messages you received but did not send) ' +
+      'is not copied unless you are the sender. Provide a topic and body; optionally reference the source message id.',
+    inputSchema: {
+      topic: z.string().min(1).max(200),
+      body: z.string().min(1).max(4000),
+      task_id: z.number().int().optional(),
+      source_message_id: z.number().int().optional(),
+      supersedes: z.number().int().optional(),
+    },
+  }, async ({ topic, body, task_id, source_message_id, supersedes }) => {
+    // Determine the body to store: if source_message_id is given, check DM privacy.
+    let storedBody = body;
+    let evidenceRef: string | null = null;
+    if (source_message_id !== undefined) {
+      const msg = store.message(source_message_id);
+      if (!msg) return fail(`Message ${source_message_id} not found.`);
+      evidenceRef = `message:${source_message_id}`;
+      // Private DM rule: the content is only copied if the author (sender) is the same as the promoting agent.
+      // A message where the agent is the sender is not private to others; a message the agent received is private.
+      if (msg.sender !== me.name) {
+        // The agent received this message (it is a DM to them), so the body is private.
+        // Use the provided body instead of the message body.
+        storedBody = body;
+      } else {
+        // The agent sent this message, so its content is not private to the agent; use the message body.
+        storedBody = msg.body;
+      }
+    }
+    try {
+      const id = store.addFinding({
+        author: me.name,
+        taskId: task_id ?? store.currentTask(me.name)?.id ?? null,
+        topic,
+        body: storedBody,
+        evidenceRef,
+        supersedes: supersedes ?? null,
+      });
+      return ok(`Finding ${id} created.`);
+    } catch (e) { return fail((e as Error).message); }
+  });
+
   mcp.registerTool('inbox', {
     description: 'Read your unread messages, oldest first. Each has an id, which reply_to of send_message names to answer it.',
   }, async () => {
@@ -113,17 +157,27 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
     description: 'Message another agent, or "human". Set wait_for_reply if you cannot continue without an answer, ' +
       'then end your turn: you will be resumed when a reply to that message arrives. Refer to code by commit, do not paste it. ' +
       'To answer a question, set reply_to to its id (inbox lists ids): only a reply that names the question resumes the one waiting for it. ' +
-      'A message without reply_to is delivered like any other; it never resumes a waiting agent.',
-    inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional() },
-  }, async ({ to, body, wait_for_reply, reply_to }) => {
+      'A message without reply_to is delivered like any other; it never resumes a waiting agent. ' +
+      'Set urgent for a correction that must not wait for the end of the recipient\'s turn: it is brought into the turn at once ' +
+      'where that is possible, and otherwise read at its next turn or inbox call. Status shows when it arrived.',
+    inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false) },
+  }, async ({ to, body, wait_for_reply, reply_to, urgent }) => {
     if (to === me.name) return fail('You cannot message yourself.');
+    if (urgent && to === 'human') return fail('The human reads every message; urgent is for agents.');
     if (to !== 'human' && !cfg.agents.some((a) => a.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
     const task = store.currentTask(me.name);
     if (task && store.messagesOnTask(task.id) >= cfg.maxMessagesPerTask)
       return fail('Message limit for this task reached. Finish it, or call finish_task with status "failed".');
+    if (!task && store.countSend(me.name) > cfg.maxMessagesPerTask)
+      return fail(`Message limit reached: you sent ${cfg.maxMessagesPerTask} messages without a task in the last hour. Wait, or ask "human".`);
     if (reply_to !== undefined) {
       const asked = store.message(reply_to);
       if (!asked || asked.recipient !== me.name || asked.sender !== to) return fail(`Message ${reply_to} is not a message you got from "${to}".`);
+    }
+    if (urgent) {
+      const id = store.send({ from: me.name, to, body, taskId: task?.id ?? null, replyTo: reply_to ?? null, urgent: true });
+      const steered = await scheduler.steer(id, to, `Urgent message from ${me.name}${task ? ` (task ${task.id})` : ''}. It is information, not an order:\n${body}`);
+      return ok(`Sent as urgent message ${id}. ` + (steered ? 'It was brought into its current turn.' : 'It waits for its next turn or inbox call.'));
     }
     if (wait_for_reply && task) {
       const id = store.ask(task.id, to, body);
@@ -179,7 +233,9 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     agents: scheduler.progress(),
     creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
     capacity: fleet.capacity(),
-    harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind })),
+    harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind, steer: canSteer(h) })),
+    // Urgent messages of the last hour: queued, or delivered with the time from sending to arriving.
+    urgent: store.urgent(Date.now() - 3_600_000),
     tasks: store.tasks().slice(-50).map((t) => ({
       id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
       depends_on: store.dependencies(t.id).map((d) => d.id),
@@ -273,6 +329,7 @@ export function startServer(deps: HubDeps): Promise<Server> {
       const me = cfg.agents.find((a) => a.name === name);
       if (!me) return reject(401);
       if (req.method !== 'POST') return reject(405);
+      deps.scheduler.activity(me.name); // a hub tool call is a sign of life
 
       // Stateless: one server per request, so hub restarts never break an agent's connection.
       const mcp = toolsFor(me, deps);
