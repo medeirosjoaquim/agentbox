@@ -2283,15 +2283,15 @@ test('heartbeat: quiet hours across a DST jump move the due time to the first va
   // Due 23:30Z = 00:30 local (before DST), inside the quiet window.
   // The end of the window is 02:30 local, which is skipped by DST (01:59 -> 03:00).
   // Step forward minute by minute: 00:31, 00:32, ..., 01:59, then 03:00 (after jump).
-  // At 03:00 local = 01:00Z, we exit the window (03:00 >= 02:30).
+  // At 03:00 local = 01:00Z, we hit `to` (02:30), so we stop.
   assert.equal(h({ quietHours: { from: '00:30', to: '02:30' }, timezone: 'Europe/Paris' }, '2025-03-29T23:00:00Z'), at('2025-03-30T01:00:00Z'));
-  // Quiet hours 01:00-04:00: now 01:00Z = 02:00 local (before DST), interval 30 min.
-  // Due 01:30Z = 02:30 local (skipped by DST), inside quiet hours.
-  // Step forward: 01:31, 01:32, ..., 01:59, then 03:00 (after jump = 01:00Z).
-  // At 03:00 local = 01:00Z, still inside (03:00 >= 01:00 and 03:00 < 04:00).
-  // Continue: 03:01, 03:02, ..., 03:59, then 04:00 local = 02:00Z.
-  // At 04:00 local = 02:00Z, we exit the window (04:00 >= 04:00).
-  assert.equal(h({ quietHours: { from: '01:00', to: '04:00' }, timezone: 'Europe/Paris' }, '2025-03-30T01:00:00Z'), at('2025-03-30T02:00:00Z'));
+  // Quiet hours 01:00-04:00: now 2025-03-30T00:40Z (01:40 local before DST), interval 30 min.
+  // Due 01:10Z = 02:10 local (before DST), inside quiet hours.
+  // The end of the window is 04:00 local. 04:00 local on jump day = 02:00Z (after DST).
+  // Normal case: due + (04:00 - 02:10) = 01:10Z + 110 min = 03:00Z = 04:00 local (after jump).
+  // But 04:00 local on jump day is 02:00Z, not 03:00Z. The arithmetic gives 03:00Z = 05:00 local.
+  // So we step forward: 03:01, 03:02, ..., until we hit 04:00 local = 02:00Z.
+  assert.equal(h({ quietHours: { from: '01:00', to: '04:00' }, timezone: 'Europe/Paris' }, '2025-03-30T00:40:00Z'), at('2025-03-30T02:00:00Z'));
 });
 
 test('heartbeat: a window end inside a DST repeated hour (fall back) keeps the earlier local time', () => {

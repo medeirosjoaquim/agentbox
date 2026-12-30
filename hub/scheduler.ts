@@ -78,17 +78,22 @@ export function nextHeartbeat(a: AgentConfig, now = Date.now()): number | null {
     // Quiet from `from` up to, not including, `to`; a window that passes midnight wraps.
     const inside = from < to ? local >= from && local < to : local >= from || local < to;
     if (inside) {
-      // Step minute by minute from the original due until outside the window (bounded to 3 hours).
-      // This handles DST gaps: if the end time is skipped, we step forward until we exit the window.
-      const limit = due + 3 * 3600_000;
-      let candidate = due;
-      while (candidate < limit) {
-        const localMin = zoneTime(candidate, h.timezone).minutes;
-        const stillInside = from < to ? localMin >= from && localMin < to : localMin >= from || localMin < to;
-        if (!stillInside) break;
-        candidate += 60_000;
+      if (from === to) {
+        // Whole day quiet: the end is the next `to` local, at least the following day.
+        // Compute the next `to` local time, which is at least 24 hours ahead.
+        const nextDay = new Date(due);
+        nextDay.setDate(nextDay.getDate() + 1);
+        nextDay.setHours(Math.floor(to / 60), to % 60, 0, 0);
+        due = nextDay.getTime();
+      } else {
+        // Normal case: step forward to the end of the window.
+        due = due + ((to - local + 1440) % 1440) * 60_000;
       }
-      due = candidate;
+      // DST gap: if the end time was skipped, step forward minute by minute until we hit `to`.
+      const limit = due + 3 * 3600_000;
+      while (zoneTime(due, h.timezone).minutes !== to && due < limit) {
+        due += 60_000;
+      }
     }
   }
   return due;
