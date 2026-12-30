@@ -68,10 +68,10 @@ async function hub(overrides = {}, now?: () => number) {
   after(() => { orch.stop(); http.closeAllConnections(); http.close(); botHttp.closeAllConnections(); botHttp.close(); });
   return { cfg, store, tokens, repo, scheduler: orch, fleet, bots, botHttp };
 }
-async function until(cond: () => boolean) {
-  const end = Date.now() + 20_000;
+async function until(cond: () => boolean, ms = 20_000, detail: () => string = () => '') {
+  const end = Date.now() + ms;
   while (!cond()) {
-    if (Date.now() > end) throw new Error('timed out');
+    if (Date.now() > end) throw new Error(`timed out after ${ms}ms${detail() ? `: ${detail()}` : ''}`);
     await new Promise((r) => setTimeout(r, 20));
   }
 }
@@ -1917,6 +1917,14 @@ function hubProcess(dir: string, PATH: string, env = {}, script = ['main.ts']) {
   };
 }
 
+/**
+ * Waiting on a hub process: longer than the default, because a start under load (several hubs of earlier tests still
+ * ending, the stand-in msb, SQLite) takes more than 20 s, and the hub's own last lines say why it never got there.
+ */
+function untilHub(cond: () => boolean, ...hubs: { stderr: () => string }[]) {
+  return until(cond, 120_000, () => hubs.map((h) => h.stderr().trim().split('\n').slice(-3).join(' | ')).join(' || '));
+}
+
 /** A temp directory of its own for a hub process, to see which `--secret-conf` folders it leaves. */
 function ownTmp(dir: string) {
   const tmp = join(dir, 'tmp');
@@ -1931,7 +1939,7 @@ for (const signal of ['SIGINT', 'SIGKILL'] as const) {
     writeFileSync(join(msb.dir, 'hang'), '');
     const { env, left } = ownTmp(msb.dir);
     const first = hubProcess(msb.dir, msb.PATH, env);
-    await until(() => msb.has('vms/coder/up'));
+    await untilHub(() => msb.has('vms/coder/up'), first);
     await first.signal(signal);
     assert.equal(left().length, signal === 'SIGKILL' ? 1 : 0);
     // Ctrl-C cleans up at once. A killed hub cannot, so the next start does.
@@ -1939,8 +1947,8 @@ for (const signal of ['SIGINT', 'SIGKILL'] as const) {
     unlinkSync(join(msb.dir, 'hang'));
     const second = hubProcess(msb.dir, msb.PATH, env);
     const store = new Store(join(msb.dir, 'hub.db'));
-    await until(() => msb.has('vms/coder') && !store.creation('coder'));
-    await until(() => left().length === 0);
+    await untilHub(() => msb.has('vms/coder') && !store.creation('coder'), second);
+    await untilHub(() => left().length === 0, second);
     assert.deepEqual(msb.removed(), ['coder']);
     await second.signal('SIGINT');
     assert.equal(msb.has('vms/coder/up'), false);
@@ -1956,10 +1964,10 @@ for (const signal of ['SIGINT', 'SIGKILL'] as const) {
     const store = new Store(join(msb.dir, 'hub.db'));
     const first = hubProcess(msb.dir, msb.PATH);
     const a = store.createTask({ title: 'x', spec: 'HANG-THEN', role: 'coder', createdBy: 'human' });
-    await until(() => store.task(a)!.prepared === 1 && store.turnsLastHour('coder') === 1);
+    await untilHub(() => store.task(a)!.prepared === 1 && store.turnsLastHour('coder') === 1, first);
     await first.signal(signal);
     const second = hubProcess(msb.dir, msb.PATH);
-    await until(() => store.task(a)!.status === 'done');
+    await untilHub(() => store.task(a)!.status === 'done', second);
     assert.equal(store.task(a)!.summary, 'slow but fine');
     assert.equal(store.task(a)!.attempts, signal === 'SIGKILL' ? 1 : 0); // a killed turn counts, a shutdown does not
     assert.deepEqual(msb.removed(), []); // the finished VM was reused, not replaced
