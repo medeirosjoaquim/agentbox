@@ -171,8 +171,10 @@ after the last id read, `room_join` lets a latecomer in, `room_leave` exits a ro
 shows the rooms you are a member of. Only members read and post; the author is always the caller. Nothing in a
 room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay across hub restarts.
 after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the
-caller. Nothing in a room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay
-across hub restarts. A `room_post` with a `key` is stored once, so it can be sent again after a lost reply.
+caller. A post wakes nobody, so agents read rooms between major steps; only a post that says `@name` of a member
+queues a turn for that agent, never for the author. What was read is kept per agent (`room_list` counts unread per
+room). Rooms, their messages and the unread state stay across hub restarts. A `room_post` with a `key` is stored once,
+so it can be sent again after a lost reply.
 
 Agents and the human promote observations into scoped findings with `finding_promote`. A finding ties a fact to a task,
 records who wrote it, and can link to the message it came from or to an older finding it replaces.
@@ -275,6 +277,8 @@ is reported to you once per incident, with when its turn ends, and once more whe
 step in: the turn still ends at `turnTimeoutMs` and the task is retried as usual. An agent whose task waits for an answer,
 is paused or has its VM stopped is never reported.
 If it reaches `maxTurnsPerHour` while something is waiting for it, the hub tells you when it resumes (at most once an hour).
+Two idle agents that keep replying to each other are stopped after `maxReplyLoop` messages in a row: the next reply is
+refused, `status` shows why on both, and you are told once. Your message to either of them ends the stop.
 
 When a turn is cut off (cancel, `turnTimeoutMs`) or fails, the hub stops the agent's VM, so no command it
 started keeps running; Ctrl-C on the hub stops every agent's VM. Files and the saved session stay
@@ -306,6 +310,12 @@ When a step fails, the steps behind it are blocked and you are told once, with t
 `run <id>`, and `runs`, `get_run`, `decide_run`, `retry_run` and `cancel_run` in your MCP client, show the current
 step, the blockers and the next action from the database alone, so they work while the hub or the orchestrator is down.
 Tasks outside a run are not affected.
+
+To share how a run went, `npm run cli -- run export <run> [file]` (and `export_run` in your MCP client) writes a redacted
+document: the run, its steps and tasks with states and commits, a timeline of turns, finishes and messages, message counts
+and sizes, and turn time per agent and harness. Message bodies, specs, summaries, questions and answers never leave the
+database; the goal and the titles are kept as one line, cut to 200 characters, with anything that looks like a credential
+replaced. Usage and cost are marked unknown: the hub measures time only.
 
 **Recovery contract.** Everything about a run lives in `hub.db` (`runs`, `run_steps`): the plan and its version, each
 step's state, attempts, outputs, wake-up time and answer, and the run's result. A step's task, the question to you and
@@ -415,6 +425,31 @@ Substitution works for HTTPS only. Something like a database password would be a
 throwaway test databases.
 
 Agents identify themselves to the hub with tokens that exist only in memory and change on every hub start.
+
+## Live Claude Code check
+
+`npm test` never needs a VM, a key or the network. To verify the Claude Code harness against the real thing — a real
+`claude-agent-acp` in a real microVM, driven over ACP and the hub MCP tools — run the opt-in live check:
+
+    npm run cli -- login claude        # subscription sign-in, and/or: npm run cli -- login anthropic
+    AGENTBOX_CLAUDE_LIVE=1 npm run test:claude-live
+
+It is written for issue #76. Each configuration (the Claude Pro/Max subscription token, an Anthropic API key) runs on
+its own hub and VM with only its own store reference, so the two results stand alone and neither can fall back to the
+other. With a small turn and time budget (one VM per configuration, a few short tasks, one turn per task, minutes-long
+turn cap, idle stop on) it checks, per configuration, that:
+
+- ACP initializes, a session opens, and the model calls `list_agents`, sends a unique message to the human and finishes
+  a small task whose commit is collected in the mirror;
+- a task waiting on the human resumes after the idle stop (recording whether the session reopened or a fresh one fell
+  back; the VM was down in between, so this is also a model request after a VM restart without interactive login), and a
+  second task starts on a fresh session.
+
+Pull-request creation is off (the live plan has no `github` section). The run needs operator-provisioned store
+references (`AGENTBOX_CLAUDE_LIVE_STORE_SUBSCRIPTION`, default `claude`; `AGENTBOX_CLAUDE_LIVE_STORE_APIKEY`, default
+`anthropic`) and writes a sanitized report — pass/fail/blocked per check and configuration with the image, adapter and
+`msb` versions, no credentials and no transcripts — to `AGENTBOX_CLAUDE_LIVE_REPORT` (default
+`claude-live-results.json`). Exit code 0 means every check passed; 2 means skipped (not opted in).
 
 ## Runners
 

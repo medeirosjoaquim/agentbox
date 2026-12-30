@@ -85,13 +85,24 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
 
   mcp.registerTool('room_post', {
     description: 'Post to a room you are a member of. Set reply_to to the id of a message in that room to thread a correction under it. '
-      + 'Set key to your own id for the post to send it safely again after a lost reply: the same key is posted once.',
+      + 'A post wakes nobody: members read rooms between major steps. Write @name of a member to queue a turn for that agent, never for yourself. Set key to your own id for the post to send it safely again after a lost reply: the same key is posted once.',
     inputSchema: { room: roomName, body: roomBody, reply_to: z.number().int().optional(), key: z.string().min(1).max(100).optional() },
-  }, ({ room, body, reply_to, key }) => inRoom(() => ({ id: store.post(room, me.name, body, reply_to ?? null, key ?? null) })));
+  }, ({ room, body, reply_to, key }) => inRoom(() => {
+    const id = store.post(room, me.name, body, reply_to ?? null, key ?? null);
+    const woken: string[] = [];
+    for (const [, , mentioned] of body.matchAll(/(^|[^\w-])@([a-z0-9][a-z0-9-]*)/g)) {
+      const to = mentioned!;
+      if (to === me.name || woken.includes(to) || !store.isMember(room, to)) continue; // the author is never woken by its own post
+      woken.push(to);
+      store.send({ from: me.name, to, body: `(room "${room}", post ${id}) ${body}`, taskId: null });
+    }
+    return { id, woken };
+  }));
 
   mcp.registerTool('room_history', {
     description: 'Read a room you are a member of: what was posted after message `since`, oldest first, one page at a time. '
-      + 'Reading takes nothing away. Pass the last id you read to go on; an empty page means you are up to date.',
+      + 'Reading takes nothing away. Pass the last id you read to go on; an empty page means you are up to date. '
+      + 'What you read is no longer unread for you (room_list counts unread per room).',
     inputSchema: { room: roomName, since: z.number().int().min(0).default(0) },
   }, ({ room, since }) => inRoom(() => {
     const messages = store.history(room, me.name, since);
@@ -112,8 +123,8 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
       return `You left ${name}.`;
     }));
 
-  mcp.registerTool('room_list', { description: 'List the rooms you are a member of.', inputSchema: {} },
-    () => inRoom(() => ({ rooms: store.roomsOf(me.name) })));
+  mcp.registerTool('room_list', { description: 'List the rooms you are a member of, with how many messages you have not read in each.', inputSchema: {} },
+    () => inRoom(() => ({ rooms: store.roomUnread(me.name) })));
 
   mcp.registerTool('finding_promote', {
     description: 'Promote a message or observation into a scoped finding tied to a task. ' +
@@ -183,13 +194,10 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
       'To answer a question, set reply_to to its id (inbox lists ids): only a reply that names the question resumes the one waiting for it. ' +
       'A message without reply_to is delivered like any other; it never resumes a waiting agent. ' +
       'Set urgent for a correction that must not wait for the end of the recipient\'s turn: it is brought into the turn at once ' +
-      'where that is possible, and otherwise read at its next turn or inbox call. Status shows when it arrived.',
-    inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false), operationId: OPERATION_ID.optional() },
-  }, ({ to, body, wait_for_reply, reply_to, urgent, operationId }) => once(operationId, 'send_message', { to, body, wait_for_reply, reply_to, urgent }, async () => {
       'where that is possible, and otherwise read at its next turn or inbox call. Status shows when it arrived. ' +
       'An urgent message is neither a question nor an answer: urgent cannot be combined with wait_for_reply or reply_to.',
-    inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false) },
-  }, async ({ to, body, wait_for_reply, reply_to, urgent }) => {
+    inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false), operationId: OPERATION_ID.optional() },
+  }, ({ to, body, wait_for_reply, reply_to, urgent, operationId }) => once(operationId, 'send_message', { to, body, wait_for_reply, reply_to, urgent }, async () => {
     if (to === me.name) return fail('You cannot message yourself.');
     if (urgent && to === 'human') return fail('The human reads every message; urgent is for agents.');
     if (urgent && wait_for_reply) return fail('urgent and wait_for_reply exclude each other: an urgent message goes into the current turn, a question ends yours.');
@@ -201,6 +209,15 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     if (reply_to !== undefined) {
       const asked = store.message(reply_to);
       if (!asked || asked.recipient !== me.name || asked.sender !== to) return fail(`Message ${reply_to} is not a message you got from "${to}".`);
+    }
+    if (to !== 'human' && !task && !urgent) { // an idle agent: no task bounds what it sends, so a reply loop is stopped here
+      const loop = store.replyLoop(me.name, to, reply_to ?? null, cfg.maxReplyLoop);
+      if (loop) {
+        scheduler.replyLoopStopped(me.name, to);
+        notify(cfg, store, `${me.name} and ${to} kept replying to each other without a task. The hub stopped the loop after ${cfg.maxReplyLoop} messages; ` +
+          `both may still write to you. It stays stopped until you write to one of them.`, null, { alsoHuman: true });
+        return fail(loop);
+      }
     }
     if (!task && store.countSend(me.name) >= cfg.maxMessagesPerTask)
       return fail(`Message limit reached: you sent ${cfg.maxMessagesPerTask} messages without a task in the last hour. Wait, or ask "human".`);
@@ -269,10 +286,6 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind, steer: canSteer(h) })),
     // Urgent messages of the last hour: queued, or delivered with the time from sending to arriving.
     urgent: store.urgent(Date.now() - 3_600_000),
-    tasks: (() => {
-      const all = store.tasks().slice(-50);
-      const ctx = all.some((t) => t.status === 'ready' || t.status === 'waiting') ? store.blockerContext(scheduler.progress(), Object.keys(cfg.harnesses)) : undefined;
-      return all.map((t) => ({
     findings: {
       current: store.openFindingCount(), archived: store.searchFindings().length - store.openFindingCount(),
       max_current: cfg.maxFindings, retention_days: cfg.findingsRetentionDays || null,
@@ -280,7 +293,10 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
         ? `Findings older than ${cfg.findingsRetentionDays} days are archived: kept and searchable, no longer shown in prompts. At most ${cfg.maxFindings} current findings.`
         : `Findings are never archived. At most ${cfg.maxFindings} current findings.`,
     },
-    tasks: store.tasks().slice(-50).map((t) => ({
+    tasks: (() => {
+      const all = store.tasks().slice(-50);
+      const ctx = all.some((t) => t.status === 'ready' || t.status === 'waiting') ? store.blockerContext(scheduler.progress(), Object.keys(cfg.harnesses)) : undefined;
+      return all.map((t) => ({
       id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
       depends_on: store.dependencies(t.id).map((d) => d.id),
       blocked_by: ctx && (t.status === 'ready' || t.status === 'waiting') ? store.blockers(t, ctx) : null,
@@ -363,8 +379,8 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
       });
       return runView(store, store.getRun(id)!);
     }));
-}
 
+}
 export function startServer(deps: HubDeps): Promise<Server> {
   const { cfg, tokens } = deps;
   const http = createServer(async (req, res) => {
