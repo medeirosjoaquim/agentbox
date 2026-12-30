@@ -63,11 +63,19 @@ const freePort = () => new Promise<number>((ok) => {
   probe.listen(0, '127.0.0.1', () => { const { port } = probe.address() as { port: number }; probe.close(() => ok(port)); });
 });
 
+/** A repository whose first branch is `main`, on any git: 2.25 has no `init -b`, so the HEAD reference is set after the init. */
+function gitInit(cwd: string) {
+  for (const args of [['init', '-q'], ['symbolic-ref', 'HEAD', 'refs/heads/main']]) {
+    const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+    if (r.status !== 0) throw new Error(`git ${args.join(' ')} in ${cwd} failed: ${r.stderr}`);
+  }
+}
+
 /** The scripted agents' working directory: a throwaway git repo, so GITWRITE can commit there. */
 const workDir = (dir: string) => {
   const work = join(dir, 'work');
   mkdirSync(work);
-  spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: work });
+  gitInit(work);
   return work;
 };
 
@@ -75,7 +83,7 @@ const workDir = (dir: string) => {
 const srcRepo = (dir: string) => {
   const src = join(dir, 'src');
   mkdirSync(src);
-  spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: src });
+  gitInit(src);
   writeFileSync(join(src, 'README'), 'project\n');
   spawnSync('git', ['add', '.'], { cwd: src });
   spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init'], { cwd: src });

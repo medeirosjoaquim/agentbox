@@ -152,7 +152,8 @@ async function oneConfiguration(spec: LiveSpec, config: LiveConfig, storeName: s
   try {
     mkdirSync(cfg.repo!.path, { recursive: true });
     const git = (args: string[]) => sh('git', ['-C', cfg.repo!.path, '-c', 'user.name=live', '-c', 'user.email=live@agentbox', ...args]);
-    git(['init', '-q', '-b', 'main']);
+    git(['init', '-q']);
+    git(['symbolic-ref', 'HEAD', 'refs/heads/main']); // git 2.25 has no init -b
     writeFileSync(join(cfg.repo!.path, 'README.md'), `disposable repo for the live ${AGENT} check\n`);
     git(['add', 'README.md']);
     git(['commit', '-qm', 'seed']);
