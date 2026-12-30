@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { canSteer } from './agents.ts';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -7,7 +8,7 @@ import type { Bots } from './bots.ts';
 import type { AgentConfig, HubConfig } from './config.ts';
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
-import { notify } from './notify.ts';
+import { deliverEvents, notify } from './notify.ts';
 import { UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
 import { cancelRun, retryRun, reviseRun, runView, runsSummary, startRun, StepInput } from './runs.ts';
@@ -23,12 +24,17 @@ const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], is
 export type HubDeps = { cfg: HubConfig; store: Store; tokens: Tokens; scheduler: Scheduler; fleet: Fleet; repo?: Repo; bots: Bots };
 
 /** The tools one agent sees. `me` comes from its token, never from tool input. */
-function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }: HubDeps) {
+const OPERATION_ID = z.string().min(1).max(200).regex(/^[^\p{C}]*$/u, 'must be plain text');
+type Result = ReturnType<typeof ok> | ReturnType<typeof fail>;
+const value = (r: Result) => { const t = r.content[0]!.text; try { return JSON.parse(t); } catch { return t; } };
+
+function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo, bots }: HubDeps) {
   const mcp = new McpServer({ name: 'hub', version: '0.1.0' });
   // Every tool call is a sign of life, saved before the tool runs.
   const register = mcp.registerTool.bind(mcp) as unknown as (name: string, config: object, cb: (args: never, extra: never) => unknown) => unknown;
   mcp.registerTool = ((name: string, config: object, cb: (args: never, extra: never) => unknown) =>
     register(name, config, (args: never, extra: never) => { scheduler.tooled(me.name, name); return cb(args, extra); })) as unknown as McpServer['registerTool'];
+  const once = operationOnce(store, tokens, me.name);
 
   mcp.registerTool('list_agents', { description: 'List the agents and bots you can message, with their roles.' }, async () =>
     ok([...cfg.agents.map(({ name, role }) => ({ name, role })), ...bots.list().map(({ name, role }) => ({ name, role, bot: true })), { name: 'human', role: 'owner' }]));
@@ -82,13 +88,25 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
   }));
 
   mcp.registerTool('room_post', {
-    description: 'Post to a room you are a member of. Set reply_to to the id of a message in that room to thread a correction under it.',
-    inputSchema: { room: roomName, body: roomBody, reply_to: z.number().int().optional() },
-  }, ({ room, body, reply_to }) => inRoom(() => ({ id: store.post(room, me.name, body, reply_to ?? null) })));
+    description: 'Post to a room you are a member of. Set reply_to to the id of a message in that room to thread a correction under it. '
+      + 'A post wakes nobody: members read rooms between major steps. Write @name of a member to queue a turn for that agent, never for yourself. Set key to your own id for the post to send it safely again after a lost reply: the same key is posted once.',
+    inputSchema: { room: roomName, body: roomBody, reply_to: z.number().int().optional(), key: z.string().min(1).max(100).optional() },
+  }, ({ room, body, reply_to, key }) => inRoom(() => {
+    const id = store.post(room, me.name, body, reply_to ?? null, key ?? null);
+    const woken: string[] = [];
+    for (const [, , mentioned] of body.matchAll(/(^|[^\w-])@([a-z0-9][a-z0-9-]*)/g)) {
+      const to = mentioned!;
+      if (to === me.name || woken.includes(to) || !store.isMember(room, to)) continue; // the author is never woken by its own post
+      woken.push(to);
+      store.send({ from: me.name, to, body: `(room "${room}", post ${id}) ${body}`, taskId: null });
+    }
+    return { id, woken };
+  }));
 
   mcp.registerTool('room_history', {
     description: 'Read a room you are a member of: what was posted after message `since`, oldest first, one page at a time. '
-      + 'Reading takes nothing away. Pass the last id you read to go on; an empty page means you are up to date.',
+      + 'Reading takes nothing away. Pass the last id you read to go on; an empty page means you are up to date. '
+      + 'What you read is no longer unread for you (room_list counts unread per room).',
     inputSchema: { room: roomName, since: z.number().int().min(0).default(0) },
   }, ({ room, since }) => inRoom(() => {
     const messages = store.history(room, me.name, since);
@@ -104,12 +122,13 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
 
   mcp.registerTool('room_leave', { description: 'Leave a room: you can neither read it nor post to it from then on.', inputSchema: { name: roomName } },
     ({ name }) => inRoom(() => {
+      if (!store.isMember(name, me.name)) throw new Error(`You are not a member of room "${name}".`);
       store.leaveRoom(name, me.name);
       return `You left ${name}.`;
     }));
 
-  mcp.registerTool('room_list', { description: 'List the rooms you are a member of.', inputSchema: {} },
-    () => inRoom(() => ({ rooms: store.roomsOf(me.name) })));
+  mcp.registerTool('room_list', { description: 'List the rooms you are a member of, with how many messages you have not read in each.', inputSchema: {} },
+    () => inRoom(() => ({ rooms: store.roomUnread(me.name) })));
 
   mcp.registerTool('finding_promote', {
     description: 'Promote a message or observation into a scoped finding tied to a task. ' +
@@ -158,7 +177,7 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
         body: storedBody,
         evidenceRef,
         supersedes: supersedes ?? null,
-      });
+      }, cfg.maxFindings);
       return ok(`Finding ${id} created.`);
     } catch (e) { return fail((e as Error).message); }
   });
@@ -179,11 +198,14 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
       'To answer a question, set reply_to to its id (inbox lists ids): only a reply that names the question resumes the one waiting for it. ' +
       'A message without reply_to is delivered like any other; it never resumes a waiting agent. ' +
       'Set urgent for a correction that must not wait for the end of the recipient\'s turn: it is brought into the turn at once ' +
-      'where that is possible, and otherwise read at its next turn or inbox call. Status shows when it arrived.',
-    inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false) },
-  }, async ({ to, body, wait_for_reply, reply_to, urgent }) => {
+      'where that is possible, and otherwise read at its next turn or inbox call. Status shows when it arrived. ' +
+      'An urgent message is neither a question nor an answer: urgent cannot be combined with wait_for_reply or reply_to.',
+    inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false), operationId: OPERATION_ID.optional() },
+  }, ({ to, body, wait_for_reply, reply_to, urgent, operationId }) => once(operationId, 'send_message', { to, body, wait_for_reply, reply_to, urgent }, async () => {
     if (to === me.name) return fail('You cannot message yourself.');
     if (urgent && to === 'human') return fail('The human reads every message; urgent is for agents.');
+    if (urgent && wait_for_reply) return fail('urgent and wait_for_reply exclude each other: an urgent message goes into the current turn, a question ends yours.');
+    if (urgent && reply_to !== undefined) return fail('An urgent message is a correction for the current turn, not an answer: leave reply_to out.');
     if (to !== 'human' && !cfg.agents.some((a) => a.name === to) && !bots.list().some((b) => b.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
     const task = store.currentTask(me.name);
     if (task && store.messagesOnTask(task.id) >= cfg.maxMessagesPerTask)
@@ -192,7 +214,16 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
       const asked = store.message(reply_to);
       if (!asked || asked.recipient !== me.name || asked.sender !== to) return fail(`Message ${reply_to} is not a message you got from "${to}".`);
     }
-    if (!task && store.countSend(me.name) > cfg.maxMessagesPerTask)
+    if (to !== 'human' && !task && !urgent) { // an idle agent: no task bounds what it sends, so a reply loop is stopped here
+      const loop = store.replyLoop(me.name, to, reply_to ?? null, cfg.maxReplyLoop);
+      if (loop) {
+        scheduler.replyLoopStopped(me.name, to);
+        notify(cfg, store, `${me.name} and ${to} kept replying to each other without a task. The hub stopped the loop after ${cfg.maxReplyLoop} messages; ` +
+          `both may still write to you. It stays stopped until you write to one of them.`, null, { alsoHuman: true });
+        return fail(loop);
+      }
+    }
+    if (!task && store.countSend(me.name) >= cfg.maxMessagesPerTask)
       return fail(`Message limit reached: you sent ${cfg.maxMessagesPerTask} messages without a task in the last hour. Wait, or ask "human".`);
     if (urgent) {
       const id = store.send({ from: me.name, to, body, taskId: task?.id ?? null, replyTo: reply_to ?? null, urgent: true });
@@ -204,7 +235,7 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
       return ok(`Sent as message ${id}. End your turn now; you will be resumed when a reply to it arrives.`);
     }
     return ok(`Sent as message ${store.send({ from: me.name, to, body, taskId: task?.id ?? null, replyTo: reply_to ?? null })}.`);
-  });
+  }));
 
   mcp.registerTool('finish_task', {
     description: 'Finish your current task. Commit your work first and pass the commit hash. A "done" with uncommitted changes is refused once; they are never collected.',
@@ -226,9 +257,10 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
       if (status === 'done') return fail(e instanceof UncommittedChanges ? e.message : `Could not collect your work: ${(e as Error).message}`);
     }
     if (store.currentTask(me.name)?.id !== task.id) return fail('This task was cancelled.');
-    store.finish(task.id, status, summary, sha);
+    // Told in the same commit as the finish, so a crash in between cannot lose it or tell it twice (#58).
+    store.finish(task.id, status, summary, sha, status, cfg.orchestrator ? { body: `Task ${task.id} "${task.title}" ${status} by ${me.name}: ${summary}` } : undefined);
     scheduler.settle(me.name);
-    if (cfg.orchestrator) notify(cfg, store, `Task ${task.id} "${task.title}" ${status} by ${me.name}: ${summary}`, task.id);
+    deliverEvents(cfg, store);
     if (repo && status === 'done' && task.role === cfg.github.autoPrAfter) {
       void openPr(cfg, store, repo, task.id).then(
         (url) => { console.log(`[hub] PR for task ${task.id}: ${url}`); tell(`PR ready: ${url}`); },
@@ -237,29 +269,43 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
     return ok(`Task ${task.id} marked ${status}. End your turn.`);
   });
 
-  if (me.orchestrator) leadTools(mcp, me, { cfg, store, scheduler, fleet });
+  if (me.orchestrator) leadTools(mcp, me, { cfg, store, scheduler, fleet }, once);
   return mcp;
 }
 
 /** Extra tools for the orchestrator. Limits are enforced here, not in its prompt. */
-function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fleet }: Omit<HubDeps, 'tokens' | 'repo' | 'bots'>) {
-  const attempt = async (fn: () => unknown) => {
+function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fleet }: Omit<HubDeps, 'tokens' | 'repo' | 'bots'>, once: ReturnType<typeof operationOnce>) {
+  const attempt = async (fn: () => unknown): Promise<Result> => {
     try { return ok(await fn()); } catch (e) { return fail((e as Error).message); }
   };
   const id = z.number().int();
   const role = z.string().regex(/^[a-z][a-z0-9-]{0,20}$/).refine((r) => r !== 'orchestrator', 'reserved');
 
-  mcp.registerTool('status', { description: 'Overview: agents and what they are doing, tasks, available harnesses and how many agents you may still spawn.' }, async () => ok({
-    agents: scheduler.progress(),
+  mcp.registerTool('status', { description: 'Overview: agents and what they are doing, tasks, available harnesses and how many agents you may still spawn. '
+      + 'blocked_by says why a ready or waiting task is not running: a failed prerequisite needs retry_task or cancel_task; capacity clears by itself.' }, async () => ok({
+    agents: scheduler.progress(), // read per call: agents come and go, and what they do changes
     creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
     capacity: fleet.capacity(),
+    budget: scheduler.budget(),
     harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind, steer: canSteer(h) })),
     // Urgent messages of the last hour: queued, or delivered with the time from sending to arriving.
     urgent: store.urgent(Date.now() - 3_600_000),
-    tasks: store.tasks().slice(-50).map((t) => ({
+    findings: {
+      current: store.openFindingCount(), archived: store.searchFindings().length - store.openFindingCount(),
+      max_current: cfg.maxFindings, retention_days: cfg.findingsRetentionDays || null,
+      policy: cfg.findingsRetentionDays
+        ? `Findings older than ${cfg.findingsRetentionDays} days are archived: kept and searchable, no longer shown in prompts. At most ${cfg.maxFindings} current findings.`
+        : `Findings are never archived. At most ${cfg.maxFindings} current findings.`,
+    },
+    tasks: (() => {
+      const all = store.tasks().slice(-50);
+      const ctx = all.some((t) => t.status === 'ready' || t.status === 'waiting') ? store.blockerContext(scheduler.progress(), Object.keys(cfg.harnesses)) : undefined;
+      return all.map((t) => ({
       id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
       depends_on: store.dependencies(t.id).map((d) => d.id),
-    })),
+      blocked_by: ctx && (t.status === 'ready' || t.status === 'waiting') ? store.blockers(t, ctx) : null,
+      }));
+    })(),
     runs: runsSummary(store).filter((r) => r.status !== 'done' && r.status !== 'cancelled').map(({ id, goal, status, current, blockers, next_action }) =>
       ({ id, goal, status, current, blockers, next_action })),
   }));
@@ -268,12 +314,12 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     description: 'Queue a task for a role. It starts once every task in depends_on is done. Set agent to give it to one specific agent.',
     inputSchema: {
       title: z.string().min(1).max(200), spec: z.string().min(1).max(20_000), role,
-      agent: z.string().optional(), depends_on: z.array(id).default([]),
+      agent: z.string().optional(), depends_on: z.array(id).default([]), operationId: OPERATION_ID.optional(),
     },
-  }, ({ title, spec, role, agent, depends_on }) => attempt(() => {
+  }, ({ title, spec, role, agent, depends_on, operationId }) => once(operationId, 'create_task', { title, spec, role, agent, depends_on }, async () => {
     if (agent && !cfg.agents.some((a) => a.name === agent && a.role === role)) throw new Error(`No agent "${agent}" with role "${role}".`);
     const task = store.createTask({ title, spec, role, assignee: agent, createdBy: me.name, dependsOn: depends_on });
-    return { id: task, ...(cfg.agents.some((a) => a.role === role) ? {} : { warning: `No agent has the role "${role}" yet. Spawn one.` }) };
+    return ok({ id: task, ...(cfg.agents.some((a) => a.role === role) ? {} : { warning: `No agent has the role "${role}" yet. Spawn one.` }) });
   }));
 
   mcp.registerTool('cancel_task', {
@@ -287,8 +333,8 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
 
   mcp.registerTool('spawn_agent', {
     description: 'Create an agent in its own VM. Returns its name at once; you are messaged when it is ready.',
-    inputSchema: { harness: z.string(), role },
-  }, ({ harness, role }) => attempt(() => ({ name: fleet.spawn(harness, role) })));
+    inputSchema: { harness: z.string(), role, operationId: OPERATION_ID.optional() },
+  }, ({ harness, role, operationId }) => once(operationId, 'spawn_agent', { harness, role }, async () => ok({ name: fleet.spawn(harness, role) })));
 
   mcp.registerTool('remove_agent', { description: 'Delete a spawned agent and its VM. Finished tasks are kept.', inputSchema: { name: z.string() } },
     ({ name }) => attempt(async () => {
@@ -337,8 +383,8 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
       });
       return runView(store, store.getRun(id)!);
     }));
-}
 
+}
 export function startServer(deps: HubDeps): Promise<Server> {
   const { cfg, tokens } = deps;
   const http = createServer(async (req, res) => {
@@ -366,4 +412,23 @@ export function startServer(deps: HubDeps): Promise<Server> {
     http.once('error', rejectStart);
     http.listen(cfg.port, '127.0.0.1', () => resolve(http));
   });
+}
+
+/**
+ * With an operation id, a call acts once per hub run: a repeated one returns what the first returned, and the id
+ * cannot be used for another call. Scoped to the caller's token, which is never stored, only its hash.
+ */
+function operationOnce(store: Store, tokens: Tokens, caller: string) {
+  const hash = createHash('sha256').update(tokens.of(caller)).digest('hex');
+  return async (operationId: string | undefined, action: string, args: Record<string, unknown>, run: () => Promise<Result> | Result): Promise<Result> => {
+    if (operationId === undefined) return run();
+    const input = JSON.stringify(args);
+    const before = store.operation(hash, operationId);
+    if (before) return before.action === action && before.input === input
+      ? ok(JSON.parse(before.result)) : fail(`Operation id "${operationId}" was already used for another call. Use a new id.`);
+    const result = await run();
+    // A refusal acted on nothing, so the call may be made again, with or without the id.
+    if (!('isError' in result && result.isError)) store.recordOperation(hash, operationId, action, input, JSON.stringify(value(result)));
+    return result;
+  };
 }
