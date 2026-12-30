@@ -19,6 +19,7 @@ async function call(name: string, args: Record<string, unknown> = {}) {
 }
 
 const data = (r: any) => JSON.parse(r.content[0].text);
+const inbox = async (): Promise<any[]> => { const r = await call('inbox'); return (r.content as { text: string }[])[0]!.text === 'No new messages.' ? [] : data(r); };
 
 /** Scripted orchestrator: spawn a coder, give it work, have it reviewed, clean up, report. */
 async function lead(prompt: string) {
@@ -113,8 +114,32 @@ async function act(prompt: string) {
   if (prompt.includes('LAZY')) return;
   if (prompt.includes('has not replied')) return void await call('finish_task', { status: 'done', summary: 'went ahead alone' });
   if (prompt.includes('SILENT')) return void await call('send_message', { to: 'planner', body: 'LAZY', wait_for_reply: true });
-  if (prompt.includes('You have no task')) return void await call('send_message', { to: 'coder', body: 'use tabs' });
-  if (prompt.includes('use tabs')) return void await call('finish_task', { status: 'done', summary: 'built with tabs', commit: 'abc1234' });
+  if (prompt.includes('You have no task')) { // an idle agent answers the coder's question by naming it; other mail gets no reply
+    const q = /^From coder \(message (\d+)/m.exec(prompt); // the id the prompt names, to answer by
+    if (q && prompt.includes('tabs or spaces?')) await call('send_message', { to: 'coder', body: 'use tabs', reply_to: Number(q[1]) });
+    return;
+  }
+  if (/^From reviewer \(.*\):\nuse tabs$/m.test(prompt)) return void await call('finish_task', { status: 'done', summary: 'built with tabs', commit: 'abc1234' });
+  const answered = /^From human \(.*re: \d+\):$/m.test(prompt); // the hub delivered the human's answer to its question
+  if (prompt.includes('ASK-HUMAN')) { // asks the human, and finishes once the answer resumes the task
+    if (prompt.includes('New messages:')) {
+      if (answered) await call('finish_task', { status: 'done', summary: 'answered' });
+      return;
+    }
+    return void await call('send_message', { to: 'human', body: 'which tabs?', wait_for_reply: true });
+  }
+  if (prompt.includes('WAIT-PEER')) { // asks the named agent, and never finishes before the wait times out
+    const who = /WAIT-PEER (\w+)/.exec(prompt)![1]!;
+    if (prompt.includes('New messages:') || prompt.includes('still waits for') || prompt.includes('has not replied')) return; // reads what came, ends the turn
+    return void await call('send_message', { to: who, body: 'which tabs?', wait_for_reply: true });
+  }
+  if (prompt.includes('WAIT-INBOX') || prompt.includes('still waits for human to answer') || answered) { // asks the human; on a mail turn, keeps reading inbox for half a second, then ends the turn
+    if (!prompt.includes('New messages:')) return void await call('send_message', { to: 'human', body: 'which tabs?', wait_for_reply: true });
+    const end = Date.now() + 500;
+    while (Date.now() < end) { await inbox(); await new Promise((r) => setTimeout(r, 20)); }
+    if (answered) await call('finish_task', { status: 'done', summary: 'answered' }); // only the answer does
+    return;
+  }
   if (prompt.includes('ASK')) return void await call('send_message', { to: 'reviewer', body: 'tabs or spaces?', wait_for_reply: true });
   if (prompt.includes('REVIEW')) {
     const sawCommit = prompt.includes('abc1234');
