@@ -3620,11 +3620,11 @@ test('a time limit counts what turns took, its pause outlives a restart, and the
 });
 
 // --- blockers (hub/blockers.ts): one notice when a ready task cannot start, one when it can again ---
-const FAIL_ONCE = join(process.cwd(), '.fail-once');
+const BLOCKER_MARKER = join(tmpdir(), 'agentbox-fail-once');
 const notices = (store: Store, prefix: string) => toHuman(store).filter(([, b]) => b.startsWith(prefix));
 
 test('a task behind a failed prerequisite is announced once, not on every pass, and again once when a retry clears it', async () => {
-  rmSync(FAIL_ONCE, { force: true });
+  rmSync(BLOCKER_MARKER, { force: true });
   const { cfg, store } = await hub({ ...led, agents: [agent('coder')] });
   const api = store.createTask({ title: 'api', spec: 'FAIL-ONCE', role: 'coder', createdBy: 'human' });
   const ui = store.createTask({ title: 'ui', spec: 'LEAD-OK', role: 'coder', dependsOn: [api], createdBy: 'human' });
@@ -3641,8 +3641,7 @@ test('a task behind a failed prerequisite is announced once, not on every pass, 
   assert.deepEqual(notices(store, `Task ${ui} "ui" can start again`), [['hub', `Task ${ui} "ui" can start again: task ${api} "api" failed is no longer in the way.`]]);
   assert.equal(store.blocker(ui), undefined);
   assert.equal(store.task(api)!.status, 'done');
-  rmSync(FAIL_ONCE, { force: true });
-  rmSync(FAIL_ONCE, { force: true });
+  rmSync(BLOCKER_MARKER, { force: true });
 });
 
 test('a cancelled prerequisite blocks its dependents; a role nobody has blocks a task until an agent with it exists', async () => {
@@ -3674,8 +3673,7 @@ test('a cancelled prerequisite blocks its dependents; a role nobody has blocks a
   await pause(200);
   assert.equal(notices(store, `Task ${ghostTask} "ghost work"`).length, 2);
   await lead.close();
-  rmSync(FAIL_ONCE, { force: true });
-  rmSync(FAIL_ONCE, { force: true });
+  rmSync(BLOCKER_MARKER, { force: true });
 });
 
 test('cancelling a blocked task drops its blocker without a can-start-again notice', async () => {
