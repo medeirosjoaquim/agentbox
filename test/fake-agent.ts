@@ -1,6 +1,6 @@
 // A scripted ACP agent. It drives the real hub over real MCP, without an LLM.
 import { execSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -45,7 +45,24 @@ async function lead(prompt: string) {
   }
 }
 
+let steered = ''; // the text of the last session/steer request, for STEPS below
+
+/** A long turn of costly steps with quiet gaps: a correction should arrive before the next step. */
+async function steps() {
+  for (const step of [1, 2]) {
+    execSync(`date +%s%N > step${step}`);
+    if (step === 1) {
+      // What the hub brought in meanwhile: steered, or read with inbox between the steps.
+      const mail = (await call('inbox') as any).content[0].text;
+      writeFileSync('got.txt', `${steered}|${mail}`);
+    }
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+  return void await call('finish_task', { status: 'done', summary: 'steps done' });
+}
+
 async function act(prompt: string) {
+  if (prompt.includes('STEPS')) return void await steps();
   if (prompt.includes('GITPART')) // commits, then the rest of the spec decides; nothing to commit is fine
     execSync('date +%s%N > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login || true');
   if (prompt.includes('CRASH')) process.exit(3);
@@ -156,5 +173,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     case 'session/prompt':
       await act(params.prompt[0].text);
       return send({ id, result: { stopReason: 'end_turn' } });
+    case 'session/steer': // only agents configured with steer: true should be asked; this one takes it
+      steered = params.prompt[0].text;
+      return send({ id, result: {} });
   }
 });

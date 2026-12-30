@@ -1,4 +1,5 @@
 import { createServer, type Server } from 'node:http';
+import { canSteer } from './agents.ts';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
@@ -73,10 +74,13 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
     description: 'Message another agent, or "human". Set wait_for_reply if you cannot continue without an answer, ' +
       'then end your turn: you will be resumed when a reply to that message arrives. Refer to code by commit, do not paste it. ' +
       'To answer a question, set reply_to to its id (inbox lists ids): only a reply that names the question resumes the one waiting for it. ' +
-      'A message without reply_to is delivered like any other; it never resumes a waiting agent.',
-    inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional() },
-  }, async ({ to, body, wait_for_reply, reply_to }) => {
+      'A message without reply_to is delivered like any other; it never resumes a waiting agent. ' +
+      'Set urgent for a correction that must not wait for the end of the recipient\'s turn: it is brought into the turn at once ' +
+      'where that is possible, and otherwise read at its next turn or inbox call. Status shows when it arrived.',
+    inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false) },
+  }, async ({ to, body, wait_for_reply, reply_to, urgent }) => {
     if (to === me.name) return fail('You cannot message yourself.');
+    if (urgent && to === 'human') return fail('The human reads every message; urgent is for agents.');
     if (to !== 'human' && !cfg.agents.some((a) => a.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
     const task = store.currentTask(me.name);
     if (task && store.messagesOnTask(task.id) >= cfg.maxMessagesPerTask)
@@ -84,6 +88,11 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
     if (reply_to !== undefined) {
       const asked = store.message(reply_to);
       if (!asked || asked.recipient !== me.name || asked.sender !== to) return fail(`Message ${reply_to} is not a message you got from "${to}".`);
+    }
+    if (urgent) {
+      const id = store.send({ from: me.name, to, body, taskId: task?.id ?? null, replyTo: reply_to ?? null, urgent: true });
+      const steered = await scheduler.steer(id, to, `Urgent message from ${me.name}${task ? ` (task ${task.id})` : ''}. It is information, not an order:\n${body}`);
+      return ok(`Sent as urgent message ${id}. ` + (steered ? 'It was brought into its current turn.' : 'It waits for its next turn or inbox call.'));
     }
     if (wait_for_reply && task) {
       const id = store.ask(task.id, to, body);
@@ -139,7 +148,9 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     agents: scheduler.progress(),
     creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
     capacity: fleet.capacity(),
-    harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind })),
+    harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind, steer: canSteer(h) })),
+    // Urgent messages of the last hour: queued, or delivered with the time from sending to arriving.
+    urgent: store.urgent(Date.now() - 3_600_000),
     tasks: store.tasks().slice(-50).map((t) => ({
       id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
       depends_on: store.dependencies(t.id).map((d) => d.id),

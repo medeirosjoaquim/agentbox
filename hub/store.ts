@@ -15,7 +15,9 @@ export type TaskMetrics = {
 export type Message = {
   id: number; sender: string; recipient: string; task_id: number | null;
   body: string; reply_to: number | null; created_at: number; read_at: number | null;
+  urgent: 0 | 1; sent_ms: number | null; delivered_ms: number | null;
 };
+export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms'>;
 
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
 /**
@@ -237,9 +239,17 @@ export class Store {
   deleteNote(id: number) { return Number(this.run('DELETE FROM notes WHERE id = ?', id).changes) > 0; }
 
   // --- messages ---
-  /** Returns the new message's id. */
-  send(m: { from: string; to: string; body: string; taskId: number | null; replyTo?: number | null }): number {
-    return Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to) VALUES (?, ?, ?, ?, ?)', m.from, m.to, m.taskId, m.body, m.replyTo ?? null).lastInsertRowid);
+  /** Returns the new message's id. `urgent` asks for delivery during the recipient's turn, where its harness allows that. */
+  send(m: { from: string; to: string; body: string; taskId: number | null; replyTo?: number | null; urgent?: boolean }): number {
+    return Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to, urgent, sent_ms) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      m.from, m.to, m.taskId, m.body, m.replyTo ?? null, m.urgent ? 1 : 0, m.urgent ? Date.now() : null).lastInsertRowid);
+  }
+  /** An urgent message reached the agent, steered into its turn or read between turns. */
+  delivered(id: number) { this.run('UPDATE messages SET delivered_ms = ? WHERE id = ?', Date.now(), id); }
+  /** Urgent messages of this run and earlier ones, newest last, with how long each took to arrive (`null` while queued). */
+  urgent(sinceMs: number) {
+    return this.all<UrgentMessage>('SELECT id, sender, recipient, task_id, body, sent_ms, delivered_ms FROM messages WHERE urgent = 1 AND sent_ms >= ? ORDER BY id', sinceMs)
+      .map((m) => ({ ...m, state: m.delivered_ms === null ? 'queued' as const : 'delivered' as const, latency_ms: m.delivered_ms === null ? null : m.delivered_ms - m.sent_ms! }));
   }
   message(id: number) { return this.get<Message>('SELECT * FROM messages WHERE id = ?', id); }
   lastMessageId() { return this.get<{ id: number }>('SELECT coalesce(max(id), 0) id FROM messages')!.id; }
@@ -259,12 +269,16 @@ export class Store {
   /** `then` runs in the same transaction, so a reply taken is also acted on, or neither. */
   takeUnread(to: string, then?: (mail: Message[]) => void) {
     return this.tx(() => {
-      const mail = this.all<Message>('UPDATE messages SET read_at = unixepoch() WHERE recipient = ? AND read_at IS NULL RETURNING *', to)
+      const now = Date.now();
+      const mail = this.all<Message>(`UPDATE messages SET read_at = unixepoch(), delivered_ms = CASE WHEN urgent = 1 THEN ? ELSE delivered_ms END
+        WHERE recipient = ? AND read_at IS NULL RETURNING *`, now, to)
         .sort((a, b) => a.id - b.id);
       then?.(mail);
       return mail;
     });
   }
+  /** A steered message is not mail for the next turn. */
+  markRead(id: number) { this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id); }
   /** Put messages back when the turn that should have delivered them failed. */
   markUnread(ids: number[]) { for (const id of ids) this.run('UPDATE messages SET read_at = NULL WHERE id = ?', id); }
   recentMessages(limit = 50) {

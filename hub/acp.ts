@@ -117,6 +117,11 @@ export class AcpAgent {
     return true;
   }
 
+  /** Bring a message into the open turn. Fails when the agent does not take it; the turn itself is never touched. */
+  async steer(text: string): Promise<void> {
+    await this.request('session/steer', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] }, 10_000);
+  }
+
   async prompt(text: string, timeoutMs: number): Promise<string> {
     const r = await this.request('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] }, timeoutMs);
     return r.stopReason;

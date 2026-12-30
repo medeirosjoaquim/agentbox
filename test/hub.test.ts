@@ -30,7 +30,7 @@ const agent = (name: string, extra = {}) =>
 
 const led = { orchestrator: 'fake', harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } }, agents: [] };
 
-let port = 17777;
+let port = Number(process.env.HUB_TEST_PORT ?? 17777); // a different base lets two test runs share a machine
 async function hub(overrides = {}) {
   const cfg = parseConfig({
     port: port++, db: join(mkdtempSync(join(tmpdir(), 'hub-')), 'hub.db'), tickMs: 20, maxAttempts: 2,
@@ -2120,3 +2120,44 @@ test('the human answers by message id from the CLI and the MCP client; without i
   await until(() => store.task(a)!.status === 'done');
   assert.equal(store.task(a)!.summary, 'answered');
 });
+
+// --- Urgent updates: steered into a long turn where the harness supports it (issue #109) ---
+
+for (const steer of [true, false]) {
+  test(`an urgent message to a ${steer ? 'steerable' : 'non-steerable'} worker in a long turn: ${steer ? 'delivered before its next step' : 'queued, then read between steps'}`, async () => {
+    const work = mkdtempSync(join(tmpdir(), 'urgent-'));
+    const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder', { cwd: work, steer }), agent('reviewer')] });
+    const t = store.createTask({ title: 'steps', spec: 'STEPS', role: 'coder', createdBy: 'human' });
+    const file = (n: string) => join(work, n);
+    await until(() => existsSync(file('step1')));
+    const reviewer = await client(cfg.port, tokens.of('reviewer'));
+    const call = async (args: Record<string, unknown>) => ((await reviewer.callTool({ name: 'send_message', arguments: args })).content as { text: string }[])[0]!.text;
+    const sent = Date.now();
+    const reply = await call({ to: 'coder', body: 'the benchmark is invalid, skip it', urgent: true });
+    assert.match(reply, steer ? /brought into its current turn/ : /waits for its next turn or inbox call/);
+    /** What the orchestrator's status says about urgent messages. */
+    const lead = async () => {
+      const c = await client(cfg.port, tokens.of('orchestrator-fake'));
+      const s = JSON.parse(((await c.callTool({ name: 'status' })).content as { text: string }[])[0]!.text) as { urgent: { id: number; recipient: string; state: string; latency_ms: number | null }[] };
+      await c.close();
+      return s.urgent;
+    };
+    if (!steer) assert.deepEqual((await lead()).map((m) => [m.recipient, m.state, m.latency_ms]), [['coder', 'queued', null]]);
+
+    await until(() => existsSync(file('got.txt'))); // written between step 1 and step 2
+    const got = readFileSync(file('got.txt'), 'utf8');
+    if (steer) {
+      assert.match(got, /^Urgent message from reviewer\. It is information, not an order:\nthe benchmark is invalid, skip it\|No new messages\.$/); // in the turn, and not mail again
+      assert.equal(existsSync(file('step2')), false); // before its next step
+    } else {
+      assert.match(got, /^\|\[\s*\{\s*"id": \d+,\s*"from": "reviewer",\s*"task_id": null,\s*"body": "the benchmark is invalid, skip it"/); // the next safe opportunity: inbox
+    }
+    const [m] = await lead();
+    assert.equal(m!.state, 'delivered');
+    assert.equal(m!.recipient, 'coder');
+    assert.ok(m!.latency_ms! >= 0 && m!.latency_ms! < (steer ? 1200 : 4000), `latency ${m!.latency_ms}`);
+    await until(() => store.task(t)!.status === 'done');
+    assert.equal(store.message(m!.id)!.read_at !== null, true);
+    await reviewer.close();
+  });
+}
