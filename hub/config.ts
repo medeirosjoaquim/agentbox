@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -155,6 +156,10 @@ export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, 
 /** All a profile is to a tool: its id, name and mission. The rest goes into the agent's prompt only. */
 export const profileSummaries = (cfg: HubConfig) =>
   Object.entries(cfg.profiles).map(([id, p]) => ({ id, name: p.name, mission: p.mission }));
+
+/** A short content hash: the "version" of a profile, recorded when a session starts so a run can be reproduced. */
+export const profileVersion = (p: { name: string; mission: string; working_style: string; communication: string; expertise: string[] }): string =>
+  createHash('sha1').update(JSON.stringify([p.name, p.mission, p.working_style, p.communication, p.expertise])).digest('hex').slice(0, 12);
 
 export function parseConfig(raw: unknown): HubConfig {
   let cfg: HubConfig;

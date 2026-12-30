@@ -91,7 +91,12 @@ export class Store {
   sessionOf(name: string) {
     return this.get<{ session_id: string | null }>('SELECT session_id FROM agents WHERE name = ?', name)?.session_id ?? null;
   }
-  setSession(name: string, id: string) { this.run('UPDATE agents SET session_id = ? WHERE name = ?', id, name); }
+  /** The version of the profile the agent's current session started with, or null when it has none. */
+  sessionProfile(name: string) {
+    return this.get<{ profile: string | null }>('SELECT profile FROM agents WHERE name = ?', name)?.profile ?? null;
+  }
+  /** `profile` is the version of the profile the new session starts with, if the agent names one. */
+  setSession(name: string, id: string, profile: string | null = null) { this.run('UPDATE agents SET session_id = ?, profile = ? WHERE name = ?', id, profile, name); }
 
   spawned() { return this.all<{ name: string; harness: string; role: string; profile: string | null }>('SELECT * FROM spawned ORDER BY rowid'); }
   /** Picks <role>-<n>. Names are never reused, so a new agent cannot inherit old mail or sessions. */

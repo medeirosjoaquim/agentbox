@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { agentFromHarness, parseConfig, profileSummaries } from '../hub/config.ts';
+import { agentFromHarness, parseConfig, profileSummaries, profileVersion } from '../hub/config.ts';
 import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
@@ -3150,4 +3150,21 @@ test('the profile summary tools and the CLI expose is id, name and mission only:
   assert.match(cli.stdout, /Cautious maintainer/);
   assert.match(cli.stdout, /Change as little as possible/);
   assert.doesNotMatch(cli.stdout, /Read the tests first/); // prompt-only text is not part of the summary
+});
+
+test('the profile version is recorded on the session and shown in status, so a run can be reproduced', async () => {
+  const cautious = { name: 'Cautious maintainer', mission: 'Change as little as possible.', working_style: 'tests first' };
+  const parsed = parseConfig({ ...led, agents: [agent('coder', { profile: 'cautious' }), agent('reviewer')], profiles: { cautious } });
+  const { store, scheduler } = await hub({ ...led, agents: [agent('coder', { profile: 'cautious' }), agent('reviewer')], profiles: { cautious } });
+  const version = profileVersion(parsed.profiles.cautious);
+  assert.notEqual(version, profileVersion({ ...parsed.profiles.cautious, mission: 'changed' })); // the version tracks the content
+  assert.equal(store.sessionProfile('coder'), null); // nothing recorded before the session exists
+  const a = store.createTask({ title: 'PROFILE check', spec: 'check', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  assert.equal(store.sessionProfile('coder'), version); // recorded where the session is kept
+  assert.equal(store.sessionProfile('reviewer'), null); // an agent without a profile has no version
+  const byName = new Map(scheduler.progress().map((p) => [p.name, p]));
+  assert.equal(byName.get('coder')!.profile, 'cautious');
+  assert.equal(byName.get('coder')!.profile_version, version); // shown in status
+  assert.equal(byName.get('reviewer')!.profile_version, null);
 });

@@ -83,7 +83,8 @@ CREATE TABLE IF NOT EXISTS notes (
 
 CREATE TABLE IF NOT EXISTS agents (
   name TEXT PRIMARY KEY,
-  session_id TEXT
+  session_id TEXT,
+  profile TEXT -- the version of the profile the current session started with, for reproducing a run
 );
 
 -- The request of the turn a durable worker did not answer, one per agent. Sent again with the same ID after a

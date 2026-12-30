@@ -3,7 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { AcpAgent, type AgentChannel } from './acp.ts';
 import { DurableAgent } from './durable.ts';
 import { canSteer, hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
-import type { AgentConfig, HubConfig } from './config.ts';
+import { profileVersion, type AgentConfig, type HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
 import { checkBlockers } from './blockers.ts';
 import { notify } from './notify.ts';
@@ -152,7 +152,8 @@ export class Scheduler {
   /** What each agent is doing, for the orchestrator. */
   progress() {
     return this.workers.map((w) => ({
-      name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role,
+      name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role, profile: w.cfg.profile ?? null,
+      profile_version: this.store.sessionProfile(w.cfg.name),
       state: w.unmade ? 'waiting for its VM' : w.limited ? 'paused (hourly limit)' : w.busy ? 'working' : w.acp ? 'idle' : 'asleep',
       task: this.store.currentTask(w.cfg.name)?.id ?? null,
       turns_last_hour: this.store.turnsLastHour(w.cfg.name),
@@ -474,7 +475,8 @@ export class Scheduler {
     if (!fresh && w.acp.sessionId) return { acp: w.acp, started: false };
     const previous = fresh ? null : this.store.sessionOf(w.cfg.name);
     const started = !previous || !(await w.acp.reopen(previous));
-    if (started) this.store.setSession(w.cfg.name, await w.acp.newSession());
+    if (started) this.store.setSession(w.cfg.name, await w.acp.newSession(),
+      w.cfg.profile ? profileVersion(this.cfg.profiles[w.cfg.profile]!) : null);
     if (fresh) this.store.markPrepared(task.id);
     return { acp: w.acp, started };
   }
