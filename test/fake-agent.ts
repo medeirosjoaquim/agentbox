@@ -66,6 +66,15 @@ async function act(prompt: string) {
     const body = id ? data(await call('note_list', { id: Number(id) })).note.body : 'not listed';
     return void await call('finish_task', { status: 'done', summary: body });
   }
+  if (prompt.includes('UNCOMMITTED')) { // edits a file and forgets to commit. The refusal must name it.
+    execSync('echo late > late.txt');
+    const refused = await call('finish_task', { status: 'done', summary: 'forgot to commit' });
+    if (!refused.isError || !(refused as any).content[0].text.includes('late.txt')) throw new Error('hub did not refuse a done with uncommitted changes, or did not name them');
+    if (prompt.includes('INSIST')) return void await call('finish_task', { status: 'done', summary: 'finished anyway' });
+    if (prompt.includes('GIVE-UP')) return void await call('finish_task', { status: 'failed', summary: 'cannot clean up' });
+    execSync('git add late.txt && git -c user.name=a -c user.email=a@a commit -qm late');
+    return void await call('finish_task', { status: 'done', summary: 'committed', commit: execSync('git rev-parse HEAD').toString().trim() });
+  }
   if (prompt.includes('GITREAD')) return void await call('finish_task', { status: existsSync('login.txt') ? 'done' : 'failed', summary: 'read' });
   if (prompt.includes('GITNOHASH')) {
     execSync('echo forgot > forgot.txt && git add forgot.txt && git -c user.name=a -c user.email=a@a commit -qm forgot');

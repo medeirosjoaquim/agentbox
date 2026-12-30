@@ -221,6 +221,10 @@ read. A VM that was already stopped adds nothing: a new branch is where the task
 task keeps what an earlier run left.
 Your own working copy is only read.
 
+An agent that finishes a task as `done` with uncommitted changes in its working tree is refused once and told to
+commit or stash them. If it finishes `done` again anyway, the task ends without those changes, and you and the
+orchestrator are told.
+
 ## Pull requests
 
 Needs the GitHub CLI, signed in as you (`gh auth login`), and `git push` working from your machine.
