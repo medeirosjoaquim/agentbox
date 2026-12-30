@@ -139,6 +139,7 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     agents: scheduler.progress(),
     creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
     capacity: fleet.capacity(),
+    run: scheduler.run(),
     harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind })),
     tasks: store.tasks().slice(-50).map((t) => ({
       id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,

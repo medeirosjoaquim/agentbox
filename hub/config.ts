@@ -80,6 +80,13 @@ const Config = z.object({
   replyTimeoutMs: z.number().default(15 * 60_000),
   maxAttempts: z.number().int().default(3),
   maxTurnsPerHour: z.number().int().default(30),
+  /** What one run may spend, counted over every agent, lead included. Omitted means no limit. `cost` is kept as a ceiling
+   * the hub cannot measure: it is reported as unknown, never as spent. */
+  limits: z.object({
+    turns: z.number().int().positive().optional(),
+    minutes: z.number().positive().optional(),
+    cost: z.number().positive().optional(),
+  }).strict().optional(),
   maxMessagesPerTask: z.number().int().default(30),
   /** Kinds of agent the orchestrator may spawn. */
   harnesses: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]*$/), Harness).default({}),
@@ -102,6 +109,8 @@ const Config = z.object({
 /** `harness` is set by the hub for agents made from a harness; agents listed in `agents` have none. */
 export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean; harness?: string };
 export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: AgentConfig[] };
+export const runLimits = (cfg: HubConfig): import('./store.ts').RunLimits =>
+  ({ turns: cfg.limits?.turns ?? null, timeMs: cfg.limits?.minutes === undefined ? null : Math.round(cfg.limits.minutes * 60_000), cost: cfg.limits?.cost ?? null });
 
 export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string): AgentConfig =>
   ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness });

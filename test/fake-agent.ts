@@ -46,6 +46,8 @@ async function lead(prompt: string) {
 }
 
 async function act(prompt: string) {
+  const SLOW = /^SLOW (\d+)/m.exec(prompt);
+  if (SLOW) await new Promise((r) => setTimeout(r, Number(SLOW[1]))); // a turn of a known length
   if (prompt.includes('GITPART')) // commits, then the rest of the spec decides; nothing to commit is fine
     execSync('date +%s%N > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login || true');
   if (prompt.includes('CRASH')) process.exit(3);
