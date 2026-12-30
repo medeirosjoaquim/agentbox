@@ -4012,6 +4012,58 @@ test('finding_promote rejects task_id that is not the current task', async () =>
   await coder.close();
 });
 
+test('operation id: send_message, spawn_agent and create_task replay after a lost response and refuse conflicting reuse', async () => {
+const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')], maxTurnsPerHour: 0 });
+    const coder = await client(cfg.port, tokens.of('coder'));
+    const call = async (c: typeof coder, name: string, args: Record<string, unknown> = {}) => {
+      const r = await c.callTool({ name, arguments: args });
+      return { error: !!r.isError, text: (r.content as { text: string }[])[0]!.text };
+    };
+
+    // send_message with an operation id: replay returns the same result.
+    const opId1 = 'send-op-1';
+    const r1 = await call(coder, 'send_message', { to: 'lead', body: 'first call', operationId: opId1 });
+    assert.ok(!r1.error, r1.text);
+    assert.match(r1.text, /Sent as message \d+/);
+    const r1replay = await call(coder, 'send_message', { to: 'lead', body: 'first call', operationId: opId1 });
+    assert.ok(!r1replay.error, r1replay.text);
+    assert.equal(r1.text, r1replay.text);
+
+    // A different body with the same id is refused.
+    const r2 = await call(coder, 'send_message', { to: 'lead', body: 'different body', operationId: opId1 });
+    assert.ok(r2.error, r2.text);
+    assert.match(r2.text, /already used for send_message/);
+
+    // spawn_agent with an operation id: replay returns the same name.
+    const opId2 = 'spawn-op-1';
+    const r3 = await call(coder, 'spawn_agent', { harness: 'fake', role: 'coder', operationId: opId2 });
+    assert.ok(!r3.error, r3.text);
+    assert.match(r3.text, /name/);
+    const r3replay = await call(coder, 'spawn_agent', { harness: 'fake', role: 'coder', operationId: opId2 });
+    assert.ok(!r3replay.error, r3replay.text);
+    assert.equal(r3.text, r3replay.text);
+
+    // A different role with the same id is refused.
+    const r4 = await call(coder, 'spawn_agent', { harness: 'fake', role: 'reviewer', operationId: opId2 });
+    assert.ok(r4.error, r4.text);
+    assert.match(r4.text, /already used for spawn_agent/);
+
+    // create_task with an operation id: replay returns the same task id.
+    const opId3 = 'task-op-1';
+    const r5 = await call(coder, 'create_task', { title: 't', spec: 's', role: 'coder', operationId: opId3 });
+    assert.ok(!r5.error, r5.text);
+    const taskId1 = JSON.parse(r5.text).id;
+    const r5replay = await call(coder, 'create_task', { title: 't', spec: 's', role: 'coder', operationId: opId3 });
+    assert.ok(!r5replay.error, r5replay.text);
+    assert.equal(JSON.parse(r5replay.text).id, taskId1);
+
+    // A different title with the same id is refused.
+    const r6 = await call(coder, 'create_task', { title: 'different title', spec: 's', role: 'coder', operationId: opId3 });
+    assert.ok(r6.error, r6.text);
+    assert.match(r6.text, /already used for create_task/);
+
+    await coder.close();
+  });
 test('a service bot reading a room leaves claimed messages to the live turn, reads what it takes for good, and marks urgent ones delivered', () => {
   const store = new Store(join(mkdtempSync(join(tmpdir(), 'bot-claim-')), 'hub.db'));
   after(() => store.close());
