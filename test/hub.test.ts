@@ -467,7 +467,7 @@ esac
   chmodSync(join(dir, 'msb'), 0o755);
   writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ agents: [{ name: 'c', kind: 'codex', role: 'coder', runner: 'msb',
     secrets: { OPENAI_API_KEY: { store: 'openai', hosts: ['api.openai.com'] } } }] }));
-  const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args],
+  const cli = (...args: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args],
     { env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HUB_CONFIG: join(dir, 'hub.config.json') }, encoding: 'utf8', input: 'value' });
   const stored = () => /'openai'\s*│\s*'stored'/.test(cli('login', 'status').stdout);
 
@@ -1001,7 +1001,8 @@ function fakeMsb() {
 /** The real hub process, in its own process group like one started from a terminal. */
 function hubProcess(dir: string, PATH: string, env = {}, script = ['main.ts']) {
   const [file, ...args] = script;
-  const p = spawn(process.execPath, [fileURLToPath(new URL(`../hub/${file}`, import.meta.url)), ...args],
+  // Node 22 still marks `node:sqlite` experimental; that warning is not output of the hub.
+  const p = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL(`../hub/${file}`, import.meta.url)), ...args],
     { detached: true, env: { ...process.env, PATH, HUB_CONFIG: join(dir, 'hub.config.json'), ...env }, stdio: ['ignore', 'ignore', 'pipe'] });
   let stderr = '';
   p.stderr.on('data', (d) => { stderr += d; });
@@ -1537,4 +1538,47 @@ test('`up` says each missing key once, however many agents run on the harness', 
   assert.equal(up.status, 1);
   assert.equal(up.stderr, 'harness codex: key "openai" for OPENAI_API_KEY is not stored by this hub. Run: npm run cli -- login openai\n');
   assert.equal(msb.has('vms/orchestrator-codex'), false);
+});
+
+/** A project repo with one commit, a folder for the coder's own repo and one for the orchestrator's. */
+function gitProject() {
+  const dir = mkdtempSync(join(tmpdir(), 'uncommitted-'));
+  const sh = (c: string) => execSync(c, { cwd: dir, encoding: 'utf8' }).trim();
+  sh('git init -q -b main src && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
+  for (const n of ['w1', 'lead']) mkdirSync(join(dir, n));
+  const files = (id: number) => sh(`git --git-dir repo.git ls-tree --name-only task/${id}`).split('\n');
+  return { dir, sh, repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') }, files };
+}
+
+test('finish_task refuses a done with uncommitted changes until they are committed', async () => {
+  const { dir, repo, files } = gitProject();
+  const { store } = await hub({ repo, agents: [agent('coder', { cwd: join(dir, 'w1') })] });
+  const a = store.createTask({ title: 'late', spec: 'UNCOMMITTED', role: 'coder', createdBy: 'human' });
+  await until(() => ['done', 'failed'].includes(store.task(a)!.status));
+  assert.equal(store.task(a)!.status, 'done');
+  assert.deepEqual(files(a), ['README', 'late.txt']); // refused, then committed
+  assert.deepEqual(toHuman(store), []); // and nobody had to be told
+
+  // A retried task gets its refusal again: the first run ends "failed", and so does the next one.
+  const b = store.createTask({ title: 'stuck', spec: 'UNCOMMITTED-GIVE-UP', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(b)!.status === 'failed');
+  assert.ok(store.retry(b));
+  await until(() => store.task(b)!.status === 'failed');
+  assert.deepEqual(files(b), ['README']);
+  assert.deepEqual(toHuman(store), []);
+});
+
+test('a second done with uncommitted changes goes through, and the human and the orchestrator are told', async () => {
+  const { dir, repo, files } = gitProject();
+  // The orchestrator's checkout of the project goes to a folder of its own, not to this one.
+  const { store } = await hub({ ...led, repo, harnesses: { fake: { ...led.harnesses.fake, cwd: join(dir, 'lead') } },
+    agents: [agent('coder', { cwd: join(dir, 'w1') })] });
+  const a = store.createTask({ title: 'insist', spec: 'UNCOMMITTED-INSIST', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  assert.deepEqual(files(a), ['README']); // the change was left out
+  const warning = `Task ${a} "insist" is done by coder, but it left uncommitted changes, which are not collected:`;
+  const firstLines = (mail: string[][]) => mail.map(([, body]) => body!.split('\n')[0]);
+  assert.match(toHuman(store)[0]![1]!, new RegExp(`${warning}\n\\?\\? late\\.txt\n`));
+  assert.deepEqual(firstLines(toHuman(store)), [warning]);
+  assert.deepEqual(firstLines(toLead(store)), [warning, `Task ${a} "insist" done by coder: finished anyway`]);
 });
