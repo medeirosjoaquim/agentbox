@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS rooms (
 CREATE TABLE IF NOT EXISTS room_members (
   room_id INTEGER NOT NULL REFERENCES rooms(id),
   agent TEXT NOT NULL,
+  last_read INTEGER NOT NULL DEFAULT 0, -- unread: every message of the room with a higher id
   PRIMARY KEY (room_id, agent)
 );
 

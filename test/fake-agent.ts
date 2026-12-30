@@ -72,6 +72,13 @@ async function act(prompt: string) {
     execSync(`date +%s%N > ${file} && git add ${file} && git -c user.name=a -c user.email=a@a commit -qm login || true`);
   }
   const OPEN = /^ROOM-OPEN (\S+) (\S+) (.*)$/m.exec(prompt), OTHER = /^ROOM-(THREAD|READ) (\S+) ?(.*)$/m.exec(prompt);
+  const WAKE = /\(room "([^"]+)", post (\d+)\)/.exec(prompt); // a turn queued by a mention: read the room, thread a correction
+  if (WAKE) {
+    const [, room, post] = WAKE as unknown as [string, string, string];
+    const { messages } = data(await call('room_history', { room }));
+    await call('room_post', { room, body: `correction to ${post}: use spaces`, reply_to: Number(post) });
+    return void await call('finish_task', { status: 'done', summary: `read ${messages.length}` });
+  }
   if (OPEN || OTHER) {
     // OPEN names the first members in its second word; the others have only the room and the text.
     const [what, room, text] = OPEN ? ['OPEN', OPEN[1]!, OPEN[3]!] : [OTHER![1]!, OTHER![2]!, OTHER![3]!];
@@ -93,14 +100,6 @@ async function act(prompt: string) {
     }
     for (const line of text.split('|')) await call('room_post', { room, body: line });
     return void await call('finish_task', { status: 'done', summary: 'posted' });
-  }
-    if (prompt.includes('STEPS')) return void await steps();
-  if (prompt.includes('GITPART')) // commits, then the rest of the spec decides; nothing to commit is fine
-    execSync('date +%s%N > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login || true');
-  const part = /GITPART(?::(\w+))?/.exec(prompt); // commits, then the rest of the spec decides; nothing to commit is fine
-  if (part) {
-    const file = part[1] ? `${part[1]}.txt` : 'login.txt';
-    execSync(`date +%s%N > ${file} && git add ${file} && git -c user.name=a -c user.email=a@a commit -qm login || true`);
   }
   if (prompt.includes('CRASH')) process.exit(3);
   if (prompt.includes('CRASH-ONCE')) { // dies the first time this hub gives it this prompt

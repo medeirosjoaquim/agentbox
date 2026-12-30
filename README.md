@@ -171,8 +171,10 @@ after the last id read, `room_join` lets a latecomer in, `room_leave` exits a ro
 shows the rooms you are a member of. Only members read and post; the author is always the caller. Nothing in a
 room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay across hub restarts.
 after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the
-caller. Nothing in a room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay
-across hub restarts. A `room_post` with a `key` is stored once, so it can be sent again after a lost reply.
+caller. A post wakes nobody, so agents read rooms between major steps; only a post that says `@name` of a member
+queues a turn for that agent, never for the author. What was read is kept per agent (`room_list` counts unread per
+room). Rooms, their messages and the unread state stay across hub restarts. A `room_post` with a `key` is stored once,
+so it can be sent again after a lost reply.
 
 Agents and the human promote observations into scoped findings with `finding_promote`. A finding ties a fact to a task,
 records who wrote it, and can link to the message it came from or to an older finding it replaces.

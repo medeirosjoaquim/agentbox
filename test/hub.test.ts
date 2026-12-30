@@ -272,6 +272,75 @@ test('an agent that is waiting, paused or asleep is never reported as stuck', as
   assert.deepEqual(store.recentMessages(1000).filter((m) => m.recipient === 'human' && m.sender === 'hub' && /stuck|active again/.test(m.body)), []);
 });
 
+test('rooms: a mention wakes the one named; the author and other members are not woken', async () => {
+  const { store } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const turns = () => ['coder', 'reviewer', 'planner'].map((a) => store.turnsLastHour(a));
+  const run = async (spec: string) => {
+    const id = store.createTask({ title: spec.split(' ')[0]!, spec, role: 'coder', createdBy: 'human' });
+    await until(() => store.task(id)!.status === 'done');
+  };
+  await run('ROOM-OPEN dev reviewer,planner');
+  const base = turns();
+  await run('ROOM-POST dev @reviewer tabs are wrong');
+  await until(() => store.history('dev', 'coder').length === 2); // reviewer read the room and threaded a correction
+  const end = Date.now() + 400;
+  while (Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  const after = turns();
+  assert.equal(after[0], base[0], 'the author is not woken by its own post');
+  assert.equal(after[1], base[1]! + 1, 'reviewer got exactly one turn for the mention');
+  assert.equal(after[2], base[2], 'planner, a member who was not mentioned, is not woken');
+  const [first, reply] = store.history('dev', 'coder');
+  assert.equal(reply!.author, 'reviewer');
+  assert.equal(reply!.thread, first!.id);
+  // A post that mentions only its author wakes nobody either, and a plain post wakes nobody.
+  await run('ROOM-POST dev note to self @coder');
+  await run('ROOM-POST dev plain post');
+  const before = turns();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(turns(), before);
+});
+
+test('rooms: unread is kept per agent and per room, survives a restart, and is cleared by reading', async () => {
+  const { store, cfg, tokens } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const call = async (who: string, name: string, args: Record<string, unknown>) => {
+    const c = await client(cfg.port, tokens.of(who));
+    const r = await c.callTool({ name, arguments: args });
+    await c.close();
+    const text = (r.content as { text: string }[])[0]!.text;
+    return { error: !!r.isError, text, data: text.startsWith('[') || text.startsWith('{') ? JSON.parse(text) : null };
+  };
+  const unread = (room: string, who: string) => store.unread(room, who);
+  assert.equal((await call('coder', 'room_open', { name: 'dev', members: ['reviewer', 'planner'] })).error, false);
+  assert.equal((await call('coder', 'room_open', { name: 'solo', members: ['reviewer'] })).error, false);
+  assert.match((await call('planner', 'room_post', { room: 'solo', body: 'not a member' })).text, /not a member/); // the sender comes from its token
+  const run = async (spec: string) => {
+    const id = store.createTask({ title: 'post', spec, role: 'coder', createdBy: 'human' });
+    await until(() => store.task(id)!.status === 'done');
+  };
+  await run('ROOM-POST dev plain post, no mention'); // pull delivery: nobody is woken
+  await run('ROOM-POST dev @reviewer second');
+  await until(() => unread('dev', 'reviewer') === 0); // reviewer's mention turn read the room
+  assert.ok(unread('dev', 'planner') >= 2); // planner was not woken and has not read
+  assert.equal(unread('solo', 'reviewer'), 0);
+  assert.ok(unread('dev', 'coder') >= 2); // the author's own posts are unread until it reads
+  const all = store.history('dev', 'coder').length; // coder itself reads through history(): nothing is unread for it, others keep theirs
+  assert.equal(unread('dev', 'coder'), 0);
+  assert.equal(unread('dev', 'planner'), all);
+  assert.deepEqual((await call('planner', 'room_list', {})).data, { rooms: [{ name: 'dev', unread: all }] });
+  // Pagination with `since` delivers nothing twice, and reading a room one is not in is refused.
+  const [first, second] = store.history('dev', 'planner');
+  assert.deepEqual(store.history('dev', 'planner', first!.id).map((q) => q.id).slice(0, 1), [second!.id]);
+  assert.equal(store.history('dev', 'planner', 0, 1).length, 1);
+  assert.equal(store.history('dev', 'planner', store.history('dev', 'planner').at(-1)!.id).length, 0);
+  assert.equal(unread('dev', 'planner'), 0); // it read to the end, page by page or not
+  assert.match((await call('planner', 'room_history', { room: 'solo', since: 0 })).text, /not a member/);
+  // A late joiner fetches the history after a restart, and the cursors are still there.
+  const later = new Store(cfg.db);
+  assert.equal(later.unread('dev', 'reviewer'), 0);
+  assert.equal(later.history('dev', 'reviewer').length, all);
+  later.close();
+});
+
 test('mail survives a crashed turn', async () => {
   const { store } = await hub();
   store.send({ from: 'human', to: 'coder', body: 'CRASH', taskId: null });
@@ -3555,11 +3624,6 @@ const notices = (store: Store, prefix: string) => toHuman(store).filter(([, b]) 
 
 test('a task behind a failed prerequisite is announced once, not on every pass, and again once when a retry clears it', async () => {
   rmSync(FAIL_ONCE, { force: true });
-const BLOCKER_MARKER = join(tmpdir(), 'agentbox-fail-once');
-const notices = (store: Store, prefix: string) => toHuman(store).filter(([, b]) => b.startsWith(prefix));
-
-test('a task behind a failed prerequisite is announced once, not on every pass, and again once when a retry clears it', async () => {
-  rmSync(BLOCKER_MARKER, { force: true });
   const { cfg, store } = await hub({ ...led, agents: [agent('coder')] });
   const api = store.createTask({ title: 'api', spec: 'FAIL-ONCE', role: 'coder', createdBy: 'human' });
   const ui = store.createTask({ title: 'ui', spec: 'LEAD-OK', role: 'coder', dependsOn: [api], createdBy: 'human' });
@@ -3577,7 +3641,7 @@ test('a task behind a failed prerequisite is announced once, not on every pass, 
   assert.equal(store.blocker(ui), undefined);
   assert.equal(store.task(api)!.status, 'done');
   rmSync(FAIL_ONCE, { force: true });
-  rmSync(BLOCKER_MARKER, { force: true });
+  rmSync(FAIL_ONCE, { force: true });
 });
 
 test('a cancelled prerequisite blocks its dependents; a role nobody has blocks a task until an agent with it exists', async () => {
@@ -3610,7 +3674,7 @@ test('a cancelled prerequisite blocks its dependents; a role nobody has blocks a
   assert.equal(notices(store, `Task ${ghostTask} "ghost work"`).length, 2);
   await lead.close();
   rmSync(FAIL_ONCE, { force: true });
-  rmSync(BLOCKER_MARKER, { force: true });
+  rmSync(FAIL_ONCE, { force: true });
 });
 
 test('cancelling a blocked task drops its blocker without a can-start-again notice', async () => {
@@ -3849,26 +3913,6 @@ test('finding supersedes links are stored and readable', async () => {
   assert.equal(store.finding(old)!.supersedes, null);
 });
 
-// --- Blockers: a dependent never runs early or on a moved base (issue #98) ---
-
-/** A project, a mirror and a worker folder per role, for tests whose agents commit. */
-function project() {
-  const dir = mkdtempSync(join(tmpdir(), 'block-'));
-  mkdirSync(join(dir, 'w-coder'));
-  const sh = (c: string, cwd = dir) => execSync(c, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
-  sh('git init -q -b main src && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
-  const agents = ['coder', 'reviewer', 'planner'].map((role) => {
-    const cwd = join(dir, `w-${role}`);
-    mkdirSync(cwd, { recursive: true });
-    sh('git init -q && git config user.name t && git config user.email t@t', cwd); // so its agents can commit
-    return agent(role, { cwd: join(dir, `w-${role}`) });
-  });
-  const made = () => hub({ repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') }, agents });
-  /** The task's branch base as the mirror recorded it at `prepare`; `''` before there is one. */
-  const base = (id: number) => sh(`git --git-dir repo.git rev-parse -q --verify refs/base/${id}`);
-  const ref = (r: string) => { try { return sh(`git --git-dir repo.git rev-parse -q --verify ${r}`); } catch { return ''; } };
-  return { dir, sh, made, base, ref };
-}
 
 test('a failed diamond dependency keeps the child waiting; once both parents are done it starts from main', async () => {
   const { sh, made, base, ref } = project();
@@ -3958,6 +4002,7 @@ test('a spawned agent whose harness is gone after a restart blocks nothing: a wo
   assert.deepEqual([open, queued, pinned].map((id) => store.task(id)!.attempts), [0, 0, 0]); // the interrupted turn was not an attempt
   assert.equal(store.spawned().some((s) => s.name === 'coder-1'), false);
   await second.signal('SIGINT');
+});
 test('a database made before urgent messages existed keeps working: the new columns are added on open', () => {
   const dir = mkdtempSync(join(tmpdir(), 'olddb-'));
   const db = join(dir, 'hub.db');
@@ -4123,6 +4168,7 @@ test('a service bot reading a room leaves claimed messages to the live turn, rea
   store.markUnread([claimed]);
   assert.deepEqual(store.takeUnread('reporter', store.recordTurn('reporter')).map((m) => m.id), [claimed]);
   assert.equal(store.hasUnread('reporter'), false);
+});
 test('two agents with different profiles get their own profile text in the task prompt', async () => {
   const h = await hub({
     profiles: {
