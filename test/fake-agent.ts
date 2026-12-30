@@ -62,7 +62,9 @@ async function steps() {
   for (const step of [1, 2]) {
     execSync(`date +%s%N > step${step}`);
     if (step === 1) {
-      // What the hub brought in meanwhile: steered, or read with inbox between the steps.
+      // What the hub brought in meanwhile: steered, or read with inbox between the steps. The pause gives the
+      // test time to send after step 1 and to look at status before this read.
+      await new Promise((r) => setTimeout(r, 300));
       const mail = (await call('inbox') as any).content[0].text;
       writeFileSync('got.txt', `${steered}|${mail}`);
     }
@@ -332,7 +334,9 @@ async function act(prompt: string) {
     send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call', toolCallId: 'slow', title: 'slow' } } });
     await new Promise((r) => setTimeout(r, 1500));
     send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'slow', status: 'completed' } } });
+    return void await call('finish_task', { status: 'done', summary: 'slow but fine' });
   }
+  if (prompt.includes('STEPS')) return void await steps();
   if (prompt.includes('TOOL-SLOW')) { // one named tool call that ends, then silence: the alert names the call
     send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call', toolCallId: 'slow', title: 'long build' } } });
     await new Promise((r) => setTimeout(r, 100));
