@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 
 /** "HH:MM", 00:00 to 23:59. */
@@ -169,6 +170,8 @@ const Config = z.object({
 export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean; harness?: string };
 export type BotConfig = z.infer<typeof Config>['bots'][number];
 export type ProfileConfig = z.infer<typeof Profile>;
+/** Identifies the content of a profile, so what a spawned agent was given can be told apart from a later edit of it. */
+export const profileHash = (p: object) => createHash('sha256').update(JSON.stringify(p)).digest('hex').slice(0, 12);
 export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: AgentConfig[] };
 export const budgetLimits = (cfg: HubConfig): import('./store.ts').RunLimits =>
   ({ turns: cfg.limits?.turns ?? null, timeMs: cfg.limits?.minutes === undefined ? null : Math.round(cfg.limits.minutes * 60_000), cost: cfg.limits?.cost ?? null });
