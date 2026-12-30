@@ -10,7 +10,8 @@ An orchestrator agent leads them through hub tools. The hub queues tasks, relays
     npm test                  # no VM, API key or network needed
     npm run cli -- status     # CLI; run without arguments for usage
 
-Run `npm run typecheck` and `npm test` before every commit.
+Run `npm run typecheck` and `npm test` before every commit. CI (`.github/workflows/ci.yml`) runs both on every
+pull request and on every push to `main`.
 
 ## Layout
 

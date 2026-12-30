@@ -975,7 +975,8 @@ function fakeMsb() {
 /** The real hub process, in its own process group like one started from a terminal. */
 function hubProcess(dir: string, PATH: string, env = {}, script = ['main.ts']) {
   const [file, ...args] = script;
-  const p = spawn(process.execPath, [fileURLToPath(new URL(`../hub/${file}`, import.meta.url)), ...args],
+  // Node 22 still marks `node:sqlite` experimental; that warning is not output of the hub.
+  const p = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL(`../hub/${file}`, import.meta.url)), ...args],
     { detached: true, env: { ...process.env, PATH, HUB_CONFIG: join(dir, 'hub.config.json'), ...env }, stdio: ['ignore', 'ignore', 'pipe'] });
   let stderr = '';
   p.stderr.on('data', (d) => { stderr += d; });
