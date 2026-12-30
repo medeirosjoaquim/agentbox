@@ -308,6 +308,13 @@ async function act(prompt: string) {
     await new Promise((r) => setTimeout(r, 1500));
     send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'slow', status: 'completed' } } });
   }
+  if (prompt.includes('TOOL-SLOW')) { // one named tool call that ends, then silence: the alert names the call
+    send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call', toolCallId: 'slow', title: 'long build' } } });
+    await new Promise((r) => setTimeout(r, 100));
+    send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'slow', status: 'completed' } } });
+    await new Promise((r) => setTimeout(r, 700));
+    return void await call('finish_task', { status: 'done', summary: 'built' });
+  }
   if (prompt.includes('HANG-THEN')) { // silent for a while, then finishes; HANG-THEN-HUB does one hub tool call first
     if (prompt.includes('HANG-THEN-HUB')) await call('get_task');
     await new Promise((r) => setTimeout(r, 700));
