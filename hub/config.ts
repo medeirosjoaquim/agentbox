@@ -3,7 +3,22 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 
+/** "HH:MM", 00:00 to 23:59. */
+const Clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
+const timezone = z.string().min(1).refine((tz) => { try { new Intl.DateTimeFormat('en-GB', { timeZone: tz }); return true; } catch { return false; } }, 'unknown time zone');
+/** Turns of its own between tasks (1/3 of #67: config and display only, nothing is scheduled yet). */
+export const Heartbeat = z.object({
+  intervalMinutes: z.number().int().min(1),
+  /** What such a turn is for, in one line: it becomes the prompt once turns are scheduled. */
+  purpose: z.string().min(1).max(500),
+  /** No heartbeat turn starts between these clock times; the next one waits until `to`. */
+  quietHours: z.object({ from: Clock, to: Clock }).strict().optional(),
+  /** An IANA zone such as "Europe/Paris" that quiet hours are read in. The host's zone when omitted. */
+  timezone: timezone.optional(),
+}).strict();
+
 const Agent = z.object({
+  heartbeat: Heartbeat.optional(),
   name: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
   /** One of the kinds in agents.ts; ignored when `command` is set. */
   kind: z.enum(['claude', 'codex', 'kimi', 'pi', 'custom']),

@@ -50,6 +50,40 @@ The project's main branch is checked out here for reading. Task branches are ava
 - Answer every message from the human with send_message to "human": the human does not see your turn text.
 - Also tell the human when a goal is finished, or when you need a decision, the same way.`;
 
+const clock = (hhmm: string) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3));
+const two = (n: number) => String(n).padStart(2, '0');
+/** "HH:MM" of `ms` in the heartbeat's zone, or the host's. */
+const zoneTime = (ms: number, tz?: string) => {
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(ms));
+  const get = (type: string) => parts.find((p) => p.type === type)!.value;
+  return { text: `${get('hour')}:${get('minute')}`, minutes: Number(get('hour')) * 60 + Number(get('minute')) };
+};
+
+/**
+ * When the next heartbeat turn of `a` would be due, counting from `now`; null without a `heartbeat`.
+ * A due time inside the quiet hours moves to their end. In memory only: nothing is scheduled yet (1/3 of #67).
+ */
+export function nextHeartbeat(a: AgentConfig, now = Date.now()): number | null {
+  const h = a.heartbeat;
+  if (!h) return null;
+  let due = now + h.intervalMinutes * 60_000;
+  if (h.quietHours) {
+    const from = clock(h.quietHours.from);
+    const to = clock(h.quietHours.to);
+    const local = zoneTime(due, h.timezone).minutes;
+    // Quiet from `from` up to, not including, `to`; a window that passes midnight wraps.
+    const inside = from < to ? local >= from && local < to : local >= from || local < to;
+    if (inside) due += ((to - local + 1440) % 1440) * 60_000;
+  }
+  return due;
+}
+
+/** For `status`: "next heartbeat at HH:MM" in the heartbeat's zone, or "disabled". */
+export function heartbeatStatus(a: AgentConfig, now = Date.now()): string {
+  const due = nextHeartbeat(a, now);
+  return due === null ? 'disabled' : `next heartbeat at ${zoneTime(due, a.heartbeat?.timezone).text}${a.heartbeat?.timezone ? ` (${a.heartbeat.timezone})` : ''}`;
+}
+
 const formatMail = (mail: Message[]) =>
   mail.map((m) => {
     const details = [`message ${m.id}`, m.task_id ? `task ${m.task_id}` : '', m.reply_to ? `re: ${m.reply_to}` : ''].filter(Boolean).join(', ');
@@ -120,6 +154,7 @@ export class Scheduler {
       task: this.store.currentTask(w.cfg.name)?.id ?? null,
       turns_last_hour: this.store.turnsLastHour(w.cfg.name),
       last_error: w.lastError,
+      heartbeat: heartbeatStatus(w.cfg),
     }));
   }
   /** Mail an agent read during its turn goes back to unread if that turn fails. */
