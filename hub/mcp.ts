@@ -12,6 +12,7 @@ import { openPr } from './github.ts';
 import { NOT_RUNNING, operator, operatorTools, type OperatorStatus } from './operator.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
+import { exportRun } from './export.ts';
 import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
 import { Store } from './store.ts';
 
@@ -157,6 +158,10 @@ mcp.registerTool('runs', { description: 'Every run of a goal: its current step, 
     const all = runsSummary(store);
     return all.length ? all : 'No runs.';
   }));
+
+mcp.registerTool('export_run', { description: 'A run as a redacted document to share: steps, tasks, a timeline, message counts and sizes, and turn time per agent and harness. '
+    + 'No message bodies, specs, summaries or answers; the goal and titles are kept as one scrubbed line; usage and cost are marked unknown.',
+  inputSchema: { id: runId } }, ({ id }) => attempt(() => exportRun(store, id)));
 
 mcp.registerTool('get_run', { description: 'One run in full: every step with its task and result, what is current, what blocks it and the next action.', inputSchema: { id: runId } },
   ({ id }) => attempt(() => {

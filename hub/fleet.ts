@@ -17,7 +17,6 @@ export function restoreSpawned(cfg: HubConfig, store: Store) {
       store.forget(s.name);
       console.warn(`[hub] ignoring ${s.name}: harness "${s.harness}" is no longer in the config. Its tasks are free for any agent with their role.`);
     }
-    else console.warn(`[hub] ignoring ${s.name}: harness "${s.harness}" is no longer in the config. Run: npm run cli -- rm ${s.name}`);
   }
 }
 

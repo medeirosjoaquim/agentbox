@@ -12,7 +12,7 @@ import { advanceRuns } from './runs.ts';
 import { NOTE_LIMITS, type Budget, type Delivery, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
-type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
+type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number  };
 type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>;
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
     lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; paused: boolean; draining?: boolean; runPaused?: boolean };
@@ -209,6 +209,7 @@ export class Scheduler {
   state(w: Worker) {
     return w.unmade ? 'waiting for its VM' : w.runPaused ? 'paused (run limit)' : w.limited ? 'paused (hourly limit)' : w.draining ? 'draining (paused after this turn)'
       : w.paused ? 'paused' : w.busy ? 'working' : w.acp ? 'idle' : 'asleep';
+  }
 
   /** The budget for the orchestrator. Cost is a ceiling it cannot measure, so what was spent is unknown. */
   budget() {
@@ -220,16 +221,25 @@ export class Scheduler {
 
   /** What each agent is doing, for the orchestrator. */
   progress() {
-    return this.workers.map((w) => ({
-      name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role,
-      state: this.state(w),
-      task: this.store.currentTask(w.cfg.name)?.id ?? null,
-      turns_last_hour: this.store.turnsLastHour(w.cfg.name),
-      last_error: w.lastError,
-      paused: w.paused,
-      unread: this.store.hasUnread(w.cfg.name),
-      heartbeat: heartbeatStatus(w.cfg),
-    }));
+    return this.workers.map((w) => {
+      const loop = this.store.replyStop(w.cfg.name);
+      return {
+        name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role,
+        state: loop ? `stopped (reply loop with ${loop.with})` : this.state(w),
+        task: this.store.currentTask(w.cfg.name)?.id ?? null,
+        turns_last_hour: this.store.turnsLastHour(w.cfg.name),
+        last_error: w.lastError,
+        heartbeat: heartbeatStatus(w.cfg),
+        paused: w.paused,
+        unread: this.store.hasUnread(w.cfg.name),
+      };
+    });
+  }
+  /** The hub refused a message that would have gone on replying to `other` in a loop. Said in both agents' logs. */
+  replyLoopStopped(name: string, other: string) {
+    for (const w of this.workers.filter((x) => [name, other].includes(x.cfg.name))) {
+      this.log(w, `reply loop with ${w.cfg.name === name ? other : name} stopped by the hub; it stays stopped until the human writes`);
+    }
   }
   /**
    * Bring an urgent message to a busy agent at once, where its harness can be steered. It is marked delivered and

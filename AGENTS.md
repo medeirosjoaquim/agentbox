@@ -38,6 +38,7 @@ pull request and on every push to `main`.
 | `hub/image.ts` | Builds the VM image and loads it into microsandbox |
 | `hub/operator.ts` | The human's commands to the running hub (spawn, inspect, steer, pause, retire) and their key check |
 | `hub/cli.ts` | Human CLI; reads the database directly, sends commands to the hub through `operator.ts` |
+| `hub/export.ts` | Redacted export of one run for sharing: structure, times and counts; never a body, spec or answer |
 | `template/Dockerfile` | Base VM image with pinned agent CLIs |
 | `test/fake-agent.ts` | Scripted ACP agent; keywords in a task's spec select its behaviour |
 | `test/fake-durable.ts` | Scripted durable worker for the protocol in `hub/durable.ts`, with a JSONL journal as its storage |
