@@ -2893,6 +2893,31 @@ test('a run does parallel build steps, a join, a review with a bounded fix loop 
   await lead.close();
 });
 
+test('a run hands off a committed change between workers: one commits and messages the SHA, the dependent verifies it', async () => {
+  const { cfg, store, tokens } = await hub(runners);
+  const lead = await leadClient(cfg, tokens);
+  const started = JSON.parse(await lead.call('start_run', { goal: 'handoff', steps: [
+    { n: 1, title: 'write feature', spec: 'RUN-HANDOFF coder2', role: 'coder' },
+    { n: 2, title: 'verify feature', spec: 'RUN-HANDOFF-RECV', role: 'coder', depends_on: [1] },
+  ] }));
+  assert.equal(started.id, 1);
+  assert.equal(started.status, 'active');
+  // Step 1 runs first, commits, and messages the SHA to coder2.
+  await until(() => statuses(store, 1)[0] === 'done');
+  const v = view(store, 1);
+  assert.equal(v.steps[0]!.output, 'handed off');
+  const t1 = store.task(v.steps[0]!.task!)!;
+  assert.ok(t1.commit_sha, 'step 1 has a commit SHA');
+  // Step 2 starts after step 1, receives the message, verifies the commit, and finishes.
+  await until(() => store.getRun(1)!.status === 'done');
+  const done = view(store, 1);
+  assert.deepEqual(done.steps.map((s) => [s.status, s.output]), [['done', 'handed off'], ['done', 'handoff received']]);
+  assert.equal(done.result, '2 of 2 steps done.');
+  // The handoff message was sent between the two coder agents.
+  assert.ok(store.recentMessages().some((m) => m.sender.startsWith('coder') && m.recipient.startsWith('coder') && m.body.includes('handoff commit')));
+  await lead.close();
+});
+
 test('start_run and revise_run refuse plans the hub cannot run, and no more than 10 runs are open', async () => {
   const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')] });
   const lead = await leadClient(cfg, tokens);

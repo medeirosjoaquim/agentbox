@@ -145,6 +145,21 @@ async function act(prompt: string) {
     return void await call('finish_task', { status: 'done', summary: `peer: ${Date.now() < end ? 'yes' : 'no'}` });
   }
   if (prompt.includes('RUN-DEPS')) return void await call('finish_task', { status: 'done', summary: `deps: ${(prompt.match(/^- Task \d+ "/gm) ?? []).length}` });
+  if (prompt.includes('RUN-HANDOFF-RECV')) { // verifies the commit from the dependency info in the prompt
+    const depSha = prompt.match(/commit ([0-9a-f]{7,40})/)?.[1];
+    const received = !!depSha;
+    return void await call('finish_task', { status: received ? 'done' : 'failed', summary: received ? 'handoff received' : 'no handoff' });
+  }
+  if (prompt.includes('RUN-HANDOFF')) { // commits work, sends the SHA to a named peer, then finishes
+    const target = /RUN-HANDOFF (\w+)/.exec(prompt)![1]!;
+    let sha = 'abc1234';
+    try {
+      execSync('echo handoff > handoff.txt && git add handoff.txt && git -c user.name=a -c user.email=a@a commit -qm handoff');
+      sha = execSync('git rev-parse HEAD').toString().trim();
+    } catch { /* no git repo in cwd; use the fake SHA */ }
+    await call('send_message', { to: target, body: `handoff commit ${sha}` });
+    return void await call('finish_task', { status: 'done', summary: 'handed off', commit: sha });
+  }
   if (prompt.includes('Fix what the review of')) return void await call('finish_task', { status: 'done', summary: 'FIXED-NOW' }); // a fix task the hub made
   if (prompt.includes('RUN-REVIEW')) // fails until the fixed work is among its dependencies
     return void await call('finish_task', { status: prompt.includes('FIXED-NOW') ? 'done' : 'failed', summary: prompt.includes('FIXED-NOW') ? 'approved' : 'needs fix' });
