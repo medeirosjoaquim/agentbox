@@ -10,8 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { parseConfig, runLimits } from '../hub/config.ts';
-import { Scheduler } from '../hub/scheduler.ts';
+import { parseConfig, budgetLimits } from '../hub/config.ts';
+import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
 import { buildImage } from '../hub/image.ts';
@@ -20,6 +20,7 @@ import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, r
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import type { AgentConfig } from '../hub/config.ts';
 import { Repo, UncommittedChanges } from '../hub/repo.ts';
+import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
@@ -30,7 +31,7 @@ const agent = (name: string, extra = {}) =>
 
 const led = { orchestrator: 'fake', harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } }, agents: [] };
 
-let port = 17777; // for hubs started as their own process below
+let port = Number(process.env.HUB_TEST_PORT ?? 17777); // a different base lets two test runs share a machine // for hubs started as their own process below
 
 /** A port nothing listens on yet: another test run on this machine may be counting up from the same first one. */
 async function freePort() {
@@ -100,6 +101,38 @@ for (const mode of ['CRASH', 'LAZY']) {
     assert.equal(cost().turns, 4); // retries add up
   });
 }
+
+for (const spec of ['HANG', 'HANG-THEN', 'HANG-THEN-HUB']) {
+  test(`${spec}: a silent agent is reported once per incident, recovered once, and the turn timeout is unchanged`, async () => {
+    const { store } = await hub({ stallMs: 200, tickMs: 20, turnTimeoutMs: 1500, maxAttempts: 1, agents: [agent('coder')] });
+    const id = store.createTask({ title: 'silent', spec, role: 'coder', createdBy: 'human' });
+    await until(() => ['done', 'failed'].includes(store.task(id)!.status));
+    const all = store.recentMessages(1000).filter((m) => m.sender === 'hub' && m.recipient === 'human');
+    const alerts = all.filter((m) => m.body.startsWith('coder may be stuck:'));
+    const recovered = all.filter((m) => m.body.startsWith('coder is active again'));
+    assert.equal(alerts.length, 1, JSON.stringify(all.map((m) => m.body)));
+    assert.match(alerts[0]!.body, new RegExp(`no text or tool call for 0 min while working on task ${id} "silent"`));
+    assert.equal(recovered.length, spec === 'HANG' ? 0 : 1, JSON.stringify(all.map((m) => m.body)));
+    if (spec === 'HANG') assert.equal(store.task(id)!.status, 'failed');
+    else assert.equal(store.task(id)!.status, 'done');
+    // One alert only, although the stall lasts several ticks; the turn itself ran for its full length, no longer.
+    const turn = store.taskMetrics().find((m) => m.task_id === id)!;
+    assert.equal(turn.turns, 1);
+    assert.ok(turn.active_ms! >= (spec === 'HANG' ? 1400 : 650), String(turn.active_ms));
+    assert.ok(turn.active_ms! <= (spec === 'HANG' ? 2200 : 1400), String(turn.active_ms)); // a HANG-THEN turn cut short would fail the task
+    if (spec !== 'HANG') assert.ok(recovered[0]!.created_at * 1000 >= alerts[0]!.created_at * 1000);
+  });
+}
+
+test('an agent that is waiting, paused or asleep is never reported as stuck', async () => {
+  const { store } = await hub({ stallMs: 100, tickMs: 20, replyTimeoutMs: 60_000, maxTurnsPerHour: 1, agents: [agent('coder'), agent('planner')] });
+  const wait = store.createTask({ title: 'ask', spec: 'SILENT', role: 'coder', createdBy: 'human' });
+  const paused = store.createTask({ title: 'q', spec: 'LEAD-quiet', role: 'planner', createdBy: 'human' });
+  await until(() => store.task(wait)!.status === 'waiting' && store.task(paused)!.status === 'done');
+  const end = Date.now() + 500;
+  while (Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(store.recentMessages(1000).filter((m) => m.recipient === 'human' && m.sender === 'hub' && /stuck|active again/.test(m.body)), []);
+});
 
 test('mail survives a crashed turn', async () => {
   const { store } = await hub();
@@ -388,6 +421,12 @@ test('login gives the key to a harness of its kind that has none, instead of a s
   const out = login({ kimi: { kind: 'kimi', env: { KIMI_MODEL_NAME: 'mine' } } });
   assert.ok(out.includes(`To use it, add to harness "kimi" in your config:\n\n  ${secret}`), out);
   assert.ok(!out.includes('kimi-2') && !out.includes('add under "harnesses"'), out);
+
+  // A harness with only an unrelated secret is keyless too: the hub's start check refuses it, so the key goes in beside that secret.
+  const unrelated = '{"store":"other","hosts":["x.com"]}';
+  const out3 = login({ kimi: { kind: 'kimi', env: { KIMI_MODEL_NAME: 'mine' }, secrets: { OTHER_TOKEN: { store: 'other', hosts: ['x.com'] } } } });
+  assert.ok(out3.includes(`To use it, add to harness "kimi" in your config:\n\n  "secrets": {"OTHER_TOKEN":${unrelated},"KIMI_MODEL_API_KEY":{"store":"kimi","hosts":["api.moonshot.ai"]}}`), out3);
+  assert.ok(!out3.includes('kimi-2') && !out3.includes('add under "harnesses"'), out3);
 
   // Without one, the model name comes with the key, and what it prints makes a config the hub accepts.
   const out2 = login({ kimi: { kind: 'kimi' } });
@@ -696,6 +735,21 @@ test('auth, per-agent tools and message limits', async () => {
   store.createTask({ title: 'x', spec: 'x', role: 'coder', createdBy: 'human' });
   store.claim('coder', 'coder');
   await refused(coder, 'send_message', { to: 'reviewer', body: 'hi' });
+  await coder.close(); await lead.close();
+});
+
+test('an idle agent can send only so many messages per hour; the human still can', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')], maxMessagesPerTask: 2 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const send = (c: Client, to: string, body: string) => c.callTool({ name: 'send_message', arguments: { to, body } });
+  const before = store.lastMessageId();
+  for (let i = 0; i < 2; i++) assert.ok(!(await send(coder, 'human', `note ${i}`)).isError);
+  const third = await send(coder, 'orchestrator-fake', 'one too many');
+  assert.ok(third.isError);
+  assert.match((third.content as { text: string }[])[0]!.text, /limit reached.*2 messages without a task in the last hour/);
+  assert.equal(store.lastMessageId(), before + 2); // the third was refused, nothing was sent
+  assert.ok(!(await send(lead, 'coder', 'a reply')).isError); // each sender is counted on its own
   await coder.close(); await lead.close();
 });
 
@@ -1996,6 +2050,330 @@ test('a second done with uncommitted changes goes through, and the human and the
   assert.deepEqual(firstLines(toLead(store)), [warning, `Task ${a} "insist" done by coder: finished anyway`]);
 });
 
+const heartbeat = (extra = {}) => parseConfig({ agents: [agent('triage', { heartbeat: { intervalMinutes: 30, purpose: 'triage new issues', ...extra } })] }).agents[0]!.heartbeat!;
+const at = (iso: string) => Date.parse(iso);
+
+test('heartbeat: config with and without it; interval, purpose and zone are validated, and existing configs still load', () => {
+  assert.equal(parseConfig({ agents: [agent('coder')] }).agents[0]!.heartbeat, undefined);
+  assert.deepEqual(heartbeat(), { intervalMinutes: 30, purpose: 'triage new issues' });
+  assert.deepEqual(heartbeat({ quietHours: { from: '22:00', to: '07:00' }, timezone: 'Europe/Paris' }),
+    { intervalMinutes: 30, purpose: 'triage new issues', quietHours: { from: '22:00', to: '07:00' }, timezone: 'Europe/Paris' });
+  const bad = (h: object) => assert.throws(() => parseConfig({ agents: [agent('triage', { heartbeat: h })] }));
+  bad({ intervalMinutes: 0, purpose: 'x' });
+  bad({ intervalMinutes: 1.5, purpose: 'x' });
+  bad({ intervalMinutes: 5 });
+  bad({ intervalMinutes: 5, purpose: '' });
+  bad({ intervalMinutes: 5, purpose: 'x', quietHours: { from: '7:00', to: '24:00' } });
+  bad({ intervalMinutes: 5, purpose: 'x', timezone: 'Mars/Olympus' });
+  bad({ intervalMinutes: 5, purpose: 'x', every: 'day' }); // unknown keys are refused
+  // A config written before heartbeats existed loads as it did.
+  assert.deepEqual(parseConfig({ port: 1, agents: [agent('coder')] }).agents.map((a) => a.name), ['coder']);
+});
+
+test('heartbeat: the next due time is one interval from now, and outside quiet hours it waits for their end', () => {
+  const h = (extra: object, now: string) => nextHeartbeat(parseConfig({ agents: [agent('triage', { heartbeat: heartbeat(extra) })] }).agents[0]!, at(now));
+  assert.equal(h({}, '2025-01-10T10:00:00Z'), at('2025-01-10T10:30:00Z'));
+  // Inside a daytime window: due at its end, the same day.
+  assert.equal(h({ quietHours: { from: '12:00', to: '13:00' }, timezone: 'UTC' }, '2025-01-10T11:50:00Z'), at('2025-01-10T13:00:00Z'));
+  // Quiet hours in the zone, not in UTC: 16:50 in New York, so 17:20 falls in a window that passes midnight.
+  assert.equal(h({ quietHours: { from: '17:00', to: '09:00' }, timezone: 'America/New_York' }, '2025-01-10T21:50:00Z'), at('2025-01-11T14:00:00Z'));
+  // Already past midnight inside the window: the end is later today.
+  assert.equal(h({ quietHours: { from: '22:00', to: '07:00' }, timezone: 'UTC' }, '2025-01-10T23:50:00Z'), at('2025-01-11T07:00:00Z'));
+  // The due time is the end of the window itself: not inside it.
+  assert.equal(h({ quietHours: { from: '12:00', to: '13:00' }, timezone: 'UTC' }, '2025-01-10T12:30:00Z'), at('2025-01-10T13:00:00Z'));
+  // Outside the window, also just before it starts and just after it ends.
+  assert.equal(h({ quietHours: { from: '12:00', to: '13:00' }, timezone: 'UTC' }, '2025-01-10T11:20:00Z'), at('2025-01-10T11:50:00Z'));
+  assert.equal(h({ quietHours: { from: '12:00', to: '13:00' }, timezone: 'UTC' }, '2025-01-10T12:40:00Z'), at('2025-01-10T13:10:00Z'));
+});
+
+test('heartbeat: status shows the next due time in the configured zone, or disabled; nothing is scheduled', () => {
+  const cfg = parseConfig({ agents: [agent('coder'), agent('triage', {
+    heartbeat: { intervalMinutes: 30, purpose: 'triage', quietHours: { from: '02:00', to: '06:00' }, timezone: 'Asia/Tokyo' } })] });
+  const dir = mkdtempSync(join(tmpdir(), 'heartbeat-'));
+  const store = new Store(join(dir, 'hub.db'));
+  const progress = () => new Scheduler(cfg, store, new Tokens(cfg.agents.map((a) => a.name))).progress();
+  const coder = () => progress().find((p) => p.name === 'coder')!;
+  const triage = () => progress().find((p) => p.name === 'triage')!;
+  assert.equal(coder().heartbeat, 'disabled');
+  assert.match(triage().heartbeat, /^next heartbeat at \d\d:\d\d \(Asia\/Tokyo\)$/);
+  // 10:20 in Tokyo: the due time 10:50 is outside 02:00-06:00. An hour earlier it would have waited for 06:00.
+  const triageAt = (iso: string) => heartbeatStatus(cfg.agents[1]!, at(iso));
+  assert.equal(triageAt('2025-01-10T01:20:00Z'), 'next heartbeat at 10:50 (Asia/Tokyo)');
+  assert.equal(triageAt('2024-12-31T19:50:00Z'), 'next heartbeat at 06:00 (Asia/Tokyo)'); // 04:50 in Tokyo, on New Year's Day
+  assert.equal(store.turnsLastHour('triage'), 0);
+  assert.deepEqual(store.tasks(), []);
+  store.close();
+});
+
+// --- goal runs (hub/runs.ts) ---
+const runners = { ...led, agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('reviewer')] };
+const leadClient = async (cfg: { port: number }, tokens: Tokens) => {
+  const c = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const call = async (name: string, args: Record<string, unknown> = {}) => (await c.callTool({ name, arguments: args })).content as { text: string }[];
+  return { call: async (name: string, args?: Record<string, unknown>) => (await call(name, args))[0]!.text, raw: call, close: () => c.close() };
+};
+const view = (store: Store, id: number) => runView(store, store.getRun(id)!);
+const statuses = (store: Store, id: number) => view(store, id).steps.map((s) => s.status);
+const MARKER = join(process.cwd(), '.run-fail-once');
+const cliRun = (file: string, ...args: string[]) => {
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args],
+    { env: { ...process.env as Record<string, string>, HUB_CONFIG: file }, encoding: 'utf8' });
+  return { stdout: r.stdout as string, stderr: r.stderr as string, status: r.status ?? -1 };
+};
+
+test('a run does parallel build steps, a join, a review with a bounded fix loop and a human decision, while the agents talk to each other', async () => {
+  const { cfg, store, tokens } = await hub(runners);
+  const lead = await leadClient(cfg, tokens);
+  const started = JSON.parse(await lead.call('start_run', { goal: 'login', steps: [
+    { n: 1, title: 'login form', spec: 'RUN-PEER', role: 'coder' },
+    { n: 2, title: 'login api', spec: 'RUN-PEER', role: 'coder' },
+    { n: 3, title: 'wire up', spec: 'RUN-DEPS', role: 'coder', depends_on: [1, 2] },
+    { n: 4, title: 'review', spec: 'RUN-REVIEW', role: 'reviewer', kind: 'review', depends_on: [3], max_fixes: 1 },
+    { n: 5, title: 'ship?', kind: 'decision', question: 'Ship the login?', depends_on: [4] },
+    { n: 6, title: 'cool down', kind: 'timer', wait_seconds: 1, depends_on: [5] },
+    { n: 7, title: 'announce', spec: 'RUN-OK', role: 'coder', depends_on: [6] },
+  ] }));
+  assert.equal(started.id, 1);
+  assert.equal(started.status, 'active');
+  assert.equal(started.steps.length, 7);
+  assert.deepEqual(started.steps.map((s: { kind: string; depends_on: number[] }) => [s.kind, s.depends_on]),
+    [['work', []], ['work', []], ['work', [1, 2]], ['review', [3]], ['decision', [4]], ['timer', [5]], ['work', [6]]]);
+  // The first tick makes a task for each of the two independent steps, and nothing for the ones behind them.
+  await until(() => statuses(store, 1).slice(0, 2).every((s) => s !== 'pending')); // dispatched, and perhaps taken already
+  assert.deepEqual(view(store, 1).steps.map((s) => [s.n, s.task]), [[1, 1], [2, 2], [3, null], [4, null], [5, null], [6, null], [7, null]]);
+  // Both build steps run at once, each on its own branch, and each heard from the other before it finished.
+  await until(() => statuses(store, 1)[3] === 'fixing');
+  const v1 = view(store, 1);
+  assert.deepEqual(v1.steps.slice(0, 2).map((s) => [s.task, s.output]), [[1, 'peer: yes'], [2, 'peer: yes']]);
+  assert.ok(store.recentMessages().some((m) => m.sender === 'coder' && m.recipient === 'coder2' || m.sender === 'coder2' && m.recipient === 'coder'));
+  assert.equal(v1.steps[2]!.output, 'deps: 2'); // the join had both branches
+  // The review failed once; the fix went to a coder with the reviewed work and the review branch, and the review runs again.
+  const fix = v1.steps[3]!;
+  assert.deepEqual([fix.status, fix.fixes, fix.max_fixes, fix.attempts], ['fixing', 1, 1, 1]);
+  assert.deepEqual([v1.steps[3]!.task, v1.steps[3]!.fix_task], [4, 5]); // the failed review, and the fix made for it
+  const fixTask = store.task(v1.steps[3]!.fix_task!)!;
+  assert.equal(fixTask.role, 'coder');
+  assert.match(fixTask.spec, /Review \(task 4\): needs fix[\s\S]*RUN-REVIEW/);
+  assert.deepEqual(store.dependencies(fixTask.id).map((d) => d.id), [3]); // the reviewed work: a task cannot wait for a failed one
+  await until(() => statuses(store, 1)[4] === 'waiting');
+  const v2 = view(store, 1);
+  assert.deepEqual([v2.steps[3]!.status, v2.steps[3]!.attempts, v2.steps[3]!.output], ['done', 2, 'approved']);
+  assert.deepEqual(store.dependencies(v2.steps[3]!.task!).map((d) => d.id), [3, fixTask.id]); // the work and the fix
+  // The human is asked once, with the command to answer; nothing goes on until they do.
+  const asked = () => toHuman(store).filter(([, b]) => b.startsWith('Run 1 needs a decision'));
+  assert.equal(asked().length, 1);
+  assert.match(asked()[0]![1], /step 5 "ship\?": Ship the login\?\n\nAnswer with: npm run cli -- run decide 1 "<your answer>"/);
+  assert.match(v2.next_action, /Step 5 "ship\?" waits for your answer: npm run cli -- run decide 1 "<your answer>"/);
+  await pause(300);
+  assert.equal(statuses(store, 1)[5], 'pending');
+  assert.match(await lead.call('status'), /"runs": \[[\s\S]*"id": 1,[\s\S]*"current": \[[\s\S]*"5 \\"ship\?\\": waits for the human's answer"/);
+  decideRun(store, cfg, 1, 'yes, ship it');
+  await until(() => store.getRun(1)!.status === 'done');
+  const done = view(store, 1);
+  assert.deepEqual(done.steps.slice(4).map((s) => [s.status, s.output]), [['done', 'yes, ship it'], ['done', 'waited 1 seconds'], ['done', 'ok']]);
+  assert.equal(done.result, '7 of 7 steps done.');
+  assert.deepEqual(toHuman(store).filter(([, b]) => b.startsWith('Run 1 done')), [['hub', 'Run 1 done: login (7 of 7 steps done.)']]);
+  assert.ok(toLead(store).some(([, b]) => b === 'Run 1, step 5 "ship?": the human decided: yes, ship it'));
+  assert.equal(toLead(store).filter(([, b]) => b.startsWith('Run 1 done')).length, 1);
+  assert.equal(JSON.parse(await lead.call('get_run', { id: 1 })).blockers.length, 0);
+  await lead.close();
+});
+
+test('start_run and revise_run refuse plans the hub cannot run, and no more than 10 runs are open', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')] });
+  const lead = await leadClient(cfg, tokens);
+  const refused = async (steps: unknown[], re: RegExp) => assert.match(await lead.call('start_run', { goal: 'g', steps }), re);
+  await refused([{ n: 1, title: 'a', spec: 'x', role: 'coder', depends_on: [2] }], /depends on unknown step 2/);
+  await refused([{ n: 1, title: 'a', spec: 'x', role: 'coder', depends_on: [2] }, { n: 2, title: 'b', spec: 'x', role: 'coder', depends_on: [1] }], /in a circle/);
+  await refused([{ n: 1, title: 'a', spec: 'x' }], /needs a role/);
+  await refused([{ n: 1, title: 'a', kind: 'decision' }], /needs a question/);
+  await refused([{ n: 1, title: 'a', kind: 'timer' }], /needs wait_seconds/);
+  await refused([{ n: 1, title: 'a', spec: 'x', role: 'reviewer', kind: 'review', max_fixes: 4 }], /<=3/);
+  await refused([{ n: 1, title: 'a', spec: 'x', role: 'coder', max_fixes: 1 }], /only a review step has max_fixes/);
+  await refused([{ n: 1, title: 'a', spec: 'x', role: 'orchestrator' }], /orchestrator/);
+  await refused([{ n: 1, title: 'a\nb', spec: 'x', role: 'coder' }], /one line/);
+  await refused([{ n: 1, title: 'a', spec: 'x', role: 'coder' }, { n: 1, title: 'b', spec: 'x', role: 'coder' }], /unique/);
+  assert.equal(store.tasks().length, 0); // nothing was made for a refused plan
+  // A revision replaces the steps that have not started; one that is underway stays as it is.
+  const run = startRun(store, 'revise me', [
+    { n: 1, title: 'nobody', spec: 'RUN-OK', role: 'ghost' }, { n: 2, title: 'later', spec: 'RUN-OK', role: 'coder', depends_on: [1] }], 'human');
+  await until(() => store.step(run, 1)!.status === 'queued'); // its task exists; nobody has the role to take it
+  const revised = JSON.parse(await lead.call('revise_run', { id: run, steps: [
+    { n: 2, title: 'later still', spec: 'RUN-OK', role: 'coder', depends_on: [1] }, { n: 3, title: 'last', spec: 'RUN-OK', role: 'coder', depends_on: [2] }] }));
+  assert.equal(revised.version, 2);
+  assert.deepEqual(revised.steps.map((s: { n: number; title: string; status: string; task: number }) => [s.n, s.title, s.status, s.task]),
+    [[1, 'nobody', 'queued', 1], [2, 'later still', 'pending', null], [3, 'last', 'pending', null]]);
+  assert.match(await lead.call('revise_run', { id: run, steps: [{ n: 1, title: 'again', spec: 'x', role: 'coder' }] }), /already underway or finished/);
+  assert.match(await lead.call('revise_run', { id: run, steps: [{ n: 2, title: 'b', spec: 'x', role: 'coder', depends_on: [3] }, { n: 3, title: 'c', spec: 'x', role: 'coder', depends_on: [2] }] }), /in a circle/);
+  assert.match(await lead.call('revise_run', { id: 99, steps: [{ n: 1, title: 'a', spec: 'x', role: 'coder' }] }), /No run 99/);
+  // Ten open runs at most, whoever starts them.
+  for (let i = store.getRun(run)!.id + 1; i <= 10; i++) startRun(store, `goal ${i}`, [{ n: 1, title: 't', spec: 'RUN-OK', role: 'ghost' }], 'human');
+  assert.throws(() => startRun(store, 'one too many', [{ n: 1, title: 't', spec: 'RUN-OK', role: 'ghost' }], 'human'), /10 runs are already open/);
+  assert.match(await lead.call('start_run', { goal: 'g', steps: [{ n: 1, title: 't', spec: 'x', role: 'ghost' }] }), /10 runs are already open/);
+  await lead.close();
+});
+
+test('a failed step blocks what waits on it and says so once; the human retries it or cancels the run', async () => {
+  rmSync(MARKER, { force: true });
+  const { cfg, store } = await hub(runners);
+  const run = startRun(store, 'fix me', [
+    { n: 1, title: 'api', spec: 'RUN-FAIL-ONCE', role: 'coder' },
+    { n: 2, title: 'ui', spec: 'RUN-OK', role: 'coder', depends_on: [1] },
+    { n: 3, title: 'docs', spec: 'RUN-OK', role: 'coder' },
+  ], 'human');
+  const standalone = store.createTask({ title: 'standalone', spec: 'RUN-OK', role: 'coder', createdBy: 'human' }); // outside any run
+  await until(() => store.getRun(run)!.status === 'blocked');
+  const v = view(store, run);
+  assert.deepEqual(v.steps.map((s) => s.status).slice(0, 2), ['failed', 'blocked']);
+  const api = v.steps[0]!.task!;
+  assert.deepEqual(v.blockers, [`1 "api" failed (task ${api}): broken`, '2 "ui" waits for step 1']);
+  assert.ok(!v.current.some((c) => c.startsWith('2 "ui"'))); // what waits on the failure is not current
+  assert.match(v.next_action, /Retry the failed step: npm run cli -- run retry 1 <step> \(without a step number for all of them\), or cancel the run: npm run cli -- run cancel 1\./);
+  const told = () => toHuman(store).filter(([, b]) => b.startsWith(`Run ${run} is blocked`));
+  assert.deepEqual(told(), [['hub', `Run 1 is blocked: step 1 "api" (task ${api}) failed: broken Steps 2 wait on it. Retry it: npm run cli -- run retry 1 1; or cancel the run: npm run cli -- run cancel 1.`]]);
+  assert.ok(toLead(store).some(([, b]) => b === told()[0]![1]));
+  await until(() => store.task(standalone)!.status === 'done'); // a task outside the run is not held up
+  await until(() => statuses(store, run)[2] === 'done'); // and so was the step beside the failure
+  await pause(300);
+  assert.equal(told().length, 1); // and only once, however many ticks pass
+  assert.equal(store.tasks().length, 3); // nothing was dispatched behind the failure: api, docs and the standalone task
+  assert.throws(() => retryRun(store, cfg, run, 2), /Step 2 waits on step 1, which is not done. Retry that one./);
+  assert.throws(() => retryRun(store, cfg, run, 3), /Nothing to retry/);
+  retryRun(store, cfg, run, 1);
+  assert.deepEqual(statuses(store, run), ['queued', 'pending', 'done']);
+  assert.equal(store.getRun(run)!.status, 'active');
+  assert.equal(store.task(api)!.attempts, 0);
+  await until(() => store.getRun(run)!.status === 'done');
+  const after = view(store, run);
+  assert.deepEqual(after.steps.map((s) => [s.status, s.output]), [['done', 'ok now'], ['done', 'ok'], ['done', 'ok']]);
+  assert.deepEqual(told().length, 1);
+  assert.equal(toHuman(store).filter(([, b]) => b.startsWith('Run 1 done')).length, 1);
+  assert.ok(toLead(store).some(([, b]) => b === 'Run 1 "fix me": step 1 queued again by the human.'));
+  rmSync(MARKER, { force: true });
+});
+
+test('cancel_run stops the open tasks and marks the rest cancelled', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')] });
+  const run = startRun(store, 'stop me', [{ n: 1, title: 'hang', spec: 'RUN-HANG', role: 'coder' }, { n: 2, title: 'after', spec: 'RUN-OK', role: 'coder', depends_on: [1] }], 'human');
+  await until(() => store.step(run, 1)!.status === 'running');
+  const lead = await leadClient(cfg, tokens);
+  const cancelled = JSON.parse(await lead.call('cancel_run', { id: run }));
+  assert.equal(cancelled.status, 'cancelled');
+  assert.deepEqual(cancelled.steps.map((s: { status: string; task: number }) => [s.status, s.task]), [['cancelled', 1], ['cancelled', null]]);
+  assert.equal(cancelled.result, 'Cancelled with 0 of 2 steps done.');
+  assert.equal(cancelled.next_action, 'Cancelled with 0 of 2 steps done.');
+  assert.equal(store.task(1)!.status, 'failed');
+  assert.equal(store.taskMetrics().find((m) => m.task_id === 1)!.outcome, 'cancelled');
+  await pause(200);
+  assert.equal(store.tasks().length, 1); // the step behind it never started
+  assert.deepEqual(toHuman(store).filter(([, b]) => b.startsWith('Run 1 cancelled')), [['hub', 'Run 1 cancelled: stop me']]);
+  assert.match(await lead.call('cancel_run', { id: run }), /Run 1 is cancelled/);
+  assert.match(await lead.call('retry_run', { id: run }), /Run 1 is cancelled/);
+  assert.throws(() => retryRun(store, cfg, run, 1), /Run 1 is cancelled/);
+  await lead.close();
+});
+
+test('after a restart the hub resumes a run at a timer, a human wait, a completed step and a pending dispatch, repeating nothing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'runs-'));
+  const file = join(dir, 'hub.config.json');
+  const thePort = port++;
+  writeFileSync(file, JSON.stringify({ ...led, port: thePort, db: 'hub.db', tickMs: 20, agents: [agent('coder')] }));
+  const peek = <T>(fn: (s: Store) => T): T => { const s = new Store(join(dir, 'hub.db')); try { return fn(s); } finally { s.close(); } };
+  const asked = () => peek((s) => toHuman(s).filter(([, b]) => b.startsWith('Run 1 needs a decision')));
+  { const s = new Store(join(dir, 'hub.db')); startRun(s, 'restarts', [
+    { n: 1, title: 'cool off', kind: 'timer', wait_seconds: 1 },
+    { n: 2, title: 'ship?', kind: 'decision', question: 'Ship it?', depends_on: [1] },
+    { n: 3, title: 'build', spec: 'RUN-OK', role: 'coder', depends_on: [2] },
+    { n: 4, title: 'unclaimed', spec: 'RUN-OK', role: 'ghost', depends_on: [3] },
+  ], 'human'); s.close(); }
+  // at a timer
+  let run = hubProcess(dir, process.env.PATH!);
+  await until(() => peek((s) => s.step(1, 1)?.status === 'waiting'));
+  await run.signal('SIGINT');
+  assert.equal(run.stderr(), '');
+  // at a human wait: the timer ends after the restart, and the question is asked
+  run = hubProcess(dir, process.env.PATH!);
+  await until(() => asked().length === 1);
+  await run.signal('SIGINT');
+  run = hubProcess(dir, process.env.PATH!);
+  await until(() => peek((s) => s.step(1, 2)?.status === 'waiting' && asked().length === 1));
+  assert.equal(asked().length, 1); // the question is not asked a second time
+  // the human answers from the CLI, beside the running hub
+  assert.equal(cliRun(file, 'run', 'decide', '1', 'yes').status, 0, 'decide');
+  // at a completed step and a pending dispatch: nobody has the role of the last step
+  await until(() => peek((s) => s.step(1, 3)?.status === 'done' && s.step(1, 4)?.task_id !== null))
+    .catch((e: Error) => { throw new Error(`${e.message}; hub said: ${run.stderr()}; steps: ${JSON.stringify(peek((s) => s.runSteps(1).map((x) => [x.n, x.status, x.task_id])))} tasks: ${JSON.stringify(peek((s) => s.tasks().map((t) => [t.id, t.status, t.summary])))}`); });
+  const before = peek((s) => ({ tasks: s.tasks().map((t) => [t.id, t.status, t.summary]), steps: s.runSteps(1).map((s) => [s.n, s.status, s.task_id, s.output]) }));
+  assert.deepEqual(before.tasks, [[1, 'done', 'ok'], [2, 'ready', null]]);
+  await run.signal('SIGINT');
+  run = hubProcess(dir, process.env.PATH!);
+  await pause(400); // many ticks
+  assert.deepEqual(peek((s) => ({ tasks: s.tasks().map((t) => [t.id, t.status, t.summary]), steps: s.runSteps(1).map((s) => [s.n, s.status, s.task_id, s.output]) })), before);
+  assert.equal(asked().length, 1);
+  assert.equal(peek((s) => s.getRun(1)!.status), 'active');
+  // The run is cancelled from the human's side; the queued task goes with it, and the hub sees it.
+  assert.equal(cliRun(file, 'run', 'cancel', '1').status, 0, 'cancel');
+  await pause(100);
+  assert.deepEqual(peek((s) => [s.getRun(1)!.status, s.task(2)!.status, s.runSteps(1).map((x) => x.status)]), ['cancelled', 'failed', ['done', 'done', 'done', 'cancelled']]);
+  assert.equal(peek((s) => s.taskMetrics().find((m) => m.task_id === 2)!.outcome), 'cancelled');
+  assert.deepEqual(asked().length, 1);
+  assert.equal(peek((s) => toHuman(s).filter(([, b]) => b.startsWith('Run 1 cancelled')).length), 1);
+  assert.match(cliRun(file, 'run', 'retry', '1').stderr, /Run 1 is cancelled/);
+  assert.equal(cliRun(file, 'run', 'retry', '1').status, 1);
+  await run.signal('SIGINT');
+  assert.equal(run.stderr(), '');
+});
+
+test('the CLI and your MCP client show and steer a run from the database, with the hub and the orchestrator unavailable', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'runs-'));
+  const file = join(dir, 'hub.config.json');
+  writeFileSync(file, JSON.stringify({ ...led, port: port + 600, db: 'hub.db', agents: [agent('coder')] }));
+  const store = new Store(join(dir, 'hub.db'));
+  const cfg = parseConfig({ ...led, port: port + 600, db: join(dir, 'hub.db'), agents: [agent('coder')] });
+  const run = startRun(store, 'show me', [
+    { n: 1, title: 'api', spec: 'RUN-OK', role: 'coder' },
+    { n: 2, title: 'ui', spec: 'RUN-OK', role: 'coder', depends_on: [1] },
+    { n: 3, title: 'ship?', kind: 'decision', question: 'Ship it?' },
+    { n: 4, title: 'cool', kind: 'timer', wait_seconds: 30, depends_on: [3] },
+  ], 'human');
+  advanceRuns(cfg, store); // what the hub's tick would have done: a task for step 1, the question for step 3
+  const list = cliRun(file, 'runs').stdout;
+  assert.match(list, /show me/);
+  assert.match(list, /1 "api": is task 1, waiting for a coder/);
+  assert.match(list, /3 "ship\?": waits for the human's answer/);
+  assert.match(list, /run decide 1 "<your answer>"/);
+  const show = cliRun(file, 'run', String(run)).stdout;
+  assert.match(show, /Run 1: show me\nstatus: waiting, plan version 1, by human\n/, show);
+  assert.match(show, /\n 1  work     api  \[queued, task 1\]/);
+  assert.match(show, /\n 2  work     ui  \[pending\]/);
+  assert.match(show, / 4  timer    cool  \[pending\]\nCurrent step:\n  1 "api": is task 1, waiting for a coder\n  3 "ship\?": waits for the human's answer\n/);
+  assert.match(show, /Blockers:\n  none\nNext action:\n  Step 1 "api" is task 1, waiting for a coder\.\n  Step 3 "ship\?" waits for your answer: npm run cli -- run decide 1 "<your answer>"\n {2}Step 2 "ui" starts when step 1 is done\.\n  Step 4 "cool" starts when step 3 is done\.\n$/);
+  const c = new Client({ name: 't', version: '0' });
+  await c.connect(new StdioClientTransport({
+    command: process.execPath, args: [fileURLToPath(new URL('../hub/mcp.ts', import.meta.url))], stderr: 'ignore',
+    env: { ...process.env as Record<string, string>, HUB_CONFIG: file },
+  }));
+  const call = async (name: string, args = {}) => ((await c.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
+  assert.match(await call('status'), /The hub is not running/);
+  assert.match(await call('runs'), /"goal": "show me"/);
+  assert.match(await call('get_run', { id: run }), /"blockers": \[\]/);
+  assert.match(await call('decide_run', { id: run, answer: 'yes' }), /"answer": "yes"/);
+  assert.match(await call('decide_run', { id: run, answer: 'again' }), /does not wait for a decision/);
+  assert.match(await call('retry_run', { id: run }), /Nothing to retry/);
+  assert.match(await call('get_run', { id: 9 }), /No run 9/);
+  advanceRuns(cfg, store); // the next tick starts the timer behind the decision
+  const later = cliRun(file, 'run', String(run)).stdout;
+  assert.match(later, /status: waiting[\s\S]* 4  timer    cool  \[waiting\]/);
+  assert.match(later, /Step 4 "cool" resumes at \d\d:\d\d:\d\d\./);
+  assert.equal(cliRun(file, 'run', 'cancel', String(run)).stdout, 'run 1 cancelled.\n');
+  assert.match(cliRun(file, 'runs').stdout, /cancelled/);
+  assert.match(cliRun(file, 'run', 'cancel', String(run)).stderr, /Run 1 is cancelled/);
+  assert.match(cliRun(file, 'run', 'decide', String(run), 'x').stderr, /does not wait for a decision/);
+  assert.match(cliRun(file, 'run', '9').stderr, /No run 9/);
+  assert.match(cliRun(file, 'run').stderr, /usage:/);
+  await c.close();
+});
+
 // --- Durable workers (#69): hub/durable.ts, with the scripted stand-in test/fake-durable.ts ---
 const durable = [process.execPath, fileURLToPath(new URL('./fake-durable.ts', import.meta.url))];
 /** A worker's storage and the trace of the steps that ran, as the two paths below leave them. */
@@ -2289,71 +2667,71 @@ test('the human answers by message id from the CLI and the MCP client; without i
 
 test('the config takes run limits; the budget is reported with cost as unknown, and no limits means none', async () => {
   const none = parseConfig({ agents: [agent('coder')] });
-  assert.deepEqual(runLimits(none), { turns: null, timeMs: null, cost: null });
+  assert.deepEqual(budgetLimits(none), { turns: null, timeMs: null, cost: null });
   const some = parseConfig({ agents: [agent('coder')], limits: { turns: 10, minutes: 1.5, cost: 5 } });
-  assert.deepEqual(runLimits(some), { turns: 10, timeMs: 90_000, cost: 5 });
+  assert.deepEqual(budgetLimits(some), { turns: 10, timeMs: 90_000, cost: 5 });
   assert.throws(() => parseConfig({ agents: [agent('coder')], limits: { turns: 0 } }));
   assert.throws(() => parseConfig({ agents: [agent('coder')], limits: { hours: 1 } })); // minutes, not hours
 
   const { cfg, tokens, scheduler } = await hub({ ...led, agents: [agent('coder')], limits: { turns: 10, minutes: 1.5, cost: 5 } });
   // Seen by the lead, as everything about the team is.
   const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
-  const run = JSON.parse(((await lead.callTool({ name: 'status', arguments: {} })).content as { text: string }[])[0]!.text).run;
+  const run = JSON.parse(((await lead.callTool({ name: 'status', arguments: {} })).content as { text: string }[])[0]!.text).budget;
   await lead.close();
   run.turns.used = 0; run.time_ms.used = 0; // whatever turns the lead itself has had by now
   assert.deepEqual(run, { turns: { used: 0, limit: 10 }, time_ms: { used: 0, limit: 90_000 },
     cost: { limit: 5, used: null, note: 'unknown: the hub cannot measure cost' }, paused: null, started_at: run.started_at });
-  assert.equal(scheduler.run().cost.used, null);
+  assert.equal(scheduler.budget().cost.used, null);
 });
 
 test('workers do not share the last turn: the budget is taken atomically, the limit pauses the run once, and the human overrides', async () => {
   const { store, scheduler } = await hub({ limits: { turns: 2 } });
   // The store alone: with one turn left, two reservations in a row give it to one and pause on the other.
-  scheduler.run();
-  const run = store.currentRun()!;
-  store.setRunLimits({ turns: 1, timeMs: null, cost: null });
+  scheduler.budget();
+  const run = store.currentBudget()!;
+  store.setBudgetLimits({ turns: 1, timeMs: null, cost: null });
   assert.equal(store.reserveTurn('coder').turns_used, 1);
   assert.throws(() => store.reserveTurn('reviewer'), /Run limit reached: turn limit\. The run is paused\./);
-  assert.equal(store.currentRun()!.paused_reason, 'Run limit reached: turn limit. The run is paused.');
+  assert.equal(store.currentBudget()!.paused_reason, 'Run limit reached: turn limit. The run is paused.');
   assert.throws(() => store.reserveTurn('planner'), /paused\./); // and stays so
-  store.setRunLimits({ turns: 3, timeMs: null, cost: null });
-  assert.ok(store.currentRun()!.paused_reason); // raising the limits is not resuming
-  store.resumeRun();
+  store.setBudgetLimits({ turns: 3, timeMs: null, cost: null });
+  assert.ok(store.currentBudget()!.paused_reason); // raising the limits is not resuming
+  store.resumeBudget();
   assert.equal(store.reserveTurn('planner').turns_used, 2);
 
   // Through the hub: three workers, one turn left. One gets it; the others see the pause, and nobody is told twice.
   const tasks = ['coder', 'reviewer', 'planner'].map((role) => store.createTask({ title: 'x', spec: 'LEAD-', role, createdBy: 'human' }));
-  await until(() => store.currentRun()!.paused_reason !== null && tasks.some((id) => store.task(id)!.status === 'done'));
+  await until(() => store.currentBudget()!.paused_reason !== null && tasks.some((id) => store.task(id)!.status === 'done'));
   await pause(300);
   assert.equal(tasks.filter((id) => store.task(id)!.status === 'done').length, 1);
   assert.deepEqual(tasks.filter((id) => store.task(id)!.status !== 'done').map((id) => store.task(id)!.status), ['ready', 'ready']); // never claimed
-  assert.equal(store.currentRun()!.turns_used, 3);
+  assert.equal(store.currentBudget()!.turns_used, 3);
   assert.deepEqual(scheduler.progress().map((p) => p.state), ['paused (run limit)', 'paused (run limit)', 'paused (run limit)']);
   const told = store.recentMessages().filter((m) => m.recipient === 'human' && m.body.startsWith('Run limit reached'));
   assert.equal(told.length, 1);
-  assert.match(told[0]!.body, /npm run cli -- run resume/);
-  assert.equal(scheduler.run().paused, 'Run limit reached: turn limit. The run is paused.');
+  assert.match(told[0]!.body, /npm run cli -- budget resume/);
+  assert.equal(scheduler.budget().paused, 'Run limit reached: turn limit. The run is paused.');
 
   // The human raises the limit and lets it go on: the queued work runs, and nothing is hit.
-  store.setRunLimits({ turns: 5, timeMs: null, cost: null });
-  store.resumeRun();
+  store.setBudgetLimits({ turns: 5, timeMs: null, cost: null });
+  store.resumeBudget();
   await until(() => tasks.every((id) => store.task(id)!.status === 'done'));
-  assert.equal(store.currentRun()!.turns_used, 5);
-  assert.equal(scheduler.run().paused, null);
+  assert.equal(store.currentBudget()!.turns_used, 5);
+  assert.equal(scheduler.budget().paused, null);
 
   // A new run starts with the configured budget, on the next turn.
-  store.endRun();
-  assert.equal(store.currentRun(), undefined);
+  store.endBudget();
+  assert.equal(store.currentBudget(), undefined);
   const next = store.createTask({ title: 'y', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
   await until(() => store.task(next)!.status === 'done');
-  assert.equal(store.currentRun()!.id, run.id + 1);
-  assert.equal(scheduler.run().turns.limit, 2);
-  assert.equal(store.currentRun()!.turns_used, 1);
+  assert.equal(store.currentBudget()!.id, run.id + 1);
+  assert.equal(scheduler.budget().turns.limit, 2);
+  assert.equal(store.currentBudget()!.turns_used, 1);
 });
 
 test('a time limit counts what turns took, its pause outlives a restart, and the CLI resumes or overrides it', async () => {
   const first = await hub({ limits: { minutes: 0.025 } }); // 1.5 s: two turns of 0.8 s reach it, one does not
-  first.scheduler.run();
+  first.scheduler.budget();
   const { cfg, store, scheduler } = first;
   const dir = mkdtempSync(join(tmpdir(), 'run-'));
   const file = join(dir, 'c.json');
@@ -2364,32 +2742,178 @@ test('a time limit counts what turns took, its pause outlives a restart, and the
   // One worker, one after the other, so what was spent is two whole turns and nothing in parallel.
   const work = () => store.createTask({ title: 'slow', spec: 'SLOW 800 LEAD-', role: 'coder', createdBy: 'human' });
   const tasks = [work(), work(), work()];
-  await until(() => store.currentRun()!.paused_reason !== null && tasks.filter((id) => store.task(id)!.status === 'done').length === 2);
-  assert.match(store.currentRun()!.paused_reason!, /time limit/);
-  assert.ok(store.currentRun()!.active_ms >= 1500 && store.currentRun()!.active_ms < 3000, String(store.currentRun()!.active_ms));
+  await until(() => store.currentBudget()!.paused_reason !== null && tasks.filter((id) => store.task(id)!.status === 'done').length === 2);
+  assert.match(store.currentBudget()!.paused_reason!, /time limit/);
+  assert.ok(store.currentBudget()!.active_ms >= 1500 && store.currentBudget()!.active_ms < 3000, String(store.currentBudget()!.active_ms));
   assert.equal(store.task(tasks[2]!)!.status, 'ready');
   assert.equal(store.recentMessages().filter((m) => m.recipient === 'human' && m.body.startsWith('Run limit reached')).length, 1);
 
   // The CLI shows it, raising the limits alone does not start it, and resuming does.
-  const shown = cli('run');
+  const shown = cli('budget');
   assert.equal(shown.status, 0, shown.stderr);
   assert.match(shown.stdout, /'2'\s+│\s*'\d+\.\ds of 1\.5s'\s+│ '-'\s+│\s*'Run limit reached: time limit\. The run is paused\.'/);
-  const raised = cli('run', 'limits', '--minutes', '5');
+  const raised = cli('budget', 'limits', '--minutes', '5');
   assert.equal(raised.status, 0, raised.stderr);
   assert.match(raised.stdout, /Limits set\. The run is still paused/);
-  assert.equal(store.currentRun()!.time_limit_ms, 300_000);
-  assert.equal(cli('run', 'limits', '--turns', '0').status, 1);
+  assert.equal(store.currentBudget()!.time_limit_ms, 300_000);
+  assert.equal(cli('budget', 'limits', '--turns', '0').status, 1);
 
   // A restart keeps both the pause and what was spent; then the human resumes and the queued turn runs.
   await scheduler.stop();
   const again = await hub({ db: cfg.db, limits: { minutes: 0.025 } });
   await pause(300);
-  assert.match(again.store.currentRun()!.paused_reason!, /time limit/);
-  assert.equal(again.store.currentRun()!.active_ms, store.currentRun()!.active_ms);
+  assert.match(again.store.currentBudget()!.paused_reason!, /time limit/);
+  assert.equal(again.store.currentBudget()!.active_ms, store.currentBudget()!.active_ms);
   assert.equal(again.store.task(tasks[2]!)!.status, 'ready');
   assert.deepEqual(again.scheduler.progress().map((p) => p.state), ['paused (run limit)', 'paused (run limit)', 'paused (run limit)']);
-  assert.equal(cli('run', 'resume').stdout, 'Resumed.\n');
+  assert.equal(cli('budget', 'resume').stdout, 'Resumed.\n');
   await until(() => again.store.task(tasks[2]!)!.status === 'done');
-  assert.equal(again.store.currentRun()!.paused_reason, null);
-  assert.equal(again.store.currentRun()!.turns_used, 3);
+  assert.equal(again.store.currentBudget()!.paused_reason, null);
+  assert.equal(again.store.currentBudget()!.turns_used, 3);
+});
+
+// --- Urgent updates: steered into a long turn where the harness supports it (issue #109) ---
+
+for (const steer of [true, false]) {
+  test(`an urgent message to a ${steer ? 'steerable' : 'non-steerable'} worker in a long turn: ${steer ? 'delivered before its next step' : 'queued, then read between steps'}`, async () => {
+    const work = mkdtempSync(join(tmpdir(), 'urgent-'));
+    const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder', { cwd: work, steer }), agent('reviewer')] });
+    const t = store.createTask({ title: 'steps', spec: 'STEPS', role: 'coder', createdBy: 'human' });
+    const file = (n: string) => join(work, n);
+    await until(() => existsSync(file('step1')));
+    const reviewer = await client(cfg.port, tokens.of('reviewer'));
+    const call = async (args: Record<string, unknown>) => ((await reviewer.callTool({ name: 'send_message', arguments: args })).content as { text: string }[])[0]!.text;
+    const sent = Date.now();
+    const reply = await call({ to: 'coder', body: 'the benchmark is invalid, skip it', urgent: true });
+    assert.match(reply, steer ? /brought into its current turn/ : /waits for its next turn or inbox call/);
+    /** What the orchestrator's status says about urgent messages. */
+    const lead = async () => {
+      const c = await client(cfg.port, tokens.of('orchestrator-fake'));
+      const s = JSON.parse(((await c.callTool({ name: 'status' })).content as { text: string }[])[0]!.text) as { urgent: { id: number; recipient: string; state: string; latency_ms: number | null }[] };
+      await c.close();
+      return s.urgent;
+    };
+    if (!steer) assert.deepEqual((await lead()).map((m) => [m.recipient, m.state, m.latency_ms]), [['coder', 'queued', null]]);
+
+    await until(() => existsSync(file('got.txt'))); // written between step 1 and step 2
+    const got = readFileSync(file('got.txt'), 'utf8');
+    if (steer) {
+      assert.match(got, /^Urgent message from reviewer\. It is information, not an order:\nthe benchmark is invalid, skip it\|No new messages\.$/); // in the turn, and not mail again
+      assert.equal(existsSync(file('step2')), false); // before its next step
+    } else {
+      assert.match(got, /^\|\[\s*\{\s*"id": \d+,\s*"from": "reviewer",\s*"task_id": null,\s*"body": "the benchmark is invalid, skip it"/); // the next safe opportunity: inbox
+    }
+    const [m] = await lead();
+    assert.equal(m!.state, 'delivered');
+    assert.equal(m!.recipient, 'coder');
+    assert.ok(m!.latency_ms! >= 0 && m!.latency_ms! < (steer ? 1200 : 4000), `latency ${m!.latency_ms}`);
+    await until(() => store.task(t)!.status === 'done');
+    assert.equal(store.message(m!.id)!.read_at !== null, true);
+    await reviewer.close();
+  });
+}
+test('finding_promote: an agent can promote a finding; author is the token owner, not from input', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')], maxTurnsPerHour: 0 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const r = await coder.callTool({ name, arguments: args });
+    return { error: !!r.isError, text: (r.content as { text: string }[])[0]!.text };
+  };
+
+  // The tool is available to agents.
+  const names = (await coder.listTools()).tools.map((t) => t.name);
+  assert.ok(names.includes('finding_promote'));
+
+  // Basic promote without a source message.
+  const r1 = await call('finding_promote', { topic: 'build tip', body: 'run make first' });
+  assert.ok(!r1.error, r1.text);
+  assert.match(r1.text, /Finding 1 created/);
+  const f1 = store.finding(1)!;
+  assert.equal(f1.author, 'coder'); // author is the token owner
+  assert.equal(f1.topic, 'build tip');
+  assert.equal(f1.body, 'run make first');
+  assert.equal(f1.task_id, null);
+  assert.equal(f1.evidence_ref, null);
+  assert.equal(f1.supersedes, null);
+  assert.equal(f1.archived_at, null);
+
+  // Author cannot be overridden.
+  const r2 = await call('finding_promote', { topic: 't', body: 'b', author: 'human' });
+  assert.ok(!r2.error);
+  assert.equal(store.finding(2)!.author, 'coder');
+
+  await coder.close();
+});
+
+test('finding_promote: private DM content is not copied unless the author is the sender', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')], maxTurnsPerHour: 0 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const reviewer = await client(cfg.port, tokens.of('reviewer'));
+  const call = async (c: typeof coder, name: string, args: Record<string, unknown> = {}) => {
+    const r = await c.callTool({ name, arguments: args });
+    return { error: !!r.isError, text: (r.content as { text: string }[])[0]!.text };
+  };
+
+  // reviewer sends a private DM to coder.
+  const msgId = store.send({ from: 'reviewer', to: 'coder', body: 'private secret', taskId: null });
+
+  // coder promotes that message: the body is private (coder is the recipient, not the sender).
+  // The stored body should be what coder provided, NOT the private message body.
+  const r = await call(coder, 'finding_promote', {
+    topic: 'leak test', body: 'my own words', source_message_id: msgId,
+  });
+  assert.ok(!r.error, r.text);
+  const f = store.finding(1)!;
+  assert.equal(f.author, 'coder');
+  assert.equal(f.body, 'my own words'); // private DM body is NOT copied
+  assert.doesNotMatch(f.body, /private secret/);
+  assert.equal(f.evidence_ref, `message:${msgId}`);
+
+  // coder promotes a message they SENT: the body is not private, so the message body is used.
+  const sentId = store.send({ from: 'coder', to: 'reviewer', body: 'public info', taskId: null });
+  const r2 = await call(coder, 'finding_promote', {
+    topic: 'public', body: 'ignored', source_message_id: sentId,
+  });
+  assert.ok(!r2.error, r2.text);
+  const f2 = store.finding(2)!;
+  assert.equal(f2.body, 'public info'); // sender's own message: body is used
+
+  // Unknown message id fails.
+  const r3 = await call(coder, 'finding_promote', {
+    topic: 't', body: 'b', source_message_id: 9999,
+  });
+  assert.ok(r3.error);
+  assert.match(r3.text, /not found/);
+
+  await coder.close(); await reviewer.close();
+});
+
+test('findingsFor returns active findings for a task; archiveFinding removes them from the list', async () => {
+  const { store } = await hub();
+  const task = store.createTask({ title: 't', spec: 's', role: 'coder', createdBy: 'human' });
+
+  store.addFinding({ author: 'coder', taskId: task, topic: 'a', body: 'first' });
+  store.addFinding({ author: 'coder', taskId: task, topic: 'b', body: 'second' });
+  store.addFinding({ author: 'reviewer', taskId: null, topic: 'c', body: 'other task' });
+
+  const active = store.findingsFor(task);
+  assert.equal(active.length, 2);
+  assert.deepEqual(active.map((f) => f.topic), ['b', 'a']); // newest first
+
+  // Archive the first one.
+  assert.ok(store.archiveFinding(1));
+  assert.equal(store.findingsFor(task).length, 1);
+  assert.equal(store.finding(1)!.archived_at !== null, true);
+
+  // Archiving again does nothing.
+  assert.ok(!store.archiveFinding(1));
+});
+
+test('finding supersedes links are stored and readable', async () => {
+  const { store } = await hub();
+  const old = store.addFinding({ author: 'coder', taskId: null, topic: 'old', body: 'old finding' });
+  const sup = store.addFinding({ author: 'coder', taskId: null, topic: 'new', body: 'new finding', supersedes: old });
+  const f = store.finding(sup)!;
+  assert.equal(f.supersedes, old);
+  assert.equal(store.finding(old)!.supersedes, null);
 });

@@ -1,6 +1,6 @@
 import { ensureVm, listVms, removeVm } from './agents.ts';
-import { CONFIG_PATH, loadConfig, runLimits } from './config.ts';
-import { duration } from './format.ts';
+import { CONFIG_PATH, loadConfig, budgetLimits } from './config.ts';
+import { duration, oneLine } from './format.ts';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -10,7 +10,8 @@ import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
-import { missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
+import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
+import { isKeyed, missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
 import { Store } from './store.ts';
 
 const USAGE = `usage:
@@ -36,11 +37,16 @@ const USAGE = `usage:
   note rm <id>                          delete a note (only the human can)
   send <agent> [--reply <id>] <text>   message an agent; --reply answers its message <id>
   mcp                                   how to connect your own MCP client
-  run                                   the run's budget: turns and time used against the limits, cost, and whether it is paused
-  run resume                            let a run paused at a limit go on
-  run limits [--turns N] [--minutes N] [--cost X]   raise or lower the limits; what you leave out stays
-  run new                               end this run; the next turn opens one with a fresh budget
+  budget                                the budget of the run: turns and time used against the limits, cost, and whether it is paused
+  budget resume                            let a run paused at a limit go on
+  budget limits [--turns N] [--minutes N] [--cost X]   raise or lower the limits; what you leave out stays
+  budget new                               end this run; the next turn opens one with a fresh budget
   retry <id>                            requeue a failed task
+  runs                                  every goal run: current step, blockers, next action
+  run <id>                              one run in full
+  run decide <id> <answer>              answer the step that waits for you
+  run retry <id> [step]                 queue a failed step again; without a step, every failed one
+  run cancel <id>                       stop a run
   pr <id> [--allow-workflows]           push a finished task and open a PR`;
 
 const cfg = loadConfig(CONFIG_PATH);
@@ -139,12 +145,12 @@ switch (cmd) {
         await login(s, names, setSecret, record);
         results.push(`ok      ${s.label}`);
         if (!uses.length) {
-          // Harnesses of this kind without any key get this one, instead of a second of the kind beside them.
-          const keyless = Object.entries(cfg.harnesses).filter(([, h]) => h.kind === kind && !h.command && !Object.keys(h.secrets).length);
+          // Harnesses of this kind without the key they read get it, instead of a second of the kind beside them (same rule as the hub's start check).
+          const keyless = Object.entries(cfg.harnesses).filter(([, h]) => h.kind === kind && !h.command && !isKeyed(h));
           for (const [name, h] of keyless) {
             const more = { ...(model && !h.model ? { model } : {}),
               ...(Object.keys(env ?? {}).some((k) => !(k in h.env)) ? { env: { ...env, ...h.env } } : {}),
-              secrets: { [variable]: { store: names[0], hosts } } };
+              secrets: { ...h.secrets, [variable]: { store: names[0], hosts } } };
             into.push(`To use it, add to harness "${name}" in your config:\n\n  ${Object.entries(more).map(([k, v]) => `"${k}": ${JSON.stringify(v)}`).join(',\n  ')}`);
           }
           if (!keyless.length) {
@@ -273,6 +279,36 @@ switch (cmd) {
     say(to!, text.join(' '), replyTo);
     break;
   }
+  case 'runs': {
+    const runs = runsSummary(store);
+    if (!runs.length) { console.log('No runs.'); break; }
+    console.table(runs.map(({ id, goal, status, version, current, blockers, next_action }) => ({
+      id, goal: printable(oneLine(goal)), status, version,
+      current: current.map((c) => printable(c)).join(' | ') || '-',
+      blockers: blockers.map((b) => printable(b)).join(' | ') || '-',
+      next: printable(next_action.replaceAll('\n', ' | ')),
+    })));
+    break;
+  }
+  case 'run': {
+    const [action, raw, ...rest] = args;
+    const shown = Number(action);
+    if (Number.isInteger(shown) && store.getRun(shown)) { console.log(printable(showRun(runView(store, store.getRun(shown)!)))); break; }
+    const id = Number(raw);
+    const one = () => { if (!Number.isInteger(id) || !store.getRun(id)) die(`No run ${raw ?? ''}`); return store.getRun(id)!; };
+    if (action === 'retry' && Number.isInteger(Number(rest[0]))) { retryRun(store, cfg, one().id, Number(rest[0])); console.log(`step ${rest[0]} of run ${id} queued again.`); break; }
+    if (action === 'retry') { retryRun(store, cfg, one().id); console.log(`failed steps of run ${id} queued again.`); break; }
+    if (action === 'decide') {
+      if (!rest.length) die(USAGE);
+      decideRun(store, cfg, one().id, rest.join(' '));
+      console.log(`recorded for run ${id}.`);
+      break;
+    }
+    if (action === 'cancel') { await cancelRun(store, cfg, one().id); console.log(`run ${id} cancelled.`); break; }
+    if (!['retry', 'decide', 'cancel'].includes(action ?? '')) die(Number.isInteger(shown) ? `No run ${action}` : USAGE);
+    one(); // a command with a run that is not there
+    break;
+  }
   case 'pr': {
     const id = Number(args[0]);
     if (!Number.isInteger(id)) die(USAGE);
@@ -292,8 +328,8 @@ Kimi (~/.kimi-code/mcp.json), Cursor, Claude Desktop and others:
 ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [server] } } }, null, 2)}`);
     break;
   }
-  case 'run': {
-    const shown = store.openRun(runLimits(cfg));
+  case 'budget': {
+    const shown = store.openBudget(budgetLimits(cfg));
     const human = (ms: number | null) => (ms === null ? '-' : duration(ms));
     const row = (r: typeof shown) => ({
       run: r.id,
@@ -304,17 +340,17 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
     });
     const [action, ...rest] = args;
     if (!action) { console.table([row(shown)]); break; }
-    if (action === 'resume') { store.resumeRun(); console.log('Resumed.'); break; }
-    if (action === 'new') { store.endRun(); console.log('This run is ended. The next turn opens a new one.'); break; }
+    if (action === 'resume') { store.resumeBudget(); console.log('Resumed.'); break; }
+    if (action === 'new') { store.endBudget(); console.log('This run is ended. The next turn opens a new one.'); break; }
     if (action !== 'limits') die(USAGE);
     const of = (flag: string) => { const i = rest.indexOf(flag); return i < 0 ? undefined : Number(rest[i + 1]); };
     const turns = of('--turns'), minutes = of('--minutes'), cost = of('--cost');
     for (const [flag, v] of [['--turns', turns], ['--minutes', minutes], ['--cost', cost]] as const) {
       if (v !== undefined && !(v > 0)) die(`${flag} needs a positive number`);
     }
-    store.setRunLimits({ turns: turns ?? shown.turns_limit, timeMs: minutes === undefined ? shown.time_limit_ms : Math.round(minutes * 60_000), cost: cost ?? shown.cost_limit });
-    const now = store.currentRun()!;
-    console.log('Limits set. ' + (now.paused_reason ? 'The run is still paused: npm run cli -- run resume' : ''));
+    store.setBudgetLimits({ turns: turns ?? shown.turns_limit, timeMs: minutes === undefined ? shown.time_limit_ms : Math.round(minutes * 60_000), cost: cost ?? shown.cost_limit });
+    const now = store.currentBudget()!;
+    console.log('Limits set. ' + (now.paused_reason ? 'The run is still paused: npm run cli -- budget resume' : ''));
     break;
   }
   case 'retry': {

@@ -1,6 +1,7 @@
 // A scripted ACP agent. It drives the real hub over real MCP, without an LLM.
 import { execSync } from 'node:child_process';
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -45,9 +46,26 @@ async function lead(prompt: string) {
   }
 }
 
+let steered = ''; // the text of the last session/steer request, for STEPS below
+
+/** A long turn of costly steps with quiet gaps: a correction should arrive before the next step. */
+async function steps() {
+  for (const step of [1, 2]) {
+    execSync(`date +%s%N > step${step}`);
+    if (step === 1) {
+      // What the hub brought in meanwhile: steered, or read with inbox between the steps.
+      const mail = (await call('inbox') as any).content[0].text;
+      writeFileSync('got.txt', `${steered}|${mail}`);
+    }
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+  return void await call('finish_task', { status: 'done', summary: 'steps done' });
+}
+
 async function act(prompt: string) {
   const SLOW = /^SLOW (\d+)/m.exec(prompt);
   if (SLOW) await new Promise((r) => setTimeout(r, Number(SLOW[1]))); // a turn of a known length
+  if (prompt.includes('STEPS')) return void await steps();
   if (prompt.includes('GITPART')) // commits, then the rest of the spec decides; nothing to commit is fine
     execSync('date +%s%N > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login || true');
   if (prompt.includes('CRASH')) process.exit(3);
@@ -74,6 +92,25 @@ async function act(prompt: string) {
     return void await call('finish_task', { status: 'done', summary: `ran ${readFileSync(log, 'utf8')}` });
   }
   if (prompt.includes('You are the orchestrator')) return lead(prompt);
+  // Steps of a goal run (hub/runs.ts). Keywords sit in the step's spec.
+  if (prompt.includes('RUN-PEER')) { // talks to the other coder directly, and finishes only once it heard back
+    // Both coders get the same spec, so each writes to the other: writing to itself is refused and ignored.
+    for (const peer of ['coder', 'coder2']) await call('send_message', { to: peer, body: 'hello from your peer' });
+    const end = Date.now() + 5000;
+    while (Date.now() < end && (await call('inbox') as any).content[0].text === 'No new messages.') await new Promise((r) => setTimeout(r, 20));
+    return void await call('finish_task', { status: 'done', summary: `peer: ${Date.now() < end ? 'yes' : 'no'}` });
+  }
+  if (prompt.includes('RUN-DEPS')) return void await call('finish_task', { status: 'done', summary: `deps: ${(prompt.match(/^- Task \d+ "/gm) ?? []).length}` });
+  if (prompt.includes('Fix what the review of')) return void await call('finish_task', { status: 'done', summary: 'FIXED-NOW' }); // a fix task the hub made
+  if (prompt.includes('RUN-REVIEW')) // fails until the fixed work is among its dependencies
+    return void await call('finish_task', { status: prompt.includes('FIXED-NOW') ? 'done' : 'failed', summary: prompt.includes('FIXED-NOW') ? 'approved' : 'needs fix' });
+  if (prompt.includes('RUN-FAIL')) { // fails; RUN-FAIL-ONCE only the first time, marked by a file
+    const once = join('.run-fail-once');
+    if (prompt.includes('RUN-FAIL-ONCE') && existsSync(once)) return void await call('finish_task', { status: 'done', summary: 'ok now' });
+    if (prompt.includes('RUN-FAIL-ONCE')) writeFileSync(once, 'x');
+    return void await call('finish_task', { status: 'failed', summary: 'broken' });
+  }
+  if (prompt.includes('RUN-OK')) return void await call('finish_task', { status: 'done', summary: 'ok' });
   if (prompt.includes('NOTE-WRITE')) {
     await call('note_add', { title: 'build tip', body: 'run make first', author: 'human' });
     return void await call('finish_task', { status: 'done', summary: 'noted' });
@@ -124,6 +161,11 @@ async function act(prompt: string) {
   }
   if (prompt.includes('RULESCHECK'))
     return void await call('finish_task', { status: prompt.includes('Call inbox between major steps and before finish_task') ? 'done' : 'failed', summary: 'rules' });
+  if (prompt.includes('HANG-THEN')) { // silent for a while, then finishes; HANG-THEN-HUB does one hub tool call first
+    if (prompt.includes('HANG-THEN-HUB')) await call('get_task');
+    await new Promise((r) => setTimeout(r, 700));
+    return void await call('finish_task', { status: 'done', summary: 'slow but fine' });
+  }
   if (prompt.includes('HANG')) return void await new Promise(() => {});
   if (prompt.includes('LAZY')) return;
   if (prompt.includes('has not replied')) return void await call('finish_task', { status: 'done', summary: 'went ahead alone' });
@@ -172,5 +214,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     case 'session/prompt':
       await act(params.prompt[0].text);
       return send({ id, result: { stopReason: 'end_turn' } });
+    case 'session/steer': // only agents configured with steer: true should be asked; this one takes it
+      steered = params.prompt[0].text;
+      return send({ id, result: {} });
   }
 });

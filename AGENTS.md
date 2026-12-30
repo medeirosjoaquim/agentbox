@@ -21,6 +21,7 @@ pull request and on every push to `main`.
 | `hub/config.ts` | Zod schema for `hub.config.json` |
 | `hub/schema.sql`, `hub/store.ts` | SQLite; the only place that contains SQL |
 | `hub/scheduler.ts` | Plain code that decides who runs next; prompts, retries, limits, idle stop |
+| `hub/runs.ts` | Goal runs: a validated plan of steps, each one task; moved on from the database on every tick, so restarts resume |
 | `hub/fleet.ts` | Spawns and removes agents while the hub runs |
 | `hub/notify.ts` | Sends hub events to the orchestrator, or to the human if there is none |
 | `hub/acp.ts` | ACP client: hub to agent, JSON-RPC over stdio |
@@ -76,7 +77,7 @@ pull request and on every push to `main`.
 
 - **New agent kind:** add it to `KINDS` in `hub/agents.ts` and to the enum in `hub/config.ts`, then pin its CLI
   in `template/Dockerfile`. Check over ACP that it reports `mcpCapabilities.http`; if not, it needs a `setup`
-  command like Pi's.
+  command like Pi's. Set `steer: true` only once you have checked over ACP that it answers `session/steer` during an open turn.
 - **New hub tool:** register it in `toolsFor` in `hub/server.ts` (`leadTools` if only the orchestrator may use it) and cover it in `test/hub.test.ts`.
 - **New `msb` flag:** confirm it with `msb <command> --help`. The CLI is beta and its flags change.
 

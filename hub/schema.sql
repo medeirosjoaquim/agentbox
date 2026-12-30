@@ -1,5 +1,5 @@
-PRAGMA journal_mode = WAL;
 PRAGMA busy_timeout = 5000;
+PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -35,7 +35,10 @@ CREATE TABLE IF NOT EXISTS messages (
   body TEXT NOT NULL,
   reply_to INTEGER REFERENCES messages(id), -- the message this answers, if any
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-  read_at INTEGER
+  read_at INTEGER,
+  urgent INTEGER NOT NULL DEFAULT 0, -- sent with urgent: delivered during a turn where the harness can be steered
+  sent_ms INTEGER, -- when it was sent, in ms: for the send-to-delivery time of urgent messages
+  delivered_ms INTEGER -- when an urgent message reached the agent
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
 CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to IS NOT NULL;
@@ -45,9 +48,10 @@ CREATE TABLE IF NOT EXISTS stored_secrets (
   name TEXT PRIMARY KEY
 );
 
--- A run: the budget every agent shares. Opened with the configured limits, open until it is ended. The pause is saved,
--- so it outlives a hub restart. Cost is kept as a limit only: the hub cannot measure it, so it is reported as unknown.
-CREATE TABLE IF NOT EXISTS runs (
+-- A run's budget: what every agent together may spend. Opened with the configured limits, open until it is ended. The pause
+-- is saved, so it outlives a hub restart. Cost is kept as a limit only: the hub cannot measure it, so it is reported
+-- as unknown. (A goal run, in `runs`, is a plan of steps; this is the spending side.)
+CREATE TABLE IF NOT EXISTS budgets (
   id INTEGER PRIMARY KEY,
   turns_limit INTEGER, -- null: no limit
   time_limit_ms INTEGER, -- null: no limit
@@ -119,6 +123,46 @@ CREATE TABLE IF NOT EXISTS task_turns (
   ended_at INTEGER NOT NULL -- ms, moved forward while the turn runs, so a hub crash keeps it
 );
 
+-- A plan for one goal. Steps map to tasks; the hub moves them on from the database alone, so a restart resumes them.
+CREATE TABLE IF NOT EXISTS runs (
+  id INTEGER PRIMARY KEY,
+  goal TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL, -- ms
+  version INTEGER NOT NULL DEFAULT 1, -- the plan version; each revision of its pending steps adds one
+  status TEXT NOT NULL DEFAULT 'active'
+    CHECK (status IN ('active', 'waiting', 'blocked', 'done', 'cancelled')),
+  result TEXT
+);
+
+CREATE TABLE IF NOT EXISTS run_steps (
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  n INTEGER NOT NULL, -- position in the plan, from 1
+  version INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  spec TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('work', 'review', 'decision', 'timer')),
+  role TEXT, -- null for decision and timer steps
+  depends_on TEXT NOT NULL, -- JSON array of step numbers
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'queued', 'running', 'waiting', 'fixing', 'done', 'failed', 'blocked', 'cancelled')),
+  task_id INTEGER REFERENCES tasks(id),
+  fix_task_id INTEGER REFERENCES tasks(id), -- set while a fix task runs after a failed review
+  attempts INTEGER NOT NULL DEFAULT 0, -- rounds the step ran: a review runs again after each fix
+  fixes INTEGER NOT NULL DEFAULT 0,
+  max_fixes INTEGER NOT NULL DEFAULT 0,
+  wait_seconds INTEGER, -- timer
+  wake_at INTEGER, -- ms; timer
+  question TEXT, -- decision
+  answer TEXT, -- decision
+  asked_at INTEGER, -- ms: the human was asked, once
+  told_at INTEGER, -- ms: the step's failure was reported, once
+  output TEXT,
+  commit_sha TEXT,
+  updated_at INTEGER NOT NULL, -- ms
+  PRIMARY KEY (run_id, n)
+);
+
 CREATE TABLE IF NOT EXISTS task_outcomes (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
   outcome TEXT NOT NULL CHECK (outcome IN ('done', 'failed', 'cancelled', 'gave_up')),
@@ -130,4 +174,17 @@ CREATE TABLE IF NOT EXISTS pr_attempts (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
   branch TEXT NOT NULL,
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+-- Findings promoted from messages or threads. Scoped to a task; supersedes links to an older finding it replaces.
+CREATE TABLE IF NOT EXISTS findings (
+  id INTEGER PRIMARY KEY,
+  author TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  topic TEXT NOT NULL,
+  body TEXT NOT NULL,
+  evidence_ref TEXT, -- free-text reference to the source (e.g. message id or commit)
+  supersedes INTEGER REFERENCES findings(id),
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  archived_at INTEGER -- set when archived; NULL while active
 );

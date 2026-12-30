@@ -20,6 +20,8 @@ export interface AgentChannel {
   /** `requestId` is for durable workers: the same ID always gets the same run. Returns the stop reason. */
   prompt(text: string, timeoutMs: number, requestId?: string): Promise<string>;
   kill(): void;
+  /** Harnesses that can be steered: bring a message to a running turn at once. Others leave it to the next turn. */
+  steer?(text: string): Promise<void>;
   /** Durable workers only: after `initialize`, the runs the storage holds that no turn finished, and how to end them. */
   unfinished?: number;
   abort?(): Promise<number>;
@@ -136,6 +138,11 @@ export class AcpAgent implements AgentChannel {
     catch (e) { if (this.exited) throw e; return false; }
     this.sessionId = sessionId;
     return true;
+  }
+
+  /** Bring a message into the open turn. Fails when the agent does not take it; the turn itself is never touched. */
+  async steer(text: string): Promise<void> {
+    await this.request('session/steer', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] }, 10_000);
   }
 
   async prompt(text: string, timeoutMs: number): Promise<string> {
