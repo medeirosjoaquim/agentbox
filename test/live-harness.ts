@@ -47,6 +47,8 @@ export type LiveSpec = {
   optIn: string;
   /** Default results file, relative to the working directory. Override with `${optIn}_REPORT`. */
   resultsFile: string;
+  /** The entry file under test/, e.g. codex-live.ts: what the skip message tells the human to run. */
+  entryFile: string;
   /** The agent's name in the plan, also the VM's name. */
   agentName: string;
   configs: LiveConfig[];
@@ -152,7 +154,8 @@ async function oneConfiguration(spec: LiveSpec, config: LiveConfig, storeName: s
   try {
     mkdirSync(cfg.repo!.path, { recursive: true });
     const git = (args: string[]) => sh('git', ['-C', cfg.repo!.path, '-c', 'user.name=live', '-c', 'user.email=live@agentbox', ...args]);
-    git(['init', '-q', '-b', 'main']);
+    git(['init', '-q']);
+    git(['symbolic-ref', 'HEAD', 'refs/heads/main']); // git 2.25 has no init -b
     writeFileSync(join(cfg.repo!.path, 'README.md'), `disposable repo for the live ${AGENT} check\n`);
     git(['add', 'README.md']);
     git(['commit', '-qm', 'seed']);
@@ -275,7 +278,7 @@ async function oneConfiguration(spec: LiveSpec, config: LiveConfig, storeName: s
 /** What the entry file prints when not opted in. */
 export function skipped(spec: LiveSpec) {
   return `Live check skipped. It spends real model turns in a real VM; opt in explicitly:
-  ${spec.optIn}=1 node test/${spec.agentName}-live.ts
+  ${spec.optIn}=1 node test/${spec.entryFile}
 Needs: the msb CLI, a built image (npm run cli -- build) and a stored key (npm run cli -- login ${spec.configs.map((c) => c.id).join(' | ')}).
 Variables: ${spec.configs.map((c) => `${spec.optIn}_STORE_${c.id.toUpperCase()} (default "${c.store}")`).join(', ')}, ${spec.optIn}_REPORT (results file, default ${spec.resultsFile}), ${spec.optIn}_BUDGET_MS (default 30 min).`;
 }

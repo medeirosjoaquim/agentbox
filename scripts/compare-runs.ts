@@ -63,16 +63,13 @@ const freePort = () => new Promise<number>((ok) => {
   probe.listen(0, '127.0.0.1', () => { const { port } = probe.address() as { port: number }; probe.close(() => ok(port)); });
 });
 
-/** Runs git in `dir` and fails loudly: a repository that silently never came to be makes every later step fail elsewhere. */
-const git = (dir: string, args: string[]) => {
-  const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
-  if (r.status !== 0) throw new Error(`git ${args.join(' ')} in ${dir}: ${r.stderr.trim() || r.stdout.trim()}`);
-};
-/** `git init` on a named branch, on any git: `init -b` exists only since 2.28, so the branch is set by hand. */
-const gitInit = (dir: string, branch = 'main') => {
-  git(dir, ['init', '-q']);
-  git(dir, ['symbolic-ref', 'HEAD', `refs/heads/${branch}`]);
-};
+/** A repository whose first branch is `main`, on any git: 2.25 has no `init -b`, so the HEAD reference is set after the init. */
+function gitInit(cwd: string) {
+  for (const args of [['init', '-q'], ['symbolic-ref', 'HEAD', 'refs/heads/main']]) {
+    const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+    if (r.status !== 0) throw new Error(`git ${args.join(' ')} in ${cwd} failed: ${r.stderr}`);
+  }
+}
 
 /** The scripted agents' working directory: a throwaway git repo, so GITWRITE can commit there. */
 const workDir = (dir: string) => {
@@ -88,8 +85,8 @@ const srcRepo = (dir: string) => {
   mkdirSync(src);
   gitInit(src);
   writeFileSync(join(src, 'README'), 'project\n');
-  git(src, ['add', '.']);
-  git(src, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init']);
+  spawnSync('git', ['add', '.'], { cwd: src });
+  spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init'], { cwd: src });
   return src;
 };
 

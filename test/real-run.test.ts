@@ -12,7 +12,8 @@ test('real run: the plan is tight, ends in a reviewed PR, and writes only to a c
   after(() => rmSync(dir, { recursive: true, force: true }));
   // A local repository stands in for the real one: the plan only clones it.
   const origin = join(dir, 'origin');
-  execFileSync('git', ['init', '-q', '-b', 'main', origin]);
+  execFileSync('git', ['init', '-q', origin]);
+  execFileSync('git', ['-C', origin, 'symbolic-ref', 'HEAD', 'refs/heads/main']); // git 2.25 has no init -b
   execFileSync('git', ['-C', origin, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init']);
   execFileSync('git', ['-C', origin, 'remote', 'add', 'origin', 'https://github.com/example/project.git']);
   const plan = realPlan({ repo: origin, harness: 'kimi', spec: DEFAULT_SPEC, minutes: 30, dir });
