@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -2024,4 +2025,115 @@ test('from your own MCP client: spawn, inspect, pin, steer, cancel, drain and re
   assert.match((await human.call('remove_agent', { name: 'coder' })).text, /not a spawned agent/);
   assert.deepEqual(store.spawned(), []);
   } finally { await human.close(); }
+});
+
+test('pause after a turn lets it finish; pause now cuts the turn off without blame, and resume delivers what it read once', async (t) => {
+  const log = t.mock.method(console, 'log', () => {});
+  const { store, scheduler, file } = await filedHub({ ...solo, port: port++, maxAttempts: 1 });
+  const human = await humanClient(file);
+  const lines = () => log.mock.calls.map((c) => String(c.arguments[0]));
+  const coder = () => scheduler.progress().find((p) => p.name === 'coder')!;
+  try {
+    // After its turn: the task is finished as if nothing had happened. Then the agent rests.
+    const calm = store.createTask({ title: 'calm', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
+    await until(() => store.task(calm)!.prepared === 1);
+    assert.match((await human.call('pause_agent', { name: 'coder' })).text, /"state": "paused"/);
+    await until(() => store.task(calm)!.status === 'done');
+    assert.equal(store.task(calm)!.summary, 'ok');
+    await until(() => !scheduler.worker('coder').busy);
+    assert.equal(stateOf(scheduler, 'coder'), 'paused');
+    assert.equal(store.turnsLastHour('coder'), 1);
+    assert.ok(lines().includes('[coder] pausing after its turn'));
+    assert.ok(lines().some((l) => l.startsWith('[coder] turn ended (end_turn)')));
+
+    // Now: the agent has read a message and hangs. The turn is cut off and excused; the message is unread again.
+    await human.call('resume_agent', { name: 'coder' });
+    const stuck = store.createTask({ title: 'stuck', spec: 'INBOX-HANG', role: 'coder', createdBy: 'human' });
+    await until(() => store.task(stuck)!.prepared === 1);
+    store.send({ from: 'human', to: 'coder', body: 'read me twice: once in vain', taskId: null });
+    await until(() => !store.hasUnread('coder')); // read with inbox
+    assert.match((await human.call('pause_agent', { name: 'coder', now: true })).text, /"state": "paused"/);
+    await until(() => !scheduler.worker('coder').busy);
+    assert.equal(store.task(stuck)!.status, 'running');
+    assert.equal(store.task(stuck)!.attempts, 0); // not its fault, so not an attempt
+    assert.ok(store.hasUnread('coder'));
+    assert.equal(coder().last_error, null);
+    assert.equal(coder().unread, true);
+    assert.ok(lines().includes('[coder] paused by the human, its turn cut off'));
+    assert.ok(!lines().some((l) => l.includes('error')));
+    const turns = store.turnsLastHour('coder');
+    await pause(300); // many ticks
+    assert.equal(store.turnsLastHour('coder'), turns); // no turn while paused, however much waits
+    assert.equal(stateOf(scheduler, 'coder'), 'paused');
+
+    // Resume: one turn, with the message, once.
+    assert.match((await human.call('resume_agent', { name: 'coder' })).text, /"unread": true/);
+    await until(() => !store.hasUnread('coder'));
+    await until(() => store.turnsLastHour('coder') === turns + 1);
+    await pause(300);
+    assert.equal(store.turnsLastHour('coder'), turns + 1);
+    assert.equal(store.task(stuck)!.attempts, 0);
+    assert.equal(coder().paused, false);
+    assert.equal(store.isPaused('coder'), false);
+    await scheduler.cancel(stuck, 'enough');
+  } finally { await human.close(); }
+});
+
+test('from the CLI: a paused agent gets no turn and its mail waits; an unknown name is refused', async () => {
+  const { store, scheduler, cli } = await filedHub({ ...solo, port: port++ });
+  const ok = (r: { code: number | null; stdout: string; stderr: string }) => { assert.equal(r.code, 0, r.stderr); return r.stdout; };
+  const turns = store.turnsLastHour('coder');
+  assert.equal(ok(await cli('pause', 'coder')), 'coder: paused\n');
+  assert.equal(stateOf(scheduler, 'coder'), 'paused');
+  ok(await cli('send', 'coder', 'first note'));
+  assert.match(ok(await cli('send', 'coder', 'second note')), /^Sent to coder\. It is paused and reads it once resumed\.\n$/);
+  await pause(300);
+  assert.equal(store.turnsLastHour('coder'), turns);
+  assert.equal(store.recentMessages().filter((m) => m.recipient === 'coder' && m.read_at === null).length, 2);
+  const list = ok(await cli('agents'));
+  assert.match(list, /'coder'\s+│[^\n]*'paused'[^\n]*│\s*true\s+│\s*true\s+│/); // paused, with mail waiting
+  const ghost = await cli('pause', 'ghost');
+  assert.equal(ghost.code, 1);
+  assert.match(ghost.stderr, /No agent "ghost"\./);
+  assert.match(ok(await cli('resume', 'coder')), /^coder: (idle|asleep|working), reading the mail that waited\n$/);
+  await until(() => !store.hasUnread('coder'));
+  await until(() => store.turnsLastHour('coder') === turns + 1);
+  assert.equal(stateOf(scheduler, 'coder') !== 'paused', true);
+});
+
+test('a pause outlives a hub restart, and nothing it was sent is read until it is resumed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'restart-'));
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ ...solo, port: port++, tickMs: 20 }));
+  const store = new Store(join(dir, 'hub.db'));
+  const cli = cliWith(join(dir, 'hub.config.json'));
+  const up = async () => {
+    const run = hubProcess(dir, process.env.PATH!);
+    await until(() => existsSync(join(dir, 'hub.db.operator')) && run.code() === null);
+    return run;
+  };
+  const first = await up();
+  const out = await cli('pause', 'coder');
+  assert.equal(out.code, 0, out.stderr);
+  assert.equal(out.stdout, 'coder: paused\n');
+  const turns = store.turnsLastHour('coder');
+  await cli('send', 'coder', 'wait for me');
+  assert.ok(store.isPaused('coder'));
+  await first.signal('SIGINT');
+
+  // A new hub reads the pause, and the mail is still there, unread.
+  const again = await up();
+  await pause(600); // plenty of ticks
+  assert.equal(store.turnsLastHour('coder'), turns);
+  assert.ok(store.hasUnread('coder'));
+  const agents = await cli('agents');
+  assert.match(agents.stdout, /'coder'\s+│[^\n]*'paused'[^\n]*│\s*true\s+│\s*true\s+│/);
+  const back = await cli('resume', 'coder');
+  assert.equal(back.code, 0, back.stderr);
+  assert.match(back.stdout, /^coder: \w+, reading the mail that waited\n$/);
+  await until(() => store.turnsLastHour('coder') === turns + 1);
+  await until(() => !store.hasUnread('coder'));
+  await pause(300);
+  assert.equal(store.turnsLastHour('coder'), turns + 1); // once
+  await again.signal('SIGINT');
+  assert.equal(existsSync(join(dir, 'hub.db.operator')), false); // a stale key would look like another hub
 });
