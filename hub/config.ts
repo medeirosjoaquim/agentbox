@@ -108,12 +108,25 @@ const Config = z.object({
   replyTimeoutMs: z.number().default(15 * 60_000),
   maxAttempts: z.number().int().default(3),
   maxTurnsPerHour: z.number().int().default(30),
+  /** What one run may spend, counted over every agent, lead included. Omitted means no limit. `cost` is kept as a ceiling
+   * the hub cannot measure: it is reported as unknown, never as spent. */
+  limits: z.object({
+    turns: z.number().int().positive().optional(),
+    minutes: z.number().positive().optional(),
+    cost: z.number().positive().optional(),
+  }).strict().optional(),
   maxMessagesPerTask: z.number().int().default(30),
+  /** Taskless messages two agents send each other in a row, each a reply to the previous one, before the hub ends the loop. */
+  maxReplyLoop: z.number().int().default(6),
   /** Kinds of agent the orchestrator may spawn. */
   harnesses: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]*$/), Harness).default({}),
   /** Which harness leads. It plans, spawns agents, hands out tasks and reports to you. */
   orchestrator: z.string().optional(),
   maxSpawned: z.number().int().default(4),
+  /** How long a finding stays in the prompts. After that the hub archives it; it stays searchable. 0 keeps them all. */
+  findingsRetentionDays: z.number().int().min(0).default(30),
+  /** Current findings at most. Archived ones are not counted: they take no room in a prompt. */
+  maxFindings: z.number().int().min(1).default(200),
   /** Wake the orchestrator if work is open and nothing has happened for this long. */
   checkInMs: z.number().default(20 * 60_000),
   /** Operators may define personality profiles here. Each agent may reference one by id. */
@@ -139,6 +152,8 @@ export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orches
 export type BotConfig = z.infer<typeof Config>['bots'][number];
 export type ProfileConfig = z.infer<typeof Profile>;
 export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: AgentConfig[] };
+export const budgetLimits = (cfg: HubConfig): import('./store.ts').RunLimits =>
+  ({ turns: cfg.limits?.turns ?? null, timeMs: cfg.limits?.minutes === undefined ? null : Math.round(cfg.limits.minutes * 60_000), cost: cfg.limits?.cost ?? null });
 
 export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string): AgentConfig =>
   ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness });
