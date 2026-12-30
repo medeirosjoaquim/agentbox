@@ -101,6 +101,17 @@ export function heartbeatStatus(a: AgentConfig, now = Date.now()): string {
   return due === null ? 'disabled' : `next heartbeat at ${zoneTime(due, a.heartbeat?.timezone).text}${a.heartbeat?.timezone ? ` (${a.heartbeat.timezone})` : ''}`;
 }
 
+/** What `status` shows instead of the next due time while the operator has the agent's heartbeat paused or disabled. */
+export function heartbeatControlLine(ctl: { state: string; paused_until: number | null } | null, tz: string | undefined, now: number): string | null {
+  if (ctl?.state === 'disabled') return 'heartbeat disabled';
+  if (ctl?.state === 'paused' && ctl.paused_until !== null && ctl.paused_until > now)
+    return `heartbeat paused until ${zoneTime(ctl.paused_until, tz).text}${tz ? ` (${tz})` : ''}`;
+  return null;
+}
+
+/** The prompt of one heartbeat turn. */
+const heartbeatPrompt = (a: AgentConfig) => `${RULES}\n\nHeartbeat check: ${a.heartbeat!.purpose}\nThis is a scheduled check, not a task. If there is nothing to do, end your turn without sending anything.`;
+
 const formatMail = (mail: Delivery[]) =>
   mail.map((m) => {
     const details = [`message ${m.id}`, m.task_id ? `task ${m.task_id}` : '', m.delivery_id ? `delivery ${m.delivery_id}` : '', m.reply_to ? `re: ${m.reply_to}` : ''].filter(Boolean).join(', ');
@@ -259,7 +270,7 @@ export class Scheduler {
         last_error: w.lastError,
         last_activity_at: activity.get(w.cfg.name)?.last_activity_at ?? null,
         last_progress: activity.get(w.cfg.name)?.last_progress ?? 'unknown',
-        heartbeat: heartbeatStatus(w.cfg),
+        heartbeat: heartbeatControlLine(this.store.heartbeatControl(w.cfg.name), w.cfg.heartbeat?.timezone, this.now()) ?? heartbeatStatus(w.cfg, this.now()),
         paused: w.paused,
         unread: this.store.hasUnread(w.cfg.name),
       };
@@ -426,13 +437,21 @@ export class Scheduler {
       // Over its hourly limit is decided, and said, by nextJob: it takes nothing from the run.
       const over = this.store.turnsLastHour(w.cfg.name) >= this.cfg.maxTurnsPerHour;
       if (!over && !this.hasWork(w)) {
+        // A manual wake from the operator runs one heartbeat turn now, even while the heartbeat is paused or disabled.
+        const wake = this.wakeDue(w);
+        if (wake === 'turn') {
+          try { this.launch(w, { prompt: HEARTBEAT_PROMPT(w.cfg.heartbeat!.purpose) }, this.store.reserveTurn(w.cfg.name), this.now()); }
+          catch (e) { w.runPaused = true; this.tellRunPaused((e as Error).message); }
+          continue;
+        }
+        if (wake === 'checkin') continue; // the orchestrator was waked: its check-in ran
         // A heartbeat turn is a turn like any other: it takes from the run's budget, and waits while that is spent.
         if (this.heartbeatDue(w)) {
           try { this.launch(w, { prompt: HEARTBEAT_PROMPT(w.cfg.heartbeat!.purpose) }, this.store.reserveTurn(w.cfg.name), this.now()); }
           catch (e) { w.runPaused = true; this.tellRunPaused((e as Error).message); }
           continue;
         }
-        if (w.cfg.orchestrator) { this.heartbeat(w); this.checkIn(w); }
+        if (w.cfg.orchestrator) this.heartbeat(w); // the check-in itself runs inside, gated by the operator control and the due time
         this.maybeSleep(w);
         continue;
       }
@@ -443,7 +462,7 @@ export class Scheduler {
       }
       w.runPaused = false;
       const spentAt = Date.now();
-      if (w.cfg.orchestrator) { this.heartbeat(w); this.checkIn(w); }
+      if (w.cfg.orchestrator) this.heartbeat(w); // the check-in itself runs inside, gated by the operator control and the due time
       const job = this.nextJob(w);
       if (!job) { if (reserved) this.store.unreserveTurn(reserved.id); if (!w.busy) this.maybeSleep(w); continue; } // busy: a give-up is reading its VM
       this.launch(w, job, reserved, spentAt);
@@ -489,15 +508,18 @@ export class Scheduler {
 
   /**
    * A heartbeat turn for an agent that has nothing else to do. A due heartbeat that may not run now is skipped and
-   * rescheduled: paused by the hourly limit, waiting on the human, its run budget spent, or its VM not set up.
-   * A heartbeat counts as a turn like any other, so the hourly limit applies to it.
+   * rescheduled: disabled or paused by the operator, paused by the hourly limit, waiting on the human, its run
+   * budget spent, or its VM not set up. A heartbeat counts as a turn like any other, so the hourly limit applies to it.
    */
   private heartbeatDue(w: Worker): boolean {
     if (!w.heartbeatDue || this.now() < w.heartbeatDue || !w.cfg.heartbeat) return false;
     const { name } = w.cfg;
     const task = this.store.currentTask(name);
     const budget = w.cfg.heartbeat.maxTurnsPerRun;
-    const why = w.unmade ? 'waiting for its VM'
+    const ctl = this.heartbeatCtl(w);
+    const why = ctl?.state === 'disabled' ? 'disabled'
+      : ctl?.state === 'paused' ? `paused until ${zoneTime(ctl.paused_until!, w.cfg.heartbeat?.timezone).text}`
+      : w.unmade ? 'waiting for its VM'
       : this.store.turnsLastHour(name) >= this.cfg.maxTurnsPerHour ? 'paused (hourly limit)'
       : task?.status === 'waiting' && task.waiting_on === 'human' ? 'waiting on the human'
       : budget > 0 && w.heartbeats >= budget ? 'run budget spent' : null;
@@ -507,6 +529,28 @@ export class Scheduler {
     // A heartbeat that sends nothing is a valid no-op: the hub notifies nobody about it, either way.
     w.heartbeats++;
     return true;
+  }
+
+  /** The operator's control of an agent's heartbeats; a pause past its time is over, and cleared. */
+  private heartbeatCtl(w: Worker) {
+    const ctl = this.store.heartbeatControl(w.cfg.name);
+    if (ctl?.state === 'paused' && (ctl.paused_until === null || ctl.paused_until <= this.now())) {
+      this.store.setHeartbeatControl(w.cfg.name, 'on', null);
+      return null;
+    }
+    return ctl;
+  }
+
+  /**
+   * A manual wake requested through the CLI or the human's MCP client: one heartbeat turn now for an agent with a
+   * heartbeat, a check-in now for the orchestrator — even while the heartbeat is paused or disabled. The schedule
+   * stays as it is, and the per-agent run cap (maxTurnsPerRun) is not spent on it. The request waits in the database
+   * until the hub is free to act on it, and is consumed exactly once.
+   */
+  private wakeDue(w: Worker): 'turn' | 'checkin' | null {
+    if (!this.store.takeHeartbeatWake(w.cfg.name)) return null;
+    if (w.cfg.orchestrator) { this.checkIn(w); return 'checkin'; }
+    return w.cfg.heartbeat ? 'turn' : null;
   }
 
   /** The agent called a hub tool: a sign of life. */
@@ -565,6 +609,8 @@ export class Scheduler {
     if (now < w.dueAt) return; // not due yet; mail wakes it, that turn is the heartbeat
     if (this.store.hasUnread(w.cfg.name)) { this.reschedule(w, now + this.cfg.tickMs); return; } // the mail turn is the heartbeat; next tick fires the check-in
     this.reschedule(w, now + this.cfg.checkInMs);
+    const ctl = this.heartbeatCtl(w);
+    if (ctl?.state === 'disabled' || ctl?.state === 'paused') return; // the operator switched its heartbeat off
     this.checkIn(w);
   }
 

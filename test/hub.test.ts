@@ -5917,3 +5917,102 @@ test('after a restart an urgent message that was still queued is unread again an
   assert.deepEqual(again.takeUnread('reviewer', again.recordTurn('reviewer')), []); // once
   again.close();
 });
+
+
+// --- Heartbeat operator control (#174): disable, pause and wake; the state in status ---
+/** A hub with one triage agent on a heartbeat, with the CLI and the human's MCP client pointed at its database. */
+async function ctlHub() {
+  const dir = mkdtempSync(join(tmpdir(), 'hbctl-'));
+  const file = join(dir, 'c.json');
+  const agents = [agent('triage', { heartbeat: { intervalMinutes: 1, purpose: 'triage new issues' } })];
+  writeFileSync(file, JSON.stringify({ db: 'hub.db', agents }));
+  const { store, cfg, scheduler } = await hub({ db: join(dir, 'hub.db'), agents });
+  const env = { ...process.env as Record<string, string>, HUB_CONFIG: file };
+  const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args], { env, encoding: 'utf8' });
+  const c = new Client({ name: 't', version: '0' });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [fileURLToPath(new URL('../hub/mcp.ts', import.meta.url))], stderr: 'ignore', env }));
+  const call = async (name: string, args = {}) => ((await c.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
+  let closed = false;
+  const close = () => { if (!closed) { closed = true; c.close().catch(() => {}); } };
+  after(close); // a failed assertion must not leave the stdio client open and keep the runner alive
+  const worker = () => (scheduler as unknown as { workers: { heartbeatDue?: number; heartbeats: number }[] }).workers[0]!;
+  const due = (ms = -1) => { worker().heartbeatDue = Date.now() + ms; };
+  const turns = () => store.turnsLastHour('triage');
+  const settled = async () => { await sleep(150); }; // several ticks
+  return { store, cfg, scheduler, cli, call, close: () => c.close(), due, turns, settled, worker };
+}
+
+test('heartbeat control: a paused or disabled agent never gets a scheduled turn; it resumes on its own', async () => {
+  const { store, cli, call, due, turns, settled, close } = await ctlHub();
+  // The CLI pauses: the state is kept in the database, and no scheduled turn fires while it lasts.
+  assert.match(cli('heartbeat', 'triage', 'pause', '30').stdout, /heartbeat paused for 30 min/);
+  due();
+  await settled();
+  assert.equal(turns(), 0);
+  assert.equal(store.heartbeatControl('triage')!.state, 'paused');
+  // The human's MCP client disables: still no scheduled turn.
+  assert.match(await call('heartbeat', { agent: 'triage', action: 'disable' }), /heartbeat disabled/);
+  due();
+  await settled();
+  assert.equal(turns(), 0);
+  // Enabling through the MCP client brings the scheduled turn back.
+  assert.match(await call('heartbeat', { agent: 'triage', action: 'enable' }), /heartbeat on/);
+  due();
+  await until(() => turns() === 1);
+  await settled();
+  // Unknown agents and a pause without minutes are refused.
+  assert.equal(cli('heartbeat', 'nope', 'pause', '5').status, 1);
+  assert.match(await call('heartbeat', { agent: 'nope', action: 'wake' }), /Unknown agent/);
+  assert.match(await call('heartbeat', { agent: 'triage', action: 'pause' }), /needs minutes/);
+  await close();
+});
+
+test('heartbeat control: a pause that has passed is over', async () => {
+  const { store, due, turns } = await ctlHub();
+  store.setHeartbeatControl('triage', 'paused', Date.now() - 1);
+  due();
+  await until(() => turns() === 1);
+  assert.equal(store.heartbeatControl('triage')!.state, 'on'); // the hub cleared the expired pause
+});
+
+test('heartbeat control: a manual wake runs one turn now without moving the schedule, even while paused', async () => {
+  const { store, cli, due, turns, settled, worker } = await ctlHub();
+  store.setHeartbeatControl('triage', 'paused', Date.now() + 60_000);
+  due(60_000); // a scheduled turn far out
+  const scheduledFor = worker().heartbeatDue;
+  assert.match(cli('heartbeat', 'triage', 'wake').stdout, /one heartbeat turn runs/);
+  await until(() => turns() === 1);
+  await settled();
+  assert.equal(turns(), 1); // exactly one: the scheduled turn is not behind it
+  assert.equal(worker().heartbeatDue, scheduledFor); // the wake did not move the schedule
+  assert.equal(store.heartbeatControl('triage')!.state, 'paused'); // nor the pause
+});
+
+test('heartbeat control: a disabled orchestrator gets no scheduled check-in; a wake still runs one', async () => {
+  const clock = fakeClock();
+  const interval = 1000;
+  const h = await hub({ ...led, checkInMs: interval }, clock.now);
+  h.store.createTask({ title: 'open', spec: 'x', role: 'nobody', createdBy: 'human' }); // a check-in has something to say
+  h.store.setHeartbeatControl('orchestrator-fake', 'disabled', null);
+  const firstDue = h.store.heartbeatDue('orchestrator-fake');
+  clock.set(clock.now() + interval + 1);
+  await until(() => (h.store.heartbeatDue('orchestrator-fake') ?? 0) > firstDue!); // the schedule moves on, gated
+  assert.equal(checkIns(h.store), 0); // disabled: no scheduled turn
+  const due = h.store.heartbeatDue('orchestrator-fake');
+  h.store.requestHeartbeatWake('orchestrator-fake');
+  await until(() => checkIns(h.store) === 1); // the wake runs one anyway
+  assert.equal(h.store.heartbeatDue('orchestrator-fake'), due); // without moving the persisted schedule
+});
+
+test('heartbeat control: status shows on, paused until and disabled, with the next due time', async () => {
+  const { store, scheduler, cli, call, close } = await ctlHub();
+  const line = () => scheduler.progress().find((p) => p.name === 'triage')!.heartbeat;
+  assert.match(line(), /^next heartbeat at \d\d:\d\d$/); // on: the next due time, no zone configured
+  store.setHeartbeatControl('triage', 'paused', Date.now() + 30 * 60_000);
+  assert.match(line(), /^heartbeat paused until \d\d:\d\d$/);
+  store.setHeartbeatControl('triage', 'disabled', null);
+  assert.equal(line(), 'heartbeat disabled');
+  assert.match(await call('status'), /"heartbeat": "heartbeat disabled"/); // the human's MCP client agrees
+  assert.match(cli('status').stdout, /heartbeat disabled/); // and the CLI
+  await close();
+});

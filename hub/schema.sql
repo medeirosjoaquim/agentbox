@@ -175,6 +175,16 @@ CREATE TABLE IF NOT EXISTS heartbeats (
   occurrences INTEGER NOT NULL DEFAULT 0
 );
 
+-- Operator control of an agent's heartbeat turns (#67): 'on', 'paused' (no scheduled turns until paused_until, ms)
+-- or 'disabled'. `wake` is a pending manual-wake request the running hub consumes; written by the CLI and the
+-- human's MCP client, read by the hub.
+CREATE TABLE IF NOT EXISTS heartbeat_control (
+  name TEXT PRIMARY KEY,
+  state TEXT NOT NULL DEFAULT 'on' CHECK (state IN ('on', 'paused', 'disabled')),
+  paused_until INTEGER,
+  wake INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS spawned (
   name TEXT PRIMARY KEY,
   harness TEXT NOT NULL,
