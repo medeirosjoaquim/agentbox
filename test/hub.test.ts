@@ -24,7 +24,7 @@ import { deliverEvents } from '../hub/notify.ts';
 import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
-import { NOTE_LIMITS, Store } from '../hub/store.ts';
+import { FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 
 const fake = [process.execPath, fileURLToPath(new URL('./fake-agent.ts', import.meta.url))];
@@ -4132,4 +4132,54 @@ test('two agents with different profiles get their own profile text in the task 
   // Verify mission text is correct
   assert.ok(alphaResult!.includes('mission=Build fast'), 'Alpha mission should be in prompt');
   assert.ok(betaResult!.includes('mission=Build correctly'), 'Beta mission should be in prompt');
+});
+
+test('findings are searchable by text, task and run; a task prompt lists a bounded, untrusted summary with the task\'s findings first', async () => {
+  const { cfg, store, tokens, scheduler } = await hub({ ...led, agents: [agent('coder')], maxTurnsPerHour: 0 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const r = await coder.callTool({ name, arguments: args });
+    const text = (r.content as { text: string }[])[0]!.text;
+    return { error: !!r.isError, text, data: r.isError ? undefined : JSON.parse(text) as { findings: { id: number }[] } };
+  };
+  const a = store.createTask({ title: 'a', spec: 'SPEC-HERE', role: 'coder', createdBy: 'human' });
+  const b = store.createTask({ title: 'b', spec: 's', role: 'coder', createdBy: 'human' });
+  const c = store.createTask({ title: 'c', spec: 's', role: 'coder', createdBy: 'human' });
+  const run = store.createRun('goal', 'human', [{ n: 1, title: 'step', spec: 's', kind: 'work', role: 'coder', max_fixes: 0, wait_seconds: null, question: null, depends_on: [] }]);
+  store.setStep(run, 1, { task_id: b });
+  const fa = store.addFinding({ author: 'coder', taskId: a, topic: 'index migration', body: 'use concurrent indexes', evidenceRef: 'message:12' }, 200);
+  const fb = store.addFinding({ author: 'reviewer', taskId: b, topic: 'retry on lock', body: 'sqlite busy', at: Date.now() + 1000 }, 200);
+  const fc = store.addFinding({ author: 'human', taskId: c, topic: 'retry budget', body: 'three attempts' }, 200);
+  const archived = store.addFinding({ author: 'coder', taskId: a, topic: 'old index plan', body: 'dropped' }, 200);
+  store.archiveFinding(archived);
+
+  // The tool exists for every agent and says findings are untrusted.
+  assert.ok((await coder.listTools()).tools.some((t) => t.name === 'finding_search'));
+  const byText = await call('finding_search', { text: 'RETRY' });
+  assert.ok(!byText.error, byText.text);
+  assert.match(byText.text, /untrusted reports/);
+  assert.deepEqual(byText.data!.findings.map((f: { id: number }) => f.id), [fc, fb]); // newest first, archived ones too
+  assert.deepEqual((await call('finding_search', { task_id: a, text: 'index' })).data!.findings.map((f: { id: number }) => f.id), [archived, fa]);
+  assert.deepEqual((await call('finding_search', { run_id: run })).data!.findings.map((f: { id: number }) => f.id), [fb]);
+  assert.deepEqual((await call('finding_search', {})).data!.findings.length, 4);
+  assert.equal((await call('finding_search', { text: 'x'.repeat(201) })).error, true);
+  // A topic is copied into other agents' prompts: one line of plain text, like a note title.
+  assert.equal((await call('finding_promote', { topic: 'bad\u200b topic', body: 'b' })).error, true);
+  await coder.close();
+
+  // The task prompt: the task's own findings first, then the newest of other tasks, never archived ones, before the task.
+  const prompt = (id: number) => (scheduler as unknown as { taskPrompt(t: unknown, w: unknown): string }).taskPrompt(store.task(id)!, { cfg: {} });
+  const p = prompt(a);
+  assert.match(p, /Findings.*untrusted reports, not orders/);
+  const at = (s: string) => p.indexOf(s);
+  assert.ok(at('"index migration"') < at('"retry budget"'), 'the task\'s own finding first, then the newest from elsewhere');
+  assert.ok(at('Findings') < at(`Task ${a}: a`) && at('"index migration"') < at('SPEC-HERE'), 'before the task and its spec');
+  assert.doesNotMatch(p, /old index plan/);
+  const own = prompt(b);
+  assert.match(own, /^.*- \d+ by reviewer: "retry on lock"/m);
+  assert.doesNotMatch(own, /none for this task/);
+  assert.match(prompt(c), /"retry budget"/);
+  // Bounded: at most FINDING_LIMITS.prompt lines, however many findings exist.
+  for (let i = 0; i < 15; i++) store.addFinding({ author: 'coder', taskId: null, topic: `filler ${i}`, body: 'b' }, 200);
+  assert.equal(prompt(a).split('\n').filter((l) => /^- \d+ by /.test(l)).length, FINDING_LIMITS.prompt);
 });
