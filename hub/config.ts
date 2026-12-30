@@ -109,8 +109,12 @@ const Config = z.object({
   checkInMs: z.number().default(20 * 60_000),
   /** Agents that always exist, besides the orchestrator. */
   agents: z.array(Agent).default([]),
+  /** Service bots: scripts that read their inbox and reply over the loopback bot endpoint (hub/bots.ts). */
+  bots: z.array(z.object({ name: z.string().regex(/^[a-z][a-z0-9-]{0,20}$/), role: z.string().regex(/^[a-z][a-z0-9-]{0,20}$/) })).default([]),
 }).refine((c) => new Set(c.agents.map((a) => a.name)).size === c.agents.length, 'agent names must be unique')
   .refine((c) => !c.agents.some((a) => a.name === 'human' || a.name === 'hub'), '"human" and "hub" are reserved names')
+  .refine((c) => new Set(c.bots.map((b) => b.name)).size === c.bots.length, 'bot names must be unique')
+  .refine((c) => !c.bots.some((b) => c.agents.some((a) => a.name === b.name) || b.name === 'human' || b.name === 'hub'), 'a bot cannot reuse an agent or reserved name')
   .refine((c) => !c.github.autoPrAfter || c.repo, 'github.autoPrAfter needs `repo`')
   .refine((c) => !c.orchestrator || c.harnesses[c.orchestrator], '`orchestrator` must name one of `harnesses`')
   .refine((c) => c.orchestrator || c.agents.length, 'set `orchestrator`, or list at least one agent')
@@ -120,6 +124,7 @@ const Config = z.object({
 
 /** `harness` is set by the hub for agents made from a harness; agents listed in `agents` have none. */
 export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean; harness?: string };
+export type BotConfig = z.infer<typeof Config>['bots'][number];
 export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: AgentConfig[] };
 
 export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string): AgentConfig =>

@@ -3,6 +3,7 @@ import { canSteer } from './agents.ts';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
+import type { Bots } from './bots.ts';
 import type { AgentConfig, HubConfig } from './config.ts';
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
@@ -19,14 +20,14 @@ const ok = (data: unknown) => ({
 });
 const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
 
-export type HubDeps = { cfg: HubConfig; store: Store; tokens: Tokens; scheduler: Scheduler; fleet: Fleet; repo?: Repo };
+export type HubDeps = { cfg: HubConfig; store: Store; tokens: Tokens; scheduler: Scheduler; fleet: Fleet; repo?: Repo; bots: Bots };
 
 /** The tools one agent sees. `me` comes from its token, never from tool input. */
-function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDeps) {
+function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }: HubDeps) {
   const mcp = new McpServer({ name: 'hub', version: '0.1.0' });
 
-  mcp.registerTool('list_agents', { description: 'List the agents you can message, with their roles.' }, async () =>
-    ok([...cfg.agents.map(({ name, role }) => ({ name, role })), { name: 'human', role: 'owner' }]));
+  mcp.registerTool('list_agents', { description: 'List the agents and bots you can message, with their roles.' }, async () =>
+    ok([...cfg.agents.map(({ name, role }) => ({ name, role })), ...bots.list().map(({ name, role }) => ({ name, role, bot: true })), { name: 'human', role: 'owner' }]));
 
   mcp.registerTool('get_task', {
     description: 'Read a task, including its result. Omit id for your current task.',
@@ -164,7 +165,7 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
   }, async ({ to, body, wait_for_reply, reply_to, urgent }) => {
     if (to === me.name) return fail('You cannot message yourself.');
     if (urgent && to === 'human') return fail('The human reads every message; urgent is for agents.');
-    if (to !== 'human' && !cfg.agents.some((a) => a.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
+    if (to !== 'human' && !cfg.agents.some((a) => a.name === to) && !bots.list().some((b) => b.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
     const task = store.currentTask(me.name);
     if (task && store.messagesOnTask(task.id) >= cfg.maxMessagesPerTask)
       return fail('Message limit for this task reached. Finish it, or call finish_task with status "failed".');
@@ -222,7 +223,7 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
 }
 
 /** Extra tools for the orchestrator. Limits are enforced here, not in its prompt. */
-function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fleet }: Omit<HubDeps, 'tokens' | 'repo'>) {
+function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fleet }: Omit<HubDeps, 'tokens' | 'repo' | 'bots'>) {
   const attempt = async (fn: () => unknown) => {
     try { return ok(await fn()); } catch (e) { return fail((e as Error).message); }
   };

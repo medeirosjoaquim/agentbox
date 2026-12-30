@@ -447,6 +447,16 @@ export class Store {
       return mail;
     });
   }
+  /** Take only the unread messages of one room (task). Other rooms stay unread. */
+  takeUnreadForTask(to: string, taskId: number, then?: (mail: Message[]) => void) {
+    return this.tx(() => {
+      const mail = this.all<Message>(
+        'UPDATE messages SET read_at = unixepoch() WHERE recipient = ? AND read_at IS NULL AND task_id = ? RETURNING *', to, taskId)
+        .sort((a, b) => a.id - b.id);
+      then?.(mail);
+      return mail;
+    });
+  }
   /** A steered message is not mail for the next turn. */
   markRead(id: number) { this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id); }
   /** Put messages back when the turn that should have delivered them failed. */
