@@ -850,6 +850,68 @@ test('hourly turn limit stops new work', async () => {
   assert.equal(store.task(a)!.status, 'ready');
 });
 
+test('findings older than the retention window are archived by the sweep at start and then hourly: out of prompts, still searchable, within capacity', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'findings-'));
+  const day = 86_400_000;
+  const finding = (topic: string, ageDays: number) => ({ author: 'coder', topic, evidenceRef: 'task 1, commit abc1234', body: `about ${topic}`, at: Date.now() - ageDays * day });
+  const db = join(dir, 'hub.db');
+  let store = new Store(db);
+  const t = store.createTask({ title: 'x', spec: 's', role: 'coder', createdBy: 'human' });
+  const stale = store.addFinding({ ...finding('migrations', 31), taskId: t }, 4);
+  const fresh = store.addFinding({ ...finding('indexes', 29), taskId: null }, 4);
+  const later = store.addFinding(finding('logging', 40), 4);
+  const ageingAtStart = store.addFinding(finding('also stale', 35), 4);
+  // Capacity counts current findings only, and is enforced before anything is written.
+  assert.throws(() => store.addFinding(finding('one too many', 0), 4), /full \(4 current findings\)/);
+  assert.equal(store.openFindings().length, 4);
+  store.close();
+
+  // Restart with a 30-day policy: what went stale while the hub was down is archived before the first turn.
+  const { cfg, tokens, scheduler } = await hub({ ...led, db, agents: [agent('coder')], findingsRetentionDays: 30, maxFindings: 4, maxTurnsPerHour: 0 });
+  store = new Store(db);
+  assert.deepEqual(store.openFindings().map((f) => f.id), [fresh]);
+  for (const id of [stale, later, ageingAtStart]) assert.ok(store.finding(id)!.archived_at !== null, `${id} archived`);
+  // Archived ones leave the prompts (findingsFor, openFindings) but stay searchable, by text and by task.
+  assert.deepEqual(store.findingsFor(t), []);
+  assert.deepEqual(store.searchFindings({ text: 'MIGRATIONS' }).map((f) => f.id), [stale]);
+  assert.deepEqual(store.searchFindings({ taskId: t }).map((f) => f.id), [stale]);
+  assert.equal(store.searchFindings({ text: 'commit abc1234' }).length, 4);
+  assert.deepEqual(store.searchFindings({ text: 'nothing matches this' }), []);
+  // Archiving made room: three more fit, then the board is full again.
+  const extra = store.addFinding(finding('extra', 0), cfg.maxFindings);
+  const ageing = store.addFinding({ ...finding('ageing', 31), supersedes: fresh }, cfg.maxFindings);
+  const extra2 = store.addFinding(finding('extra2', 0), cfg.maxFindings);
+  assert.throws(() => store.addFinding(finding('one too many', 0), cfg.maxFindings), /full/);
+  // What grew stale since the start is archived by the periodic sweep; the others stay.
+  assert.equal(scheduler['sweepFindings'](), undefined);
+  assert.deepEqual(store.openFindings().map((f) => f.id), [fresh, extra, extra2]);
+  assert.ok(store.finding(ageing)!.archived_at !== null);
+
+  // The policy is visible to the lead.
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const status = JSON.parse(((await lead.callTool({ name: 'status', arguments: {} })).content as { text: string }[])[0]!.text) as { findings: unknown };
+  assert.deepEqual(status.findings, { current: 3, archived: 4, max_current: 4, retention_days: 30,
+    policy: 'Findings older than 30 days are archived: kept and searchable, no longer shown in prompts. At most 4 current findings.' });
+
+  // The human sees the same policy and the archived findings with the CLI.
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ db, findingsRetentionDays: 30, agents: [agent('coder')] }));
+  const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args],
+    { env: { ...process.env, HUB_CONFIG: join(dir, 'hub.config.json') }, encoding: 'utf8' }).stdout;
+  assert.match(cli('finding', 'search'), /Findings retention: 30 days, then archived\. 3 current of at most 200\./);
+  assert.match(cli('finding', 'search'), /'indexes'/);
+  assert.doesNotMatch(cli('finding', 'search'), /'migrations'/);
+  assert.match(cli('finding', 'search', '--all', 'migrations'), /'migrations'\s*│\s*'\d{4}-\d{2}-\d{2}'/);
+  assert.match(cli('finding', 'search', '--all', '--task', String(t)), /'migrations'/);
+
+  // 0 keeps everything, however old.
+  const keep = join(dir, 'keep.db');
+  const s0 = new Store(keep);
+  const ancient = s0.addFinding(finding('ancient', 400), 4);
+  s0.close();
+  const kept = await hub({ ...led, db: keep, agents: [agent('coder')], findingsRetentionDays: 0, maxTurnsPerHour: 0 });
+  assert.deepEqual(kept.store.openFindings().map((f) => f.id), [ancient]);
+});
+
 test('auth, per-agent tools and message limits', async () => {
   const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')], maxMessagesPerTask: 0, maxTurnsPerHour: 0, maxSpawned: 1 });
   await assert.rejects(client(cfg.port, 'wrong'));

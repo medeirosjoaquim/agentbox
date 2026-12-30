@@ -20,6 +20,9 @@ type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy:
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
 
+/** How often findings past the retention window are archived. */
+const SWEEP_MS = 3_600_000;
+
 /** After ending `msb` calls, how long their cleanup may take. */
 const CLEANUP_MS = 10_000;
 
@@ -105,6 +108,7 @@ export class Scheduler {
   private workers: Worker[] = [];
   private tokens: Tokens;
   private timer: NodeJS.Timeout | undefined;
+  private sweep: NodeJS.Timeout | undefined;
   private stopping: Promise<void> | undefined;
   private active: Set<Worker> | undefined; // set once the hub is shutting down
   get stopped() { return !!this.active; }
@@ -202,11 +206,21 @@ export class Scheduler {
     deliverEvents(this.cfg, this.store); // what the last run finished without telling
     for (const w of this.workers) w.idleSince = Date.now(); // not the time spent creating VMs
     this.timer = setInterval(() => this.tick(), this.cfg.tickMs);
+    // Also at every start, so findings that went stale while the hub was down are archived before the first prompt.
+    this.sweepFindings();
+    this.sweep = setInterval(() => this.sweepFindings(), SWEEP_MS);
+  }
+  /** Archives findings older than `findingsRetentionDays`. 0 keeps them all. Errors are logged, never thrown. */
+  private sweepFindings() {
+    const days = this.cfg.findingsRetentionDays;
+    if (!days) return;
+    try { this.store.archiveFindingsBefore(Math.floor(Date.now() / 1000) - days * 86_400); } catch (e) { console.log(`[hub] findings not archived: ${(e as Error).message}`); }
   }
   /** The part of shutdown that cannot wait: no new turns, and the running ones are cut off and excused. */
   quit() {
     if (this.active) return;
     clearInterval(this.timer);
+    clearInterval(this.sweep);
     this.active = new Set(this.workers.filter((w) => w.acp || w.busy));
     for (const w of this.workers) {
       try {

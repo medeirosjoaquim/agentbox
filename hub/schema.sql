@@ -232,5 +232,7 @@ CREATE TABLE IF NOT EXISTS findings (
   evidence_ref TEXT, -- free-text reference to the source (e.g. message id or commit)
   supersedes INTEGER REFERENCES findings(id),
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-  archived_at INTEGER -- set when archived; NULL while active
+  archived_at INTEGER, -- set when archived; NULL while active. A sweep archives what is older than findingsRetentionDays.
+  -- Current findings only, for the prompt and the capacity count.
 );
+CREATE INDEX IF NOT EXISTS findings_current ON findings (archived_at) WHERE archived_at IS NULL;

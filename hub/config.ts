@@ -114,6 +114,10 @@ const Config = z.object({
   /** Which harness leads. It plans, spawns agents, hands out tasks and reports to you. */
   orchestrator: z.string().optional(),
   maxSpawned: z.number().int().default(4),
+  /** How long a finding stays in the prompts. After that the hub archives it; it stays searchable. 0 keeps them all. */
+  findingsRetentionDays: z.number().int().min(0).default(30),
+  /** Current findings at most. Archived ones are not counted: they take no room in a prompt. */
+  maxFindings: z.number().int().min(1).default(200),
   /** Wake the orchestrator if work is open and nothing has happened for this long. */
   checkInMs: z.number().default(20 * 60_000),
   /** Operators may define personality profiles here. Each agent may reference one by id. */

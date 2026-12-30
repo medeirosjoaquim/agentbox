@@ -37,6 +37,7 @@ const USAGE = `usage:
   note rm <id>                          delete a note (only the human can)
   findings <task_id>                    active findings for a task
   finding promote <task_id> <topic> <body>  promote an observation into a finding
+  finding search [--all] [--task <id>] [text]  findings, archived ones only with --all; the retention policy is shown
   send <agent> [--reply <id>] <text>   message an agent; --reply answers its message <id>
   mcp                                   how to connect your own MCP client
   retry <id>                            requeue a failed task
@@ -277,6 +278,18 @@ switch (cmd) {
   }
   case 'finding': {
     const [action, ...rest] = args;
+    if (action === 'search') {
+      const all = rest.includes('--all');
+      const task = rest.indexOf('--task');
+      const text = rest.filter((a, i) => !a.startsWith('--') && i !== task + 1).join(' ');
+      const found = store.searchFindings({ text: text || undefined, taskId: task >= 0 ? Number(rest[task + 1]) : undefined })
+        .filter((f) => all || f.archived_at === null);
+      console.log(`Findings retention: ${cfg.findingsRetentionDays ? `${cfg.findingsRetentionDays} days, then archived` : 'never archived'}. ${store.openFindingCount()} current of at most ${cfg.maxFindings}.`);
+      if (!found.length) console.log(all ? 'No findings.' : 'No current findings. --all includes archived ones.');
+      else console.table(found.map(({ id, author, task_id, topic, archived_at }) =>
+        ({ id, author, task: task_id, topic: printable(topic), archived: archived_at ? new Date(archived_at * 1000).toISOString().slice(0, 10) : '' })));
+      break;
+    }
     if (action !== 'promote') die(USAGE);
     const [taskIdRaw, topic, ...bodyParts] = rest;
     const taskId = Number(taskIdRaw);
@@ -286,7 +299,7 @@ switch (cmd) {
       taskId,
       topic,
       body: bodyParts.join(' '),
-    });
+    }, cfg.maxFindings);
     console.log(`Finding ${id} created.`);
     break;
   }

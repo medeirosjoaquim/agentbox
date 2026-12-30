@@ -440,12 +440,16 @@ export class Store {
    * Returns the new finding's id.
    */
   addFinding(f: {
-    author: string; taskId: number | null; topic: string; body: string;
-    evidenceRef?: string | null; supersedes?: number | null;
-  }): number {
-    return Number(this.run(
-      'INSERT INTO findings (author, task_id, topic, body, evidence_ref, supersedes) VALUES (?, ?, ?, ?, ?, ?)',
-      f.author, f.taskId, f.topic, f.body, f.evidenceRef ?? null, f.supersedes ?? null).lastInsertRowid);
+    author: string; taskId?: number | null; topic: string; body: string;
+    evidenceRef?: string | null; supersedes?: number | null; at?: number;
+  }, max: number = Number.MAX_SAFE_INTEGER): number {
+    return this.tx(() => {
+      // Capacity is for current findings: an archived one takes no room in a prompt, so it leaves room.
+      if (this.openFindingCount() >= max) throw new Error(`The findings board is full (${max} current findings). Supersede old ones, or wait until the retention policy archives them.`);
+      return Number(this.run(
+        'INSERT INTO findings (author, task_id, topic, body, evidence_ref, supersedes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        f.author, f.taskId ?? null, f.topic, f.body, f.evidenceRef ?? null, f.supersedes ?? null, f.at === undefined ? Math.floor(Date.now() / 1000) : Math.floor(f.at / 1000)).lastInsertRowid);
+    });
   }
   finding(id: number) { return this.get<Finding>('SELECT * FROM findings WHERE id = ?', id); }
   /** Active findings for a task (not archived), newest first, up to `limit`. */
@@ -455,6 +459,21 @@ export class Store {
   }
   archiveFinding(id: number) {
     return Number(this.run('UPDATE findings SET archived_at = unixepoch() WHERE id = ? AND archived_at IS NULL', id).changes) > 0;
+  }
+  openFindingCount() { return this.get<{ n: number }>('SELECT count(*) n FROM findings WHERE archived_at IS NULL')!.n; }
+  /** Current findings, the ones a prompt may show, oldest first. Archived ones never come from here. */
+  openFindings() { return this.all<Finding>('SELECT * FROM findings WHERE archived_at IS NULL ORDER BY id'); }
+  /** All findings, archived or not, for searching, newest first: a match on topic, body, evidence or author, and/or the task. */
+  searchFindings(q: { text?: string; taskId?: number } = {}) {
+    const where: string[] = [];
+    const args: (string | number)[] = [];
+    if (q.text !== undefined) { where.push('(topic LIKE ? OR body LIKE ? OR evidence_ref LIKE ? OR author LIKE ?)'); args.push(...[q.text, q.text, q.text, q.text].map((t) => `%${t}%`)); }
+    if (q.taskId !== undefined) { where.push('task_id = ?'); args.push(q.taskId); }
+    return this.all<Finding>(`SELECT * FROM findings ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC`, ...args);
+  }
+  /** Archives every current finding made before `before` (seconds). Returns how many. */
+  archiveFindingsBefore(before: number) {
+    return Number(this.run('UPDATE findings SET archived_at = unixepoch() WHERE archived_at IS NULL AND created_at < ?', before).changes);
   }
 
   // --- messages ---

@@ -155,7 +155,7 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
         body: storedBody,
         evidenceRef,
         supersedes: supersedes ?? null,
-      });
+      }, cfg.maxFindings);
       return ok(`Finding ${id} created.`);
     } catch (e) { return fail((e as Error).message); }
   });
@@ -257,6 +257,13 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind, steer: canSteer(h) })),
     // Urgent messages of the last hour: queued, or delivered with the time from sending to arriving.
     urgent: store.urgent(Date.now() - 3_600_000),
+    findings: {
+      current: store.openFindingCount(), archived: store.searchFindings().length - store.openFindingCount(),
+      max_current: cfg.maxFindings, retention_days: cfg.findingsRetentionDays || null,
+      policy: cfg.findingsRetentionDays
+        ? `Findings older than ${cfg.findingsRetentionDays} days are archived: kept and searchable, no longer shown in prompts. At most ${cfg.maxFindings} current findings.`
+        : `Findings are never archived. At most ${cfg.maxFindings} current findings.`,
+    },
     tasks: store.tasks().slice(-50).map((t) => ({
       id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
       depends_on: store.dependencies(t.id).map((d) => d.id),
