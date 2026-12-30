@@ -566,6 +566,23 @@ references (`AGENTBOX_CLAUDE_LIVE_STORE_SUBSCRIPTION`, default `claude`; `AGENTB
 `msb` versions, no credentials and no transcripts — to `AGENTBOX_CLAUDE_LIVE_REPORT` (default
 `claude-live-results.json`). Exit code 0 means every check passed; 2 means skipped (not opted in).
 
+## Live Codex check
+
+`npm test` never needs a VM, a key or the network. To verify the codex harness against the real thing — a real
+`codex-acp` in a real microVM, driven over ACP and the hub MCP tools — run the opt-in live check:
+
+    npm run cli -- login openai        # store the OpenAI key and build the image first
+    AGENTBOX_CODEX_LIVE=1 npm run test:codex-live
+
+It is written for issue #77 (sub-issue #236) and shares its body with the Claude Code check (`test/live-harness.ts`):
+one configuration with only its own store reference (`AGENTBOX_CODEX_LIVE_STORE_OPENAI`, default `openai`), one VM,
+a few short tasks, one turn per task, a minutes-long turn cap and the idle stop on. It checks that ACP initializes, a
+session opens, and the model calls `list_agents`, sends a unique message to the human and finishes a small task whose
+commit is collected in the mirror; that a task waiting on the human resumes after the idle stop; and that a second task
+starts on a fresh session. Without `AGENTBOX_CODEX_LIVE=1` it is skipped (exit code 2) and spends nothing; without the
+stored key every check is `blocked` and names no credential. Pull-request creation is off. The sanitized report goes to
+`AGENTBOX_CODEX_LIVE_REPORT` (default `codex-live-results.json`). Exit code 0 means every check passed.
+
 ## Live Kimi check
 
 `npm test` never needs a VM, a key or the network. To verify the kimi harness against the real thing — a real

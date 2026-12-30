@@ -1,9 +1,10 @@
-// The opt-in live checks (test/live-harness.ts, test/claude-live.ts) without a VM, a key or the network.
+// The opt-in live checks (test/live-harness.ts, test/claude-live.ts, test/codex-live.ts) without a VM, a key or the network.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseConfig } from '../hub/config.ts';
 import { STRATEGIES } from '../hub/login.ts';
 import { CLAUDE_LIVE } from './claude-live.ts';
+import { CODEX_LIVE } from './codex-live.ts';
 import { livePlan, redact, runLive, skipped } from './live-harness.ts';
 
 test('live plan: one VM, tight budgets, disposable repo, PR creation off, only the configuration\'s own key', () => {
@@ -55,4 +56,26 @@ test('the report is refused when it would carry a credential', async () => {
   // A configuration whose label is a key-shaped string: nothing is written, the error names no key.
   const spec = { ...CLAUDE_LIVE, configs: [{ ...CLAUDE_LIVE.configs[0]!, label: 'sk-abcdefghijklmnop leaked' }] };
   await assert.rejects(runLive(spec, { AGENTBOX_CLAUDE_LIVE: '1' }), /may carry a credential/);
+});
+
+test('live Codex check (#77): the plan is the codex harness with only the OpenAI key, skipped unless opted in', () => {
+  const [config] = CODEX_LIVE.configs;
+  assert.equal(CODEX_LIVE.optIn, 'AGENTBOX_CODEX_LIVE');
+  assert.equal(config!.kind, 'codex');
+  assert.equal(config!.store, 'openai');
+  const openai = STRATEGIES.find((s) => s.id === 'openai')!;
+  assert.deepEqual(Object.keys(config!.secrets), [openai.variable]); // one key, so nothing is a fallback
+  assert.deepEqual(config!.secrets[openai.variable], { store: openai.store, hosts: openai.hosts });
+  const cfg = parseConfig(livePlan({ dir: '/tmp/live-x', port: 7794, config: config!, agentName: CODEX_LIVE.agentName }));
+  const a = cfg.agents.find((x) => x.name === CODEX_LIVE.agentName)!;
+  assert.equal(a.kind, 'codex'); // the built-in harness, so its ACP command (codex-acp) and key setup come from the hub
+  assert.equal(a.runner, 'msb');
+  assert.deepEqual(Object.keys(a.secrets), [openai.variable]);
+  assert.equal(cfg.maxAttempts, 1);
+  assert.equal(cfg.github.autoPrAfter, undefined); // PR creation stays disabled
+  // Without the opt-in variable nothing runs: the entry point says how to run it and what it needs.
+  assert.match(skipped(CODEX_LIVE), /AGENTBOX_CODEX_LIVE=1 node test\/codex-live\.ts/);
+  assert.match(skipped(CODEX_LIVE), /login openai/);
+  assert.match(skipped(CODEX_LIVE), /AGENTBOX_CODEX_LIVE_STORE_OPENAI \(default "openai"\)/);
+  assert.match(skipped(CODEX_LIVE), /codex-live-results\.json/);
 });
