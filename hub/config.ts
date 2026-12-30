@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,18 +19,14 @@ export const Heartbeat = z.object({
   /** An IANA zone such as "Europe/Paris" that quiet hours are read in. The host's zone when omitted. */
   timezone: timezone.optional(),
 }).strict();
-
+/** An operator-written personality: how an agent works, never what it may do. */
 const Profile = z.object({
-  id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
-  name: z.string().min(1).max(100),
-  mission: z.string().min(1).max(500),
-  workingStyle: z.string().min(1).max(500),
-  /** How the agent writes: to the human and to other agents. */
+  name: z.string().min(1).max(60).regex(/^[^\p{C}\p{Zl}\p{Zp}]+$/u, 'must be one line'),
+  mission: z.string().min(1).max(2000),
+  working_style: z.string().max(2000).default(''),
   communication: z.string().max(1000).default(''),
-  /** What it knows well, as short labels. */
   expertise: z.array(z.string().min(1).max(100)).max(20).default([]),
 }).strict();
-
 const profileId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/);
 
 const Agent = z.object({
@@ -145,6 +142,7 @@ const Config = z.object({
   agents: z.array(Agent).default([]),
   /** Service bots: scripts that read their inbox and reply over the loopback bot endpoint (hub/bots.ts). */
   bots: z.array(z.object({ name: z.string().regex(/^[a-z][a-z0-9-]{0,20}$/), role: z.string().regex(/^[a-z][a-z0-9-]{0,20}$/) })).default([]),
+  /** Personalities agents and harnesses may name in `profile`. */
 }).refine((c) => new Set(c.agents.map((a) => a.name)).size === c.agents.length, 'agent names must be unique')
   .refine((c) => !c.agents.some((a) => a.name === 'human' || a.name === 'hub'), '"human" and "hub" are reserved names')
   .refine((c) => new Set(c.bots.map((b) => b.name)).size === c.bots.length, 'bot names must be unique')
@@ -169,6 +167,8 @@ const Config = z.object({
 export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean; harness?: string };
 export type BotConfig = z.infer<typeof Config>['bots'][number];
 export type ProfileConfig = z.infer<typeof Profile>;
+/** Identifies the content of a profile, so what a spawned agent was given can be told apart from a later edit of it. */
+export const profileHash = (p: object) => createHash('sha256').update(JSON.stringify(p)).digest('hex').slice(0, 12);
 export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: AgentConfig[] };
 export const budgetLimits = (cfg: HubConfig): import('./store.ts').RunLimits =>
   ({ turns: cfg.limits?.turns ?? null, timeMs: cfg.limits?.minutes === undefined ? null : Math.round(cfg.limits.minutes * 60_000), cost: cfg.limits?.cost ?? null });

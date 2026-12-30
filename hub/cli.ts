@@ -43,6 +43,8 @@ const USAGE = `usage:
   add <role> <title> <spec> [dep,dep] [--agent name]   queue a task, for one agent only with --agent
   status                                list tasks, with what each one cost and why one is not running
   profiles                              the profiles an agent can be given: id, name, mission
+
+  timeline [run]                        what happened, in order: the newest run, or one by its id
   log                                   recent messages
   inbox                                 messages addressed to you
   notes                                 the notes board: id, author, title
@@ -331,6 +333,20 @@ switch (cmd) {
     }));
     break;
   }
+  case 'timeline': {
+    const runs = store.hubRuns();
+    const run = args[0] ? runs.find((r) => r.id === args[0] || r.id.startsWith(args[0]!)) : runs.at(-1);
+    if (!run) die(args[0] ? `No run "${args[0]}".${runs.length ? ` Runs: ${runs.map((r) => r.id).join(', ')}` : ''}` : 'No run yet.');
+    const clock = (ms: number) => new Date(ms).toLocaleTimeString('en-GB', { hour12: false });
+    const shown = run!;
+    console.log(`run ${shown.id}: ${clock(shown.started_at)}${shown.stopped_at ? ` to ${clock(shown.stopped_at)}` : ' (still open, or the hub crashed)'}`);
+    for (const { at, agent, kind, summary } of store.timeline(shown.id)) console.log(`${clock(at)}  ${(agent ?? 'hub').padEnd(20)} ${kind.padEnd(9)} ${printable(summary)}`);
+    break;
+  }
+  case 'profiles':
+    if (!Object.keys(cfg.profiles).length) console.log('No profiles in the config. Add them under "profiles" to give agents a mission besides their role.');
+    console.table(profileSummaries(cfg));
+    break;
   case 'log':
     for (const m of store.recentMessages()) console.log(`${m.sender} -> ${m.recipient}: ${printable(m.body)}`);
     break;
