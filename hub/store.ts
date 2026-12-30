@@ -78,6 +78,19 @@ export class Store {
     for (const [column, type] of ADDED) {
       if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
     }
+
+    // Receipts from before the author was part of their key would match another member's post: they are only a
+    // guard against a doubled send, so such a database starts them over.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'room_receipts'")
+      && !this.all<{ name: string }>('PRAGMA table_info(room_receipts)').some((c) => c.name === 'author')) {
+      this.db.exec(`DROP TABLE room_receipts;
+        CREATE TABLE room_receipts (
+          room_id INTEGER NOT NULL REFERENCES rooms(id),
+          author TEXT NOT NULL,
+          key TEXT NOT NULL,
+          message_id INTEGER NOT NULL REFERENCES room_messages(id),
+          PRIMARY KEY (room_id, author, key))`);
+    }
   }
 
   close() { this.db.close(); }
@@ -393,7 +406,11 @@ export class Store {
   }
   /** Membership changes take effect at once: a member who left reads nothing more and can post nothing. */
   joinRoom(name: string, agent: string) { this.run('INSERT OR IGNORE INTO room_members SELECT id, ? FROM rooms WHERE name = ?', agent, name); }
-  leaveRoom(name: string, agent: string) { this.run('DELETE FROM room_members WHERE agent = ? AND room_id = (SELECT id FROM rooms WHERE name = ?)', agent, name); }
+  /** Leaving a room one is not in (or that does not exist) is a mistake, not a silent success. */
+  leaveRoom(name: string, agent: string) {
+    if (!this.isMember(name, agent)) throw new Error(`You are not a member of room "${name}".`);
+    this.run('DELETE FROM room_members WHERE agent = ? AND room_id = (SELECT id FROM rooms WHERE name = ?)', agent, name);
+  }
   /** Post to a room as one of its members. `thread` names the message in the room this answers. Returns the message id. */
   post(name: string, author: string, body: string, thread: number | null = null, key: string | null = null): number {
     if (!body.trim()) throw new Error('An empty message.');
@@ -401,11 +418,17 @@ export class Store {
     return this.tx(() => {
       if (!this.isMember(name, author)) throw new Error(`You are not a member of room "${name}".`);
       // The same key sent again is the same post: it was delivered once, whatever came of the first reply.
-      const again = key === null ? undefined : this.get<{ message_id: number }>('SELECT message_id FROM room_receipts WHERE room_id = (SELECT id FROM rooms WHERE name = ?) AND key = ?', name, key);
-      if (again) return again.message_id;
+      const again = key === null ? undefined : this.get<{ message_id: number; body: string; thread: number | null }>(
+        `SELECT r.message_id, m.body, m.thread FROM room_receipts r JOIN room_messages m ON m.id = r.message_id
+         WHERE r.room_id = (SELECT id FROM rooms WHERE name = ?) AND r.author = ? AND r.key = ?`, name, author, key);
+      if (again) {
+        // The same key is the same post only if it says the same thing; otherwise the key is misused, and that is said.
+        if (again.body !== body || again.thread !== thread) throw new Error(`Key ${JSON.stringify(key)} was already used in room "${name}" for a different message.`);
+        return again.message_id;
+      }
       if (thread !== null && !this.get('SELECT 1 FROM room_messages WHERE id = ? AND room_id = (SELECT id FROM rooms WHERE name = ?)', thread, name)) throw new Error(`Message ${thread} is not in room "${name}".`);
       const id = Number(this.run('INSERT INTO room_messages (room_id, author, thread, body) VALUES ((SELECT id FROM rooms WHERE name = ?), ?, ?, ?)', name, author, thread, body).lastInsertRowid);
-      if (key !== null) this.run('INSERT INTO room_receipts VALUES ((SELECT id FROM rooms WHERE name = ?), ?, ?)', name, key, id);
+      if (key !== null) this.run('INSERT INTO room_receipts VALUES ((SELECT id FROM rooms WHERE name = ?), ?, ?, ?)', name, author, key, id);
       return id;
     });
   }

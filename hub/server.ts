@@ -99,9 +99,9 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
       return `You are in ${name}.`;
     }));
 
-  mcp.registerTool('room_leave', { description: 'Leave a room: you can neither read it nor post to it from then on.', inputSchema: { name: roomName } },
+  mcp.registerTool('room_leave', { description: 'Leave a room: you can neither read it nor post to it from then on. Only for a room you are in.', inputSchema: { name: roomName } },
     ({ name }) => inRoom(() => {
-      store.leaveRoom(name, me.name);
+      try { store.leaveRoom(name, me.name); } catch (e) { return fail((e as Error).message); }
       return `You left ${name}.`;
     }));
 
