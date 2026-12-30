@@ -909,6 +909,8 @@ test('an idle agent can send only so many messages per hour; the human still can
   assert.match((third.content as { text: string }[])[0]!.text, /limit reached.*2 messages without a task in the last hour/);
   assert.equal(store.lastMessageId(), before + 2); // the third was refused, nothing was sent
   assert.ok(!(await send(lead, 'coder', 'a reply')).isError); // each sender is counted on its own
+  // Human is never counted against the taskless cap
+  store.send({ from: 'human', to: 'coder', body: 'human can still send', taskId: null });
   await coder.close(); await lead.close();
 });
 
@@ -2823,11 +2825,11 @@ test('the human answers by message id from the CLI and the MCP client; without i
 });
 
 // --- blockers (hub/blockers.ts): one notice when a ready task cannot start, one when it can again ---
-const MARKER = join(process.cwd(), '.fail-once');
+const BLOCKER_MARKER = join(process.cwd(), '.fail-once');
 const notices = (store: Store, prefix: string) => toHuman(store).filter(([, b]) => b.startsWith(prefix));
 
 test('a task behind a failed prerequisite is announced once, not on every pass, and again once when a retry clears it', async () => {
-  rmSync(MARKER, { force: true });
+  rmSync(BLOCKER_MARKER, { force: true });
   const { cfg, store } = await hub({ ...led, agents: [agent('coder')] });
   const api = store.createTask({ title: 'api', spec: 'FAIL-ONCE', role: 'coder', createdBy: 'human' });
   const ui = store.createTask({ title: 'ui', spec: 'LEAD-OK', role: 'coder', dependsOn: [api], createdBy: 'human' });
@@ -2844,7 +2846,7 @@ test('a task behind a failed prerequisite is announced once, not on every pass, 
   assert.deepEqual(notices(store, `Task ${ui} "ui" can start again`), [['hub', `Task ${ui} "ui" can start again: task ${api} "api" failed is no longer in the way.`]]);
   assert.equal(store.blocker(ui), undefined);
   assert.equal(store.task(api)!.status, 'done');
-  rmSync(MARKER, { force: true });
+  rmSync(BLOCKER_MARKER, { force: true });
 });
 
 test('a cancelled prerequisite blocks its dependents; a role nobody has blocks a task until an agent with it exists', async () => {
@@ -2876,7 +2878,7 @@ test('a cancelled prerequisite blocks its dependents; a role nobody has blocks a
   await pause(200);
   assert.equal(notices(store, `Task ${ghostTask} "ghost work"`).length, 2);
   await lead.close();
-  rmSync(MARKER, { force: true });
+  rmSync(BLOCKER_MARKER, { force: true });
 });
 
 // --- Rooms: findings and corrections shared without the lead, kept across restarts ---
@@ -2947,6 +2949,7 @@ test('three workers share a finding in a room and thread a correction without th
   assert.deepEqual(again.store.history('findings', 'coder', detail.id).map((m) => m.id), [correction.id, late_]);
   assert.deepEqual(again.store.history('findings', 'coder', late_), []); // up to date: nothing is repeated
   assert.equal(again.store.history('findings', 'coder').filter((m) => m.id === first.id).length, 1);
+});
 
 // --- Urgent updates: steered into a long turn where the harness supports it (issue #109) ---
 
