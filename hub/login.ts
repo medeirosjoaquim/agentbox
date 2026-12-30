@@ -113,6 +113,40 @@ export const RECORD_NOTE = '"stored" means stored by this hub\'s login or secret
   'another way shows as not recorded, and one removed with msb itself still shows as stored.';
 
 /** Runs the strategy and stores the result under each of `names`. */
+// --- ChatGPT sign-in plan check (#11) ---
+/** What a ChatGPT sign-in is: the plan and account type its access token claims, or null when the token says nothing. */
+export type ChatGPTPlan = { plan: string | null; account: string | null };
+
+/** The plans a ChatGPT sign-in may run Codex on. Plus, Pro and Free are refused up front: only an API key, or one of these. */
+export const CHATGPT_PLANS_ALLOWED = ['team', 'enterprise', 'edu'];
+
+/**
+ * Reads the plan from a ChatGPT access token, offline. Only the plan and account type come out: the token itself never
+ * does, and nothing here logs or stores it. A token that is not a JWT, or has no OpenAI auth claim, gives nulls.
+ */
+export function chatgptPlan(token: string): ChatGPTPlan {
+  try {
+    const payload = JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString('utf8'));
+    const auth = payload['https://api.openai.com/auth'] ?? {};
+    const text = (v: unknown) => (typeof v === 'string' && /^[a-z_-]{1,32}$/i.test(v) ? v.toLowerCase() : null);
+    return { plan: text(auth.chatgpt_plan_type), account: text(auth.chatgpt_account_type) };
+  } catch { return { plan: null, account: null }; }
+}
+
+/** Why this ChatGPT sign-in cannot be used for Codex, in one line without the token; null when it can, or when the plan is unknown. */
+export function chatgptPlanRefusal(plan: ChatGPTPlan): string | null {
+  if (plan.plan === null || CHATGPT_PLANS_ALLOWED.includes(plan.plan)) return null;
+  const name = plan.plan[0]!.toUpperCase() + plan.plan.slice(1);
+  return `Your ChatGPT sign-in is on the ${name} plan${plan.account ? ` (${plan.account})` : ''}. Codex in agentbox cannot use it: `
+    + 'ChatGPT Plus, Pro and Free have no Codex access tokens. Use an OpenAI API key (npm run cli -- login apikey), '
+    + `or a ChatGPT ${CHATGPT_PLANS_ALLOWED.slice(0, 2).join(' or ')} sign-in.`;
+}
+
+/** The plan check for one ChatGPT access token: the refusal, or null. Never throws, never keeps the token. */
+export function checkChatGPTToken(token: string): string | null {
+  return chatgptPlanRefusal(chatgptPlan(token));
+}
+
 export async function login(s: LoginStrategy, names: string[], store: StoreSecret, record: Record) {
   const fromPi = s.piProvider && await piSignedIn(s.piProvider) ? s.piProvider : null;
   if (s.command) await run(s.command[0], s.command.slice(1));
