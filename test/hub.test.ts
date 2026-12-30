@@ -1099,6 +1099,78 @@ test('status shows what each task cost, across a hub restart', () => {
   for (const text of ['agents', 'harness', 'turns', 'time', 'wall', 'outcome', 'claude,codex', '0.0s']) assert.ok(out.includes(text), text);
 });
 
+test('status says why a ready task cannot run: a failed diamond, a missing role, capacity', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blocked-'));
+  const file = join(dir, 'c.json');
+  writeFileSync(file, JSON.stringify({ db: 'hub.db', agents: [agent('coder'), agent('other')] }));
+  const { store, cfg } = await hub({ port: port++, db: join(dir, 'hub.db'), agents: [agent('coder'), agent('other')] });
+  const human = 'human';
+  const a = store.createTask({ title: 'base', spec: 'x', role: 'coder', createdBy: human });
+  const b = store.createTask({ title: 'left', spec: 'x', role: 'ghost', createdBy: human, dependsOn: [a] });
+  const c = store.createTask({ title: 'right', spec: 'x', role: 'ghost', createdBy: human, dependsOn: [a] });
+  const d = store.createTask({ title: 'join', spec: 'x', role: 'ghost', createdBy: human, dependsOn: [b, c] });
+  const lone = store.createTask({ title: 'lone', spec: 'x', role: 'ghost', createdBy: human, dependsOn: [b] });
+  const busy = store.createTask({ title: 'busy', spec: 'x', role: 'coder', createdBy: human });
+  const queued = store.createTask({ title: 'queued', spec: 'x', role: 'coder', createdBy: human, dependsOn: [busy] });
+  const pinned = store.createTask({ title: 'pinned', spec: 'x', role: 'coder', assignee: 'gone', createdBy: human });
+  store.finish(a, 'done', 'ok', null);
+  store.finish(b, 'failed', 'no', null, 'cancelled'); // cancelled after it was retried once
+  store.finish(c, 'failed', 'no', null, 'gave_up');
+  // As the hub would record it: coder took it and asked someone.
+  store.claim('coder', 'coder');
+  store.ask(busy, 'coder', 'tabs or spaces?');
+  const workers = [{ name: 'coder', role: 'coder', state: 'working' }, { name: 'other', role: 'other', state: 'idle' }];
+  const ctx = store.blockerContext(workers, Object.keys(cfg.harnesses));
+  assert.deepEqual(store.blockers(store.task(d)!, ctx), [
+    `Failed prerequisite: #${b} "left" (failed, cancelled); #${c} "right" (failed, gave_up). This does not clear by itself: retry the failed task, or cancel task ${d}.`,
+    `No agent has the role "ghost". Spawn one.`,
+  ]);
+  assert.deepEqual(store.blockers(store.task(lone)!, ctx), [
+    `Failed prerequisite: #${b} "left" (failed, cancelled). This does not clear by itself: retry the failed task, or cancel task ${lone}.`,
+    `No agent has the role "ghost". Spawn one.`,
+  ]);
+  assert.deepEqual(store.blockers(store.task(queued)!, ctx), [
+    `Waiting for prerequisites: #${busy} "busy" (waiting, coder).`,
+    `Capacity, temporary: every agent with the role is busy. coder is working.`,
+  ]);
+  assert.match(store.blockers(store.task(pinned)!, ctx)[0]!, /Pinned to agent "gone", which does not exist any more/);
+  assert.deepEqual(store.blockers(store.task(busy)!, ctx), ['Waiting for a reply from coder.']);
+  store.close();
+
+  const out = execFileSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'status'],
+    { env: { ...process.env, HUB_CONFIG: file }, encoding: 'utf8' });
+  const line = (id: number) => out.split('\n').filter((l) => l.startsWith(`#${id} blocked_by:`));
+  assert.equal(line(d).length, 2, out);
+  assert.match(line(d)[0]!, new RegExp(`^#${d} blocked_by: Failed prerequisite: #${b} "left" \\(failed, cancelled\\); #${c} "right" \\(failed, gave_up\\)`));
+  assert.match(line(busy)[0]!, /Waiting for a reply from coder/);
+  assert.equal(line(a).length, 0); // done: nothing to show
+});
+
+test('the lead status tool shows blocked_by for each ready or waiting task', async () => {
+  const { store, cfg, tokens } = await hub({ ...led, orchestrator: 'fake', agents: [agent('reviewer')] });
+  const a = store.createTask({ title: 'base', spec: 'x', role: 'ghost', createdBy: 'orchestrator-fake' });
+  const b = store.createTask({ title: 'after', spec: 'x', role: 'coder', createdBy: 'orchestrator-fake', dependsOn: [a] });
+  const c = store.createTask({ title: 'later', spec: 'x', role: 'reviewer', createdBy: 'orchestrator-fake', dependsOn: [b] });
+  store.finish(a, 'failed', 'no', null);
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const status = async () => JSON.parse(((await lead.callTool({ name: 'status', arguments: {} })).content as { text: string }[])[0]!.text);
+  // Agents are read per call, not once when the tool was registered.
+  const reviewerTurns = async () => (await status()).agents.find((a: { name: string }) => a.name === 'reviewer').turns_last_hour as number;
+  assert.equal(await reviewerTurns(), 0);
+  const live = store.createTask({ title: 'now', spec: 'LEAD-ok', role: 'reviewer', createdBy: 'orchestrator-fake' });
+  await until(() => store.task(live)!.status === 'done');
+  assert.equal(await reviewerTurns(), 1);
+  const tasks: { id: number; blocked_by: string[] | null }[] = (await status()).tasks;
+  const by = (id: number) => tasks.find((t) => t.id === id)!.blocked_by;
+  assert.equal(by(a), null);
+  assert.deepEqual(by(b), [
+    `Failed prerequisite: #${a} "base" (failed). This does not clear by itself: retry the failed task, or cancel task ${b}.`,
+    'No agent has the role "coder". Spawn one.',
+  ]);
+  assert.deepEqual(by(c), [`Failed prerequisite: #${b} "after" (ready) <- #${a} "base" (failed). This does not clear by itself: retry the failed task, or cancel task ${c}.`]);
+  await lead.close();
+});
+
 test('metrics name the agents, so two setups of the same harness can be told apart', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agents-'));
   const file = join(dir, 'c.json');

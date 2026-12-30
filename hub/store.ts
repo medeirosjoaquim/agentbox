@@ -19,6 +19,8 @@ export type Message = {
 };
 export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms'>;
 
+/** What an agent is doing, as `Scheduler.progress()` and the CLI report it. */
+export type WorkerState = { name: string; role: string; state: string };
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
 export type Room = { id: number; name: string; created_by: string; members: string[] };
 export type RoomMessage = { id: number; room_id: number; author: string; thread: number | null; body: string; created_at: number };
@@ -198,6 +200,60 @@ export class Store {
   tasks() { return this.all<Task>('SELECT * FROM tasks ORDER BY id'); }
   dependencies(id: number) {
     return this.all<Task>('SELECT t.* FROM tasks t JOIN task_deps d ON d.depends_on = t.id WHERE d.task_id = ? ORDER BY t.id', id);
+  }
+  /**
+   * Everything `blockers` reads, fetched once for a whole status: the dependencies of each task, what
+   * agents are doing (`workers`, from `Scheduler.progress()` or the CLI) and which harnesses are still in the config.
+   */
+  blockerContext(workers: WorkerState[], harnesses: string[]) {
+    const deps = new Map<number, Task[]>();
+    for (const t of this.tasks()) deps.set(t.id, this.dependencies(t.id));
+    return { deps, workers, harnesses };
+  }
+  /**
+   * Why an open task is not being worked on, most important first. Read-only; the human's CLI and the lead's status tool
+   * show the same lines. A failed prerequisite needs someone to retry or cancel; capacity clears by itself.
+   */
+  blockers(task: Task, { deps, workers, harnesses }: ReturnType<Store['blockerContext']>): string[] {
+    const label = (t: Task) => {
+      const o = t.status === 'failed' ? this.get<{ outcome: Outcome }>('SELECT outcome FROM task_outcomes WHERE task_id = ?', t.id)?.outcome : undefined;
+      return `#${t.id} "${t.title}" (${t.status}${o && o !== t.status ? `, ${o}` : ''}${t.status !== 'ready' && t.owner ? `, ${t.owner}` : ''})`;
+    };
+    /** One line per path from `t` to a dependency that is not done; a ready dependency's own paths follow it. `true` when a path ends in a failed task. */
+    const paths = (t: Task, seen: Set<number>): [string, boolean][] => (deps.get(t.id) ?? []).filter((d) => d.status !== 'done').flatMap((d) => {
+      const own = d.status === 'ready' && !seen.has(d.id) ? paths(d, new Set([...seen, d.id])) : [];
+      return own.length ? own.map(([p]) => [`${label(d)} <- ${p}`, own.some(([, f]) => f)] as [string, boolean]) : [[label(d), d.status === 'failed'] as [string, boolean]];
+    });
+    const r: string[] = [];
+    if (task.status === 'waiting') r.push(task.waiting_on === 'human' ? 'Waiting for the human to answer.' : `Waiting for a reply from ${task.waiting_on}.`);
+    const found = paths(task, new Set([task.id]));
+    if (found.length) {
+      r.push(found.some(([, failed]) => failed)
+        ? `Failed prerequisite: ${found.map(([p]) => p).join('; ')}. This does not clear by itself: retry the failed task, or cancel task ${task.id}.`
+        : `Waiting for prerequisites: ${found.map(([p]) => p).join('; ')}.`);
+    }
+    if (task.status === 'waiting') return r; // someone owns it; capacity is not the question
+    const free = (w: WorkerState) => !['working', 'paused (hourly limit)', 'waiting for its VM'].includes(w.state);
+    const temporary = (w: WorkerState) => `Capacity, temporary: ${w.name} is ${w.state}.`;
+    if (task.assignee) {
+      const w = workers.find((x) => x.name === task.assignee);
+      if (!w) {
+        const s = this.get<{ harness: string }>('SELECT harness FROM spawned WHERE name = ?', task.assignee);
+        r.push(s && !harnesses.includes(s.harness)
+          ? `Pinned to agent "${task.assignee}", which is not running because its harness "${s.harness}" is no longer in the config. Put the harness back, or cancel task ${task.id} and queue it for the role.`
+          : `Pinned to agent "${task.assignee}", which does not exist any more (removed or renamed). Cancel task ${task.id} and queue it again.`);
+      } else if (!free(w)) r.push(temporary(w));
+      else if (!r.length) r.push(`Not blocked: ${w.name} is ${w.state} and takes it next.`);
+      return r;
+    }
+    const withRole = workers.filter((w) => w.role === task.role);
+    if (!withRole.length) { r.push(`No agent has the role "${task.role}". Spawn one.`); return r; }
+    if (withRole.some(free)) { if (!r.length) r.push(`Not blocked: ${withRole.filter(free).map((w) => w.name).join(', ')} can take it next.`); return r; }
+    const unknown = withRole.filter((w) => w.state === 'unknown').length === withRole.length;
+    r.push(unknown
+      ? `No blocker in the hub's records: ${withRole.map((w) => w.name).join(', ')} have the role. The running hub hands it to a free one.`
+      : `Capacity, temporary: every agent with the role is busy. ${withRole.map((w) => `${w.name} is ${w.state}`).join('; ')}.`);
+    return r;
   }
   /** The one unfinished task an agent owns, if any. */
   currentTask(agent: string) {

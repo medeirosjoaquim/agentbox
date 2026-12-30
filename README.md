@@ -81,6 +81,11 @@ In a second terminal:
 | `wall` | first turn to finish (or now), including waiting, gaps before a retry and hub downtime |
 | `outcome` | `done`, `failed` (the agent said so), `gave_up` (too many attempts) or `cancelled` |
 
+Under the table, every `ready` or `waiting` task gets a `blocked_by` line (the orchestrator sees the same text as `blocked_by`
+in its `status` tool): the prerequisites it waits for, with their states, and what a failed one needs (`retry` or cancel);
+a missing role, or an agent it is pinned to that no longer exists; or capacity, marked as temporary. The CLI cannot see what
+the agents are doing, so for capacity it only lists who has the role.
+
 A turn that helps another task, such as answering a message, is counted on the helper's own task, the one it owns.
 Mail turns without a task are not counted. The orchestrator's own turns are not part of any task either.
 
