@@ -147,6 +147,13 @@ CREATE TABLE IF NOT EXISTS requests (
   prompt TEXT NOT NULL
 );
 
+-- When each agent's next heartbeat turn is due, in ms. Survives a restart, so a hub that was down does not fire
+-- one per interval it missed (#67).
+CREATE TABLE IF NOT EXISTS heartbeats (
+  name TEXT PRIMARY KEY,
+  due_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS spawned (
   name TEXT PRIMARY KEY,
   harness TEXT NOT NULL,
@@ -256,7 +263,7 @@ CREATE TABLE IF NOT EXISTS findings (
   evidence_ref TEXT, -- free-text reference to the source (e.g. message id or commit)
   supersedes INTEGER REFERENCES findings(id),
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-  archived_at INTEGER, -- set when archived; NULL while active. A sweep archives what is older than findingsRetentionDays.
+  archived_at INTEGER -- set when archived; NULL while active. A sweep archives what is older than findingsRetentionDays.
   -- Current findings only, for the prompt and the capacity count.
 );
 

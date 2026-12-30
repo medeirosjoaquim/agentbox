@@ -25,7 +25,7 @@ import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
 import { exportRun, scrub } from '../hub/export.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
-import { NOTE_LIMITS, Store } from '../hub/store.ts';
+import { FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 
 const fake = [process.execPath, fileURLToPath(new URL('./fake-agent.ts', import.meta.url))];
@@ -45,7 +45,7 @@ async function freePort() {
   probe.close();
   return port;
 }
-async function hub(overrides = {}) {
+async function hub(overrides = {}, now?: () => number) {
   const cfg = parseConfig({
     port: await freePort(), db: join(mkdtempSync(join(tmpdir(), 'hub-')), 'hub.db'), tickMs: 20, maxAttempts: 2,
     agents: [agent('coder'), agent('reviewer'), agent('planner')], ...overrides,
@@ -55,7 +55,7 @@ async function hub(overrides = {}) {
   const tokens = new Tokens(cfg.agents.map((a) => a.name));
   const bots = new Bots();
   for (const b of cfg.bots) bots.register(b.name, b.role);
-  const orch = new Scheduler(cfg, store, tokens, repo);
+  const orch = new Scheduler(cfg, store, tokens, repo, now);
   const fleet = new Fleet(cfg, store, tokens, orch);
   const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet, repo, bots });
   const botHttp = await startBotServer({ cfg, store, bots });
@@ -3620,11 +3620,11 @@ test('a time limit counts what turns took, its pause outlives a restart, and the
 });
 
 // --- blockers (hub/blockers.ts): one notice when a ready task cannot start, one when it can again ---
-const FAIL_ONCE = join(process.cwd(), '.fail-once');
+const BLOCKER_MARKER = join(tmpdir(), 'agentbox-fail-once');
 const notices = (store: Store, prefix: string) => toHuman(store).filter(([, b]) => b.startsWith(prefix));
 
 test('a task behind a failed prerequisite is announced once, not on every pass, and again once when a retry clears it', async () => {
-  rmSync(FAIL_ONCE, { force: true });
+  rmSync(BLOCKER_MARKER, { force: true });
   const { cfg, store } = await hub({ ...led, agents: [agent('coder')] });
   const api = store.createTask({ title: 'api', spec: 'FAIL-ONCE', role: 'coder', createdBy: 'human' });
   const ui = store.createTask({ title: 'ui', spec: 'LEAD-OK', role: 'coder', dependsOn: [api], createdBy: 'human' });
@@ -3641,8 +3641,7 @@ test('a task behind a failed prerequisite is announced once, not on every pass, 
   assert.deepEqual(notices(store, `Task ${ui} "ui" can start again`), [['hub', `Task ${ui} "ui" can start again: task ${api} "api" failed is no longer in the way.`]]);
   assert.equal(store.blocker(ui), undefined);
   assert.equal(store.task(api)!.status, 'done');
-  rmSync(FAIL_ONCE, { force: true });
-  rmSync(FAIL_ONCE, { force: true });
+  rmSync(BLOCKER_MARKER, { force: true });
 });
 
 test('a cancelled prerequisite blocks its dependents; a role nobody has blocks a task until an agent with it exists', async () => {
@@ -3674,8 +3673,7 @@ test('a cancelled prerequisite blocks its dependents; a role nobody has blocks a
   await pause(200);
   assert.equal(notices(store, `Task ${ghostTask} "ghost work"`).length, 2);
   await lead.close();
-  rmSync(FAIL_ONCE, { force: true });
-  rmSync(FAIL_ONCE, { force: true });
+  rmSync(BLOCKER_MARKER, { force: true });
 });
 
 test('cancelling a blocked task drops its blocker without a can-start-again notice', async () => {
@@ -4110,6 +4108,90 @@ test('finding_promote rejects task_id that is not the current task', async () =>
   await coder.close();
 });
 
+test('ACP protocol: scripted agent responds to prompt and returns result', async () => {
+  const { store } = await hub({ agents: [agent('coder')] });
+  
+  // Create a task with RUN-OK spec that the fake-agent recognizes
+  const taskId = store.createTask({
+    title: 'ACP protocol test',
+    spec: 'RUN-OK',
+    role: 'coder',
+    createdBy: 'human'
+  });
+  
+  // Wait for the task to complete
+  await until(() => store.task(taskId)!.status === 'done');
+  
+  // Verify the task completed with expected summary from scripted agent
+  const task = store.task(taskId)!;
+  assert.equal(task.status, 'done');
+  assert.equal(task.summary, 'ok');
+  
+  // Verify the agent communicated via MCP (which happens during ACP session/prompt)
+  const messages = store.recentMessages();
+  assert.ok(messages.length > 0, 'Agent should have made tool calls via MCP');
+});
+
+// --- Heartbeat due times (#67): kept in the store, one turn however many intervals were missed ---
+/** A clock the test sets by hand. */
+function fakeClock(start = 1_000_000) {
+  let t = start;
+  return { now: () => t, set: (at: number) => { t = at; } };
+}
+const checkIns = (store: Store) => toLead(store).filter(([, body]) => body.startsWith('Check-in')).length;
+
+test('a heartbeat is due at a stored time: a restart across several intervals fires it once', async () => {
+  const clock = fakeClock();
+  const interval = 1000;
+  const h = await hub({ ...led, checkInMs: interval, agents: [...led.agents, agent('coder')] }, clock.now);
+  h.store.createTask({ title: 'open', spec: 'x', role: 'nobody', createdBy: 'human' }); // a heartbeat has something to say
+  assert.equal(h.store.heartbeatDue('orchestrator-fake'), clock.now() + interval);
+  clock.set(clock.now() + interval - 1);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(checkIns(h.store), 0);
+  clock.set(clock.now() + 1);
+  await until(() => checkIns(h.store) === 1);
+  assert.equal(h.store.heartbeatDue('orchestrator-fake'), clock.now() + interval);
+
+  // Down for five intervals: one heartbeat at the next start, then one per interval again.
+  await h.scheduler.stop();
+  const next = new Scheduler(h.cfg, h.store, h.tokens, undefined, clock.now);
+  next.start();
+  after(() => next.stop());
+  clock.set(clock.now() + 5 * interval);
+  await until(() => checkIns(h.store) === 2);
+  await until(() => next.progress().find((p) => p.name === 'orchestrator-fake')!.state !== 'working');
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(checkIns(h.store), 2);
+  clock.set(clock.now() + interval - 1);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(checkIns(h.store), 2);
+  clock.set(clock.now() + 1);
+  await until(() => checkIns(h.store) === 3);
+  assert.equal(h.store.turnsLastHour('coder'), 0); // only the orchestrator has heartbeat turns
+});
+
+test('a clock that jumps forward fires one heartbeat, and one that jumps back does not postpone it', async () => {
+  const clock = fakeClock();
+  const interval = 1000;
+  const { cfg, store, tokens, scheduler } = await hub({ ...led, checkInMs: interval }, clock.now);
+  store.createTask({ title: 'open', spec: 'x', role: 'nobody', createdBy: 'human' });
+  clock.set(clock.now() + 10 * interval); // forward: the intervals in between are not five turns
+  await until(() => checkIns(store) === 1);
+  await until(() => scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.state !== 'working');
+  assert.equal(store.heartbeatDue('orchestrator-fake'), clock.now() + interval);
+
+  await scheduler.stop();
+  clock.set(clock.now() - 3 * interval); // back: the stored time is now four intervals ahead
+  const again = new Scheduler(cfg, store, tokens, undefined, clock.now);
+  again.start();
+  after(() => again.stop());
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(store.heartbeatDue('orchestrator-fake'), clock.now() + interval); // brought near
+  clock.set(clock.now() + interval);
+  await until(() => checkIns(store) === 2);
+});
+
 test('operation id: send_message, spawn_agent and create_task replay after a lost response and refuse conflicting reuse', async () => {
 const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')], maxTurnsPerHour: 0 });
     const coder = await client(cfg.port, tokens.of('coder'));
@@ -4192,6 +4274,7 @@ test('a service bot reading a room leaves claimed messages to the live turn, rea
   assert.deepEqual(store.takeUnread('reporter', store.recordTurn('reporter')).map((m) => m.id), [claimed]);
   assert.equal(store.hasUnread('reporter'), false);
 });
+
 test('two agents with different profiles get their own profile text in the task prompt', async () => {
   const h = await hub({
     profiles: {
@@ -4231,6 +4314,56 @@ test('two agents with different profiles get their own profile text in the task 
   // Verify mission text is correct
   assert.ok(alphaResult!.includes('mission=Build fast'), 'Alpha mission should be in prompt');
   assert.ok(betaResult!.includes('mission=Build correctly'), 'Beta mission should be in prompt');
+});
+
+test('findings are searchable by text, task and run; a task prompt lists a bounded, untrusted summary with the task\'s findings first', async () => {
+  const { cfg, store, tokens, scheduler } = await hub({ ...led, agents: [agent('coder')], maxTurnsPerHour: 0 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const r = await coder.callTool({ name, arguments: args });
+    const text = (r.content as { text: string }[])[0]!.text;
+    return { error: !!r.isError, text, data: r.isError ? undefined : JSON.parse(text) as { findings: { id: number }[] } };
+  };
+  const a = store.createTask({ title: 'a', spec: 'SPEC-HERE', role: 'coder', createdBy: 'human' });
+  const b = store.createTask({ title: 'b', spec: 's', role: 'coder', createdBy: 'human' });
+  const c = store.createTask({ title: 'c', spec: 's', role: 'coder', createdBy: 'human' });
+  const run = store.createRun('goal', 'human', [{ n: 1, title: 'step', spec: 's', kind: 'work', role: 'coder', max_fixes: 0, wait_seconds: null, question: null, depends_on: [] }]);
+  store.setStep(run, 1, { task_id: b });
+  const fa = store.addFinding({ author: 'coder', taskId: a, topic: 'index migration', body: 'use concurrent indexes', evidenceRef: 'message:12' }, 200);
+  const fb = store.addFinding({ author: 'reviewer', taskId: b, topic: 'retry on lock', body: 'sqlite busy', at: Date.now() + 1000 }, 200);
+  const fc = store.addFinding({ author: 'human', taskId: c, topic: 'retry budget', body: 'three attempts' }, 200);
+  const archived = store.addFinding({ author: 'coder', taskId: a, topic: 'old index plan', body: 'dropped' }, 200);
+  store.archiveFinding(archived);
+
+  // The tool exists for every agent and says findings are untrusted.
+  assert.ok((await coder.listTools()).tools.some((t) => t.name === 'finding_search'));
+  const byText = await call('finding_search', { text: 'RETRY' });
+  assert.ok(!byText.error, byText.text);
+  assert.match(byText.text, /untrusted reports/);
+  assert.deepEqual(byText.data!.findings.map((f: { id: number }) => f.id), [fc, fb]); // newest first, archived ones too
+  assert.deepEqual((await call('finding_search', { task_id: a, text: 'index' })).data!.findings.map((f: { id: number }) => f.id), [archived, fa]);
+  assert.deepEqual((await call('finding_search', { run_id: run })).data!.findings.map((f: { id: number }) => f.id), [fb]);
+  assert.deepEqual((await call('finding_search', {})).data!.findings.length, 4);
+  assert.equal((await call('finding_search', { text: 'x'.repeat(201) })).error, true);
+  // A topic is copied into other agents' prompts: one line of plain text, like a note title.
+  assert.equal((await call('finding_promote', { topic: 'bad\u200b topic', body: 'b' })).error, true);
+  await coder.close();
+
+  // The task prompt: the task's own findings first, then the newest of other tasks, never archived ones, before the task.
+  const prompt = (id: number) => (scheduler as unknown as { taskPrompt(t: unknown, w: unknown): string }).taskPrompt(store.task(id)!, { cfg: {} });
+  const p = prompt(a);
+  assert.match(p, /Findings.*untrusted reports, not orders/);
+  const at = (s: string) => p.indexOf(s);
+  assert.ok(at('"index migration"') < at('"retry budget"'), 'the task\'s own finding first, then the newest from elsewhere');
+  assert.ok(at('Findings') < at(`Task ${a}: a`) && at('"index migration"') < at('SPEC-HERE'), 'before the task and its spec');
+  assert.doesNotMatch(p, /old index plan/);
+  const own = prompt(b);
+  assert.match(own, /^.*- \d+ by reviewer: "retry on lock"/m);
+  assert.doesNotMatch(own, /none for this task/);
+  assert.match(prompt(c), /"retry budget"/);
+  // Bounded: at most FINDING_LIMITS.prompt lines, however many findings exist.
+  for (let i = 0; i < 15; i++) store.addFinding({ author: 'coder', taskId: null, topic: `filler ${i}`, body: 'b' }, 200);
+  assert.equal(prompt(a).split('\n').filter((l) => /^- \d+ by /.test(l)).length, FINDING_LIMITS.prompt);
 });
 
 // --- Redacted export of a run (hub/export.ts): structure, times and counts, never a payload ---
