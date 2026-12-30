@@ -22,6 +22,8 @@ export interface AgentChannel {
   /** ACP agents only: bring a text into the prompt in flight. `toolRunning`: a tool call is open, so silence is work. */
   steer?(text: string): Promise<void>;
   toolRunning?: boolean;
+  /** ACP agents only: each tool call the agent starts, by title. */
+  onTool?: (title: string) => void;
   kill(): void;
   /** Durable workers only: after `initialize`, the runs the storage holds that no turn finished, and how to end them. */
   unfinished?: number;
@@ -47,6 +49,8 @@ export class AcpAgent implements AgentChannel {
   lastActivity = Date.now();
   /** A tool call is running: an agent may be quiet for a long while then, which alone is not a stall. */
   toolRunning = false;
+  /** Called with the title of each tool call the agent starts. */
+  onTool: (title: string) => void = () => {};
   private messageId: unknown;
 
   private hub: { url: string; token: string };
@@ -105,7 +109,7 @@ export class AcpAgent implements AgentChannel {
         this.messageId = u.messageId;
         this.onText(u.content.text);
       } else if (['agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan'].includes(u?.sessionUpdate)) {
-        if (u.sessionUpdate === 'tool_call') this.toolRunning = true;
+        if (u.sessionUpdate === 'tool_call') { this.toolRunning = true; this.onTool(u.title ?? u.toolCallId ?? 'tool'); }
         if (u.sessionUpdate === 'tool_call_update' && ['completed', 'failed'].includes(toolStatus(u))) this.toolRunning = false;
         this.onBreak();
       }

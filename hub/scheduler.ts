@@ -15,7 +15,10 @@ import type { Tokens } from './tokens.ts';
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
 type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number;
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
-    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; dueAt: number; paused: boolean; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
+    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
+
+/** A duration for a message to the human: seconds to a tenth, minutes from 90 s. */
+const lasted = (ms: number) => (ms >= 90_000 ? `${(ms / 60_000).toFixed(1)}min` : `${(ms / 1000).toFixed(1)}s`);
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -159,7 +162,7 @@ export class Scheduler {
     this.store.registerAgent(a.name);
     this.workers.push({
       cfg: a, token: this.tokens.of(a.name), acp: null, busy: false, idleSince: Date.now(), retryAt: 0, limited: false, output: '', lastError: null, mail: [],
-      lastActivity: 0, turnStarted: 0, prompting: false, stalled: false, up: a.runner === 'msb', // just created, or left running by an earlier run
+      lastActivity: 0, turnStarted: 0, prompting: false, stalled: false, lastTool: null, up: a.runner === 'msb', // just created, or left running by an earlier run
       dueAt: 0, heartbeatDue: nextHeartbeat(a, this.now()) ?? undefined, heartbeats: 0, // in memory: the store keeps only the orchestrator's
       paused: this.store.isPaused(a.name),
     });
@@ -261,7 +264,7 @@ export class Scheduler {
       return {
         name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role, profile: w.cfg.profile ?? null,
         state: w.paused || w.draining ? this.state(w) : w.unmade ? 'waiting for its VM' : loop ? `stopped (reply loop with ${loop.with})` : w.runPaused ? 'paused (run limit)' : w.limited ? 'paused (hourly limit)'
-          : w.prompting ? (this.quietFor(w) >= this.cfg.stallMs ? 'suspect' : 'active')
+          : w.prompting ? (this.quietFor(w) >= this.cfg.stallMs ? 'suspect' : 'active') : w.busy ? 'active'
           : this.store.currentTask(w.cfg.name)?.status === 'waiting' ? 'waiting' : w.acp ? 'idle' : 'sleeping VM',
         quiet_ms: w.prompting ? this.quietFor(w) : null,
         stall_ms: this.cfg.stallMs,
@@ -561,11 +564,12 @@ export class Scheduler {
   }
   /** The agent was seen doing something: text or a tool call over ACP, or a hub tool. Ends a stall incident. */
   private seen(w: Worker) {
+    const quiet = Date.now() - w.lastActivity;
     w.lastActivity = Date.now();
     if (!w.stalled) return;
     w.stalled = false;
     this.store.send({ from: 'hub', to: 'human', taskId: this.store.currentTask(w.cfg.name)?.id ?? null,
-      body: `${w.cfg.name} is active again after ${Math.round(this.cfg.stallMs / 60_000)} min without a sign of life.` });
+      body: `${w.cfg.name} is active again after ${lasted(quiet)} without a sign of life.` });
   }
   /** Milliseconds without a sign of life. A tool call that is still running is work, not silence. */
   private quietFor(w: Worker) { return w.acp?.toolRunning ? 0 : Date.now() - w.lastActivity; }
@@ -576,11 +580,11 @@ export class Scheduler {
     if (this.quietFor(w) < this.cfg.stallMs) return;
     w.stalled = true;
     const task = this.store.currentTask(w.cfg.name);
-    const minutes = Math.round(this.cfg.stallMs / 60_000);
+    const quiet = this.quietFor(w);
     const ends = new Date(w.turnStarted + this.cfg.turnTimeoutMs).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
-    this.log(w, `no activity for ${minutes} min: telling the human once`);
+    this.log(w, `no activity for ${lasted(quiet)}: telling the human once`);
     this.store.send({ from: 'hub', to: 'human', taskId: task?.id ?? null,
-      body: `${w.cfg.name} may be stuck: no text or tool call for ${minutes} min while working on ${task ? `task ${task.id} "${task.title}"` : 'its turn'}. `
+      body: `${w.cfg.name} may be stuck: no text or tool call for ${lasted(quiet)}${w.lastTool ? `, last tool call: ${w.lastTool}` : ''} while working on ${task ? `task ${task.id} "${task.title}"` : 'its turn'}. `
         + `The hub waits: the turn is ended at ${ends} and its task retried as usual. Cancel the task if it should not go on. You are told when it is active again.` });
   }
 
@@ -764,6 +768,8 @@ export class Scheduler {
     let gap = false;
     acp.onBreak = () => { gap = true; this.seen(w); this.observed(w, 'acp', 'tool call or thought'); };
     acp.toolRunning = false; // counted per turn: a call of an earlier turn is not still running
+    w.lastTool = null;
+    acp.onTool = (title) => { w.lastTool = title; this.observed(w, 'acp', `tool call: ${title}`); };
     acp.onText = (t) => {
       this.seen(w);
       w.output = (w.output + (gap && w.output ? ' | ' : '') + t).slice(-4000);
