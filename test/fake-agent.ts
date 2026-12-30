@@ -1,6 +1,7 @@
 // A scripted ACP agent. It drives the real hub over real MCP, without an LLM.
 import { execSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -19,6 +20,7 @@ async function call(name: string, args: Record<string, unknown> = {}) {
 }
 
 const data = (r: any) => JSON.parse(r.content[0].text);
+const inbox = async (): Promise<any[]> => { const r = await call('inbox'); return (r.content as { text: string }[])[0]!.text === 'No new messages.' ? [] : data(r); };
 
 /** Scripted orchestrator: spawn a coder, give it work, have it reviewed, clean up, report. */
 async function lead(prompt: string) {
@@ -56,7 +58,40 @@ async function act(prompt: string) {
     say('Only\r\n\n\x1b[31mone\x07 harness.');
     return void await call('finish_task', { status: 'done', summary: 'chatted' });
   }
+  if (prompt.includes('step B done')) return void await call('send_message', { to: 'human', body: 'ACP reviewer saw step B done' });
+  if (/^Task \d+: .*DURABLE/ms.test(prompt)) { // the scripted steps without a checkpoint: asked again, all of it is redone
+    const log = process.env.STEP_LOG!;
+    {
+      const update = (u: object) => send({ method: 'session/update', params: { update: u } });
+      const say = (text: string) => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+      appendFileSync(log, 'A'); say('step A');
+      appendFileSync(log, 'B');
+      if (readFileSync(log, 'utf8').split('B').length === 2) process.exit(3); // the first time, in the tool step
+      update({ sessionUpdate: 'tool_call', toolCallId: 'b', title: 'step B' });
+      appendFileSync(log, 'C'); say('step C');
+    }
+    return void await call('finish_task', { status: 'done', summary: `ran ${readFileSync(log, 'utf8')}` });
+  }
   if (prompt.includes('You are the orchestrator')) return lead(prompt);
+  // Steps of a goal run (hub/runs.ts). Keywords sit in the step's spec.
+  if (prompt.includes('RUN-PEER')) { // talks to the other coder directly, and finishes only once it heard back
+    // Both coders get the same spec, so each writes to the other: writing to itself is refused and ignored.
+    for (const peer of ['coder', 'coder2']) await call('send_message', { to: peer, body: 'hello from your peer' });
+    const end = Date.now() + 5000;
+    while (Date.now() < end && (await call('inbox') as any).content[0].text === 'No new messages.') await new Promise((r) => setTimeout(r, 20));
+    return void await call('finish_task', { status: 'done', summary: `peer: ${Date.now() < end ? 'yes' : 'no'}` });
+  }
+  if (prompt.includes('RUN-DEPS')) return void await call('finish_task', { status: 'done', summary: `deps: ${(prompt.match(/^- Task \d+ "/gm) ?? []).length}` });
+  if (prompt.includes('Fix what the review of')) return void await call('finish_task', { status: 'done', summary: 'FIXED-NOW' }); // a fix task the hub made
+  if (prompt.includes('RUN-REVIEW')) // fails until the fixed work is among its dependencies
+    return void await call('finish_task', { status: prompt.includes('FIXED-NOW') ? 'done' : 'failed', summary: prompt.includes('FIXED-NOW') ? 'approved' : 'needs fix' });
+  if (prompt.includes('RUN-FAIL')) { // fails; RUN-FAIL-ONCE only the first time, marked by a file
+    const once = join('.run-fail-once');
+    if (prompt.includes('RUN-FAIL-ONCE') && existsSync(once)) return void await call('finish_task', { status: 'done', summary: 'ok now' });
+    if (prompt.includes('RUN-FAIL-ONCE')) writeFileSync(once, 'x');
+    return void await call('finish_task', { status: 'failed', summary: 'broken' });
+  }
+  if (prompt.includes('RUN-OK')) return void await call('finish_task', { status: 'done', summary: 'ok' });
   if (prompt.includes('NOTE-WRITE')) {
     await call('note_add', { title: 'build tip', body: 'run make first', author: 'human' });
     return void await call('finish_task', { status: 'done', summary: 'noted' });
@@ -111,8 +146,32 @@ async function act(prompt: string) {
   if (prompt.includes('LAZY')) return;
   if (prompt.includes('has not replied')) return void await call('finish_task', { status: 'done', summary: 'went ahead alone' });
   if (prompt.includes('SILENT')) return void await call('send_message', { to: 'planner', body: 'LAZY', wait_for_reply: true });
-  if (prompt.includes('You have no task')) return void await call('send_message', { to: 'coder', body: 'use tabs' });
-  if (prompt.includes('use tabs')) return void await call('finish_task', { status: 'done', summary: 'built with tabs', commit: 'abc1234' });
+  if (prompt.includes('You have no task')) { // an idle agent answers the coder's question by naming it; other mail gets no reply
+    const q = /^From coder \(message (\d+)/m.exec(prompt); // the id the prompt names, to answer by
+    if (q && prompt.includes('tabs or spaces?')) await call('send_message', { to: 'coder', body: 'use tabs', reply_to: Number(q[1]) });
+    return;
+  }
+  if (/^From reviewer \(.*\):\nuse tabs$/m.test(prompt)) return void await call('finish_task', { status: 'done', summary: 'built with tabs', commit: 'abc1234' });
+  const answered = /^From human \(.*re: \d+\):$/m.test(prompt); // the hub delivered the human's answer to its question
+  if (prompt.includes('ASK-HUMAN')) { // asks the human, and finishes once the answer resumes the task
+    if (prompt.includes('New messages:')) {
+      if (answered) await call('finish_task', { status: 'done', summary: 'answered' });
+      return;
+    }
+    return void await call('send_message', { to: 'human', body: 'which tabs?', wait_for_reply: true });
+  }
+  if (prompt.includes('WAIT-PEER')) { // asks the named agent, and never finishes before the wait times out
+    const who = /WAIT-PEER (\w+)/.exec(prompt)![1]!;
+    if (prompt.includes('New messages:') || prompt.includes('still waits for') || prompt.includes('has not replied')) return; // reads what came, ends the turn
+    return void await call('send_message', { to: who, body: 'which tabs?', wait_for_reply: true });
+  }
+  if (prompt.includes('WAIT-INBOX') || prompt.includes('still waits for human to answer') || answered) { // asks the human; on a mail turn, keeps reading inbox for half a second, then ends the turn
+    if (!prompt.includes('New messages:')) return void await call('send_message', { to: 'human', body: 'which tabs?', wait_for_reply: true });
+    const end = Date.now() + 500;
+    while (Date.now() < end) { await inbox(); await new Promise((r) => setTimeout(r, 20)); }
+    if (answered) await call('finish_task', { status: 'done', summary: 'answered' }); // only the answer does
+    return;
+  }
   if (prompt.includes('ASK')) return void await call('send_message', { to: 'reviewer', body: 'tabs or spaces?', wait_for_reply: true });
   if (prompt.includes('REVIEW')) {
     const sawCommit = prompt.includes('abc1234');
