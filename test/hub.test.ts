@@ -2899,9 +2899,18 @@ test('three workers share a finding in a room and thread a correction without th
   ]);
   assert.deepEqual(store.roomsOf('planner'), []);
 
+  // room_list returns the rooms the caller is a member of.
+  const coderClient = await client(cfg.port, tokens.of('coder'));
+  const coderText = async (name: string, args: Record<string, unknown>) => ((await coderClient.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
+  const coderList = JSON.parse(await coderText('room_list', {}));
+  assert.deepEqual(coderList.rooms, ['findings']);
+  await coderClient.close();
+
   // Who is not in the room neither reads nor posts, and a thread must be a message of that room.
   const outsider = await client(cfg.port, tokens.of('planner'));
   const text = async (name: string, args: Record<string, unknown>) => ((await outsider.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
+  const plannerList = JSON.parse(await text('room_list', {}));
+  assert.deepEqual(plannerList.rooms, []);
   assert.equal(await text('room_history', { room: 'findings' }), 'You are not a member of room "findings".');
   assert.equal(await text('room_post', { room: 'findings', body: 'me too' }), 'You are not a member of room "findings".');
   assert.equal(await text('room_post', { room: 'nope', body: 'x' }), 'You are not a member of room "nope".');
