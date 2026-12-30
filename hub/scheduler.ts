@@ -78,21 +78,14 @@ export function nextHeartbeat(a: AgentConfig, now = Date.now()): number | null {
     // Quiet from `from` up to, not including, `to`; a window that passes midnight wraps.
     const inside = from < to ? local >= from && local < to : local >= from || local < to;
     if (inside) {
-      // Compute the end of the quiet window as a local wall-clock time.
-      const endLocal = new Date(due);
-      endLocal.setHours(Math.floor(to / 60), to % 60, 0, 0);
-      // If the end time is invalid (DST skipped), step forward by 1 minute until valid.
-      const endUtc = endLocal.getTime();
-      if (zoneTime(endUtc, h.timezone).minutes !== to) {
-        // The time is invalid; find the first valid time after the jump.
-        let check = endUtc + 60_000;
-        while (zoneTime(check, h.timezone).minutes !== to) {
-          check += 60_000;
-        }
-        due = check;
-      } else {
-        due = endUtc;
+      // Normal case: step forward to the end of the window.
+      let candidate = due + ((to - local + 1440) % 1440) * 60_000;
+      // If the end falls in a DST gap, step forward minute by minute until valid (bounded to 3 hours).
+      const limit = candidate + 3 * 3600_000;
+      while (zoneTime(candidate, h.timezone).minutes !== to && candidate < limit) {
+        candidate += 60_000;
       }
+      due = candidate;
     }
   }
   return due;
