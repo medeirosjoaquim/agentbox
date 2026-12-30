@@ -4133,3 +4133,13 @@ test('two agents with different profiles get their own profile text in the task 
   assert.ok(alphaResult!.includes('mission=Build fast'), 'Alpha mission should be in prompt');
   assert.ok(betaResult!.includes('mission=Build correctly'), 'Beta mission should be in prompt');
 });
+
+test('a profile reaches the agent on the mail turn that resumes its task, not only the first task prompt', async () => {
+  const { store } = await hub({
+    profiles: { 'alpha': { id: 'alpha', name: 'Alpha', mission: 'Build fast', workingStyle: 'Iterate quickly' } },
+    agents: [agent('coder', { profile: 'alpha' }), agent('reviewer')],
+  });
+  const a = store.createTask({ title: 'x', spec: 'PROFILE-MAIL', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  assert.equal(store.task(a)!.summary, 'mail-turn profile name=Alpha');
+});

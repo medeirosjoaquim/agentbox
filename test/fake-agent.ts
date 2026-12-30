@@ -297,6 +297,11 @@ async function act(prompt: string) {
     const mission = /^Mission: (.+)$/m.exec(prompt)?.[1] ?? 'none';
     return void await call('finish_task', { status: 'done', summary: `profile name=${name} mission=${mission}` });
   }
+  if (prompt.includes('PROFILE-MAIL')) { // asks the reviewer, then reports whether the profile reached the mail turn
+    if (!prompt.includes('New messages:')) return void await call('send_message', { to: 'reviewer', body: 'tabs or spaces?', wait_for_reply: true });
+    const name = /^Name: (.+)$/m.exec(prompt)?.[1] ?? 'none';
+    return void await call('finish_task', { status: 'done', summary: `mail-turn profile name=${name}` });
+  }
 }
 
 createInterface({ input: process.stdin }).on('line', async (line) => {
