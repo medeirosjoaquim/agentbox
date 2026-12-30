@@ -112,7 +112,16 @@ async function act(prompt: string) {
   if (prompt.includes('LAZY')) return;
   if (prompt.includes('has not replied')) return void await call('finish_task', { status: 'done', summary: 'went ahead alone' });
   if (prompt.includes('SILENT')) return void await call('send_message', { to: 'planner', body: 'LAZY', wait_for_reply: true });
+  if (prompt.includes('PING')) { // gives the named idle agent something to echo back and forth
+    await call('send_message', { to: /PING (\S+)/.exec(prompt)![1], body: 'ECHO' });
+    return void await call('finish_task', { status: 'done', summary: 'pinged' });
+  }
+
   if (prompt.includes('You have no task')) { // an idle agent answers the coder's question by naming it; other mail gets no reply
+    // ECHO mail is answered with ECHO, naming the message, whoever sent it: two such agents would go on forever
+    for (const m of prompt.matchAll(/^From (\S+) \((?:message (\d+)(?:, task \d+)?(?:, re: \d+)?)\):\nECHO[^\n]*(?:\n|$)/gm)) {
+      await call('send_message', { to: m[1], body: 'ECHO', reply_to: Number(m[2]) });
+    }
     const q = /^From coder \(message (\d+)/m.exec(prompt); // the id the prompt names, to answer by
     if (q && prompt.includes('tabs or spaces?')) await call('send_message', { to: 'coder', body: 'use tabs', reply_to: Number(q[1]) });
     return;

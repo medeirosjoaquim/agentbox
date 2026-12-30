@@ -104,13 +104,23 @@ export class Scheduler {
 
   /** What each agent is doing, for the orchestrator. */
   progress() {
-    return this.workers.map((w) => ({
-      name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role,
-      state: w.unmade ? 'waiting for its VM' : w.limited ? 'paused (hourly limit)' : w.busy ? 'working' : w.acp ? 'idle' : 'asleep',
-      task: this.store.currentTask(w.cfg.name)?.id ?? null,
-      turns_last_hour: this.store.turnsLastHour(w.cfg.name),
-      last_error: w.lastError,
-    }));
+    return this.workers.map((w) => {
+      const loop = this.store.replyStop(w.cfg.name);
+      return {
+        name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role,
+        state: w.unmade ? 'waiting for its VM' : loop ? `stopped (reply loop with ${loop.with})` : w.limited ? 'paused (hourly limit)'
+          : w.busy ? 'working' : w.acp ? 'idle' : 'asleep',
+        task: this.store.currentTask(w.cfg.name)?.id ?? null,
+        turns_last_hour: this.store.turnsLastHour(w.cfg.name),
+        last_error: w.lastError,
+      };
+    });
+  }
+  /** The hub refused a message that would have gone on replying to `other` in a loop. Said in both agents' logs. */
+  replyLoopStopped(name: string, other: string) {
+    for (const w of this.workers.filter((x) => [name, other].includes(x.cfg.name))) {
+      this.log(w, `reply loop with ${w.cfg.name === name ? other : name} stopped by the hub; it stays stopped until the human writes`);
+    }
   }
   /** Mail an agent read during its turn goes back to unread if that turn fails. */
   delivered(name: string, ids: number[]) { this.workers.find((w) => w.cfg.name === name)?.mail.push(...ids); }

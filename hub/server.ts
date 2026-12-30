@@ -85,6 +85,15 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
       const asked = store.message(reply_to);
       if (!asked || asked.recipient !== me.name || asked.sender !== to) return fail(`Message ${reply_to} is not a message you got from "${to}".`);
     }
+    if (to !== 'human' && !task) { // an idle agent: no task bounds what it sends, so a reply loop is stopped here
+      const loop = store.replyLoop(me.name, to, reply_to ?? null, cfg.maxReplyLoop);
+      if (loop) {
+        scheduler.replyLoopStopped(me.name, to);
+        notify(cfg, store, `${me.name} and ${to} kept replying to each other without a task. The hub stopped the loop after ${cfg.maxReplyLoop} messages; ` +
+          `both may still write to you. It stays stopped until you write to one of them.`, null, { alsoHuman: true });
+        return fail(loop);
+      }
+    }
     if (wait_for_reply && task) {
       const id = store.ask(task.id, to, body);
       return ok(`Sent as message ${id}. End your turn now; you will be resumed when a reply to it arrives.`);

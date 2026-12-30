@@ -75,6 +75,8 @@ const Config = z.object({
   maxAttempts: z.number().int().default(3),
   maxTurnsPerHour: z.number().int().default(30),
   maxMessagesPerTask: z.number().int().default(30),
+  /** Taskless messages two agents send each other in a row, each a reply to the previous one, before the hub ends the loop. */
+  maxReplyLoop: z.number().int().default(6),
   /** Kinds of agent the orchestrator may spawn. */
   harnesses: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]*$/), Harness).default({}),
   /** Which harness leads. It plans, spawns agents, hands out tasks and reports to you. */

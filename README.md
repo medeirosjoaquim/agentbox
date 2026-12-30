@@ -198,6 +198,8 @@ It is also told when you queue or retry a task yourself.
 
 You always hear back. If a turn that had a message from you sends you nothing, the hub forwards that turn's text.
 If it reaches `maxTurnsPerHour` while something is waiting for it, the hub tells you when it resumes (at most once an hour).
+Two idle agents that keep replying to each other are stopped after `maxReplyLoop` messages in a row: the next reply is
+refused, `status` shows why on both, and you are told once. Your message to either of them ends the stop.
 
 When a turn is cut off (cancel, `turnTimeoutMs`) or fails, the hub stops the agent's VM, so no command it
 started keeps running; Ctrl-C on the hub stops every agent's VM. Files and the saved session stay
