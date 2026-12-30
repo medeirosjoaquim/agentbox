@@ -28,7 +28,8 @@ export type Budget = { id: number; turns_limit: number | null; time_limit_ms: nu
 /** A message as delivered: the same delivery_id each time it is delivered again to the same recipient. */
 export type Delivery = Message & { delivery_id: string };
 
-export type Claim = { recipient: string; turn: number; message_id: number; delivery_id: string; claimed_at: number };
+type ClaimState = 'claimed' | 'settled' | 'released';
+export type Claim = { recipient: string; turn: number; message_id: number; delivery_id: string; claimed_at: number; state: ClaimState };
 
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
 export type Room = { id: number; name: string; created_by: string; members: string[] };
@@ -712,7 +713,7 @@ export class Store {
   /** Read and not claimed: what a next turn delivers. */
   hasUnread(to: string) {
     return !!this.get(`SELECT 1 FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
-      AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id) LIMIT 1`, to);
+      AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') LIMIT 1`, to);
   }
   /**
    * Delivers the unread messages of `to`, oldest first. Under a turn they are claimed, not read: the claim names the turn
@@ -731,7 +732,7 @@ export class Store {
     }
     return this.tx(() => {
       const mail = this.all<{ id: number }>(`SELECT m.id FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
-        AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id) ORDER BY m.id`, to)
+        AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') ORDER BY m.id`, to)
       .map(({ id }) => {
         const message = this.deliverMessage(id);
         this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, Date.now());
@@ -754,19 +755,20 @@ export class Store {
   claims(to: string, turn: number) {
     return this.all<Claim>('SELECT * FROM claims WHERE recipient = ? AND turn = ? ORDER BY message_id', to, turn);
   }
-  /** The turn delivered its messages and the agent acted on them: they are read for good. */
+  /** The turn delivered its messages and the agent acted on them: its claims are settled and the messages read for good. The rows stay, as the record of each delivery. */
   settle(to: string, turn: number) {
     this.tx(() => {
+      this.run("UPDATE claims SET state = 'settled' WHERE recipient = ? AND turn = ? AND state = 'claimed'", to, turn);
       this.run('UPDATE messages SET read_at = unixepoch() WHERE id IN (SELECT message_id FROM claims WHERE recipient = ? AND turn = ?)', to, turn);
-      this.run('DELETE FROM claims WHERE recipient = ? AND turn = ?', to, turn);
     });
   }
   /**
-   * Called when the hub starts, when no turn is live: every claim belongs to a turn that is over, whether it ended
-   * or the hub died in it. The messages go back to unread, to be delivered again under the same delivery ids.
-   * Returns how many. A turn that settled them (finish_task) has no claims left, so it is not delivered again.
+   * Called when the hub starts, when no turn is live: every claim still claimed belongs to a turn that is over, whether
+   * it ended or the hub died in it, and nothing will settle it now. Each is released, so its message goes back to unread
+   * and is delivered again under the same delivery id. Returns how many. A turn that settled its claims (finish_task)
+   * has none left to release, so it is not delivered again.
    */
-  recoverClaims() { return Number(this.run('DELETE FROM claims').changes); }
+  recoverClaims() { return Number(this.run("UPDATE claims SET state = 'released' WHERE state = 'claimed'").changes); }
 
   /**
    * A service bot reading one room (task): only that room's unread messages, other rooms stay unread. Claim-aware like a turn:
@@ -776,7 +778,7 @@ export class Store {
   takeUnreadForTask(to: string, taskId: number, then?: (mail: Message[]) => void) {
     return this.tx(() => {
       const mail = this.all<{ id: number }>(`SELECT m.id FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL AND m.task_id = ?
-        AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id) ORDER BY m.id`, to, taskId)
+        AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') ORDER BY m.id`, to, taskId)
         .map(({ id }) => {
           this.deliverMessage(id);
           this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id);
@@ -793,9 +795,8 @@ export class Store {
   // Only a claim goes back: a message that was read for good (settled, or steered into a turn) stays read, even if that turn fails late.
   markUnread(ids: number[]) {
     for (const id of ids) {
-      const claimed = this.get<{ n: number }>('SELECT COUNT(*) as n FROM claims WHERE message_id = ?', id);
-      if (!claimed || claimed.n === 0) continue;
-      this.run('DELETE FROM claims WHERE message_id = ?', id);
+      const released = Number(this.run("UPDATE claims SET state = 'released' WHERE message_id = ? AND state = 'claimed'", id).changes);
+      if (!released) continue;
       this.run('UPDATE messages SET read_at = NULL WHERE id = ?', id);
     }
   }

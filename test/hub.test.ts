@@ -2715,6 +2715,69 @@ test('log, inbox, chat and status print agent text without terminal commands', (
 });
 
 
+/** A store with mail for two recipients. */
+function inboxes() {
+  const dir = mkdtempSync(join(tmpdir(), 'claims-'));
+  const path = join(dir, 'hub.db');
+  const store = new Store(path);
+  const send = (to: string, body: string) => { store.send({ from: 'human', to, body, taskId: null }); return store.lastMessageId(); };
+  return { path, store, send };
+}
+
+test('taking unread mail claims it for the inbox turn instead of marking it read', () => {
+  const { store, send } = inboxes();
+  const one = send('coder', 'one');
+  send('coder', 'two');
+  send('lead', 'for the lead');
+  const turn = store.recordTurn('coder');
+  const [first, second] = store.takeUnread('coder', turn);
+  assert.deepEqual([first!.id, second!.id], [one, one + 1]);
+  assert.ok(first!.delivery_id && second!.delivery_id && first!.delivery_id !== second!.delivery_id);
+  assert.equal(store.hasUnread('coder'), false); // claimed, not read: the row is kept, not a read mark
+  assert.equal(store.message(first!.id)!.read_at, null);
+  assert.deepEqual(store.claims('coder', turn).map((c) => [c.message_id, c.state]), [[one, 'claimed'], [one + 1, 'claimed']]);
+  assert.deepEqual(store.takeUnread('coder', turn), []); // not delivered again in this turn
+  assert.equal(store.hasUnread('lead'), true); // another recipient's inbox is its own
+});
+
+test('a failed turn releases its claims, and the mail comes back under the same delivery id', () => {
+  const { store, send } = inboxes();
+  const id = send('coder', 'again');
+  const [claim] = store.takeUnread('coder', store.recordTurn('coder'));
+  store.markUnread([id]);
+  assert.equal(store.hasUnread('coder'), true);
+  const [again] = store.takeUnread('coder', store.recordTurn('coder')); // taken again, in the next turn
+  assert.equal(again!.id, id);
+  assert.equal(again!.delivery_id, claim!.delivery_id); // at-least-once: the same delivery
+  assert.equal(store.hasUnread('coder'), false);
+});
+
+test('settlement keeps what a finished turn claimed, also across a restart, and a failure restores only unsettled mail', () => {
+  const { path, store, send } = inboxes();
+  const settled = send('coder', 'acted on');
+  const turn = store.recordTurn('coder');
+  store.takeUnread('coder', turn);
+  store.settle('coder', turn); // what finish_task does
+  const later = send('coder', 'arrived after');
+  const next = store.recordTurn('coder');
+  store.takeUnread('coder', next);
+  store.markUnread([settled, later]); // the turn that read both fails
+  const reopened = new Store(path); // as after a hub restart
+  assert.equal(reopened.recoverClaims(), 0); // nothing is still claimed: the finished turn is not delivered again
+  assert.deepEqual(reopened.takeUnread('coder', reopened.recordTurn('coder')).map((m) => m.id), [later]);
+});
+
+test('recovery releases every claim still claimed at start, including one no turn will ever settle', () => {
+  const { path, store, send } = inboxes();
+  const a = send('coder', 'cut off');
+  send('coder', 'also cut off');
+  store.takeUnread('coder', store.recordTurn('coder'));
+  const reopened = new Store(path);
+  assert.equal(reopened.recoverClaims(), 2);
+  assert.equal(reopened.recoverClaims(), 0); // once
+  assert.deepEqual(reopened.takeUnread('coder', reopened.recordTurn('coder')).map((m) => m.id), [a, a + 1]);
+});
+
 /** A project repo with one commit, a folder for the coder's own repo and one for the orchestrator's. */
 function gitProject() {
   const dir = mkdtempSync(join(tmpdir(), 'uncommitted-'));

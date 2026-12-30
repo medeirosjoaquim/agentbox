@@ -79,8 +79,12 @@ CREATE TABLE IF NOT EXISTS claims (
   message_id INTEGER NOT NULL REFERENCES messages(id),
   delivery_id TEXT NOT NULL,
   claimed_at INTEGER NOT NULL, -- ms
+  -- claimed: the turn has it; settled: that turn finished its task, so it is read for good; released: the turn failed or
+  -- was cut off, so the message is unread again and is delivered again under the same delivery id.
+  state TEXT NOT NULL DEFAULT 'claimed' CHECK (state IN ('claimed', 'settled', 'released')),
   PRIMARY KEY (recipient, message_id)
 );
+CREATE INDEX IF NOT EXISTS claims_state ON claims (recipient, state);
 CREATE INDEX IF NOT EXISTS claims_turn ON claims (recipient, turn);
 
 
