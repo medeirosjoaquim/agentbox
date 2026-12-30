@@ -172,6 +172,13 @@ next turn, or when the wait ends.
 
     npm run typecheck && npm test   # no VM, key or network needed
 
+The opt-in real VM lifecycle test (`test/vm-lifecycle.test.ts`) runs only when `AGENTBOX_REAL_VM_TEST=1` is set.
+It requires KVM, Docker, `msb` and a loaded `agentbox:latest` image. When the variable is not set, the test
+file is skipped and `npm test` stays offline. **Note:** this lifecycle has never been run against a real msb
+instance; treat any failure as a possible test bug, not a hub bug.
+
+    AGENTBOX_REAL_VM_TEST=1 npm test   # runs the real VM test (needs KVM, Docker, msb, image)
+
 Coding agents started in this folder find skills in `.agents/skills/` (`.claude/skills` links to it): `run-tests`,
 `run-hub-demo` and `run-hub-vm`. Pi loads them only after you trust the project. Open work is in `TODO.SPEC.md`.
 
