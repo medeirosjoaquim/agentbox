@@ -45,7 +45,7 @@ async function freePort() {
   probe.close();
   return port;
 }
-async function hub(overrides = {}) {
+async function hub(overrides = {}, now?: () => number) {
   const cfg = parseConfig({
     port: await freePort(), db: join(mkdtempSync(join(tmpdir(), 'hub-')), 'hub.db'), tickMs: 20, maxAttempts: 2,
     agents: [agent('coder'), agent('reviewer'), agent('planner')], ...overrides,
@@ -55,7 +55,7 @@ async function hub(overrides = {}) {
   const tokens = new Tokens(cfg.agents.map((a) => a.name));
   const bots = new Bots();
   for (const b of cfg.bots) bots.register(b.name, b.role);
-  const orch = new Scheduler(cfg, store, tokens, repo);
+  const orch = new Scheduler(cfg, store, tokens, repo, now);
   const fleet = new Fleet(cfg, store, tokens, orch);
   const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet, repo, bots });
   const botHttp = await startBotServer({ cfg, store, bots });
@@ -3620,11 +3620,11 @@ test('a time limit counts what turns took, its pause outlives a restart, and the
 });
 
 // --- blockers (hub/blockers.ts): one notice when a ready task cannot start, one when it can again ---
-const FAIL_ONCE = join(process.cwd(), '.fail-once');
+const BLOCKER_MARKER = join(tmpdir(), 'agentbox-fail-once');
 const notices = (store: Store, prefix: string) => toHuman(store).filter(([, b]) => b.startsWith(prefix));
 
 test('a task behind a failed prerequisite is announced once, not on every pass, and again once when a retry clears it', async () => {
-  rmSync(FAIL_ONCE, { force: true });
+  rmSync(BLOCKER_MARKER, { force: true });
   const { cfg, store } = await hub({ ...led, agents: [agent('coder')] });
   const api = store.createTask({ title: 'api', spec: 'FAIL-ONCE', role: 'coder', createdBy: 'human' });
   const ui = store.createTask({ title: 'ui', spec: 'LEAD-OK', role: 'coder', dependsOn: [api], createdBy: 'human' });
@@ -3641,8 +3641,7 @@ test('a task behind a failed prerequisite is announced once, not on every pass, 
   assert.deepEqual(notices(store, `Task ${ui} "ui" can start again`), [['hub', `Task ${ui} "ui" can start again: task ${api} "api" failed is no longer in the way.`]]);
   assert.equal(store.blocker(ui), undefined);
   assert.equal(store.task(api)!.status, 'done');
-  rmSync(FAIL_ONCE, { force: true });
-  rmSync(FAIL_ONCE, { force: true });
+  rmSync(BLOCKER_MARKER, { force: true });
 });
 
 test('a cancelled prerequisite blocks its dependents; a role nobody has blocks a task until an agent with it exists', async () => {
@@ -3674,8 +3673,7 @@ test('a cancelled prerequisite blocks its dependents; a role nobody has blocks a
   await pause(200);
   assert.equal(notices(store, `Task ${ghostTask} "ghost work"`).length, 2);
   await lead.close();
-  rmSync(FAIL_ONCE, { force: true });
-  rmSync(FAIL_ONCE, { force: true });
+  rmSync(BLOCKER_MARKER, { force: true });
 });
 
 test('cancelling a blocked task drops its blocker without a can-start-again notice', async () => {
@@ -4112,6 +4110,66 @@ test('ACP protocol: scripted agent responds to prompt and returns result', async
   assert.ok(messages.length > 0, 'Agent should have made tool calls via MCP');
 });
 
+// --- Heartbeat due times (#67): kept in the store, one turn however many intervals were missed ---
+/** A clock the test sets by hand. */
+function fakeClock(start = 1_000_000) {
+  let t = start;
+  return { now: () => t, set: (at: number) => { t = at; } };
+}
+const checkIns = (store: Store) => toLead(store).filter(([, body]) => body.startsWith('Check-in')).length;
+
+test('a heartbeat is due at a stored time: a restart across several intervals fires it once', async () => {
+  const clock = fakeClock();
+  const interval = 1000;
+  const h = await hub({ ...led, checkInMs: interval, agents: [...led.agents, agent('coder')] }, clock.now);
+  h.store.createTask({ title: 'open', spec: 'x', role: 'nobody', createdBy: 'human' }); // a heartbeat has something to say
+  assert.equal(h.store.heartbeatDue('orchestrator-fake'), clock.now() + interval);
+  clock.set(clock.now() + interval - 1);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(checkIns(h.store), 0);
+  clock.set(clock.now() + 1);
+  await until(() => checkIns(h.store) === 1);
+  assert.equal(h.store.heartbeatDue('orchestrator-fake'), clock.now() + interval);
+
+  // Down for five intervals: one heartbeat at the next start, then one per interval again.
+  await h.scheduler.stop();
+  const next = new Scheduler(h.cfg, h.store, h.tokens, undefined, clock.now);
+  next.start();
+  after(() => next.stop());
+  clock.set(clock.now() + 5 * interval);
+  await until(() => checkIns(h.store) === 2);
+  await until(() => next.progress().find((p) => p.name === 'orchestrator-fake')!.state !== 'working');
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(checkIns(h.store), 2);
+  clock.set(clock.now() + interval - 1);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(checkIns(h.store), 2);
+  clock.set(clock.now() + 1);
+  await until(() => checkIns(h.store) === 3);
+  assert.equal(h.store.turnsLastHour('coder'), 0); // only the orchestrator has heartbeat turns
+});
+
+test('a clock that jumps forward fires one heartbeat, and one that jumps back does not postpone it', async () => {
+  const clock = fakeClock();
+  const interval = 1000;
+  const { cfg, store, tokens, scheduler } = await hub({ ...led, checkInMs: interval }, clock.now);
+  store.createTask({ title: 'open', spec: 'x', role: 'nobody', createdBy: 'human' });
+  clock.set(clock.now() + 10 * interval); // forward: the intervals in between are not five turns
+  await until(() => checkIns(store) === 1);
+  await until(() => scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.state !== 'working');
+  assert.equal(store.heartbeatDue('orchestrator-fake'), clock.now() + interval);
+
+  await scheduler.stop();
+  clock.set(clock.now() - 3 * interval); // back: the stored time is now four intervals ahead
+  const again = new Scheduler(cfg, store, tokens, undefined, clock.now);
+  again.start();
+  after(() => again.stop());
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(store.heartbeatDue('orchestrator-fake'), clock.now() + interval); // brought near
+  clock.set(clock.now() + interval);
+  await until(() => checkIns(store) === 2);
+});
+
 test('operation id: send_message, spawn_agent and create_task replay after a lost response and refuse conflicting reuse', async () => {
 const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')], maxTurnsPerHour: 0 });
     const coder = await client(cfg.port, tokens.of('coder'));
@@ -4194,6 +4252,7 @@ test('a service bot reading a room leaves claimed messages to the live turn, rea
   assert.deepEqual(store.takeUnread('reporter', store.recordTurn('reporter')).map((m) => m.id), [claimed]);
   assert.equal(store.hasUnread('reporter'), false);
 });
+
 test('two agents with different profiles get their own profile text in the task prompt', async () => {
   const h = await hub({
     profiles: {
