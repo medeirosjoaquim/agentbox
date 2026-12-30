@@ -503,10 +503,25 @@ export class Scheduler {
 
   /** A heartbeat turn fell due while the agent was busy: it is rescheduled, never queued. Returns whether it did. */
   private heartbeatFellDue(w: Worker): boolean {
-    if (!w.heartbeatDue || this.now() < w.heartbeatDue) return false;
-    w.heartbeatDue = nextHeartbeat(w.cfg) ?? undefined;
+    const due = this.storedHeartbeatDue(w);
+    if (due === null || this.now() < due) return false;
+    this.store.setHeartbeatDue(w.cfg.name, nextHeartbeat(w.cfg, this.now())!);
     this.log(w, 'heartbeat skipped: busy');
     return true;
+  }
+
+  /**
+   * The agent's heartbeat due time as the store has it, which is the one schedule: it survives a restart, so a hub that
+   * was down for several intervals runs one turn, not one per interval, and a due time that is already past fires once.
+   * Before the first tick there is none: the first due time is stored, without a turn.
+   */
+  private storedHeartbeatDue(w: Worker): number | null {
+    if (!w.cfg.heartbeat) return null;
+    const stored = this.store.heartbeatDue(w.cfg.name);
+    if (stored !== null) return stored;
+    const first = nextHeartbeat(w.cfg, this.now())!;
+    this.store.setHeartbeatDue(w.cfg.name, first);
+    return null;
   }
 
   /**
@@ -515,10 +530,11 @@ export class Scheduler {
    * budget spent, or its VM not set up. A heartbeat counts as a turn like any other, so the hourly limit applies to it.
    */
   private heartbeatDue(w: Worker): boolean {
-    if (!w.heartbeatDue || this.now() < w.heartbeatDue || !w.cfg.heartbeat) return false;
+    const due = this.storedHeartbeatDue(w);
+    if (due === null || this.now() < due) return false;
     const { name } = w.cfg;
     const task = this.store.currentTask(name);
-    const budget = w.cfg.heartbeat.maxTurnsPerRun;
+    const budget = w.cfg.heartbeat!.maxTurnsPerRun;
     const ctl = this.heartbeatCtl(w);
     const why = ctl?.state === 'disabled' ? 'disabled'
       : ctl?.state === 'paused' ? `paused until ${zoneTime(ctl.paused_until!, w.cfg.heartbeat?.timezone).text}`
@@ -526,11 +542,14 @@ export class Scheduler {
       : this.store.turnsLastHour(name) >= this.cfg.maxTurnsPerHour ? 'paused (hourly limit)'
       : task?.status === 'waiting' && task.waiting_on === 'human' ? 'waiting on the human'
       : budget > 0 && w.heartbeats >= budget ? 'run budget spent' : null;
-    // In memory only (2/3 of #67): missed ticks come back as one, since one due time stands for all of them.
-    w.heartbeatDue = nextHeartbeat(w.cfg) ?? undefined;
-    if (why) { this.log(w, `heartbeat skipped: ${why}`); return false; }
+    // Missed ticks come back as one: the next due time counts from now, and one due time stands for all of them.
+    const next = nextHeartbeat(w.cfg, this.now()) ?? undefined;
+    w.heartbeatDue = next;
+    if (why) { this.store.setHeartbeatDue(name, next!); this.log(w, `heartbeat skipped: ${why}`); return false; }
     // A heartbeat that sends nothing is a valid no-op: the hub notifies nobody about it, either way.
     w.heartbeats++;
+    // Stored before the turn, so a crash in it does not fire a second one.
+    this.store.recordHeartbeatRun(name, Date.now(), next!);
     return true;
   }
 

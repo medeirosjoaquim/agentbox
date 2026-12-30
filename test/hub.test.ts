@@ -3020,7 +3020,7 @@ async function humanClient(config: string) {
   return { call, names: async () => (await c.listTools()).tools.map((t) => t.name), close: () => c.close() };
 }
 /** Idle, or asleep because a cancel killed its process: either way it has no turn. */
-const resting = (scheduler: Scheduler, name: string) => ['idle', 'asleep'].includes(stateOf(scheduler, name));
+const resting = (scheduler: Scheduler, name: string) => ['idle', 'asleep', 'sleeping VM'].includes(stateOf(scheduler, name)); // a VM up or already stopped, by timing
 /** A team without an orchestrator: one coder from the config, and harnesses to spawn more from. */
 const solo = { harnesses: led.harnesses, agents: [agent('coder')] };
 /** A hub with its config also in a file, for the CLI and the MCP client. */
@@ -4491,9 +4491,9 @@ test('an agent over its hourly limit is paused, not suspect', async () => {
   store.send({ from: 'human', to: 'orchestrator-fake', body: 'TEXT-GOAL', taskId: null });
   const lead = () => scheduler.progress().find((p) => p.name === 'orchestrator-fake')!;
   store.send({ from: 'human', to: 'orchestrator-fake', body: 'and now?', taskId: null });
-  await until(() => lead().state === 'paused');
+  await until(() => lead().state === 'paused (hourly limit)');
   await new Promise((r) => setTimeout(r, 600));
-  assert.equal(lead().state, 'paused (hourly limit)');
+  assert.equal(lead().state, 'paused (hourly limit)'); // still paused, not suspect
 
 });
 // --- profiles (hub/config.ts, hub/scheduler.ts): named at config load, in the first prompt of a new session only ---
@@ -4825,7 +4825,7 @@ for (const steer of [true, false]) {
     else await until(() => store.task(t)!.prepared === 1);
     const sent = Date.now();
     const reply = await call({ to: 'coder', body: 'the benchmark is invalid, skip it', urgent: true });
-    assert.match(reply, steer ? /brought into its current turn/ : /waits for its next turn or inbox call/);
+    assert.match(reply, steer ? /brought into its current turn/ : /queued: its harness takes no steering/);
     // An urgent message is neither a question nor an answer: both are refused before anything is sent.
     assert.match(await call({ to: 'coder', body: 'and answer me', urgent: true, wait_for_reply: true }), /exclude each other/);
     assert.match(await call({ to: 'coder', body: 're', urgent: true, reply_to: 1 }), /not an answer/);
