@@ -12,7 +12,11 @@ export function restoreSpawned(cfg: HubConfig, store: Store) {
   for (const s of store.spawned()) {
     if (cfg.agents.some((a) => a.name === s.name)) continue;
     if (cfg.harnesses[s.harness]) cfg.agents.push(agentFromHarness(cfg, s.harness, s.name, s.role));
-    else console.warn(`[hub] ignoring ${s.name}: harness "${s.harness}" is no longer in the config`);
+    else {
+      // Without its harness it can never run again, so its work must not wait for it.
+      store.forget(s.name);
+      console.warn(`[hub] ignoring ${s.name}: harness "${s.harness}" is no longer in the config. Its tasks are free for any agent with their role.`);
+    }
   }
 }
 

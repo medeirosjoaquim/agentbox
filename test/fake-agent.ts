@@ -89,6 +89,11 @@ async function act(prompt: string) {
     if (prompt.includes('STEPS')) return void await steps();
   if (prompt.includes('GITPART')) // commits, then the rest of the spec decides; nothing to commit is fine
     execSync('date +%s%N > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login || true');
+  const part = /GITPART(?::(\w+))?/.exec(prompt); // commits, then the rest of the spec decides; nothing to commit is fine
+  if (part) {
+    const file = part[1] ? `${part[1]}.txt` : 'login.txt';
+    execSync(`date +%s%N > ${file} && git add ${file} && git -c user.name=a -c user.email=a@a commit -qm login || true`);
+  }
   if (prompt.includes('CRASH')) process.exit(3);
   if (prompt.includes('CHATTY')) { // two messages around a tool call, with line breaks and terminal escapes
     const update = (u: object) => send({ method: 'session/update', params: { update: u } });
@@ -150,6 +155,17 @@ async function act(prompt: string) {
     execSync('git add late.txt && git -c user.name=a -c user.email=a@a commit -qm late');
     return void await call('finish_task', { status: 'done', summary: 'committed', commit: execSync('git rev-parse HEAD').toString().trim() });
   }
+  // Both markers sit beside the working tree: a retried task starts from a clean branch, which removes its files.
+  if (prompt.includes('GITFAIL') && !existsSync('../failed.txt')) { // fails the first time only
+    execSync('touch ../failed.txt && echo fail > failed.txt && git add failed.txt && git -c user.name=a -c user.email=a@a commit -qm failed');
+    return void await call('finish_task', { status: 'failed', summary: 'gave up' });
+  }
+  if (prompt.includes('HANGONCE') && !existsSync('../hung.txt')) { // hangs the first time only; the next turn goes on
+    writeFileSync('../hung.txt', 'hung');
+    return void await new Promise(() => {});
+  }
+  if (prompt.includes('MERGE-DEPS')) // a task with several parents, as its prompt asks: merge each, then finish
+    for (const [, id] of prompt.matchAll(/^- Task (\d+) ".*?" by /gm)) execSync(`git merge -q --no-edit hub/task/${id}`);
   if (prompt.includes('GITREAD')) return void await call('finish_task', { status: existsSync('login.txt') ? 'done' : 'failed', summary: 'read' });
   if (prompt.includes('GITNOHASH')) {
     execSync('echo forgot > forgot.txt && git add forgot.txt && git -c user.name=a -c user.email=a@a commit -qm forgot');
