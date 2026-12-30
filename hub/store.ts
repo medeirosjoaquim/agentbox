@@ -176,12 +176,17 @@ export class Store {
     return this.get<{ attempts: number }>('UPDATE tasks SET attempts = attempts + 1 WHERE id = ? RETURNING attempts', id)!.attempts;
   }
   markInterrupted(id: number) { this.run('INSERT OR IGNORE INTO interrupted VALUES (?)', id); }
+  /** Remembers a refused `done` across hub restarts, so the next one goes through. Cleared by prepare and finish. */
+  markUncommittedRefused(id: number) { this.run('INSERT OR IGNORE INTO uncommitted_refused VALUES (?)', id); }
+  clearUncommittedRefused(id: number) { this.run('DELETE FROM uncommitted_refused WHERE task_id = ?', id); }
+  uncommittedRefused(id: number) { return !!this.get('SELECT 1 FROM uncommitted_refused WHERE task_id = ?', id); }
   /** True once after markInterrupted. */
   takeInterrupted(id: number) { return Number(this.run('DELETE FROM interrupted WHERE task_id = ?', id).changes) > 0; }
   finish(id: number, status: 'done' | 'failed', summary: string, commit: string | null, outcome: Outcome = status) {
     this.tx(() => {
       this.run('UPDATE tasks SET status = ?, summary = ?, commit_sha = ? WHERE id = ?', status, summary, commit, id);
       this.run('INSERT OR REPLACE INTO task_outcomes VALUES (?, ?, ?)', id, outcome, Date.now());
+      this.run('DELETE FROM uncommitted_refused WHERE task_id = ?', id);
     });
   }
   /** Work that was collected after `finish` ended a task: a cancelled or given-up task is collected afterwards. */
