@@ -78,6 +78,19 @@ export class Store {
     });
   }
 
+  /**
+   * An agent that cannot come back, such as a spawned one whose harness is no longer configured: its queued tasks lose
+   * their pin and an open one is queued again. Attempts stay counted, so it cannot loop forever.
+   */
+  forget(name: string) {
+    return this.tx(() => {
+      this.run('DELETE FROM spawned WHERE name = ?', name);
+      this.run('UPDATE tasks SET assignee = NULL WHERE assignee = ?', name);
+      this.run(`UPDATE tasks SET status = 'ready', owner = NULL, prepared = 0, waiting_on = NULL, waiting_since = NULL
+        WHERE owner = ? AND status IN ('running', 'waiting')`, name);
+    });
+  }
+
   // --- VM creation ---
   creation(name: string) { return this.get<{ id: string; pid: number }>('SELECT id, pid FROM creating WHERE name = ?', name); }
   /** Returns the pid of another live process that is creating this VM; then nothing is recorded. */
