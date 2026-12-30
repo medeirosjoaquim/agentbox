@@ -26,7 +26,8 @@ Tests listen on ports from 17777 upwards, so do not run two test runs at the sam
 ## Fake agent keywords
 
 `test/fake-agent.ts` looks for these case-sensitive substrings in the whole prompt (rules, title,
-spec, messages, dependency summaries). The first row that matches wins.
+spec, messages, dependency summaries). The first row that matches wins. `GITPART` comes first, whatever
+else matches: it only commits, and then the first other row that matches decides what happens next.
 
 | Keyword | What the agent does |
 |---|---|
@@ -34,6 +35,7 @@ spec, messages, dependency summaries). The first row that matches wins.
 | `You are the orchestrator` | runs only the lead script (next section) |
 | `GITREAD` | finishes `done` if `login.txt` exists, else `failed` |
 | `GITWRITE` | commits `login.txt`, checks that a made-up hash is rejected, finishes with the real one |
+| `GITPART` | commits `login.txt`, then follows the next matching row: `GITPART HANG` commits and hangs, `GITPART LAZY` commits and ends the turn, `GITPART POLL` commits and waits for mail |
 | `WORKFLOW` | commits `.github/workflows/x.yml` and finishes |
 | `LEAD-` | finishes `done` |
 | `HANG` | never ends the turn |

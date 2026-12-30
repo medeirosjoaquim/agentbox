@@ -184,6 +184,8 @@ export class Store {
       this.run('INSERT OR REPLACE INTO task_outcomes VALUES (?, ?, ?)', id, outcome, Date.now());
     });
   }
+  /** Work that was collected after `finish` ended a task: a cancelled or given-up task is collected afterwards. */
+  setCommit(id: number, commit: string) { this.run('UPDATE tasks SET commit_sha = ? WHERE id = ?', commit, id); }
   /** Turns already spent stay counted; only the outcome is cleared. */
   retry(id: number) {
     return this.tx(() => {
