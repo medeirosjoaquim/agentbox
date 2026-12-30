@@ -1,5 +1,5 @@
-PRAGMA journal_mode = WAL;
 PRAGMA busy_timeout = 5000;
+PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     CHECK (status IN ('ready', 'running', 'waiting', 'done', 'failed')),
   owner TEXT,
   waiting_on TEXT,
+  waiting_for INTEGER, -- the message the answer must name (messages.reply_to); NULL once resumed
   waiting_since INTEGER, -- ms
   attempts INTEGER NOT NULL DEFAULT 0,
   prepared INTEGER NOT NULL DEFAULT 0, -- branch checked out and session opened
@@ -32,32 +33,92 @@ CREATE TABLE IF NOT EXISTS messages (
   recipient TEXT NOT NULL,
   task_id INTEGER REFERENCES tasks(id),
   body TEXT NOT NULL,
-  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  reply_to INTEGER REFERENCES messages(id), -- the message this answers, if any
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  read_at INTEGER,
+  delivery_id TEXT, -- set at the first delivery; the same whenever it is delivered again
+  urgent INTEGER NOT NULL DEFAULT 0, -- sent with urgent: delivered during a turn where the harness can be steered
+  sent_ms INTEGER, -- when it was sent, in ms: for the send-to-delivery time of urgent messages
+  delivered_ms INTEGER -- when an urgent message reached the agent
 );
+CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
+CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to IS NOT NULL;
 
--- The turn of the inbox of each recipient. A claim names the turn that took its message.
-CREATE TABLE IF NOT EXISTS inbox_turns (
-  recipient TEXT PRIMARY KEY,
-  turn INTEGER NOT NULL
+-- Two agents that replied to each other in a loop, ended by the hub. last_id: the newest message of that loop. A human message to either clears it.
+CREATE TABLE IF NOT EXISTS reply_stops (
+  a TEXT NOT NULL,
+  b TEXT NOT NULL,
+  last_id INTEGER NOT NULL REFERENCES messages(id),
+  PRIMARY KEY (a, b)
 );
-
--- Who took which unread message, in which turn of its inbox, and under which delivery id.
--- A claim is "claimed" while its turn runs, "settled" once that turn finished its task, and "released" when the turn
--- failed: a released message is unread again and is delivered under the same delivery id.
-CREATE TABLE IF NOT EXISTS claims (
-  recipient TEXT NOT NULL,
-  turn INTEGER NOT NULL,
-  message_id INTEGER NOT NULL REFERENCES messages(id),
-  delivery_id TEXT NOT NULL,
-  claimed_at INTEGER NOT NULL, -- ms
-  state TEXT NOT NULL DEFAULT 'claimed' CHECK (state IN ('claimed', 'settled', 'released')),
-  PRIMARY KEY (recipient, turn, message_id)
-);
-CREATE INDEX IF NOT EXISTS claims_message ON claims (message_id);
 
 -- Names of keys stored through this hub's CLI, never values. msb cannot list its store, so this is all we know.
 CREATE TABLE IF NOT EXISTS stored_secrets (
   name TEXT PRIMARY KEY
+);
+
+-- A run's budget: what every agent together may spend. Opened with the configured limits, open until it is ended. The pause
+-- is saved, so it outlives a hub restart. Cost is kept as a limit only: the hub cannot measure it, so it is reported
+-- as unknown. (A goal run, in `runs`, is a plan of steps; this is the spending side.)
+CREATE TABLE IF NOT EXISTS budgets (
+  id INTEGER PRIMARY KEY,
+  turns_limit INTEGER, -- null: no limit
+  time_limit_ms INTEGER, -- null: no limit
+  cost_limit REAL, -- accepted, never measured
+  turns_used INTEGER NOT NULL DEFAULT 0,
+  active_ms INTEGER NOT NULL DEFAULT 0,
+  paused_reason TEXT,
+  started_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  ended_at INTEGER
+);
+
+-- Mail a turn delivered and has not settled yet. One row per message; the same message under a new turn gets a new row.
+CREATE TABLE IF NOT EXISTS claims (
+  recipient TEXT NOT NULL,
+  turn INTEGER NOT NULL REFERENCES turns(id),
+  message_id INTEGER NOT NULL REFERENCES messages(id),
+  delivery_id TEXT NOT NULL,
+  claimed_at INTEGER NOT NULL, -- ms
+  -- claimed: the turn has it; settled: that turn finished its task, so it is read for good; released: the turn failed or
+  -- was cut off, so the message is unread again and is delivered again under the same delivery id.
+  state TEXT NOT NULL DEFAULT 'claimed' CHECK (state IN ('claimed', 'settled', 'released')),
+  PRIMARY KEY (recipient, message_id)
+);
+CREATE INDEX IF NOT EXISTS claims_state ON claims (recipient, state);
+CREATE INDEX IF NOT EXISTS claims_turn ON claims (recipient, turn);
+
+
+-- Rooms: persistent conversation beside the DMs. Members read and post; messages keep their order by id, so a
+-- reader asks for what came after the last id it saw, across hub restarts. `thread` is the message answered.
+CREATE TABLE IF NOT EXISTS rooms (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS room_members (
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  agent TEXT NOT NULL,
+  last_read INTEGER NOT NULL DEFAULT 0, -- unread: every message of the room with a higher id
+  PRIMARY KEY (room_id, agent)
+);
+
+CREATE TABLE IF NOT EXISTS room_messages (
+  id INTEGER PRIMARY KEY,
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  author TEXT NOT NULL,
+  thread INTEGER REFERENCES room_messages(id),
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX IF NOT EXISTS room_messages_room ON room_messages (room_id, id);
+-- A post the sender may send twice (a lost reply): the same key in the same room is stored once.
+CREATE TABLE IF NOT EXISTS room_receipts (
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  key TEXT NOT NULL,
+  message_id INTEGER NOT NULL REFERENCES room_messages(id),
+  PRIMARY KEY (room_id, key)
 );
 
 CREATE TABLE IF NOT EXISTS notes (
@@ -73,6 +134,30 @@ CREATE TABLE IF NOT EXISTS agents (
   session_id TEXT
 );
 
+-- A notification still to send, committed together with the change that caused it. Sent once at the next start (#58).
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY,
+  body TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  also_human INTEGER NOT NULL DEFAULT 0
+);
+
+-- The request of the turn a durable worker did not answer, one per agent. Sent again with the same ID after a
+-- crash, so the worker continues that run instead of running the input twice.
+CREATE TABLE IF NOT EXISTS requests (
+  agent TEXT PRIMARY KEY,
+  id TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  prompt TEXT NOT NULL
+);
+
+-- When each agent's next heartbeat turn is due, in ms. Survives a restart, so a hub that was down does not fire
+-- one per interval it missed (#67).
+CREATE TABLE IF NOT EXISTS heartbeats (
+  name TEXT PRIMARY KEY,
+  due_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS spawned (
   name TEXT PRIMARY KEY,
   harness TEXT NOT NULL,
@@ -86,12 +171,18 @@ CREATE TABLE IF NOT EXISTS creating (
   pid INTEGER NOT NULL
 );
 
+-- Tasks whose `done` was refused for uncommitted changes. Kept in the database, so the refusal survives a hub restart.
+CREATE TABLE IF NOT EXISTS uncommitted_refused (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id)
+);
+
 -- Tasks whose turn a hub shutdown cut off. The next turn on them does not count as an attempt.
 CREATE TABLE IF NOT EXISTS interrupted (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id)
 );
 
 CREATE TABLE IF NOT EXISTS turns (
+  id INTEGER PRIMARY KEY,
   agent TEXT NOT NULL,
   started_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
@@ -106,8 +197,89 @@ CREATE TABLE IF NOT EXISTS task_turns (
   ended_at INTEGER NOT NULL -- ms, moved forward while the turn runs, so a hub crash keeps it
 );
 
+-- Why a ready task cannot start, as long as it cannot: one notice when it is recorded, one when the row goes.
+CREATE TABLE IF NOT EXISTS task_blockers (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+  reason TEXT NOT NULL,
+  since INTEGER NOT NULL -- ms
+);
+
+-- A plan for one goal. Steps map to tasks; the hub moves them on from the database alone, so a restart resumes them.
+CREATE TABLE IF NOT EXISTS runs (
+  id INTEGER PRIMARY KEY,
+  goal TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL, -- ms
+  version INTEGER NOT NULL DEFAULT 1, -- the plan version; each revision of its pending steps adds one
+  status TEXT NOT NULL DEFAULT 'active'
+    CHECK (status IN ('active', 'waiting', 'blocked', 'done', 'cancelled')),
+  result TEXT
+);
+
+CREATE TABLE IF NOT EXISTS run_steps (
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  n INTEGER NOT NULL, -- position in the plan, from 1
+  version INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  spec TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('work', 'review', 'decision', 'timer')),
+  role TEXT, -- null for decision and timer steps
+  depends_on TEXT NOT NULL, -- JSON array of step numbers
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'queued', 'running', 'waiting', 'fixing', 'done', 'failed', 'blocked', 'cancelled')),
+  task_id INTEGER REFERENCES tasks(id),
+  fix_task_id INTEGER REFERENCES tasks(id), -- set while a fix task runs after a failed review
+  attempts INTEGER NOT NULL DEFAULT 0, -- rounds the step ran: a review runs again after each fix
+  fixes INTEGER NOT NULL DEFAULT 0,
+  max_fixes INTEGER NOT NULL DEFAULT 0,
+  wait_seconds INTEGER, -- timer
+  wake_at INTEGER, -- ms; timer
+  question TEXT, -- decision
+  answer TEXT, -- decision
+  asked_at INTEGER, -- ms: the human was asked, once
+  told_at INTEGER, -- ms: the step's failure was reported, once
+  output TEXT,
+  commit_sha TEXT,
+  updated_at INTEGER NOT NULL, -- ms
+  PRIMARY KEY (run_id, n)
+);
+
 CREATE TABLE IF NOT EXISTS task_outcomes (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
   outcome TEXT NOT NULL CHECK (outcome IN ('done', 'failed', 'cancelled', 'gave_up')),
   finished_at INTEGER NOT NULL -- ms
 );
+
+-- A PR attempt whose gh call may have succeeded without the hub hearing back. A retry looks for that PR before another is opened.
+CREATE TABLE IF NOT EXISTS pr_attempts (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+  branch TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+-- Findings promoted from messages or threads. Scoped to a task; supersedes links to an older finding it replaces.
+CREATE TABLE IF NOT EXISTS findings (
+  id INTEGER PRIMARY KEY,
+  author TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  topic TEXT NOT NULL,
+  body TEXT NOT NULL,
+  evidence_ref TEXT, -- free-text reference to the source (e.g. message id or commit)
+  supersedes INTEGER REFERENCES findings(id),
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  archived_at INTEGER, -- set when archived; NULL while active. A sweep archives what is older than findingsRetentionDays.
+  -- Current findings only, for the prompt and the capacity count.
+);
+
+-- Calls with an operation id, by the token that made them: a repeated call (a lost response, a retried turn) returns
+-- the stored result instead of acting twice. Tokens change at every hub start, so ids are scoped to one run.
+CREATE TABLE IF NOT EXISTS operations (
+  caller TEXT NOT NULL, -- hash of the caller's token, never the token
+  operation_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  input TEXT NOT NULL, -- the call's other arguments, JSON
+  result TEXT NOT NULL, -- what was returned, JSON
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  PRIMARY KEY (caller, operation_id)
+);
+CREATE INDEX IF NOT EXISTS findings_current ON findings (archived_at) WHERE archived_at IS NULL;
