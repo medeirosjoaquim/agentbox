@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 export type Task = {
@@ -18,6 +19,11 @@ export type Message = {
   urgent: 0 | 1; sent_ms: number | null; delivered_ms: number | null;
 };
 export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms'>;
+
+/** A message as delivered: the same delivery_id each time it is delivered again to the same recipient. */
+export type Delivery = Message & { delivery_id: string };
+
+export type Claim = { recipient: string; turn: number; message_id: number; delivery_id: string; claimed_at: number };
 
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
 export type Room = { id: number; name: string; created_by: string; members: string[] };
@@ -141,7 +147,7 @@ export class Store {
   /** The VM was deleted, so there is nothing left to finish. */
   dropCreation(name: string) { this.run('DELETE FROM creating WHERE name = ?', name); }
 
-  recordTurn(name: string) { this.run('INSERT INTO turns (agent) VALUES (?)', name); }
+  recordTurn(name: string): number { return Number(this.run('INSERT INTO turns (agent) VALUES (?)', name).lastInsertRowid); }
   turnsLastHour(name: string) {
     return this.get<{ n: number }>('SELECT count(*) n FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600', name)!.n;
   }
@@ -444,20 +450,56 @@ export class Store {
   messagesOnTask(taskId: number) {
     return this.get<{ n: number }>("SELECT count(*) n FROM messages WHERE task_id = ? AND sender NOT IN ('human', 'hub')", taskId)!.n;
   }
+  /** Read and not claimed: what a next turn delivers. */
   hasUnread(to: string) {
-    return !!this.get('SELECT 1 FROM messages WHERE recipient = ? AND read_at IS NULL LIMIT 1', to);
+    return !!this.get(`SELECT 1 FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id) LIMIT 1`, to);
   }
-  /** `then` runs in the same transaction, so a reply taken is also acted on, or neither. */
-  takeUnread(to: string, then?: (mail: Message[]) => void) {
-    return this.tx(() => {
-      const now = Date.now();
-      const mail = this.all<Message>(`UPDATE messages SET read_at = unixepoch(), delivered_ms = CASE WHEN urgent = 1 THEN ? ELSE delivered_ms END
-        WHERE recipient = ? AND read_at IS NULL RETURNING *`, now, to)
-        .sort((a, b) => a.id - b.id);
-      then?.(mail);
-      return mail;
+  /**
+   * Delivers the unread messages of `to`, oldest first. Under a turn they are claimed, not read: the claim names the turn
+   * that has them, until `settle` or `markUnread`. Without a turn (the human reading) they are read at once.
+   * An urgent message records when it reached the reader. `then` runs in the same transaction, so a reply taken is also acted on, or neither.
+   */
+  takeUnread(to: string, turn: number | null = null, then?: (mail: Message[]) => void): Delivery[] {
+    const now = Date.now();
+    if (turn === null) {
+      return this.tx(() => {
+        const mail = this.all<Message>('UPDATE messages SET read_at = unixepoch() WHERE recipient = ? AND read_at IS NULL RETURNING *', to)
+          .sort((a, b) => a.id - b.id).map((m) => { if (m.urgent) this.delivered(m.id); return { ...m, delivery_id: '' }; });
+        then?.(mail.map(({ delivery_id: _, ...m }) => m as Message));
+        return mail;
+      });
+    }
+    return this.tx(() => this.all<{ id: number }>(`SELECT m.id FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id) ORDER BY m.id`, to)
+      .map(({ id }) => {
+        // A message put back keeps the id it was delivered under, so a repeated delivery can be told apart from a new one.
+        this.run('UPDATE messages SET delivery_id = coalesce(delivery_id, ?) WHERE id = ?', randomUUID(), id);
+        if (this.get('SELECT 1 FROM messages WHERE id = ? AND urgent = 1', id)) this.delivered(id);
+        const row = this.get<Message & { delivery_id: string }>('SELECT * FROM messages WHERE id = ?', id)!;
+        const { delivery_id, ...message } = row;
+        this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?)', to, turn, id, delivery_id, Date.now());
+        return { ...message, delivery_id };
+      }));
+  }
+  /** What `to` holds under `turn`, oldest message first. */
+  claims(to: string, turn: number) {
+    return this.all<Claim>('SELECT * FROM claims WHERE recipient = ? AND turn = ? ORDER BY message_id', to, turn);
+  }
+  /** The turn delivered its messages and the agent acted on them: they are read for good. */
+  settle(to: string, turn: number) {
+    this.tx(() => {
+      this.run('UPDATE messages SET read_at = unixepoch() WHERE id IN (SELECT message_id FROM claims WHERE recipient = ? AND turn = ?)', to, turn);
+      this.run('DELETE FROM claims WHERE recipient = ? AND turn = ?', to, turn);
     });
   }
+  /**
+   * Called when the hub starts, when no turn is live: every claim belongs to a turn that is over, whether it ended
+   * or the hub died in it. The messages go back to unread, to be delivered again under the same delivery ids.
+   * Returns how many. A turn that settled them (finish_task) has no claims left, so it is not delivered again.
+   */
+  recoverClaims() { return Number(this.run('DELETE FROM claims').changes); }
+
   /** Take only the unread messages of one room (task). Other rooms stay unread. */
   takeUnreadForTask(to: string, taskId: number, then?: (mail: Message[]) => void) {
     return this.tx(() => {
@@ -470,8 +512,8 @@ export class Store {
   }
   /** A steered message is not mail for the next turn. */
   markRead(id: number) { this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id); }
-  /** Put messages back when the turn that should have delivered them failed. */
-  markUnread(ids: number[]) { for (const id of ids) this.run('UPDATE messages SET read_at = NULL WHERE id = ?', id); }
+  /** Put messages back when the turn that should have delivered them failed, under their earlier delivery id. */
+  markUnread(ids: number[]) { for (const id of ids) { this.run('DELETE FROM claims WHERE message_id = ?', id); this.run('UPDATE messages SET read_at = NULL WHERE id = ?', id); } }
   recentMessages(limit = 50) {
     return this.all<Message>('SELECT * FROM messages ORDER BY id DESC LIMIT ?', limit).reverse();
   }

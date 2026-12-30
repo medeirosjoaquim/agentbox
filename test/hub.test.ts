@@ -112,6 +112,79 @@ for (const mode of ['CRASH', 'LAZY']) {
   });
 }
 
+test('mail is claimed under a turn, not read, until the turn is settled or put back', () => {
+  const store = new Store(join(mkdtempSync(join(tmpdir(), 'hub-')), 'hub.db'));
+  after(() => store.close());
+  store.send({ from: 'human', to: 'coder', body: 'one', taskId: null });
+  store.send({ from: 'human', to: 'coder', body: 'two', taskId: null });
+  assert.equal(store.hasUnread('coder'), true);
+
+  // A claim names the turn; the message is not read until the turn settles.
+  const first = store.recordTurn('coder');
+  const mail = store.takeUnread('coder', first);
+  assert.deepEqual(mail.map((m) => m.body), ['one', 'two']);
+  assert.ok(mail.every((m) => m.read_at === null && m.delivery_id));
+  assert.equal(store.hasUnread('coder'), false);
+  assert.deepEqual(store.takeUnread('coder', first), []);
+  assert.deepEqual(store.claims('coder', first).map((c) => [c.turn, c.message_id, c.delivery_id]), mail.map((m) => [first, m.id, m.delivery_id]));
+
+  // The turn failed: back to unread, and delivered again under the same ids, by a later turn.
+  store.markUnread(mail.map((m) => m.id));
+  assert.equal(store.hasUnread('coder'), true);
+  assert.deepEqual(store.claims('coder', first), []);
+  const second = store.recordTurn('coder');
+  const again = store.takeUnread('coder', second);
+  assert.deepEqual(again.map((m) => m.delivery_id), mail.map((m) => m.delivery_id));
+  assert.deepEqual(again.map((m) => m.read_at), [null, null]);
+  assert.deepEqual(store.claims('coder', second).map((c) => c.message_id), mail.map((m) => m.id));
+  assert.deepEqual(store.claims('coder', first), []);
+
+  // Settled by finish_task: read for good, and the claims of that turn are gone.
+  store.settle('coder', second);
+  assert.deepEqual(store.claims('coder', second), []);
+  assert.ok(store.recentMessages().every((m) => m.read_at !== null));
+  assert.equal(store.hasUnread('coder'), false);
+  store.markUnread(mail.map((m) => m.id)); // a late failure of that turn must not put them back
+  assert.equal(store.hasUnread('coder'), false);
+
+  // Without a turn, as the human reads, mail is read at once.
+  store.send({ from: 'coder', to: 'human', body: 'done', taskId: null });
+  assert.equal(store.takeUnread('human').length, 1);
+  assert.equal(store.hasUnread('human'), false);
+  assert.deepEqual(store.claims('human', first), []);
+});
+
+test('mail claimed by a turn the hub died in is delivered again after a restart, under the same id', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'restart-'));
+  const config = (command: string[]) => writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({
+    port: port++, tickMs: 20, agents: [agent('coder', { command })] }));
+  // The agent starts slowly, so the hub is killed after the claim and long before the prompt.
+  const slow = ['sh', '-c', 'sleep 30 && exec "$0" "$1"', 'sh', ...fake];
+  config(slow);
+  const store = new Store(join(dir, 'hub.db'));
+  store.send({ from: 'human', to: 'coder', body: 'LOST-MAIL', taskId: null });
+  const claimed = () => new DatabaseSync(join(dir, 'hub.db')).prepare('SELECT turn, message_id, delivery_id FROM claims').all() as { turn: number; message_id: number; delivery_id: string }[];
+
+  const first = hubProcess(dir, process.env.PATH!);
+  await until(() => claimed().length === 1);
+  const [claim] = claimed();
+  assert.equal(store.hasUnread('coder'), false);
+  await first.signal('SIGKILL'); // the hub cannot put the mail back
+  assert.deepEqual(claimed(), [claim]);
+
+  config(fake);
+  const second = hubProcess(dir, process.env.PATH!);
+  // The claim of the dead turn is given to the turn that delivers it again: same message, same delivery id.
+  await until(() => claimed().length === 1 && claimed()[0]!.turn > claim!.turn);
+  const [again] = claimed();
+  assert.equal(again.message_id, claim!.message_id);
+  assert.equal(again.delivery_id, claim!.delivery_id);
+  assert.equal(store.recentMessages().find((m) => m.id === claim!.message_id)!.body, 'LOST-MAIL');
+  await until(() => store.turnsLastHour('coder') >= 2);
+  await second.signal('SIGINT');
+  assert.equal(second.stderr(), '');
+});
+
 for (const spec of ['HANG', 'HANG-THEN', 'HANG-THEN-HUB']) {
   test(`${spec}: a silent agent is reported once per incident, recovered once, and the turn timeout is unchanged`, async () => {
     const { store } = await hub({ stallMs: 200, tickMs: 20, turnTimeoutMs: 1500, maxAttempts: 1, agents: [agent('coder')] });
