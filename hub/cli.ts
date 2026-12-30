@@ -17,6 +17,7 @@ import { Store } from './store.ts';
 const USAGE = `usage:
   chat                                  talk to the orchestrator
   ask <text>                            send it one message; replies go to your inbox
+  ask --reply <id> <text>              answer its message <id>; only this resumes an agent waiting for you
 
   login [provider...]      sign in and store the token or key; shows a menu without a name
   login status                          which providers are recorded as stored, or signed in with Pi
@@ -43,7 +44,7 @@ const USAGE = `usage:
   notes                                 the notes board: id, author, title
   note show <id>                        print one note in full
   note rm <id>                          delete a note (only the human can)
-  send <agent> <text>                   message an agent
+  send <agent> [--reply <id>] <text>   message an agent; --reply answers its message <id>
   mcp                                   how to connect your own MCP client
   retry <id>                            requeue a failed task
   pr <id> [--allow-workflows]           push a finished task and open a PR
@@ -73,11 +74,33 @@ const record = async (name: string, ok: boolean) => {
   await removeSecret(name);
 };
 const showInbox = () => {
-  for (const m of store.takeUnread('human')) console.log(`${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}: ${printable(m.body)}`);
+  for (const m of store.takeUnread('human')) {
+    console.log(`[${m.id}] ${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}${m.reply_to ? ` (re: ${m.reply_to})` : ''}: ${printable(m.body)}${howToReply(m)}`); // a question to the human says how to answer
+  }
+};
+/** Sends for the human, as an answer to message `replyTo` if given. Only an answer resumes an agent that waits for the human. */
+const say = (to: string, body: string, replyTo?: number) => {
+  if (replyTo !== undefined) {
+    const asked = store.message(replyTo);
+    if (!asked || asked.recipient !== 'human' || asked.sender !== to) die(`Message ${replyTo} is not a message you got from "${to}".`);
+  }
+  waitingForAnswer(to, store.send({ from: 'human', to, body, taskId: store.currentTask(to)?.id ?? null, replyTo: replyTo ?? null }), replyTo);
+};
+/** Where the agent is waiting for the human, say how to answer. `sent` is the message just sent to it. */
+const waitingForAnswer = (to: string, sent: number, replyTo?: number) => {
+  const open = store.waitingOn('human').filter((t) => t.owner === to);
+  if (open.length && !open.some((t) => t.waiting_for === sent || t.waiting_for === replyTo)) {
+    console.log(`${to} is waiting for your answer to message ${open[0]!.waiting_for}. To give it: npm run cli -- ${cmd === 'send' ? `send ${to}` : 'ask'} --reply ${open[0]!.waiting_for} <text>`);
+  }
 };
 const askLead = (text: string) => {
   if (!lead) die('Set "orchestrator" in the config first');
-  store.send({ from: 'human', to: lead!, body: text, taskId: null });
+  say(lead!, text);
+};
+/** Where a message is an open question to the human, how to answer it. */
+const howToReply = (m: { id: number; sender: string }) => {
+  const t = store.waitingOn('human').find((x) => x.waiting_for === m.id);
+  return t ? `\n  (it waits for your answer: npm run cli -- send ${m.sender} --reply ${m.id} <text>)` : '';
 };
 /** One command for the running hub. It says so when that hub is down. */
 const through = async (cmd: OperatorCommand, args: unknown) => {
@@ -96,10 +119,13 @@ switch (cmd) {
     clearInterval(poll);
     break;
   }
-  case 'ask':
-    if (!args.length) die(USAGE);
-    askLead(args.join(' '));
+  case 'ask': {
+    const replyTo = args[0] === '--reply' ? Number(args[1]) : undefined;
+    if (args[0] === '--reply' && (!Number.isInteger(replyTo) || args.length < 3)) die(USAGE);
+    if (!(replyTo === undefined ? args : args.slice(2)).length) die(USAGE);
+    askLead((replyTo === undefined ? args : args.slice(2)).join(' '));
     break;
+  }
   case 'login': {
     if (args.length === 1 && args[0] === 'status') {
       const states = await providerStates(secretUses(cfg), store.storedSecrets());
@@ -298,16 +324,24 @@ switch (cmd) {
     break;
   }
   case 'send': {
-    const [to, ...text] = args;
+    let [to, ...text] = args;
+    let replyTo: number | undefined;
+    if (text[0] === '--reply') { replyTo = Number(text[1]); text = text.slice(2); }
+    if (!Number.isInteger(replyTo) && replyTo !== undefined) die(USAGE);
     if (!to || !text.length) die(USAGE);
     if (!cfg.agents.some((a) => a.name === to)) die(`Unknown agent "${to}"`);
-    // Through the hub while it runs, so an agent it is still creating is found and a paused one is named.
-    try { console.log(await operator(cfg, 'send', { to, body: text.join(' ') })); break; }
-    catch (e) { if ((e as Error).message !== NOT_RUNNING) die((e as Error).message); }
-    store.send({ from: 'human', to: to!, body: text.join(' '), taskId: store.currentTask(to!)?.id ?? null });
-    console.log(`Sent to ${to}. ${NOT_RUNNING}`);
-    break;
-  }
+    // An answer goes as before: it may resume an agent that waits for the human.
+    if (replyTo !== undefined) { say(to!, text.join(' '), replyTo); break; }
+    // Any other message goes through the hub while it runs, so an agent it is still creating is found and a paused one is named.
+    try {
+      console.log(await operator(cfg, 'send', { to, body: text.join(' ') }));
+      waitingForAnswer(to!, store.lastMessageId());
+    } catch (e) {
+      if ((e as Error).message !== NOT_RUNNING) die((e as Error).message);
+      say(to!, text.join(' '));
+      console.log(`Sent to ${to}. ${NOT_RUNNING}`);
+    }
+    break;  }
   case 'pr': {
     const id = Number(args[0]);
     if (!Number.isInteger(id)) die(USAGE);

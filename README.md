@@ -126,6 +126,13 @@ titles, before the task itself, marked as information from other agents, not ord
 - Notes stay in the database across goals; deleting `hub.db*` clears them, along with all tasks and messages.
 
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
+Every message has an id, shown by `inbox` and in the mail a turn starts with. An agent that cannot continue without an answer
+sends a message with `wait_for_reply` and ends its turn; it is resumed only by a reply that sets `reply_to` to that message's id,
+from the agent it asked. Other mail reaches it in a turn of its own, without ending the wait or moving its deadline. After `replyTimeoutMs`
+it goes ahead without an answer; waiting on you never times out, so answer by id: `npm run cli -- send <agent> --reply <id> <text>`,
+`npm run cli -- ask --reply <id> <text>`, or `reply_to` on `ask` in your own MCP client. Your inbox shows the id and says when an
+agent waits for your answer. A message sent without `reply_to` is plain mail: older clients that cannot send it reach the agent at its
+next turn, or when the wait ends.
 
 ## Working on agentbox
 
