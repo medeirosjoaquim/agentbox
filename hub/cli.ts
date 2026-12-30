@@ -232,10 +232,15 @@ switch (cmd) {
         harness: m.harness, turns: m.turns, time: duration(m.active_ms), wall: duration(m.wall_ms), outcome: m.outcome };
     }));
     // What each agent is doing lives in the running hub, which the CLI does not ask; the VM record is all it can see.
-    const workers: WorkerState[] = cfg.agents.map((a) => ({ name: a.name, role: a.role, state: store.creation(a.name) ? 'waiting for its VM' : 'unknown' }));
-    for (const t of store.tasks()) {
-      if (t.status !== 'ready' && t.status !== 'waiting') continue;
-      for (const line of store.blockers(t, workers, Object.keys(cfg.harnesses))) console.log(`#${t.id} blocked_by: ${printable(line)}`);
+    // Spawned agents whose harness left the config are not restored into it, but may still be named by a task.
+    const workers: WorkerState[] = [
+      ...cfg.agents.map((a) => ({ name: a.name, role: a.role, harness: a.harness ?? null })),
+      ...store.spawned().filter((s) => !cfg.agents.some((a) => a.name === s.name)).map((s) => ({ ...s })),
+    ].map((a) => ({ name: a.name, role: a.role, state: store.creation(a.name) ? 'waiting for its VM' : 'unknown' }));
+    const open = store.tasks().filter((t) => t.status === 'ready' || t.status === 'waiting');
+    const ctx = open.length ? store.blockerContext(workers, Object.keys(cfg.harnesses)) : undefined;
+    for (const t of open) {
+      for (const line of store.blockers(t, ctx!)) console.log(`#${t.id} blocked_by: ${printable(line)}`);
     }
     break;
   }

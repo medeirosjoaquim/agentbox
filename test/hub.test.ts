@@ -978,23 +978,23 @@ test('status says why a ready task cannot run: a failed diamond, a missing role,
   store.finish(c, 'failed', 'no', null, 'gave_up');
   // As the hub would record it: coder took it and asked someone.
   store.claim('coder', 'coder');
-  store.wait(busy, 'coder');
+  store.ask(busy, 'coder', 'tabs or spaces?');
   const workers = [{ name: 'coder', role: 'coder', state: 'working' }, { name: 'other', role: 'other', state: 'idle' }];
-  const harnesses = Object.keys(cfg.harnesses);
-  assert.deepEqual(store.blockers(store.task(d)!, workers, harnesses), [
+  const ctx = store.blockerContext(workers, Object.keys(cfg.harnesses));
+  assert.deepEqual(store.blockers(store.task(d)!, ctx), [
     `Failed prerequisite: #${b} "left" (failed, cancelled); #${c} "right" (failed, gave_up). This does not clear by itself: retry the failed task, or cancel task ${d}.`,
     `No agent has the role "ghost". Spawn one.`,
   ]);
-  assert.deepEqual(store.blockers(store.task(lone)!, workers, harnesses), [
+  assert.deepEqual(store.blockers(store.task(lone)!, ctx), [
     `Failed prerequisite: #${b} "left" (failed, cancelled). This does not clear by itself: retry the failed task, or cancel task ${lone}.`,
     `No agent has the role "ghost". Spawn one.`,
   ]);
-  assert.deepEqual(store.blockers(store.task(queued)!, workers, harnesses), [
+  assert.deepEqual(store.blockers(store.task(queued)!, ctx), [
     `Waiting for prerequisites: #${busy} "busy" (waiting, coder).`,
     `Capacity, temporary: every agent with the role is busy. coder is working.`,
   ]);
-  assert.match(store.blockers(store.task(pinned)!, workers, harnesses)[0]!, /Pinned to agent "gone", which does not exist any more/);
-  assert.deepEqual(store.blockers(store.task(busy)!, workers, harnesses), ['Waiting for a reply from coder.']);
+  assert.match(store.blockers(store.task(pinned)!, ctx)[0]!, /Pinned to agent "gone", which does not exist any more/);
+  assert.deepEqual(store.blockers(store.task(busy)!, ctx), ['Waiting for a reply from coder.']);
   store.close();
 
   const out = execFileSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'status'],
@@ -1013,8 +1013,14 @@ test('the lead status tool shows blocked_by for each ready or waiting task', asy
   const c = store.createTask({ title: 'later', spec: 'x', role: 'reviewer', createdBy: 'orchestrator-fake', dependsOn: [b] });
   store.finish(a, 'failed', 'no', null);
   const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
-  const text = ((await lead.callTool({ name: 'status', arguments: {} })).content as { text: string }[])[0]!.text;
-  const tasks: { id: number; blocked_by: string[] | null }[] = JSON.parse(text).tasks;
+  const status = async () => JSON.parse(((await lead.callTool({ name: 'status', arguments: {} })).content as { text: string }[])[0]!.text);
+  // Agents are read per call, not once when the tool was registered.
+  const reviewerTurns = async () => (await status()).agents.find((a: { name: string }) => a.name === 'reviewer').turns_last_hour as number;
+  assert.equal(await reviewerTurns(), 0);
+  const live = store.createTask({ title: 'now', spec: 'LEAD-ok', role: 'reviewer', createdBy: 'orchestrator-fake' });
+  await until(() => store.task(live)!.status === 'done');
+  assert.equal(await reviewerTurns(), 1);
+  const tasks: { id: number; blocked_by: string[] | null }[] = (await status()).tasks;
   const by = (id: number) => tasks.find((t) => t.id === id)!.blocked_by;
   assert.equal(by(a), null);
   assert.deepEqual(by(b), [
