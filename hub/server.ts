@@ -127,14 +127,17 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
   const id = z.number().int();
   const role = z.string().regex(/^[a-z][a-z0-9-]{0,20}$/).refine((r) => r !== 'orchestrator', 'reserved');
 
-  mcp.registerTool('status', { description: 'Overview: agents and what they are doing, tasks, available harnesses and how many agents you may still spawn.' }, async () => ok({
-    agents: scheduler.progress(),
+  const agents = scheduler.progress();
+  mcp.registerTool('status', { description: 'Overview: agents and what they are doing, tasks, available harnesses and how many agents you may still spawn. '
+      + 'blocked_by says why a ready or waiting task is not running: a failed prerequisite needs retry_task or cancel_task; capacity clears by itself.' }, async () => ok({
+    agents,
     creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
     capacity: fleet.capacity(),
     harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind })),
     tasks: store.tasks().slice(-50).map((t) => ({
       id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
       depends_on: store.dependencies(t.id).map((d) => d.id),
+      blocked_by: t.status === 'ready' || t.status === 'waiting' ? store.blockers(t, agents, Object.keys(cfg.harnesses)) : null,
     })),
   }));
 

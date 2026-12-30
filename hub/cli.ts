@@ -11,7 +11,7 @@ import { buildImage } from './image.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
 import { missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
-import { Store } from './store.ts';
+import { Store, type WorkerState } from './store.ts';
 
 const USAGE = `usage:
   chat                                  talk to the orchestrator
@@ -27,7 +27,7 @@ const USAGE = `usage:
   rm <agent...>                         delete VMs and any work not collected by the hub
 
   add <role> <title> <spec> [dep,dep]   queue a task
-  status                                list tasks, with what each one cost
+  status                                list tasks, with what each one cost and why one is not running
   log                                   recent messages
   inbox                                 messages addressed to you
   notes                                 the notes board: id, author, title
@@ -208,6 +208,12 @@ switch (cmd) {
       return { id, status, role, owner, title: printable(title), commit: commit_sha, agents: m.agents,
         harness: m.harness, turns: m.turns, time: duration(m.active_ms), wall: duration(m.wall_ms), outcome: m.outcome };
     }));
+    // What each agent is doing lives in the running hub, which the CLI does not ask; the VM record is all it can see.
+    const workers: WorkerState[] = cfg.agents.map((a) => ({ name: a.name, role: a.role, state: store.creation(a.name) ? 'waiting for its VM' : 'unknown' }));
+    for (const t of store.tasks()) {
+      if (t.status !== 'ready' && t.status !== 'waiting') continue;
+      for (const line of store.blockers(t, workers, Object.keys(cfg.harnesses))) console.log(`#${t.id} blocked_by: ${printable(line)}`);
+    }
     break;
   }
   case 'log':
