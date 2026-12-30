@@ -1,6 +1,7 @@
 // A scripted ACP agent. It drives the real hub over real MCP, without an LLM.
 import { execSync } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -63,6 +64,11 @@ async function steps() {
 }
 
 async function act(prompt: string) {
+  const part = /GITPART(?::(\w+))?/.exec(prompt); // commits, then the rest of the spec decides; nothing to commit is fine
+  if (part) {
+    const file = part[1] ? `${part[1]}.txt` : 'login.txt';
+    execSync(`date +%s%N > ${file} && git add ${file} && git -c user.name=a -c user.email=a@a commit -qm login || true`);
+  }
   const OPEN = /^ROOM-OPEN (\S+) (\S+) (.*)$/m.exec(prompt), OTHER = /^ROOM-(THREAD|READ) (\S+) ?(.*)$/m.exec(prompt);
   if (OPEN || OTHER) {
     // OPEN names the first members in its second word; the others have only the room and the text.
@@ -90,8 +96,12 @@ async function act(prompt: string) {
   if (prompt.includes('GITPART')) // commits, then the rest of the spec decides; nothing to commit is fine
     execSync('date +%s%N > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login || true');
   if (prompt.includes('CRASH')) process.exit(3);
+  if (prompt.includes('CRASH-ONCE')) { // dies the first time this hub gives it this prompt
+    const marker = `/tmp/agentbox-crashed-${new URL(hub.url).port}`;
+    if (!existsSync(marker)) { writeFileSync(marker, ''); process.exit(3); }
+  }
   if (prompt.includes('FAIL-ONCE')) { // fails, and passes the next time, marked by a file
-    const once = join('.fail-once');
+    const once = join(tmpdir(), 'agentbox-fail-once');
     if (existsSync(once)) return void await call('finish_task', { status: 'done', summary: 'ok now' });
     writeFileSync(once, 'x');
     return void await call('finish_task', { status: 'failed', summary: 'broken' });
@@ -147,6 +157,15 @@ async function act(prompt: string) {
     const body = id ? data(await call('note_list', { id: Number(id) })).note.body : 'not listed';
     return void await call('finish_task', { status: 'done', summary: body });
   }
+  if (prompt.includes('STORE-REF')) {
+    const match = /Task (\d+): /.exec(prompt);
+    if (!match) return void await call('finish_task', { status: 'failed', summary: 'no task id in prompt' });
+    const taskId = Number(match[1]);
+    const task = data(await call('get_task', { id: taskId }));
+    if (!task || task.id !== taskId) return void await call('finish_task', { status: 'failed', summary: `task ${taskId} not found` });
+    if (!task.title || !task.spec) return void await call('finish_task', { status: 'failed', summary: 'task has no title or spec' });
+    return void await call('finish_task', { status: 'done', summary: `store ref ok: task ${taskId} "${task.title}"` });
+  }
   if (prompt.includes('UNCOMMITTED')) { // edits a file and forgets to commit. The refusal must name it.
     execSync('echo late > late.txt');
     const refused = await call('finish_task', { status: 'done', summary: 'forgot to commit' });
@@ -156,6 +175,17 @@ async function act(prompt: string) {
     execSync('git add late.txt && git -c user.name=a -c user.email=a@a commit -qm late');
     return void await call('finish_task', { status: 'done', summary: 'committed', commit: execSync('git rev-parse HEAD').toString().trim() });
   }
+  // Both markers sit beside the working tree: a retried task starts from a clean branch, which removes its files.
+  if (prompt.includes('GITFAIL') && !existsSync('../failed.txt')) { // fails the first time only
+    execSync('touch ../failed.txt && echo fail > failed.txt && git add failed.txt && git -c user.name=a -c user.email=a@a commit -qm failed');
+    return void await call('finish_task', { status: 'failed', summary: 'gave up' });
+  }
+  if (prompt.includes('HANGONCE') && !existsSync('../hung.txt')) { // hangs the first time only; the next turn goes on
+    writeFileSync('../hung.txt', 'hung');
+    return void await new Promise(() => {});
+  }
+  if (prompt.includes('MERGE-DEPS')) // a task with several parents, as its prompt asks: merge each, then finish
+    for (const [, id] of prompt.matchAll(/^- Task (\d+) ".*?" by /gm)) execSync(`git merge -q --no-edit hub/task/${id}`);
   if (prompt.includes('GITREAD')) return void await call('finish_task', { status: existsSync('login.txt') ? 'done' : 'failed', summary: 'read' });
   if (prompt.includes('GITNOHASH')) {
     execSync('echo forgot > forgot.txt && git add forgot.txt && git -c user.name=a -c user.email=a@a commit -qm forgot');
@@ -182,6 +212,11 @@ async function act(prompt: string) {
     await call('finish_task', { status: 'done', summary: 'acted on the mail' });
     process.exit(3);
   }
+  if (prompt.includes('FINISH-HANG')) { // reads mail, finishes the task, then hangs: the hub may exit right after the finish
+    while ((await call('inbox') as any).content[0].text === 'No new messages.') await new Promise((r) => setTimeout(r, 20));
+    await call('finish_task', { status: 'done', summary: 'finished, still hanging' });
+    return void await new Promise(() => {});
+  }
   if (prompt.includes('INBOX-HANG')) { // reads mail, then hangs until cancelled
     while ((await call('inbox') as any).content[0].text === 'No new messages.') await new Promise((r) => setTimeout(r, 20));
     return void await new Promise(() => {});
@@ -202,6 +237,7 @@ async function act(prompt: string) {
     if (q && prompt.includes('tabs or spaces?')) await call('send_message', { to: 'coder', body: 'use tabs', reply_to: Number(q[1]) });
     return;
   }
+  if (prompt.includes('NO-TASK-REPLY')) return void await call('send_message', { to: 'human', body: 'no task, replied' });
   if (/^From reviewer \(.*\):\nuse tabs$/m.test(prompt)) return void await call('finish_task', { status: 'done', summary: 'built with tabs', commit: 'abc1234' });
   const answered = /^From human \(.*re: \d+\):$/m.test(prompt); // the hub delivered the human's answer to its question
   if (prompt.includes('ASK-HUMAN')) { // asks the human, and finishes once the answer resumes the task
@@ -224,9 +260,20 @@ async function act(prompt: string) {
     return;
   }
   if (prompt.includes('ASK')) return void await call('send_message', { to: 'reviewer', body: 'tabs or spaces?', wait_for_reply: true });
+  if (prompt.includes('REVIEW-TO-LEAD')) {
+    const sawCommit = prompt.includes('abc1234');
+    const verdict = `saw commit: ${sawCommit}`;
+    await call('send_message', { to: 'lead', body: verdict });
+    return void await call('finish_task', { status: sawCommit ? 'done' : 'failed', summary: verdict });
+  }
   if (prompt.includes('REVIEW')) {
     const sawCommit = prompt.includes('abc1234');
     return void await call('finish_task', { status: sawCommit ? 'done' : 'failed', summary: `saw commit: ${sawCommit}` });
+  }
+  if (prompt.includes('PROFILE-TEST')) {
+    const name = /^Name: (.+)$/m.exec(prompt)?.[1] ?? 'none';
+    const mission = /^Mission: (.+)$/m.exec(prompt)?.[1] ?? 'none';
+    return void await call('finish_task', { status: 'done', summary: `profile name=${name} mission=${mission}` });
   }
 }
 
