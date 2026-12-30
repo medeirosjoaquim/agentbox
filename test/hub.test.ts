@@ -1401,7 +1401,8 @@ esac
   }
 });
 
-// A stand-in msb that remembers its VMs. Each is a folder with its labels; `up` marks a running one.
+// A stand-in msb that remembers its VMs and runs `exec` on the host, so a fake VM carries a real turn.
+// Each VM is a folder with its labels; `up` marks a running one.
 const MSB = `#!/bin/bash
 d=$(dirname "$0"); cmd=$1; shift; mkdir -p "$d/vms"
 case $cmd in
@@ -1419,7 +1420,10 @@ case $cmd in
   rm) rm -r "$d/vms/\${!#}"; echo "\${!#}" >> "$d/removed";;
   stop) [ ! -e "$d/hang-stop" ] || [[ " $* " == *" -f "* ]] || exec sleep 60; rm -f "$d/vms/\${!#}/up";;
   start) [ ! -e "$d/broken" ] || { echo 'error: incomplete creation' >&2; exit 1; }; touch "$d/vms/\${!#}/up"; [ ! -e "$d/hang-start" ] || exec sleep 60;;
-  exec) [ ! -e "$d/broken" ];;
+  exec) [ ! -e "$d/broken" ] || exit 1
+    while [ "$1" != -- ]; do case $1 in
+      -w) cd "$2"; shift 2;; -e) export "\${2/host.microsandbox.internal/127.0.0.1}"; shift 2;; *) shift;; esac; done
+    shift; exec "$@";;
   inspect) n=\${!#}; [ -d "$d/vms/$n" ] || exit 1; l=$(sed -n 's/^\\(.*\\)=\\(.*\\)$/"\\1":"\\2"/p' "$d/vms/$n/labels" | paste -sd, -)
     echo "{\\"config\\":{\\"labels\\":{$l}}}";;
 esac
@@ -1482,6 +1486,47 @@ for (const signal of ['SIGINT', 'SIGKILL'] as const) {
     assert.equal(msb.has('vms/coder/up'), false);
   });
 }
+
+// The fake VM runner carries a real fake-agent turn through `msb exec`, so a restart mid-turn is exercised
+// on the VM path, not only with `runner: "local"`.
+for (const signal of ['SIGINT', 'SIGKILL'] as const) {
+  test(`${signal} with a task mid-flight on a VM: the next hub recovers the task on the same VM`, async () => {
+    const msb = fakeMsb();
+    writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: port++, tickMs: 20, maxAttempts: 2, agents: [agent('coder', { runner: 'msb', cwd: msb.dir })] }));
+    const store = new Store(join(msb.dir, 'hub.db'));
+    const first = hubProcess(msb.dir, msb.PATH);
+    const a = store.createTask({ title: 'x', spec: 'HANG-THEN', role: 'coder', createdBy: 'human' });
+    await until(() => store.task(a)!.prepared === 1 && store.turnsLastHour('coder') === 1);
+    await first.signal(signal);
+    const second = hubProcess(msb.dir, msb.PATH);
+    await until(() => store.task(a)!.status === 'done');
+    assert.equal(store.task(a)!.summary, 'slow but fine');
+    assert.equal(store.task(a)!.attempts, signal === 'SIGKILL' ? 1 : 0); // a killed turn counts, a shutdown does not
+    assert.deepEqual(msb.removed(), []); // the finished VM was reused, not replaced
+    await second.signal('SIGINT');
+    assert.equal(msb.has('vms/coder/up'), false);
+  });
+}
+
+test('a task waiting on a half-made VM is dispatched only after the VM is replaced', async () => {
+  const msb = fakeMsb();
+  writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: port++, tickMs: 20, maxAttempts: 2, agents: [agent('coder', { runner: 'msb', cwd: msb.dir })] }));
+  writeFileSync(join(msb.dir, 'hang'), '');
+  const store = new Store(join(msb.dir, 'hub.db'));
+  const first = hubProcess(msb.dir, msb.PATH);
+  const a = store.createTask({ title: 'x', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
+  await until(() => msb.has('vms/coder/up')); // the task is waiting while its VM's creation hangs
+  await first.signal('SIGKILL'); // the killed hub cannot clean up: the half-made VM stays behind
+  assert.equal(msb.has('vms/coder'), true);
+  unlinkSync(join(msb.dir, 'hang'));
+  const second = hubProcess(msb.dir, msb.PATH);
+  await until(() => store.task(a)!.status === 'done');
+  assert.deepEqual(msb.removed(), ['coder']); // replaced before the dispatch, never reused half-made
+  assert.ok(!store.creation('coder')); // the interrupted creation left no record behind
+  assert.equal(store.task(a)!.attempts, 0); // a restart during creation spends no attempt
+  assert.equal(store.task(a)!.summary, 'ok');
+  await second.signal('SIGINT');
+});
 
 test('only the unfinished VM itself is replaced, never another of the same name', async () => {
   const msb = fakeMsb();
