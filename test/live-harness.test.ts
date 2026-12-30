@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { parseConfig } from '../hub/config.ts';
 import { STRATEGIES } from '../hub/login.ts';
 import { CLAUDE_LIVE } from './claude-live.ts';
+import { PI_LIVE } from './pi-live.ts';
 import { livePlan, redact, runLive, skipped } from './live-harness.ts';
 
 test('live plan: one VM, tight budgets, disposable repo, PR creation off, only the configuration\'s own key', () => {
@@ -55,4 +56,43 @@ test('the report is refused when it would carry a credential', async () => {
   // A configuration whose label is a key-shaped string: nothing is written, the error names no key.
   const spec = { ...CLAUDE_LIVE, configs: [{ ...CLAUDE_LIVE.configs[0]!, label: 'sk-abcdefghijklmnop leaked' }] };
   await assert.rejects(runLive(spec, { AGENTBOX_CLAUDE_LIVE: '1' }), /may carry a credential/);
+});
+
+test('the Pi live plan: one VM per configuration, only its own key, PR creation off, the model it sets', () => {
+  for (const config of PI_LIVE.configs) {
+    const cfg = parseConfig(livePlan({ dir: '/tmp/live-x', port: 7793, config, agentName: PI_LIVE.agentName }));
+    const a = cfg.agents.find((x) => x.name === PI_LIVE.agentName)!;
+    assert.equal(a.kind, 'pi');
+    assert.equal(a.runner, 'msb');
+    assert.equal(a.model, config.model); // the plan's model is what Pi starts with
+    assert.deepEqual(Object.keys(a.secrets), Object.keys(config.secrets)); // one key, so nothing is a fallback
+    for (const [variable, ref] of Object.entries(a.secrets)) assert.deepEqual(ref, config.secrets[variable], `${variable} points at the store reference`);
+    assert.equal(cfg.maxAttempts, 1);
+    assert.ok(cfg.turnTimeoutMs <= 10 * 60_000);
+    assert.ok(cfg.idleStopMs > 0 && cfg.idleStopMs <= 60_000);
+    assert.equal(cfg.github.autoPrAfter, undefined); // PR creation stays disabled
+  }
+});
+
+test('the two Pi configurations use different keys, so each result stands alone', () => {
+  const [zai, minimax] = PI_LIVE.configs;
+  const zaiStrategy = STRATEGIES.find((s) => s.id === 'zai')!;
+  const minimaxStrategy = STRATEGIES.find((s) => s.id === 'minimax')!;
+  assert.deepEqual(Object.keys(zai!.secrets), [zaiStrategy.variable]);
+  assert.deepEqual(Object.keys(minimax!.secrets), [minimaxStrategy.variable]);
+  assert.notDeepEqual(Object.keys(zai!.secrets), Object.keys(minimax!.secrets));
+  assert.equal(zai!.store, zaiStrategy.store);
+  assert.equal(minimax!.store, minimaxStrategy.store);
+  assert.equal(zai!.model, zaiStrategy.model);
+  assert.equal(minimax!.model, minimaxStrategy.model);
+  assert.equal(PI_LIVE.optIn, 'AGENTBOX_PI_LIVE');
+});
+
+test('without the Pi opt-in variable the check says how to run it and what it needs', () => {
+  const text = skipped(PI_LIVE);
+  assert.match(text, /AGENTBOX_PI_LIVE=1/);
+  assert.match(text, /login zai \| minimax/);
+  assert.match(text, /AGENTBOX_PI_LIVE_STORE_ZAI \(default "zai"\)/);
+  assert.match(text, /AGENTBOX_PI_LIVE_STORE_MINIMAX \(default "minimax"\)/);
+  assert.match(text, /pi-live-results\.json/);
 });

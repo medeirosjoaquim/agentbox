@@ -761,6 +761,11 @@ export class Store {
   }
   /** An urgent message reached the agent, steered into its turn or read between turns. */
   delivered(id: number) { this.run('UPDATE messages SET delivered_ms = ? WHERE id = ?', Date.now(), id); }
+  /** Whether one message is still queued or has reached its reader, and when. Only sender and recipient may ask. */
+  messageState(id: number) {
+    return this.get<{ id: number; sender: string; recipient: string; urgent: number; sent_ms: number | null; delivered_ms: number | null; read_at: number | null }>(
+      'SELECT id, sender, recipient, urgent, sent_ms, delivered_ms, read_at FROM messages WHERE id = ?', id);
+  }
   /** Urgent messages of this run and earlier ones, newest last, with how long each took to arrive (`null` while queued). */
   urgent(sinceMs: number) {
     return this.all<UrgentMessage>('SELECT id, sender, recipient, task_id, body, sent_ms, delivered_ms FROM messages WHERE urgent = 1 AND sent_ms >= ? ORDER BY id', sinceMs)
@@ -832,7 +837,11 @@ export class Store {
       const mail = this.pageUnread(to, limit, bytes).map(({ id, n }) => {
         const message = this.deliverMessage(id);
         if (turn === null) { this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id); return { ...message, delivery_id: '' }; }
+<<<<<<< HEAD
+        this.run('INSERT OR REPLACE INTO claims (recipient, turn, message_id, delivery_id, claimed_at) VALUES (?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, now);
+=======
         this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, now, 'claimed');
+>>>>>>> origin/dev
         return message;
       });
       then?.(mail.map(({ delivery_id: _, ...m }) => m as Message));

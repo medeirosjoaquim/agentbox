@@ -224,6 +224,7 @@ instance; treat any failure as a possible test bug, not a hub bug.
 
 Coding agents started in this folder find skills in `.agents/skills/` (`.claude/skills` links to it): `run-tests`,
 `run-hub-demo` and `run-hub-vm`. Pi loads them only after you trust the project. Open work is in `TODO.SPEC.md`.
+What is done and what remains of the roadmap is in `docs/ROADMAP.md`.
 
 ## Verifying isolation in real VMs
 
@@ -243,6 +244,20 @@ tools, and has no trace of the human's stdio MCP; after a hub restart the old to
 run under rotated tokens; and the synthetic value appears in no artifact, log or VM argument (counted, never
 printed). The in-VM worker is `scripts/gate-worker.mjs`; both VMs, the probe and the secret are removed again
 (`--keep` leaves them for debugging). A pass covers this gate's checks only — provider sign-ins are untouched.
+
+## Comparing one agent with the team
+
+`scripts/compare-runs.ts` (for [#46](https://github.com/medeirosjoaquim/agentbox/issues/46)) runs one goal twice —
+with a single agent and with the mixed team — and records the metrics TODO.SPEC.md asks for, so the two setups
+can be compared on result quality, wall time and turns:
+
+    npm run compare:runs -- [--runs 3] [--json out.json]
+
+Both setups drive the real hub in-process with the scripted agent from `test/fake-agent.ts` (no VM, key or
+network): solo is one agent implementing then verifying; team is the scripted orchestrator spawning a coder and
+a reviewer. Each run records quality (1 when every step finished as scripted), wall time, turns, per-task status
+and messages; with real harnesses the quality check is where a held-out evaluation plugs in. The run ends
+nonzero unless every run of both setups had quality 1.
 
 ## Use it from your own agent (MCP)
 
@@ -428,6 +443,24 @@ step (`task_id`, `asked_at`, `told_at`), so after a restart the hub only ever do
 that has passed ends, a step behind a finished one is dispatched, and nothing completed is made again. The hub owns
 this state; an agent's own durable session (issue #69) is a worker behind the same task interface and never the
 source of truth for a run. Replaying a tool call that was answered with a lost response (issue #58) is not covered yet.
+## Profiles
+
+A profile is a personality you write, apart from the role and the harness, so two coders can work differently:
+
+```json
+"profiles": {
+  "cautious": { "name": "Cautious maintainer", "mission": "Keep the code working; change as little as possible.",
+                "working_style": "Read the tests first, add one for each change.", "communication": "Short, factual.",
+                "expertise": ["legacy code"] },
+  "bold": { "name": "Experimental profiler", "mission": "Find the fastest design that passes the tests." }
+}
+```
+
+An agent in `agents`, or a harness, names one with `"profile": "cautious"`; agents spawned from that harness get it too.
+The profile goes into the first prompt of each new session of the agent. A changed profile therefore applies to the
+agent's next new task, not to a task under way. A profile that is not under `profiles` is refused when the config is
+loaded, with one line per mistake. A profile only shapes how an agent works: it cannot grant tools, secrets, hosts or
+change limits.
 
 ## Your project's tools
 
@@ -618,6 +651,35 @@ reference (`AGENTBOX_CODEX_LIVE_STORE_APIKEY`, default `openai`) and writes a sa
 check with the image, adapter and `msb` versions, no credentials and no transcripts — to `AGENTBOX_CODEX_LIVE_REPORT`
 (default `codex-live-results.json`). Exit code 0 means every check passed; 2 means skipped (not opted in). The ChatGPT
 subscription sign-in is not covered here (tracked in #11).
+
+## Live Pi check
+
+`npm test` never needs a VM, a key or the network. To verify the Pi harness against the real thing — a real
+`pi-acp` in a real microVM, driven over ACP and the hub MCP tools — run the opt-in live check:
+
+    npm run cli -- login zai           # store the Z.ai key
+    npm run cli -- login minimax       # store the MiniMax key
+    AGENTBOX_PI_LIVE=1 npm run test:pi-live
+
+It is written for issue #79. Pi reads the hub from its own `~/.pi/agent/mcp.json`, written when the VM is created, and
+picks its starting model from `AGENT_MODEL`, so the check covers model selection as the plan sets it. Each
+configuration (the Z.ai coding plan, MiniMax) runs on its own hub and VM with only its own store reference, so the two
+results stand alone and neither can fall back to the other. With a small turn and time budget (one VM per
+configuration, a few short tasks, one turn per task, minutes-long turn cap, idle stop on) it checks, per
+configuration, that:
+
+- the model the plan sets is what the Pi agent starts with, and its key works with the allowed host;
+- a session opens over ACP and the model calls `list_agents`, sends a unique message to the human and finishes a
+  small task whose commit is collected in the mirror;
+- a task waiting on the human resumes after the idle stop (recording whether the session reopened or a fresh one
+  fell back; the VM was down in between, so this is also a model request after a VM restart without interactive
+  login), and a second task starts on a fresh session.
+
+Pull-request creation is off (the live plan has no `github` section). The run needs operator-provisioned store
+references (`AGENTBOX_PI_LIVE_STORE_ZAI`, default `zai`; `AGENTBOX_PI_LIVE_STORE_MINIMAX`, default `minimax`) and
+writes a sanitized report — pass/fail/blocked per check and configuration with the image, adapter and `msb` versions, no
+credentials and no transcripts — to `AGENTBOX_PI_LIVE_REPORT` (default `pi-live-results.json`). Exit code 0 means every
+check passed; 2 means skipped (not opted in).
 
 ## Runners
 
