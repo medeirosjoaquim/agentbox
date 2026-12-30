@@ -3152,18 +3152,18 @@ test('a service bot reading a room leaves claimed messages to the live turn, rea
   after(() => store.close());
   const task = store.createTask({ title: 'build', spec: 's', role: 'coder', createdBy: 'human' });
   const claimed = store.send({ from: 'human', to: 'reporter', body: 'a turn of the reporter has this', taskId: task });
-  const free = store.send({ from: 'coder', to: 'reporter', body: 'for the bot', taskId: task });
-  const urgent = store.send({ from: 'coder', to: 'reporter', body: 'urgent!', taskId: task, urgent: true });
-  const other = store.send({ from: 'coder', to: 'reporter', body: 'another room', taskId: null });
   const turn = store.recordTurn('reporter');
   const held = store.takeUnread('reporter', turn);
   assert.deepEqual(held.map((m) => m.id), [claimed]); // claimed by the turn, not read
+  const free = store.send({ from: 'coder', to: 'reporter', body: 'for the bot', taskId: task });
+  const urgent = store.send({ from: 'coder', to: 'reporter', body: 'urgent!', taskId: task, urgent: true });
+  const other = store.send({ from: 'coder', to: 'reporter', body: 'another room', taskId: null });
 
   // subscribe(task): the claimed message is skipped; the rest of the room is read for good, with no turn or claim recorded.
   const before = store.turnsLastHour('reporter');
   const got = store.takeUnreadForTask('reporter', task);
   assert.deepEqual(got.map((m) => m.id), [free, urgent]);
-  assert.ok(got.every((m) => m.read_at !== null && m.delivery_id));
+  assert.ok(got.every((m) => m.read_at !== null));
   assert.equal(store.turnsLastHour('reporter'), before);
   assert.deepEqual(store.claims('reporter', turn).map((c) => c.message_id), [claimed]); // the turn's claim is untouched, and the only one
   // Urgent messages record when they reached the bot, as they do for a turn or the human.

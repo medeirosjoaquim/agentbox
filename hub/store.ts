@@ -515,8 +515,11 @@ export class Store {
     return this.tx(() => {
       const mail = this.all<{ id: number }>(`SELECT m.id FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL AND m.task_id = ?
         AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id) ORDER BY m.id`, to, taskId)
-        .map(({ id }) => { const { delivery_id: _, ...message } = this.deliverMessage(id); return message as Message; });
-      for (const m of mail) this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', m.id);
+        .map(({ id }) => {
+          this.deliverMessage(id);
+          this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id);
+          return this.get<Message>('SELECT * FROM messages WHERE id = ?', id)!;
+        });
       then?.(mail);
       return mail;
     });
