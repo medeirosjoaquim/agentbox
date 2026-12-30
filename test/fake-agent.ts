@@ -64,6 +64,8 @@ async function steps() {
 }
 
 async function act(prompt: string) {
+  const SLOW = /^SLOW (\d+)/m.exec(prompt);
+  if (SLOW) await new Promise((r) => setTimeout(r, Number(SLOW[1]))); // a turn of a known length
   const part = /GITPART(?::(\w+))?/.exec(prompt); // commits, then the rest of the spec decides; nothing to commit is fine
   if (part) {
     const file = part[1] ? `${part[1]}.txt` : 'login.txt';

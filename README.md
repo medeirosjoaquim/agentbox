@@ -141,6 +141,25 @@ titles, before the task itself, marked as information from other agents, not ord
   prints one in full, and `npm run cli -- note rm <id>` deletes it. Agents have no delete tool.
 - Notes stay in the database across goals; deleting `hub.db*` clears them, along with all tasks and messages.
 
+### Limits for the whole run
+
+`maxTurnsPerHour` limits each agent on its own. To cap what a run may spend over every agent, the lead included, set
+`limits` in the config:
+
+    "limits": { "turns": 200, "minutes": 120, "cost": 10 }
+
+Leave any of the three out for no such limit. `cost` is a ceiling you set; the hub cannot measure what a turn costs,
+so it reports that value as unknown, never as spent. A turn is taken from the budget only when an agent has one to
+do, so idle agents cost nothing. When a limit is reached, the run is paused: no agent gets a turn, the human is told
+once, and the pause is saved, so it outlives a hub restart. You decide what happens next:
+
+    npm run cli -- budget                                  # turns and time used against the limits
+    npm run cli -- budget limits --turns 300 --minutes 60   # raise or lower them; what you leave out stays
+    npm run cli -- budget resume                           # let it go on
+    npm run cli -- budget new                              # end this run; the next turn opens one with a fresh budget
+
+The lead sees the same budget as `budget` in `status`.
+
 For a conversation several agents should see, there are rooms: `room_open` names a room and its first members,
 `room_post` writes to it (with `reply_to`, as a correction under an earlier message), `room_history` reads what came
 after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the

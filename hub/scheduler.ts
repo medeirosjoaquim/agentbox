@@ -3,19 +3,19 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { AcpAgent, type AgentChannel } from './acp.ts';
 import { DurableAgent } from './durable.ts';
 import { canSteer, hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
-import type { AgentConfig, HubConfig } from './config.ts';
+import { budgetLimits, type AgentConfig, type HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
 import { checkBlockers } from './blockers.ts';
 import { deliverEvents, notify } from './notify.ts';
 import type { Repo } from './repo.ts';
 import { advanceRuns } from './runs.ts';
-import { NOTE_LIMITS, type Delivery, type Store, type Task } from './store.ts';
+import { NOTE_LIMITS, type Budget, type Delivery, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
 type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>;
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
-    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; paused: boolean; draining?: boolean };
+    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; paused: boolean; draining?: boolean; runPaused?: boolean };
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -207,8 +207,15 @@ export class Scheduler {
 
   /** The state of one agent, in the words of `progress`. */
   state(w: Worker) {
-    return w.unmade ? 'waiting for its VM' : w.limited ? 'paused (hourly limit)' : w.draining ? 'draining (paused after this turn)'
+    return w.unmade ? 'waiting for its VM' : w.runPaused ? 'paused (run limit)' : w.limited ? 'paused (hourly limit)' : w.draining ? 'draining (paused after this turn)'
       : w.paused ? 'paused' : w.busy ? 'working' : w.acp ? 'idle' : 'asleep';
+
+  /** The budget for the orchestrator. Cost is a ceiling it cannot measure, so what was spent is unknown. */
+  budget() {
+    const run = this.store.openBudget(budgetLimits(this.cfg));
+    return { turns: { used: run.turns_used, limit: run.turns_limit }, time_ms: { used: run.active_ms, limit: run.time_limit_ms },
+      cost: { limit: run.cost_limit, used: null, note: run.cost_limit === null ? 'no limit' : 'unknown: the hub cannot measure cost' },
+      paused: run.paused_reason, started_at: run.started_at };
   }
 
   /** What each agent is doing, for the orchestrator. */
@@ -315,10 +322,20 @@ export class Scheduler {
       .finally(() => { w.halting = undefined; });
   }
 
+  /** The run is paused until the human resumes it or raises its limits. Said once per reason. */
+  private toldRunPause: string | undefined;
+  private tellRunPaused(reason: string) {
+    if (this.toldRunPause === reason) return;
+    this.toldRunPause = reason;
+    console.log(`[hub] ${reason}`);
+    notify(this.cfg, this.store, `${reason} No agent gets a turn until you resume it or raise the limits: npm run cli -- budget resume, or npm run cli -- budget limits --turns N --minutes N. It stays paused across restarts.`, null, { alsoHuman: true });
+  }
+
   private log(w: Worker, text: string) { console.log(`[${w.cfg.name}] ${oneLine(text)}`); }
 
   /** Plain code decides who runs next. Each worker does at most one turn at a time. Runs move on first, so a task that just ended starts the next step. */
   private tick() {
+    const budget = this.store.currentBudget() ?? this.store.openBudget(budgetLimits(this.cfg));
     // Blockers first: a task that can start again is claimed in this same pass.
     try { checkBlockers(this.cfg, this.store); } catch (e) { console.log(`[hub] blockers not checked: ${(e as Error).message}`); }
     try { advanceRuns(this.cfg, this.store); } catch (e) { console.log(`[hub] runs not advanced: ${(e as Error).message}`); }
@@ -331,9 +348,23 @@ export class Scheduler {
       if (unmade && !w.unmade) this.log(w, `no turns until its VM is set up. If nothing is creating it, restart the hub or run: npm run cli -- rm ${w.cfg.name}`);
       w.unmade = unmade;
       if (unmade) continue;
+      // One budget for the whole run, taken only by a worker that has a turn to do: idling costs nothing. It is taken
+      // before the turn starts, so two workers never share the last one.
+      const paused = budget.paused_reason;
+      if (paused) { w.runPaused = true; this.tellRunPaused(paused); this.maybeSleep(w); continue; }
+      // Over its hourly limit is decided, and said, by nextJob: it takes nothing from the run.
+      const over = this.store.turnsLastHour(w.cfg.name) >= this.cfg.maxTurnsPerHour;
+      if (!over && !this.hasWork(w)) { if (w.cfg.orchestrator) this.checkIn(w); this.maybeSleep(w); continue; }
+      let reserved: Budget | undefined;
+      if (!over) {
+        try { reserved = this.store.reserveTurn(w.cfg.name); }
+        catch (e) { w.runPaused = true; this.tellRunPaused((e as Error).message); this.maybeSleep(w); continue; }
+      }
+      w.runPaused = false;
+      const spentAt = Date.now();
       if (w.cfg.orchestrator) this.checkIn(w);
       const job = this.nextJob(w);
-      if (!job) { if (!w.busy) this.maybeSleep(w); continue; } // busy: a give-up is reading its VM
+      if (!job) { if (reserved) this.store.unreserveTurn(reserved.id); if (!w.busy) this.maybeSleep(w); continue; } // busy: a give-up is reading its VM
       w.busy = true;
       w.cancelled = false;
       w.mail = job.mail ?? [];
@@ -355,7 +386,9 @@ export class Scheduler {
           const halted = this.onError(w, e);
           await halted; // no new turn while the VM is going down
         })
-        .finally(() => { w.turnId = undefined; w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); w.collecting = undefined; }); // a later turn must not wait on this one's collection
+        .finally(() => { w.turnId = undefined; w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); w.collecting = undefined;
+          try { this.store.endTurn(reserved!.id, Date.now() - spentAt); } catch (e) { this.log(w, `run time not saved: ${(e as Error).message}`); }
+        }); // a later turn must not wait on this one's collection
     }
   }
 
@@ -445,6 +478,16 @@ export class Scheduler {
     }
     const claimed = this.store.claim(name, role);
     return claimed ? { task: claimed, prompt: this.taskPrompt(claimed, w) } : null;
+  }
+
+  /** Whether `nextJob` would hand this worker a turn, looked up without taking anything. */
+  private hasWork(w: Worker): boolean {
+    const { name, role } = w.cfg;
+    if (this.store.hasUnread(name)) return true;
+    if (w.cfg.orchestrator) return false; // led by messages, not tasks
+    const task = this.store.currentTask(name);
+    if (task) return task.status !== 'waiting' || (task.waiting_on !== 'human' && Date.now() - task.waiting_since! >= this.cfg.replyTimeoutMs);
+    return this.store.claimable(role, name);
   }
 
   /** A paused orchestrator would be silent. Say so once something waits for it, at most once an hour. */

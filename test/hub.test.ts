@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { parseConfig } from '../hub/config.ts';
+import { parseConfig, budgetLimits } from '../hub/config.ts';
 import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
@@ -953,13 +953,16 @@ test('a service bot subscribes over the loopback endpoint, receives a request an
   // A bot connects with its token and reads its inbox.
   const token = bots.get('reporter')!.token;
   const bot = await botClient((botHttp.address() as AddressInfo).port, token);
-  const inbox = await bot.callTool({ name: 'subscribe', arguments: {} });
+  // Subscribed to the room: taken through the claim-aware path, so nothing of it is left for a turn.
+  const inbox = await bot.callTool({ name: 'subscribe', arguments: { task_id: task } });
   assert.equal(inbox.isError, undefined);
   const mail = JSON.parse((inbox.content as { text: string }[])[0]!.text);
   assert.equal(mail.length, 1);
   assert.equal(mail[0].id, askId);
   assert.equal(mail[0].from, 'coder');
   assert.equal(mail[0].task_id, task);
+  assert.equal(store.hasUnread('reporter'), false);
+  assert.equal(store.message(askId)!.read_at !== null, true);
 
   // The bot replies in-thread: reply_to names the request, so the reply is linked to the task.
   const reply = await bot.callTool({ name: 'reply', arguments: { to: 'coder', body: 'RESULT', reply_to: mail[0].id } });
@@ -3733,6 +3736,115 @@ test('the human answers by message id from the CLI and the MCP client; without i
   assert.equal(store.task(a)!.summary, 'answered');
 });
 
+// --- Run-wide limits: one budget for every agent, with a saved pause ---
+
+test('the config takes run limits; the budget is reported with cost as unknown, and no limits means none', async () => {
+  const none = parseConfig({ agents: [agent('coder')] });
+  assert.deepEqual(budgetLimits(none), { turns: null, timeMs: null, cost: null });
+  const some = parseConfig({ agents: [agent('coder')], limits: { turns: 10, minutes: 1.5, cost: 5 } });
+  assert.deepEqual(budgetLimits(some), { turns: 10, timeMs: 90_000, cost: 5 });
+  assert.throws(() => parseConfig({ agents: [agent('coder')], limits: { turns: 0 } }));
+  assert.throws(() => parseConfig({ agents: [agent('coder')], limits: { hours: 1 } })); // minutes, not hours
+
+  const { cfg, tokens, scheduler } = await hub({ ...led, agents: [agent('coder')], limits: { turns: 10, minutes: 1.5, cost: 5 } });
+  // Seen by the lead, as everything about the team is.
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const run = JSON.parse(((await lead.callTool({ name: 'status', arguments: {} })).content as { text: string }[])[0]!.text).budget;
+  await lead.close();
+  run.turns.used = 0; run.time_ms.used = 0; // whatever turns the lead itself has had by now
+  assert.deepEqual(run, { turns: { used: 0, limit: 10 }, time_ms: { used: 0, limit: 90_000 },
+    cost: { limit: 5, used: null, note: 'unknown: the hub cannot measure cost' }, paused: null, started_at: run.started_at });
+  assert.equal(scheduler.budget().cost.used, null);
+});
+
+test('workers do not share the last turn: the budget is taken atomically, the limit pauses the run once, and the human overrides', async () => {
+  const { store, scheduler } = await hub({ limits: { turns: 2 } });
+  // The store alone: with one turn left, two reservations in a row give it to one and pause on the other.
+  scheduler.budget();
+  const run = store.currentBudget()!;
+  store.setBudgetLimits({ turns: 1, timeMs: null, cost: null });
+  assert.equal(store.reserveTurn('coder').turns_used, 1);
+  assert.throws(() => store.reserveTurn('reviewer'), /Run limit reached: turn limit\. The run is paused\./);
+  assert.equal(store.currentBudget()!.paused_reason, 'Run limit reached: turn limit. The run is paused.');
+  assert.throws(() => store.reserveTurn('planner'), /paused\./); // and stays so
+  store.setBudgetLimits({ turns: 3, timeMs: null, cost: null });
+  assert.ok(store.currentBudget()!.paused_reason); // raising the limits is not resuming
+  store.resumeBudget();
+  assert.equal(store.reserveTurn('planner').turns_used, 2);
+
+  // Through the hub: three workers, one turn left. One gets it; the others see the pause, and nobody is told twice.
+  const tasks = ['coder', 'reviewer', 'planner'].map((role) => store.createTask({ title: 'x', spec: 'LEAD-', role, createdBy: 'human' }));
+  await until(() => store.currentBudget()!.paused_reason !== null && tasks.some((id) => store.task(id)!.status === 'done'));
+  await pause(300);
+  assert.equal(tasks.filter((id) => store.task(id)!.status === 'done').length, 1);
+  assert.deepEqual(tasks.filter((id) => store.task(id)!.status !== 'done').map((id) => store.task(id)!.status), ['ready', 'ready']); // never claimed
+  assert.equal(store.currentBudget()!.turns_used, 3);
+  assert.deepEqual(scheduler.progress().map((p) => p.state), ['paused (run limit)', 'paused (run limit)', 'paused (run limit)']);
+  const told = store.recentMessages().filter((m) => m.recipient === 'human' && m.body.startsWith('Run limit reached'));
+  assert.equal(told.length, 1);
+  assert.match(told[0]!.body, /npm run cli -- budget resume/);
+  assert.equal(scheduler.budget().paused, 'Run limit reached: turn limit. The run is paused.');
+
+  // The human raises the limit and lets it go on: the queued work runs, and nothing is hit.
+  store.setBudgetLimits({ turns: 5, timeMs: null, cost: null });
+  store.resumeBudget();
+  await until(() => tasks.every((id) => store.task(id)!.status === 'done'));
+  assert.equal(store.currentBudget()!.turns_used, 5);
+  assert.equal(scheduler.budget().paused, null);
+
+  // A new run starts with the configured budget, on the next turn.
+  store.endBudget();
+  assert.equal(store.currentBudget(), undefined);
+  const next = store.createTask({ title: 'y', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(next)!.status === 'done');
+  assert.equal(store.currentBudget()!.id, run.id + 1);
+  assert.equal(scheduler.budget().turns.limit, 2);
+  assert.equal(store.currentBudget()!.turns_used, 1);
+});
+
+test('a time limit counts what turns took, its pause outlives a restart, and the CLI resumes or overrides it', async () => {
+  const first = await hub({ limits: { minutes: 0.025 } }); // 1.5 s: two turns of 0.8 s reach it, one does not
+  first.scheduler.budget();
+  const { cfg, store, scheduler } = first;
+  const dir = mkdtempSync(join(tmpdir(), 'run-'));
+  const file = join(dir, 'c.json');
+  // The CLI reads the same database; the config file only needs to be valid.
+  writeFileSync(file, JSON.stringify({ agents: [agent('coder')], limits: { minutes: 0.025 }, db: cfg.db }));
+  const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args],
+    { env: { ...process.env, HUB_CONFIG: file }, encoding: 'utf8' });
+  // One worker, one after the other, so what was spent is two whole turns and nothing in parallel.
+  const work = () => store.createTask({ title: 'slow', spec: 'SLOW 800 LEAD-', role: 'coder', createdBy: 'human' });
+  const tasks = [work(), work(), work()];
+  await until(() => store.currentBudget()!.paused_reason !== null && tasks.filter((id) => store.task(id)!.status === 'done').length === 2);
+  assert.match(store.currentBudget()!.paused_reason!, /time limit/);
+  assert.ok(store.currentBudget()!.active_ms >= 1500 && store.currentBudget()!.active_ms < 3000, String(store.currentBudget()!.active_ms));
+  assert.equal(store.task(tasks[2]!)!.status, 'ready');
+  assert.equal(store.recentMessages().filter((m) => m.recipient === 'human' && m.body.startsWith('Run limit reached')).length, 1);
+
+  // The CLI shows it, raising the limits alone does not start it, and resuming does.
+  const shown = cli('budget');
+  assert.equal(shown.status, 0, shown.stderr);
+  assert.match(shown.stdout, /'2'\s+│\s*'\d+\.\ds of 1\.5s'\s+│ '-'\s+│\s*'Run limit reached: time limit\. The run is paused\.'/);
+  const raised = cli('budget', 'limits', '--minutes', '5');
+  assert.equal(raised.status, 0, raised.stderr);
+  assert.match(raised.stdout, /Limits set\. The run is still paused/);
+  assert.equal(store.currentBudget()!.time_limit_ms, 300_000);
+  assert.equal(cli('budget', 'limits', '--turns', '0').status, 1);
+
+  // A restart keeps both the pause and what was spent; then the human resumes and the queued turn runs.
+  await scheduler.stop();
+  const again = await hub({ db: cfg.db, limits: { minutes: 0.025 } });
+  await pause(300);
+  assert.match(again.store.currentBudget()!.paused_reason!, /time limit/);
+  assert.equal(again.store.currentBudget()!.active_ms, store.currentBudget()!.active_ms);
+  assert.equal(again.store.task(tasks[2]!)!.status, 'ready');
+  assert.deepEqual(again.scheduler.progress().map((p) => p.state), ['paused (run limit)', 'paused (run limit)', 'paused (run limit)']);
+  assert.equal(cli('budget', 'resume').stdout, 'Resumed.\n');
+  await until(() => again.store.task(tasks[2]!)!.status === 'done');
+  assert.equal(again.store.currentBudget()!.paused_reason, null);
+  assert.equal(again.store.currentBudget()!.turns_used, 3);
+});
+
 // --- blockers (hub/blockers.ts): one notice when a ready task cannot start, one when it can again ---
 const BLOCKER_MARKER = join(tmpdir(), 'agentbox-fail-once');
 const notices = (store: Store, prefix: string) => toHuman(store).filter(([, b]) => b.startsWith(prefix));
@@ -4110,6 +4222,35 @@ test('finding_promote rejects task_id that is not the current task', async () =>
   await coder.close();
 });
 
+test('a service bot reading a room leaves claimed messages to the live turn, reads what it takes for good, and marks urgent ones delivered', () => {
+  const store = new Store(join(mkdtempSync(join(tmpdir(), 'bot-claim-')), 'hub.db'));
+  after(() => store.close());
+  const task = store.createTask({ title: 'build', spec: 's', role: 'coder', createdBy: 'human' });
+  const claimed = store.send({ from: 'human', to: 'reporter', body: 'a turn of the reporter has this', taskId: task });
+  const turn = store.recordTurn('reporter');
+  const held = store.takeUnread('reporter', turn);
+  assert.deepEqual(held.map((m) => m.id), [claimed]); // claimed by the turn, not read
+  const free = store.send({ from: 'coder', to: 'reporter', body: 'for the bot', taskId: task });
+  const urgent = store.send({ from: 'coder', to: 'reporter', body: 'urgent!', taskId: task, urgent: true });
+  const other = store.send({ from: 'coder', to: 'reporter', body: 'another room', taskId: null });
+
+  // subscribe(task): the claimed message is skipped; the rest of the room is read for good, with no turn or claim recorded.
+  const before = store.turnsLastHour('reporter');
+  const got = store.takeUnreadForTask('reporter', task);
+  assert.deepEqual(got.map((m) => m.id), [free, urgent]);
+  assert.ok(got.every((m) => m.read_at !== null));
+  assert.equal(store.turnsLastHour('reporter'), before);
+  assert.deepEqual(store.claims('reporter', turn).map((c) => c.message_id), [claimed]); // the turn's claim is untouched, and the only one
+  // Urgent messages record when they reached the bot, as they do for a turn or the human.
+  const delivered = (id: number) => store.recentMessages().find((m) => m.id === id)!.delivered_ms !== null;
+  assert.deepEqual([claimed, free, urgent, other].map(delivered), [false, false, true, false]);
+  assert.deepEqual(store.takeUnreadForTask('reporter', task), []);
+
+  // What the bot took is not handed to a turn again; the claimed one still is, once that turn fails.
+  assert.deepEqual(store.takeUnread('reporter', store.recordTurn('reporter')).map((m) => m.id), [other]);
+  store.markUnread([claimed]);
+  assert.deepEqual(store.takeUnread('reporter', store.recordTurn('reporter')).map((m) => m.id), [claimed]);
+  assert.equal(store.hasUnread('reporter'), false);
 test('two agents with different profiles get their own profile text in the task prompt', async () => {
   const h = await hub({
     profiles: {
