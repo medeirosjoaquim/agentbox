@@ -158,7 +158,8 @@ next turn, or when the wait ends.
 
 The opt-in real VM lifecycle test (`test/vm-lifecycle.test.ts`) runs only when `AGENTBOX_REAL_VM_TEST=1` is set.
 It requires KVM, Docker, `msb` and a loaded `agentbox:latest` image. When the variable is not set, the test
-file is skipped and `npm test` stays offline.
+file is skipped and `npm test` stays offline. **Note:** this lifecycle has never been run against a real msb
+instance; treat any failure as a possible test bug, not a hub bug.
 
     AGENTBOX_REAL_VM_TEST=1 npm test   # runs the real VM test (needs KVM, Docker, msb, image)
 
