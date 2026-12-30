@@ -17,6 +17,19 @@ export const Heartbeat = z.object({
   timezone: timezone.optional(),
 }).strict();
 
+const Profile = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
+  name: z.string().min(1).max(100),
+  mission: z.string().min(1).max(500),
+  workingStyle: z.string().min(1).max(500),
+  /** How the agent writes: to the human and to other agents. */
+  communication: z.string().max(1000).default(''),
+  /** What it knows well, as short labels. */
+  expertise: z.array(z.string().min(1).max(100)).max(20).default([]),
+}).strict();
+
+const profileId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/);
+
 const Agent = z.object({
   heartbeat: Heartbeat.optional(),
   name: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
@@ -31,6 +44,8 @@ const Agent = z.object({
   model: z.string().regex(/^[a-z0-9-]+\/[\w.:-]+$/).optional(),
   /** Set by the hub, from the top-level `orchestrator`. */
   orchestrator: z.literal(false).default(false),
+  /** An entry under `profiles`. It goes into the first prompt of each new session; it grants nothing. */
+  profile: profileId.optional(),
   /**
    * Durable worker protocol instead of ACP: the agent commits each step of a run to storage it keeps, and a turn cut
    * off by a crash continues from there. Needs `command`, as no built-in kind has a durable worker yet (AGENTS.md).
@@ -99,14 +114,29 @@ const Config = z.object({
   replyTimeoutMs: z.number().default(15 * 60_000),
   maxAttempts: z.number().int().default(3),
   maxTurnsPerHour: z.number().int().default(30),
+  /** What one run may spend, counted over every agent, lead included. Omitted means no limit. `cost` is kept as a ceiling
+   * the hub cannot measure: it is reported as unknown, never as spent. */
+  limits: z.object({
+    turns: z.number().int().positive().optional(),
+    minutes: z.number().positive().optional(),
+    cost: z.number().positive().optional(),
+  }).strict().optional(),
   maxMessagesPerTask: z.number().int().default(30),
+  /** Taskless messages two agents send each other in a row, each a reply to the previous one, before the hub ends the loop. */
+  maxReplyLoop: z.number().int().default(6),
   /** Kinds of agent the orchestrator may spawn. */
   harnesses: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]*$/), Harness).default({}),
   /** Which harness leads. It plans, spawns agents, hands out tasks and reports to you. */
   orchestrator: z.string().optional(),
   maxSpawned: z.number().int().default(4),
+  /** How long a finding stays in the prompts. After that the hub archives it; it stays searchable. 0 keeps them all. */
+  findingsRetentionDays: z.number().int().min(0).default(30),
+  /** Current findings at most. Archived ones are not counted: they take no room in a prompt. */
+  maxFindings: z.number().int().min(1).default(200),
   /** Wake the orchestrator if work is open and nothing has happened for this long. */
   checkInMs: z.number().default(20 * 60_000),
+  /** Operators may define personality profiles here. Each agent may reference one by id. */
+  profiles: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]*$/), Profile).default({}),
   /** Agents that always exist, besides the orchestrator. */
   agents: z.array(Agent).default([]),
   /** Service bots: scripts that read their inbox and reply over the loopback bot endpoint (hub/bots.ts). */
@@ -120,18 +150,36 @@ const Config = z.object({
   .refine((c) => c.orchestrator || c.agents.length, 'set `orchestrator`, or list at least one agent')
   .refine((c) => c.agents.every((a) => a.kind !== 'custom' || a.command), 'custom agents need a command')
   .refine((c) => c.agents.every((a) => !a.durable || a.command), 'durable agents need a command')
-  .refine((c) => [...Object.values(c.harnesses), ...c.agents].every(kimiHasModel), 'kimi with KIMI_MODEL_API_KEY also needs `env.KIMI_MODEL_NAME`');
+  .refine((c) => [...Object.values(c.harnesses), ...c.agents].every(kimiHasModel), 'kimi with KIMI_MODEL_API_KEY also needs `env.KIMI_MODEL_NAME`')
+  // Every profile an agent or harness names must exist: a typo would otherwise silently give no personality.
+  .superRefine((c, add) => {
+    const users: [string, { name?: string; profile?: string }][] = [
+      ...c.agents.map((a) => [`agent "${a.name}"`, a] as [string, typeof a]),
+      ...Object.entries(c.harnesses).map(([n, h]) => [`harness "${n}"`, h] as [string, typeof h])];
+    for (const [where, a] of users) {
+      if (a.profile && !c.profiles[a.profile]) add.addIssue({ code: 'custom', message: `${where} names profile "${a.profile}", which is not under "profiles". Remove "profile" there or add it to "profiles".` });
+    }
+  });
 
 /** `harness` is set by the hub for agents made from a harness; agents listed in `agents` have none. */
 export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean; harness?: string };
 export type BotConfig = z.infer<typeof Config>['bots'][number];
+export type ProfileConfig = z.infer<typeof Profile>;
 export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: AgentConfig[] };
+export const budgetLimits = (cfg: HubConfig): import('./store.ts').RunLimits =>
+  ({ turns: cfg.limits?.turns ?? null, timeMs: cfg.limits?.minutes === undefined ? null : Math.round(cfg.limits.minutes * 60_000), cost: cfg.limits?.cost ?? null });
 
 export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string): AgentConfig =>
   ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness });
 
 export function parseConfig(raw: unknown): HubConfig {
-  const cfg: HubConfig = Config.parse(raw);
+  let cfg: HubConfig;
+  try { cfg = Config.parse(raw); }
+  catch (e) {
+    // One line per problem, as an operator reads it; not the parser's JSON.
+    if (!(e instanceof z.ZodError)) throw e;
+    throw new Error(`Invalid config:${e.issues.map((i) => `\n  ${[...i.path].join('.')}: ${i.message}`).join('')}`);
+  }
   if (cfg.orchestrator) {
     // The harness is part of the name, so switching harness gives you a new VM and session.
     cfg.agents.unshift({ ...agentFromHarness(cfg, cfg.orchestrator, `orchestrator-${cfg.orchestrator}`, 'orchestrator'), orchestrator: true });
