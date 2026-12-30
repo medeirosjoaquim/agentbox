@@ -110,7 +110,8 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
   mcp.registerTool('finding_promote', {
     description: 'Promote a message or observation into a scoped finding tied to a task. ' +
       'The author is always you (the token owner). Private DM content (messages you received but did not send) ' +
-      'is not copied unless you are the sender. Provide a topic and body; optionally reference the source message id.',
+      'is not copied unless you are the sender. Provide a topic and body; optionally reference the source message id. ' +
+      'When source_message_id names a message you sent, the stored body is the message body and your body parameter is ignored.',
     inputSchema: {
       topic: z.string().min(1).max(200),
       body: z.string().min(1).max(4000),
@@ -137,10 +138,18 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
         storedBody = msg.body;
       }
     }
+    // task_id must be the caller's current task, or omitted
+    const currentTask = store.currentTask(me.name);
+    const resolvedTaskId = task_id !== undefined
+      ? (currentTask?.id === task_id ? task_id : null)
+      : currentTask?.id ?? null;
+    if (task_id !== undefined && currentTask?.id !== task_id) {
+      return fail('task_id must be your current task or omitted.');
+    }
     try {
       const id = store.addFinding({
         author: me.name,
-        taskId: task_id ?? store.currentTask(me.name)?.id ?? null,
+        taskId: resolvedTaskId,
         topic,
         body: storedBody,
         evidenceRef,

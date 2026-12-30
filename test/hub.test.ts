@@ -3096,3 +3096,36 @@ test('finding supersedes links are stored and readable', async () => {
   assert.equal(f.supersedes, old);
   assert.equal(store.finding(old)!.supersedes, null);
 });
+
+test('finding_promote rejects task_id that is not the current task', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')], maxTurnsPerHour: 0 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const call = async (c: typeof coder, name: string, args: Record<string, unknown> = {}) => {
+    const r = await c.callTool({ name, arguments: args });
+    return { error: !!r.isError, text: (r.content as { text: string }[])[0]!.text };
+  };
+
+  // Create two tasks.
+  const task1 = store.createTask({ title: 't1', spec: 's1', role: 'coder', createdBy: 'human' });
+  const task2 = store.createTask({ title: 't2', spec: 's2', role: 'coder', createdBy: 'human' });
+
+  // Assign coder to task1 by claiming it.
+  store.claim('coder', 'coder');
+
+  // coder promotes with task_id=task1 (their current task): succeeds.
+  const r1 = await call(coder, 'finding_promote', { topic: 't', body: 'b', task_id: task1 });
+  assert.ok(!r1.error, r1.text);
+  assert.equal(store.finding(1)!.task_id, task1);
+
+  // coder promotes with task_id=task2 (not their current task): fails.
+  const r2 = await call(coder, 'finding_promote', { topic: 't', body: 'b', task_id: task2 });
+  assert.ok(r2.error);
+  assert.match(r2.text, /task_id must be your current task or omitted/);
+
+  // coder promotes without task_id: uses their current task (task1).
+  const r3 = await call(coder, 'finding_promote', { topic: 't', body: 'b' });
+  assert.ok(!r3.error, r3.text);
+  assert.equal(store.finding(2)!.task_id, task1);
+
+  await coder.close();
+});
