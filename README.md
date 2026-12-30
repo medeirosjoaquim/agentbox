@@ -566,6 +566,22 @@ references (`AGENTBOX_CLAUDE_LIVE_STORE_SUBSCRIPTION`, default `claude`; `AGENTB
 `msb` versions, no credentials and no transcripts — to `AGENTBOX_CLAUDE_LIVE_REPORT` (default
 `claude-live-results.json`). Exit code 0 means every check passed; 2 means skipped (not opted in).
 
+## Live sign-in check
+
+`login claude` runs `claude setup-token`, which is interactive, and stores the token you paste. To verify that storing
+half against the real `msb` secret store with a real credential, opt in and give the credential from the environment
+(so nothing is pasted into a test):
+
+    AGENTBOX_LOGIN_LIVE=1 AGENTBOX_CLAUDE_SETUP_TOKEN=<the token setup-token printed> npm run test:login-live
+    AGENTBOX_LOGIN_LIVE=1 ANTHROPIC_API_KEY=<your key> npm run test:login-live
+
+For each credential that is present it stores it under every store name a harness of that kind reads, records it as
+`login` does, and checks that `login status` then says "stored" and that the hub's check before any VM work no longer
+names one of those keys as missing. A credential that is absent is reported as skipped, never as failed. Exit code 0
+means every present credential passed, 2 means nothing was opted in or present. The value never enters the report
+(`AGENTBOX_LOGIN_LIVE_REPORT`, default `login-live-results.json`). It does not spend model turns; the model call from a
+VM that proves the token works is the Claude live check below, which this one feeds.
+
 ## Live Kimi check
 
 `npm test` never needs a VM, a key or the network. To verify the kimi harness against the real thing — a real
