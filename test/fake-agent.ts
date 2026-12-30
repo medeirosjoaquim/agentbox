@@ -108,6 +108,11 @@ async function act(prompt: string) {
   }
   if (prompt.includes('MUTTER')) // one chunk of text, then the rest of the spec decides
     send({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working on it' } } } });
+
+  if (prompt.includes('Heartbeat check')) { // a scheduled check: say something to the human, or nothing at all
+    if (prompt.includes('SAY')) await call('send_message', { to: 'human', body: 'heartbeat: found work' });
+    return;
+  }
   if (prompt.includes('CRASH')) process.exit(3);
   if (prompt.includes('CRASH-ONCE')) { // dies the first time this hub gives it this prompt
     const marker = `/tmp/agentbox-crashed-${new URL(hub.url).port}`;

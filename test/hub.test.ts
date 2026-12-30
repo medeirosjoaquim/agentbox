@@ -3049,9 +3049,9 @@ const at = (iso: string) => Date.parse(iso);
 
 test('heartbeat: config with and without it; interval, purpose and zone are validated, and existing configs still load', () => {
   assert.equal(parseConfig({ agents: [agent('coder')] }).agents[0]!.heartbeat, undefined);
-  assert.deepEqual(heartbeat(), { intervalMinutes: 30, purpose: 'triage new issues' });
+  assert.deepEqual(heartbeat(), { intervalMinutes: 30, purpose: 'triage new issues', maxTurnsPerRun: 0 }); // 0: no run budget
   assert.deepEqual(heartbeat({ quietHours: { from: '22:00', to: '07:00' }, timezone: 'Europe/Paris' }),
-    { intervalMinutes: 30, purpose: 'triage new issues', quietHours: { from: '22:00', to: '07:00' }, timezone: 'Europe/Paris' });
+    { intervalMinutes: 30, purpose: 'triage new issues', maxTurnsPerRun: 0, quietHours: { from: '22:00', to: '07:00' }, timezone: 'Europe/Paris' });
   const bad = (h: object) => assert.throws(() => parseConfig({ agents: [agent('triage', { heartbeat: h })] }));
   bad({ intervalMinutes: 0, purpose: 'x' });
   bad({ intervalMinutes: 1.5, purpose: 'x' });
@@ -3745,6 +3745,87 @@ test('the human answers by message id from the CLI and the MCP client; without i
   assert.equal(answer.stdout, '');
   await until(() => store.task(a)!.status === 'done');
   assert.equal(store.task(a)!.summary, 'answered');
+});
+
+
+/** A hub with one agent on a heartbeat of one minute, whose due time the test sets by hand (nothing is persisted yet). */
+async function heartbeatHub(extra: { purpose?: string; maxTurnsPerRun?: number; hub?: object } = {}, names: string[] = ['triage']) {
+  const { scheduler, store, cfg } = await hub({ agents: names.map((n) => n === 'triage'
+    ? agent('triage', { heartbeat: { intervalMinutes: 1, purpose: extra.purpose ?? 'triage new issues', ...('maxTurnsPerRun' in extra ? { maxTurnsPerRun: extra.maxTurnsPerRun } : {}) } }) : agent(n)), ...extra.hub });
+  const worker = () => (scheduler as unknown as { workers: { heartbeatDue?: number; heartbeats: number }[] }).workers[0]!;
+  const due = (ms = -1) => { worker().heartbeatDue = Date.now() + ms; };
+  const settled = async () => { await sleep(150); }; // several ticks
+  return { scheduler, store, cfg, due, settled, worker, turns: () => store.turnsLastHour('triage') };
+}
+
+test('heartbeat turn: one that sends nothing is a silent no-op, and an agent without heartbeat config never gets one', async () => {
+  const { store, due, settled, turns, scheduler } = await heartbeatHub({}, ['triage', 'coder']);
+  await settled();
+  assert.equal(turns(), 0); // not due yet: nothing runs
+  due();
+  await until(() => turns() === 1);
+  await settled();
+  assert.deepEqual(toHuman(store), []);
+  assert.deepEqual(toLead(store), []);
+  assert.deepEqual(store.tasks(), []);
+  assert.equal(scheduler.progress().find((p) => p.name === 'triage')!.last_error, null);
+  assert.equal(store.turnsLastHour('coder'), 0);
+  assert.equal(turns(), 1); // the missed tick was coalesced, not repeated
+});
+
+test('heartbeat turn: one that finds something says so through its own tools', async () => {
+  const { store, due, settled } = await heartbeatHub({ purpose: 'SAY if there is work' });
+  due();
+  await until(() => toHuman(store).length === 1);
+  await settled();
+  assert.deepEqual(toHuman(store), [['triage', 'heartbeat: found work']]);
+});
+
+test('heartbeat turn: one that falls due while the agent is busy is rescheduled, not queued', async () => {
+  const { store, scheduler, due, settled, turns, worker } = await heartbeatHub();
+  const a = store.createTask({ title: 'hang', spec: 'MUTTER HANG', role: 'triage', createdBy: 'human' });
+  await until(() => store.task(a)!.prepared === 1 && turns() === 1);
+  due();
+  await settled();
+  assert.equal(turns(), 1); // one turn at a time
+  assert.ok(worker().heartbeatDue! > Date.now());
+  await scheduler.cancel(a, 'hung');
+  await settled();
+  assert.equal(turns(), 1); // the rescheduled one is not due yet
+});
+
+test('heartbeat turn: skipped and rescheduled when paused by the hourly limit, waiting on the human, or out of run budget', async () => {
+  // Hourly limit: the heartbeat itself is a turn, so with one turn per hour the next heartbeat is paused.
+  {
+    const { due, settled, turns, worker } = await heartbeatHub({ hub: { maxTurnsPerHour: 1 } });
+    due();
+    await until(() => turns() === 1);
+    due();
+    await settled();
+    assert.equal(turns(), 1);
+    assert.ok(worker().heartbeatDue! > Date.now());
+  }
+  // Waiting on the human.
+  {
+    const { store, due, settled, turns, worker } = await heartbeatHub();
+    const a = store.createTask({ title: 'ask', spec: 'WAIT-INBOX', role: 'triage', createdBy: 'human' });
+    await until(() => store.task(a)!.status === 'waiting' && store.task(a)!.waiting_on === 'human' && turns() === 1);
+    due();
+    await settled();
+    assert.equal(turns(), 1);
+    assert.ok(worker().heartbeatDue! > Date.now());
+    assert.equal(store.task(a)!.status, 'waiting'); // untouched
+  }
+  // Run budget: one heartbeat turn per run.
+  {
+    const { due, settled, turns, worker } = await heartbeatHub({ maxTurnsPerRun: 1 });
+    due();
+    await until(() => turns() === 1);
+    due();
+    await settled();
+    assert.equal(turns(), 1);
+    assert.ok(worker().heartbeatDue! > Date.now());
+  }
 });
 
 // --- Stalls: a HANG script is suspect while a quiet operation is not (issue #99) ---
