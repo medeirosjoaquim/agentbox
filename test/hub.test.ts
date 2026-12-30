@@ -3084,3 +3084,20 @@ test('finding supersedes links are stored and readable', async () => {
   assert.equal(f.supersedes, old);
   assert.equal(store.finding(old)!.supersedes, null);
 });
+
+test('a note written by one task is visible to a worker on another task', async () => {
+  const { store, fleet, scheduler } = await hub({
+    harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } },
+  });
+  // One task writes a note.
+  const writer = store.createTask({ title: 'write', spec: 'NOTE-WRITE', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(writer)!.status === 'done');
+  assert.equal(store.noteTitles().length, 1);
+  // Spawn a worker on another agent; its task prompt should see the note.
+  const worker = fleet.spawn('fake', 'reviewer');
+  await until(() => scheduler.progress().some((p) => p.name === worker));
+  // The worker gets a task to read notes; the note from the first task should be in its prompt.
+  const reader = store.createTask({ title: 'read', spec: 'NOTE-READ', role: 'reviewer', createdBy: 'human' });
+  await until(() => store.task(reader)!.status === 'done');
+  assert.equal(store.task(reader)!.summary, 'run make first');
+});
