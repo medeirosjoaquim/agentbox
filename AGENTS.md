@@ -36,7 +36,11 @@ pull request and on every push to `main`.
 | `hub/repo.ts` | Bare git mirror that relays commits |
 | `hub/github.ts` | Opens PRs with the user's own `gh` login |
 | `hub/image.ts` | Builds the VM image and loads it into microsandbox |
-| `hub/cli.ts` | Human CLI; opens the database directly |
+| `hub/operator.ts` | The human's commands to the running hub (spawn, inspect, steer, pause, retire) and their key check |
+| `hub/cli.ts` | Human CLI; reads the database directly, sends commands to the hub through `operator.ts` |
+| `scripts/gate-isolation.ts` | Isolation gate for #75: two real VMs, a controlled endpoint and a synthetic credential; `npm run gate:isolation` |
+| `scripts/gate-worker.mjs` | Scripted ACP agent the gate injects into the VMs; runs the checks and reports through `finish_task` |
+| `hub/export.ts` | Redacted export of one run for sharing: structure, times and counts; never a body, spec or answer |
 | `template/Dockerfile` | Base VM image with pinned agent CLIs |
 | `test/fake-agent.ts` | Scripted ACP agent; keywords in a task's spec select its behaviour |
 | `test/fake-durable.ts` | Scripted durable worker for the protocol in `hub/durable.ts`, with a JSONL journal as its storage |
@@ -54,6 +58,7 @@ pull request and on every push to `main`.
 
 - An agent's identity comes from its bearer token, never from tool input.
 - `hub/mcp.ts` acts with the human's authority. Never expose it to agents in VMs or over the network.
+- The same goes for `POST /operator`: its key is in `<db>.operator`, readable by your user only. No agent gets it.
 - Everything from an agent is untrusted: messages, summaries, commit hashes, git objects.
 - Secret values never go into VM arguments, files, logs or the database. The hub handles
   store references only; `msb` reads the values itself.
@@ -73,6 +78,9 @@ pull request and on every push to `main`.
 - If a turn fails, its messages go back to unread and its task is retried up to `maxAttempts`.
 - A new task gets a new session and branch. Later turns on that task reuse both.
 - Every finished task has a `task/<id>` branch in the mirror, even when it made no commit.
+- Each agent's next heartbeat is due at a time kept in `heartbeats`. One fires once however many intervals were
+  missed, after a restart or a jump of the clock forward; a clock that jumps back brings a distant one nearer.
+  Only the orchestrator's heartbeat is a turn (#67).
 - A task's completion is told to the orchestrator once: the message is committed with the finish (`events`), and sent at
   once or by the next start.
 - A `done` with uncommitted changes in the working tree is refused once. The next `done` goes through and tells the human and the orchestrator.
