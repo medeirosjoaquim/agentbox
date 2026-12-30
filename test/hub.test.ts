@@ -102,6 +102,38 @@ for (const mode of ['CRASH', 'LAZY']) {
   });
 }
 
+for (const spec of ['HANG', 'HANG-THEN', 'HANG-THEN-HUB']) {
+  test(`${spec}: a silent agent is reported once per incident, recovered once, and the turn timeout is unchanged`, async () => {
+    const { store } = await hub({ stallMs: 200, tickMs: 20, turnTimeoutMs: 1500, maxAttempts: 1, agents: [agent('coder')] });
+    const id = store.createTask({ title: 'silent', spec, role: 'coder', createdBy: 'human' });
+    await until(() => ['done', 'failed'].includes(store.task(id)!.status));
+    const all = store.recentMessages(1000).filter((m) => m.sender === 'hub' && m.recipient === 'human');
+    const alerts = all.filter((m) => m.body.startsWith('coder may be stuck:'));
+    const recovered = all.filter((m) => m.body.startsWith('coder is active again'));
+    assert.equal(alerts.length, 1, JSON.stringify(all.map((m) => m.body)));
+    assert.match(alerts[0]!.body, new RegExp(`no text or tool call for 0 min while working on task ${id} "silent"`));
+    assert.equal(recovered.length, spec === 'HANG' ? 0 : 1, JSON.stringify(all.map((m) => m.body)));
+    if (spec === 'HANG') assert.equal(store.task(id)!.status, 'failed');
+    else assert.equal(store.task(id)!.status, 'done');
+    // One alert only, although the stall lasts several ticks; the turn itself ran for its full length, no longer.
+    const turn = store.taskMetrics().find((m) => m.task_id === id)!;
+    assert.equal(turn.turns, 1);
+    assert.ok(turn.active_ms! >= (spec === 'HANG' ? 1400 : 650), String(turn.active_ms));
+    assert.ok(turn.active_ms! <= (spec === 'HANG' ? 2200 : 1400), String(turn.active_ms)); // a HANG-THEN turn cut short would fail the task
+    if (spec !== 'HANG') assert.ok(recovered[0]!.created_at * 1000 >= alerts[0]!.created_at * 1000);
+  });
+}
+
+test('an agent that is waiting, paused or asleep is never reported as stuck', async () => {
+  const { store } = await hub({ stallMs: 100, tickMs: 20, replyTimeoutMs: 60_000, maxTurnsPerHour: 1, agents: [agent('coder'), agent('planner')] });
+  const wait = store.createTask({ title: 'ask', spec: 'SILENT', role: 'coder', createdBy: 'human' });
+  const paused = store.createTask({ title: 'q', spec: 'LEAD-quiet', role: 'planner', createdBy: 'human' });
+  await until(() => store.task(wait)!.status === 'waiting' && store.task(paused)!.status === 'done');
+  const end = Date.now() + 500;
+  while (Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(store.recentMessages(1000).filter((m) => m.recipient === 'human' && m.sender === 'hub' && /stuck|active again/.test(m.body)), []);
+});
+
 test('mail survives a crashed turn', async () => {
   const { store } = await hub();
   store.send({ from: 'human', to: 'coder', body: 'CRASH', taskId: null });

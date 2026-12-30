@@ -290,6 +290,7 @@ export function startServer(deps: HubDeps): Promise<Server> {
       const me = cfg.agents.find((a) => a.name === name);
       if (!me) return reject(401);
       if (req.method !== 'POST') return reject(405);
+      deps.scheduler.activity(me.name); // a hub tool call is a sign of life
 
       // Stateless: one server per request, so hub restarts never break an agent's connection.
       const mcp = toolsFor(me, deps);

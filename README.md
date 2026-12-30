@@ -202,6 +202,10 @@ It wakes when you write, a task ends or an agent is ready, and after `checkInMs`
 It is also told when you queue or retry a task yourself.
 
 You always hear back. If a turn that had a message from you sends you nothing, the hub forwards that turn's text.
+An agent that is in a turn but shows no sign of life for `stallMs` (5 minutes by default: no text, no tool call, no hub tool)
+is reported to you once per incident, with when its turn ends, and once more when it is active again. The hub does not
+step in: the turn still ends at `turnTimeoutMs` and the task is retried as usual. An agent whose task waits for an answer,
+is paused or has its VM stopped is never reported.
 If it reaches `maxTurnsPerHour` while something is waiting for it, the hub tells you when it resumes (at most once an hour).
 
 When a turn is cut off (cancel, `turnTimeoutMs`) or fails, the hub stops the agent's VM, so no command it
