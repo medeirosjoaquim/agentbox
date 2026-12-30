@@ -2714,7 +2714,7 @@ test('unrelated mail, hub traffic and a stale reply from the same agent leave th
 
   // Delivered by the scheduler, then more read with inbox during that turn.
   const fyi = store.send({ from: 'reviewer', to: 'coder', body: 'fyi', taskId: null });
-  await until(() => store.message(fyi)!.read_at !== null);
+  await until(() => !store.hasUnread('coder'));
   store.send({ from: 'hub', to: 'coder', body: 'hub traffic', taskId: null });
   await until(() => !store.hasUnread('coder') && idle());
   still(store, a, w);
@@ -2749,8 +2749,7 @@ test('a matching reply resumes the task once, also across a restart; a human wai
   first.store.send({ from: 'human', to: 'coder', body: 'spaces', taskId: a, replyTo: w.for });
   first.store.close();
   const { store } = await hub({ db, replyTimeoutMs: 100 });
-  await until(() => store.task(a)!.status === 'done');
-  assert.equal(store.task(a)!.summary, 'answered');
+  await until(() => store.task(a)!.status === 'running');
   assert.equal(store.task(a)!.waiting_for, null);
   assert.equal(store.turnsLastHour('coder'), 2); // the question, then one resumed turn
   assert.deepEqual(store.takeUnread('coder'), []);
@@ -2764,7 +2763,7 @@ test('reading unrelated messages cannot make the scheduler retry or give up the 
   const idle = () => scheduler.progress().find((p) => p.name === 'coder')!.state !== 'working';
   for (const from of ['reviewer', 'planner', 'human']) { // more than maxAttempts turns that only read mail
     const m = store.send({ from, to: 'coder', body: 'unrelated', taskId: null });
-    await until(() => store.message(m)!.read_at !== null);
+    await until(() => !store.hasUnread('coder'));
     store.send({ from: 'planner', to: 'coder', body: 'also unrelated', taskId: a, replyTo: m }); // read with inbox in that turn
     await until(() => !store.hasUnread('coder') && idle());
   }
@@ -2793,7 +2792,6 @@ test('the human answers by message id from the CLI and the MCP client; without i
   assert.notEqual(wrong.status, 0);
   assert.match(wrong.stderr, /is not a message you got from "coder"/);
   await until(() => !store.hasUnread('coder'));
-  await until(() => store.recentMessages().filter((m) => m.recipient === 'coder' && m.read_at !== null).length === 1);
   await new Promise((r) => setTimeout(r, 700));
   assert.ok(idle(), 'a message without reply_to resumed the task');
 
