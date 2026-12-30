@@ -78,9 +78,10 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
   }));
 
   mcp.registerTool('room_post', {
-    description: 'Post to a room you are a member of. Set reply_to to the id of a message in that room to thread a correction under it.',
-    inputSchema: { room: roomName, body: roomBody, reply_to: z.number().int().optional() },
-  }, ({ room, body, reply_to }) => inRoom(() => ({ id: store.post(room, me.name, body, reply_to ?? null) })));
+    description: 'Post to a room you are a member of. Set reply_to to the id of a message in that room to thread a correction under it. '
+      + 'Set key to your own id for the post to send it safely again after a lost reply: the same key is posted once.',
+    inputSchema: { room: roomName, body: roomBody, reply_to: z.number().int().optional(), key: z.string().min(1).max(100).optional() },
+  }, ({ room, body, reply_to, key }) => inRoom(() => ({ id: store.post(room, me.name, body, reply_to ?? null, key ?? null) })));
 
   mcp.registerTool('room_history', {
     description: 'Read a room you are a member of: what was posted after message `since`, oldest first, one page at a time. '
@@ -175,11 +176,14 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
       'To answer a question, set reply_to to its id (inbox lists ids): only a reply that names the question resumes the one waiting for it. ' +
       'A message without reply_to is delivered like any other; it never resumes a waiting agent. ' +
       'Set urgent for a correction that must not wait for the end of the recipient\'s turn: it is brought into the turn at once ' +
-      'where that is possible, and otherwise read at its next turn or inbox call. Status shows when it arrived.',
+      'where that is possible, and otherwise read at its next turn or inbox call. Status shows when it arrived. ' +
+      'An urgent message is neither a question nor an answer: urgent cannot be combined with wait_for_reply or reply_to.',
     inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false) },
   }, async ({ to, body, wait_for_reply, reply_to, urgent }) => {
     if (to === me.name) return fail('You cannot message yourself.');
     if (urgent && to === 'human') return fail('The human reads every message; urgent is for agents.');
+    if (urgent && wait_for_reply) return fail('urgent and wait_for_reply exclude each other: an urgent message goes into the current turn, a question ends yours.');
+    if (urgent && reply_to !== undefined) return fail('An urgent message is a correction for the current turn, not an answer: leave reply_to out.');
     if (to !== 'human' && !cfg.agents.some((a) => a.name === to) && !bots.list().some((b) => b.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
     const task = store.currentTask(me.name);
     if (task && store.messagesOnTask(task.id) >= cfg.maxMessagesPerTask)
