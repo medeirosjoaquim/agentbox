@@ -40,6 +40,8 @@ export type Finding = {
   id: number; author: string; task_id: number | null; topic: string; body: string;
   evidence_ref: string | null; supersedes: number | null; created_at: number; archived_at: number | null;
 };
+/** promptFindings bounds how many findings a task prompt lists, so agents cannot grow every prompt by adding findings. search bounds one answer. */
+export const FINDING_LIMITS = { prompt: 10, search: 20 };
 export type RunStatus = 'active' | 'waiting' | 'blocked' | 'done' | 'cancelled';
 export type StepKind = 'work' | 'review' | 'decision' | 'timer';
 export type StepStatus = 'pending' | 'queued' | 'running' | 'waiting' | 'fixing' | 'done' | 'failed' | 'blocked' | 'cancelled';
@@ -622,13 +624,27 @@ export class Store {
   openFindingCount() { return this.get<{ n: number }>('SELECT count(*) n FROM findings WHERE archived_at IS NULL')!.n; }
   /** Current findings, the ones a prompt may show, oldest first. Archived ones never come from here. */
   openFindings() { return this.all<Finding>('SELECT * FROM findings WHERE archived_at IS NULL ORDER BY id'); }
-  /** All findings, archived or not, for searching, newest first: a match on topic, body, evidence or author, and/or the task. */
-  searchFindings(q: { text?: string; taskId?: number } = {}) {
+  /**
+   * Findings for searching, archived or not, newest first, at most `limit`: a match on topic, body, evidence or author,
+   * and/or the task, and/or the run (a finding on any task of the run's steps).
+   */
+  searchFindings(q: { text?: string; taskId?: number; runId?: number; limit?: number } = {}) {
     const where: string[] = [];
     const args: (string | number)[] = [];
     if (q.text !== undefined) { where.push('(topic LIKE ? OR body LIKE ? OR evidence_ref LIKE ? OR author LIKE ?)'); args.push(...[q.text, q.text, q.text, q.text].map((t) => `%${t}%`)); }
     if (q.taskId !== undefined) { where.push('task_id = ?'); args.push(q.taskId); }
-    return this.all<Finding>(`SELECT * FROM findings ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC`, ...args);
+    if (q.runId !== undefined) { where.push('task_id IN (SELECT task_id FROM run_steps WHERE run_id = ? AND task_id IS NOT NULL)'); args.push(q.runId); }
+    return this.all<Finding>(`SELECT * FROM findings ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`, ...args, q.limit ?? FINDING_LIMITS.search);
+  }
+  /**
+   * What a task prompt lists: the current findings of the task, newest first; without any, the newest current findings
+   * of other tasks, so a fresh session still sees the board. At most `limit`. Archived ones never come from here.
+   */
+  promptFindings(taskId: number | null, limit = FINDING_LIMITS.prompt): Finding[] {
+    const own = taskId === null ? [] : this.all<Finding>('SELECT * FROM findings WHERE task_id = ? AND archived_at IS NULL ORDER BY id DESC LIMIT ?', taskId, limit);
+    const rest = this.all<Finding>('SELECT * FROM findings WHERE archived_at IS NULL AND (? IS NULL OR task_id IS NOT ?) ORDER BY id DESC LIMIT ?',
+      taskId, taskId, Math.max(0, limit - own.length));
+    return [...own, ...rest];
   }
   /** Archives every current finding made before `before` (seconds). Returns how many. */
   archiveFindingsBefore(before: number) {

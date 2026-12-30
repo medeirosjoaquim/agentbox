@@ -184,6 +184,9 @@ records who wrote it, and can link to the message it came from or to an older fi
   message body; the agent's `body` parameter is ignored. Private DM content (messages received) is never copied.
 - The human can promote with `finding_promote` in their MCP client, or `npm run cli -- finding promote <task_id> <topic> <body>`.
 - List active findings for a task: `npm run cli -- findings <task_id>`.
+- Agents search with `finding_search` (`text`, `task_id`, `run_id`; archived ones included, newest first, at most 20) and
+  the human with `npm run cli -- finding search [--all] [--task <id>] [text]`. A fresh session sees the newest current findings,
+  its task's first, in the task prompt: at most 10 topics, marked as untrusted reports, not orders.
 - Findings stay in the database across goals; deleting `hub.db*` clears them, along with all tasks, messages and notes.
 
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
