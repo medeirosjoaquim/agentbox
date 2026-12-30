@@ -1879,14 +1879,14 @@ test('log, inbox, chat and status print agent text without terminal commands', (
   send(); // `inbox` marks what it prints as read, so each command gets its own message
   const inbox = cli('inbox');
   assert.equal(inbox.status, 0, inbox.stderr);
-  assert.equal(inbox.stdout, `orchestrator-fake: ${shown}\n`);
+  assert.equal(inbox.stdout, `[2] orchestrator-fake: ${shown}\n`); // the id, to answer by
   safe(inbox.stdout, 'inbox');
 
   send();
   const chat = cli('chat');
   assert.equal(chat.status, 0, chat.stderr);
   assert.ok(chat.stdout.includes('Talking to orchestrator-fake.'), chat.stdout);
-  assert.ok(chat.stdout.includes(`orchestrator-fake: ${shown}\n`), JSON.stringify(chat.stdout));
+  assert.ok(chat.stdout.includes(`[3] orchestrator-fake: ${shown}\n`), JSON.stringify(chat.stdout));
   safe(chat.stdout, 'chat');
 
   store.createTask({ title: 'Fix \x1b[2J\x1b[31mlogin\x1b[0m\x1b]0;pwned\x07 now', spec: 'x', role: 'coder', createdBy: 'orchestrator-fake' });
@@ -1939,4 +1939,139 @@ test('a second done with uncommitted changes goes through, and the human and the
   assert.match(toHuman(store)[0]![1]!, new RegExp(`${warning}\n\\?\\? late\\.txt\n`));
   assert.deepEqual(firstLines(toHuman(store)), [warning]);
   assert.deepEqual(firstLines(toLead(store)), [warning, `Task ${a} "insist" done by coder: finished anyway`]);
+});
+
+/** A waiting task, with what must not change while unrelated mail arrives. */
+const waitingFor = (store: Store, id: number) => {
+  const t = store.task(id)!;
+  assert.equal(t.status, 'waiting');
+  assert.ok(t.waiting_for !== null);
+  assert.ok(t.waiting_since !== null);
+  return { on: t.waiting_on, for: t.waiting_for!, since: t.waiting_since!, attempts: t.attempts };
+};
+const still = (store: Store, id: number, w: ReturnType<typeof waitingFor>) => {
+  const t = store.task(id)!;
+  assert.deepEqual({ on: t.waiting_on, for: t.waiting_for!, since: t.waiting_since!, attempts: t.attempts }, w);
+};
+
+test('unrelated mail, hub traffic and a stale reply from the same agent leave the wait and its deadline intact, on both delivery paths', async () => {
+  const { store, scheduler } = await hub({ replyTimeoutMs: 1200, agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const old = store.send({ from: 'planner', to: 'coder', body: 'earlier note', taskId: null });
+  store.takeUnread('coder');
+  const a = store.createTask({ title: 'x', spec: 'WAIT-PEER planner', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'waiting');
+  const w = waitingFor(store, a);
+  assert.equal(w.on, 'planner');
+  const idle = () => scheduler.progress().find((p) => p.name === 'coder')!.state !== 'working';
+
+  // Delivered by the scheduler, then more read with inbox during that turn.
+  const fyi = store.send({ from: 'reviewer', to: 'coder', body: 'fyi', taskId: null });
+  await until(() => store.message(fyi)!.read_at !== null);
+  store.send({ from: 'hub', to: 'coder', body: 'hub traffic', taskId: null });
+  await until(() => !store.hasUnread('coder') && idle());
+  still(store, a, w);
+
+  // A reply of the asked agent that names another message is stale: it does not resume the task.
+  store.send({ from: 'planner', to: 'coder', body: 'spaces', taskId: a, replyTo: old });
+  await until(() => !store.hasUnread('coder') && idle());
+  still(store, a, w);
+  await new Promise((r) => setTimeout(r, 200));
+  still(store, a, w);
+  assert.equal(store.turnsLastHour('coder'), 4); // the question, and one turn per delivery
+
+  // The deadline is the original one: the wait ends when it would have without the mail.
+  await until(() => store.task(a)!.status === 'done');
+  assert.equal(store.task(a)!.summary, 'went ahead alone');
+  assert.ok(Date.now() - w.since < 1200 + 700, `resumed ${Date.now() - w.since}ms after the question`);
+  assert.equal(store.messagesOnTask(a), 2); // the question and the stale reply
+});
+
+test('a matching reply resumes the task once, also across a restart; a human wait never times out', async () => {
+  const db = join(mkdtempSync(join(tmpdir(), 'reply-')), 'hub.db');
+  const first = await hub({ db, replyTimeoutMs: 100 });
+  const a = first.store.createTask({ title: 'x', spec: 'ASK-HUMAN', role: 'coder', createdBy: 'human' });
+  await until(() => first.store.task(a)!.status === 'waiting');
+  const w = waitingFor(first.store, a);
+  assert.equal(w.on, 'human');
+  await new Promise((r) => setTimeout(r, 300));
+  still(first.store, a, w); // past replyTimeoutMs: waiting on the human never times out
+  await first.scheduler.stop();
+
+  // The answer arrives while the hub is down; a restart delivers it and resumes the task once.
+  first.store.send({ from: 'human', to: 'coder', body: 'spaces', taskId: a, replyTo: w.for });
+  first.store.close();
+  const { store } = await hub({ db, replyTimeoutMs: 100 });
+  await until(() => store.task(a)!.status === 'done');
+  assert.equal(store.task(a)!.summary, 'answered');
+  assert.equal(store.task(a)!.waiting_for, null);
+  assert.equal(store.turnsLastHour('coder'), 2); // the question, then one resumed turn
+  assert.deepEqual(store.takeUnread('coder'), []);
+});
+
+test('reading unrelated messages cannot make the scheduler retry or give up the waiting task', async () => {
+  const { store, scheduler } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const a = store.createTask({ title: 'x', spec: 'WAIT-INBOX', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'waiting');
+  const w = waitingFor(store, a);
+  const idle = () => scheduler.progress().find((p) => p.name === 'coder')!.state !== 'working';
+  for (const from of ['reviewer', 'planner', 'human']) { // more than maxAttempts turns that only read mail
+    const m = store.send({ from, to: 'coder', body: 'unrelated', taskId: null });
+    await until(() => store.message(m)!.read_at !== null);
+    store.send({ from: 'planner', to: 'coder', body: 'also unrelated', taskId: a, replyTo: m }); // read with inbox in that turn
+    await until(() => !store.hasUnread('coder') && idle());
+  }
+  await new Promise((r) => setTimeout(r, 300));
+  still(store, a, w); // waiting, no attempt spent, so nothing to retry or give up
+  assert.equal(store.task(a)!.status, 'waiting');
+  assert.equal(store.turnsLastHour('coder'), 4); // the question, then one turn per delivery
+});
+
+test('the human answers by message id from the CLI and the MCP client; without it the wait stays and the hint says how', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'reply-cli-'));
+  const file = join(dir, 'c.json');
+  writeFileSync(file, JSON.stringify({ ...led, db: 'hub.db', agents: [agent('coder')] }));
+  const { store } = await hub({ db: join(dir, 'hub.db'), agents: [agent('coder')] });
+  const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args], {
+    env: { ...process.env, HUB_CONFIG: file }, encoding: 'utf8', cwd: dir });
+  const a = store.createTask({ title: 'x', spec: 'WAIT-INBOX', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'waiting');
+  const q = store.task(a)!.waiting_for!;
+  const idle = () => store.task(a)!.status === 'waiting' && store.task(a)!.attempts === 0;
+
+  const plain = cli('send', 'coder', 'spaces');
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stdout, new RegExp(`coder is waiting for your answer to message ${q}\\. To give it: npm run cli -- send coder --reply ${q} <text>`));
+  const wrong = cli('send', 'coder', '--reply', String(q + 1), 'spaces');
+  assert.notEqual(wrong.status, 0);
+  assert.match(wrong.stderr, /is not a message you got from "coder"/);
+  await until(() => !store.hasUnread('coder'));
+  await until(() => store.recentMessages().filter((m) => m.recipient === 'coder' && m.read_at !== null).length === 1);
+  await new Promise((r) => setTimeout(r, 700));
+  assert.ok(idle(), 'a message without reply_to resumed the task');
+
+  const box = cli('inbox');
+  assert.equal(box.status, 0, box.stderr);
+  assert.match(box.stdout, new RegExp(`\\[${q}\\] coder \\(task ${a}\\): which tabs\\?\\n  \\(it waits for your answer: npm run cli -- send coder --reply ${q} <text>\\)`));
+
+  // The human's own MCP client answers the same way; a reply must name a message that agent sent.
+  const c = new Client({ name: 't', version: '0' });
+  await c.connect(new StdioClientTransport({
+    command: process.execPath, args: [fileURLToPath(new URL('../hub/mcp.ts', import.meta.url))], stderr: 'ignore', cwd: dir,
+    env: { ...process.env as Record<string, string>, HUB_CONFIG: file },
+  }));
+  const call = async (name: string, args = {}) => (await c.callTool({ name, arguments: args })).content as { text: string }[];
+  assert.match((await call('ask', { message: 'no', reply_to: q }))[0]!.text, /is not a message you got from orchestrator-fake/);
+  const fromLead = store.send({ from: 'orchestrator-fake', to: 'human', body: 'ready?', taskId: null });
+  const sent = (await call('ask', { message: 'go on', reply_to: fromLead }));
+  assert.match(sent[0]!.text, new RegExp(`^Sent to orchestrator-fake as message \\d+\\. `));
+  assert.equal(store.recentMessages().find((m) => m.sender === 'human' && m.recipient === 'orchestrator-fake')!.reply_to, fromLead);
+  assert.ok(JSON.parse((await call('inbox', { wait_seconds: 5 }))[0]!.text).some((m: { id: number; reply_to: number | null; waiting_for_reply: boolean }) =>
+    m.id === fromLead && m.reply_to === null && m.waiting_for_reply === false));
+  await c.close();
+
+  const answer = cli('send', 'coder', '--reply', String(q), 'spaces');
+  assert.equal(answer.status, 0, answer.stderr);
+  assert.equal(answer.stdout, '');
+  await until(() => store.task(a)!.status === 'done');
+  assert.equal(store.task(a)!.summary, 'answered');
 });
