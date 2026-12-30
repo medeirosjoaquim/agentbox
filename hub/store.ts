@@ -55,6 +55,9 @@ const STEP_FIELDS = new Set(['version', 'title', 'spec', 'kind', 'role', 'depend
  */
 export const NOTE_LIMITS = { title: 100, body: 4000, count: 100, perAuthor: 20, promptTitles: 20 };
 
+/** Columns a later version added to `messages`, with their type as in schema.sql. */
+const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER']] as const;
+
 export class Store {
   private db: DatabaseSync;
   private sends = new Map<string, number[]>(); // send times per agent, ms, for the hourly cap on taskless sends
@@ -68,6 +71,12 @@ export class Store {
     // and tests open a database the hub is writing to all the time.
     if (!this.get('SELECT 1 FROM sqlite_master WHERE name = ?', 'run_steps')) {
       this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+    }
+    // A database from before `messages` grew these columns gets them here. Reading them takes no lock; the write
+    // happens only for such a database, whatever else it already has.
+    const have = new Set(this.all<{ name: string }>('PRAGMA table_info(messages)').map((c) => c.name));
+    for (const [column, type] of ADDED) {
+      if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
     }
   }
 
@@ -470,7 +479,8 @@ export class Store {
         return mail;
       });
     }
-    return this.tx(() => this.all<{ id: number }>(`SELECT m.id FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
+    return this.tx(() => {
+      const mail = this.all<{ id: number }>(`SELECT m.id FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id) ORDER BY m.id`, to)
       .map(({ id }) => {
         // A message put back keeps the id it was delivered under, so a repeated delivery can be told apart from a new one.
@@ -480,7 +490,10 @@ export class Store {
         const { delivery_id, ...message } = row;
         this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?)', to, turn, id, delivery_id, Date.now());
         return { ...message, delivery_id };
-      }));
+      });
+      if (mail.length) then?.(mail.map(({ delivery_id: _, ...m }) => m as Message));
+      return mail;
+    });
   }
   /** What `to` holds under `turn`, oldest message first. */
   claims(to: string, turn: number) {
@@ -513,7 +526,15 @@ export class Store {
   /** A steered message is not mail for the next turn. */
   markRead(id: number) { this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id); }
   /** Put messages back when the turn that should have delivered them failed, under their earlier delivery id. */
-  markUnread(ids: number[]) { for (const id of ids) { this.run('DELETE FROM claims WHERE message_id = ?', id); this.run('UPDATE messages SET read_at = NULL WHERE id = ?', id); } }
+  markUnread(ids: number[]) {
+    // Only put back messages that are still claimed; a settled message (no claims) stays read.
+    for (const id of ids) {
+      const claimed = this.get<{ n: number }>('SELECT COUNT(*) as n FROM claims WHERE message_id = ?', id);
+      if (!claimed || claimed.n === 0) continue;
+      this.run('DELETE FROM claims WHERE message_id = ?', id);
+      this.run('UPDATE messages SET read_at = NULL WHERE id = ?', id);
+    }
+  }
   recentMessages(limit = 50) {
     return this.all<Message>('SELECT * FROM messages ORDER BY id DESC LIMIT ?', limit).reverse();
   }

@@ -17,6 +17,13 @@ export const Heartbeat = z.object({
   timezone: timezone.optional(),
 }).strict();
 
+const Profile = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
+  name: z.string().min(1).max(100),
+  mission: z.string().min(1).max(500),
+  workingStyle: z.string().min(1).max(500),
+}).strict();
+
 const Agent = z.object({
   heartbeat: Heartbeat.optional(),
   name: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
@@ -51,6 +58,8 @@ const Agent = z.object({
   ports: z.array(z.string()).default([]),
   cpus: z.number().int().optional(),
   memory: z.string().optional(),
+  /** The id of a profile in `profiles`. Its text is included in the agent's first task prompt. */
+  profile: z.string().optional(),
 });
 
 /** Everything about an agent except who it is. Host ports are left out, because copies would clash. */
@@ -107,6 +116,8 @@ const Config = z.object({
   maxSpawned: z.number().int().default(4),
   /** Wake the orchestrator if work is open and nothing has happened for this long. */
   checkInMs: z.number().default(20 * 60_000),
+  /** Operators may define personality profiles here. Each agent may reference one by id. */
+  profiles: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]*$/), Profile).default({}),
   /** Agents that always exist, besides the orchestrator. */
   agents: z.array(Agent).default([]),
   /** Service bots: scripts that read their inbox and reply over the loopback bot endpoint (hub/bots.ts). */
@@ -120,11 +131,13 @@ const Config = z.object({
   .refine((c) => c.orchestrator || c.agents.length, 'set `orchestrator`, or list at least one agent')
   .refine((c) => c.agents.every((a) => a.kind !== 'custom' || a.command), 'custom agents need a command')
   .refine((c) => c.agents.every((a) => !a.durable || a.command), 'durable agents need a command')
-  .refine((c) => [...Object.values(c.harnesses), ...c.agents].every(kimiHasModel), 'kimi with KIMI_MODEL_API_KEY also needs `env.KIMI_MODEL_NAME`');
+  .refine((c) => [...Object.values(c.harnesses), ...c.agents].every(kimiHasModel), 'kimi with KIMI_MODEL_API_KEY also needs `env.KIMI_MODEL_NAME`')
+  .refine((c) => c.agents.every((a) => !a.profile || c.profiles[a.profile]), 'agent `profile` must reference a profile in `profiles`');
 
 /** `harness` is set by the hub for agents made from a harness; agents listed in `agents` have none. */
 export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean; harness?: string };
 export type BotConfig = z.infer<typeof Config>['bots'][number];
+export type ProfileConfig = z.infer<typeof Profile>;
 export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: AgentConfig[] };
 
 export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string): AgentConfig =>
