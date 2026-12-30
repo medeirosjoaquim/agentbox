@@ -14,6 +14,7 @@ import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
 import { exportRun } from './export.ts';
 import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
+import { heartbeatControlLine, heartbeatStatus } from './scheduler.ts';
 import { Store } from './store.ts';
 
 const store = new Store(loadConfig(CONFIG_PATH).db);
@@ -80,7 +81,8 @@ mcp.registerTool('status', { description: 'Is the hub running, which agents exis
   const live = await operator(cfg, 'status', {}).catch((e: Error) => { if (e.message === NOT_RUNNING) return null; throw e; }) as OperatorStatus | null;
   return {
     hub: live ? 'running' : NOT_RUNNING,
-    agents: live ? live.agents : cfg.agents.map((a) => ({ name: a.name, kind: a.kind, role: a.role, task: store.currentTask(a.name)?.id ?? null })),
+    agents: live ? live.agents : cfg.agents.map((a) => ({ name: a.name, kind: a.kind, role: a.role, task: store.currentTask(a.name)?.id ?? null,
+      heartbeat: heartbeatControlLine(store.heartbeatControl(a.name), a.heartbeat?.timezone, Date.now()) ?? heartbeatStatus(a) })),
     tasks: live ? live.tasks : store.tasks().slice(-50).map((t) => ({ id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on })),
   };
 }));
@@ -119,6 +121,28 @@ mcp.registerTool('open_pr', {
   const cfg = config();
   if (!cfg.repo) throw new Error('"repo" is not set in the config.');
   return openPr(cfg, store, new Repo(cfg.repo, store), id);
+}));
+
+mcp.registerTool('heartbeat', {
+  description: 'Control an agent\'s heartbeat turns: its periodic turn with its own purpose, from its config. ' +
+    'disable and enable switch the scheduled turns off and on; pause keeps them off for the given minutes (it resumes on its own); ' +
+    'wake runs one heartbeat turn now, even while paused or disabled, without moving the schedule. ' +
+    'The running hub reads the state from the database, so this also works while the hub is down (a wake waits for it).',
+  inputSchema: {
+    agent: z.string().min(1),
+    action: z.enum(['disable', 'enable', 'pause', 'wake']),
+    minutes: z.number().int().min(1).max(24 * 60).optional(),
+  },
+}, ({ agent, action, minutes }) => attempt(async () => {
+  const cfg = config();
+  if (!cfg.agents.some((a) => a.name === agent)) throw new Error(`Unknown agent "${agent}".`);
+  if (action === 'pause' && minutes === undefined) throw new Error('pause needs minutes (1-1440).');
+  if (action === 'disable') store.setHeartbeatControl(agent, 'disabled', null);
+  else if (action === 'enable') store.setHeartbeatControl(agent, 'on', null);
+  else if (action === 'pause') store.setHeartbeatControl(agent, 'paused', Date.now() + minutes! * 60_000);
+  else store.requestHeartbeatWake(agent);
+  const done = action === 'disable' ? 'disabled' : action === 'enable' ? 'on' : action === 'pause' ? `paused for ${minutes} min` : 'wake requested';
+  return `${agent}: heartbeat ${done}. ${await hubRunning(cfg.port) ? 'The running hub sees it at once.' : NOT_RUNNING}`;
 }));
 
 mcp.registerTool('finding_promote', {

@@ -234,6 +234,28 @@ export class Store {
   /** The agent is gone for good: drop its due time, so a name is never held by a stale row. */
   removeHeartbeatDue(name: string) { this.run('DELETE FROM heartbeats WHERE name = ?', name); }
 
+  // --- heartbeat operator control: written by the CLI and the human's MCP client, read by the hub (#67) ---
+  heartbeatControl(name: string) {
+    return this.get<{ state: 'on' | 'paused' | 'disabled'; paused_until: number | null; wake: number }>(
+      'SELECT state, paused_until, wake FROM heartbeat_control WHERE name = ?', name) ?? null;
+  }
+  /** Pause, resume or disable an agent's scheduled heartbeat turns. A pending wake is left as it is. */
+  setHeartbeatControl(name: string, state: 'on' | 'paused' | 'disabled', pausedUntil: number | null) {
+    this.run('INSERT INTO heartbeat_control (name, state, paused_until, wake) VALUES (?, ?, ?, 0) '
+      + 'ON CONFLICT(name) DO UPDATE SET state = excluded.state, paused_until = excluded.paused_until', name, state, pausedUntil);
+  }
+  /** A manual wake the running hub has not consumed yet. */
+  requestHeartbeatWake(name: string) {
+    this.run('INSERT INTO heartbeat_control (name, state, paused_until, wake) VALUES (?, \'on\', NULL, 1) '
+      + 'ON CONFLICT(name) DO UPDATE SET wake = 1', name);
+  }
+  /** Takes a pending wake: true exactly once per request. Reads first, so an idle agent costs no write per tick. */
+  takeHeartbeatWake(name: string) {
+    if (!this.get('SELECT 1 FROM heartbeat_control WHERE name = ? AND wake = 1', name)) return false;
+    this.run('UPDATE heartbeat_control SET wake = 0 WHERE name = ?', name);
+    return true;
+  }
+
   // --- VM creation ---
   creation(name: string) { return this.get<{ id: string; pid: number }>('SELECT id, pid FROM creating WHERE name = ?', name); }
   /** Returns the pid of another live process that is creating this VM; then nothing is recorded. */

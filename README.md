@@ -399,6 +399,11 @@ heartbeat turns one hub run spends on the agent. A heartbeat that falls due whil
 `maxTurnsPerHour`, waiting on the human, or out of its run budget is skipped and rescheduled; a heartbeat turn
 counts as a turn like any other. `status` shows when the next one is due. Due times are kept in memory for now, so
 they restart with the hub. An agent without `heartbeat` never gets one.
+You can turn an agent's heartbeat off and on, pause it, or wake it by hand:
+`npm run cli -- heartbeat <agent> disable|enable|pause <minutes>|wake`, or the `heartbeat` tool of the human MCP
+server (`action` disable, enable, pause with `minutes`, wake). A paused or disabled agent never gets a scheduled
+turn; a pause ends on its own. A wake runs one heartbeat turn as soon as the agent is free, even while paused or
+disabled, without moving the schedule.
 When a turn is cut off (cancel, `turnTimeoutMs`) or fails, the hub stops the agent's VM, so no command it
 started keeps running; Ctrl-C on the hub stops every agent's VM. Files and the saved session stay
 on the VM's disk, and the next turn starts it again. Background processes, such as a dev server, do not come back.

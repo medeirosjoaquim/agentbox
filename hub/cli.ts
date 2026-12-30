@@ -14,6 +14,7 @@ import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
 import { exportRunJson } from './export.ts';
 import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
+import { heartbeatControlLine, heartbeatStatus } from './scheduler.ts';
 import { isKeyed, missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
 import { Store, type WorkerState } from './store.ts';
 
@@ -45,6 +46,10 @@ const USAGE = `usage:
   profiles                              the profiles an agent can be given: id, name, mission
 
   timeline [run]                        what happened, in order: the newest run, or one by its id
+  heartbeat <agent> disable             no scheduled heartbeat turns for the agent
+  heartbeat <agent> enable              scheduled heartbeat turns again
+  heartbeat <agent> pause <minutes>     none until then; it resumes on its own
+  heartbeat <agent> wake                one heartbeat turn now, whatever its state
   log                                   recent messages
   inbox                                 messages addressed to you
   notes                                 the notes board: id, author, title
@@ -326,11 +331,26 @@ switch (cmd) {
       for (const line of store.blockers(t, ctx!)) console.log(`#${t.id} blocked_by: ${printable(line)}`);
     }
     const activity = new Map(store.activity().map((a) => [a.name, a]));
-    console.table(cfg.agents.map(({ name }) => {
-      const a = activity.get(name);
+    console.table(cfg.agents.map((ag) => {
+      const a = activity.get(ag.name);
       const at = a?.last_activity_at == null ? 'unknown' : new Date(a.last_activity_at).toLocaleString();
-      return { agent: name, last_activity: at, last_progress: printable(a?.last_progress ?? 'unknown') };
+      return { agent: ag.name, last_activity: at, last_progress: printable(a?.last_progress ?? 'unknown'),
+        heartbeat: heartbeatControlLine(store.heartbeatControl(ag.name), ag.heartbeat?.timezone, Date.now()) ?? heartbeatStatus(ag) };
     }));
+    break;
+  }
+  case 'heartbeat': {
+    const [name, action, ...rest] = args;
+    if (!cfg.agents.some((a) => a.name === name)) die(`Unknown agent "${name ?? ''}"`);
+    if (action === 'disable') { store.setHeartbeatControl(name!, 'disabled', null); console.log(`${name}: heartbeat disabled`); }
+    else if (action === 'enable') { store.setHeartbeatControl(name!, 'on', null); console.log(`${name}: heartbeat on`); }
+    else if (action === 'pause') {
+      const minutes = Number(rest[0]);
+      if (!Number.isInteger(minutes) || minutes <= 0) die('npm run cli -- heartbeat <agent> pause <minutes>');
+      store.setHeartbeatControl(name!, 'paused', Date.now() + minutes * 60_000);
+      console.log(`${name}: heartbeat paused for ${minutes} min`);
+    } else if (action === 'wake') { store.requestHeartbeatWake(name!); console.log(`${name}: one heartbeat turn runs when the hub next sees it`); }
+    else die(USAGE);
     break;
   }
   case 'timeline': {

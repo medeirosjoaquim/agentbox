@@ -88,6 +88,9 @@ pull request and on every push to `main`.
   Only the orchestrator's heartbeat is a turn (#67).
 - A task's completion is told to the orchestrator once: the message is committed with the finish (`events`), and sent at
   once or by the next start.
+- An agent's heartbeat can be disabled, paused until a time, or woken by hand (CLI and the human MCP, state in
+  `heartbeat_control`). A paused or disabled agent never gets a scheduled turn; a wake runs one turn now without
+  moving the schedule (#67).
 - A `done` with uncommitted changes in the working tree is refused once. The next `done` goes through and tells the human and the orchestrator.
 
 ## Common changes
