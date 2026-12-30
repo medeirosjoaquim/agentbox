@@ -6,7 +6,7 @@ import { oneLine } from './format.ts';
 export type Task = {
   id: number; title: string; spec: string; role: string; assignee: string | null;
   status: 'ready' | 'running' | 'waiting' | 'done' | 'failed';
-  owner: string | null; waiting_on: string | null; waiting_for: number | null; waiting_since: number | null; attempts: number; prepared: 0 | 1; created_by: string;
+  owner: string | null; waiting_on: string | null; waiting_for: number | null; waiting_since: number | null; attempts: number; prepared: 0 | 1; profile_text: string | null; created_by: string;
   summary: string | null; commit_sha: string | null;
 };
 export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
@@ -18,6 +18,8 @@ export type Message = {
   id: number; sender: string; recipient: string; task_id: number | null;
   body: string; reply_to: number | null; created_at: number; read_at: number | null;
   urgent: 0 | 1; sent_ms: number | null; delivered_ms: number | null; acknowledged_ms: number | null;
+  /** Set at the first delivery; the same whenever it is delivered again (null on a database from before it, until then). */
+  delivery_id?: string | null;
 };
 export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms' | 'acknowledged_ms'>;
 
@@ -76,7 +78,7 @@ const STEP_FIELDS = new Set(['version', 'title', 'spec', 'kind', 'role', 'depend
 export const NOTE_LIMITS = { title: 100, body: 4000, count: 100, perAuthor: 20, promptTitles: 20 };
 
 /** Columns a later version added to `messages`, with their type as in schema.sql. */
-const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER']] as const;
+const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER'], ['acknowledged_ms', 'INTEGER'], ['delivery_id', 'TEXT']] as const;
 
 export class Store {
   private db: DatabaseSync;
@@ -446,7 +448,8 @@ export class Store {
     return !!this.get(`SELECT 1 FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
       SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done') LIMIT 1`, role, agent, agent);
   }
-  markPrepared(id: number) { this.run('UPDATE tasks SET prepared = 1 WHERE id = ?', id); }
+  /** `profileText` is kept with the task, so a profile changed later never reaches a session that is under way. */
+  markPrepared(id: number, profileText: string | null = null) { this.run('UPDATE tasks SET prepared = 1, profile_text = ? WHERE id = ?', profileText, id); }
   /** Ask `on` for the task's owner and wait for the answer. The question and the wait are saved together. Returns the message id. */
   ask(taskId: number, on: string, body: string): number {
     return this.tx(() => {
@@ -507,7 +510,7 @@ export class Store {
   /** Turns already spent stay counted; only the outcome is cleared. */
   retry(id: number) {
     return this.tx(() => {
-      const retried = Number(this.run("UPDATE tasks SET status = 'ready', owner = NULL, attempts = 0, prepared = 0 WHERE id = ? AND status = 'failed'", id).changes) > 0;
+      const retried = Number(this.run("UPDATE tasks SET status = 'ready', owner = NULL, attempts = 0, prepared = 0, profile_text = NULL WHERE id = ? AND status = 'failed'", id).changes) > 0;
       if (retried) {
         this.event('retry', null, `task ${id} requeued`);
         this.run('DELETE FROM task_outcomes WHERE task_id = ?', id);
@@ -757,7 +760,7 @@ export class Store {
     if (q.text !== undefined) { where.push('(topic LIKE ? OR body LIKE ? OR evidence_ref LIKE ? OR author LIKE ?)'); args.push(...[q.text, q.text, q.text, q.text].map((t) => `%${t}%`)); }
     if (q.taskId !== undefined) { where.push('task_id = ?'); args.push(q.taskId); }
     if (q.runId !== undefined) { where.push('task_id IN (SELECT task_id FROM run_steps WHERE run_id = ? AND task_id IS NOT NULL)'); args.push(q.runId); }
-    return this.all<Finding>(`SELECT * FROM findings ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`, ...args, q.limit ?? FINDING_LIMITS.search);
+    return this.all<Finding>(`SELECT * FROM findings ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`, ...args, Math.min(q.limit ?? FINDING_LIMITS.search, FINDING_LIMITS.search)); // the cap holds however much is asked for
   }
   /**
    * What a task prompt lists: the current findings of the task, newest first; without any, the newest current findings

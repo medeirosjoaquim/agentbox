@@ -378,6 +378,9 @@ refused when the config is loaded. For a spawned agent the hub records the profi
       }
     }
 
+Each entry is `name`, `mission` and optionally `workingStyle` (also written `working_style`), `communication` and
+`expertise`. The key is the id: do not repeat it inside the entry.
+
 A profile is text for the agent's first task prompt and nothing else. It cannot grant tools or keys, choose hosts,
 change the VM size or override hub limits: those come from the harness and the config, as for any agent.
 

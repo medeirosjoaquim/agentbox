@@ -702,8 +702,8 @@ export class Scheduler {
         mail: mail.map((m) => m.id),
         prompt: `New messages:\n\n${mailSections(mail)}${more ? `\n\n(${more} more unread message${more === 1 ? '' : 's'}: call inbox for the next page.)` : ''}\n\n` + (w.cfg.orchestrator ? LEAD_RULES :
           now ? (now.status === 'waiting'
-            ? this.profileText(w) + `Task ${now.id}: "${now.title}" still waits for ${now.waiting_on} to answer message ${now.waiting_for}. End your turn unless you no longer need that answer.`
-            : now.prepared ? this.profileText(w) + `Continue task ${now.id}: ${now.title}` : this.taskPrompt(now, w))
+            ? this.profileText(w, now) + `Task ${now.id}: "${now.title}" still waits for ${now.waiting_on} to answer message ${now.waiting_for}. End your turn unless you no longer need that answer.`
+            : now.prepared ? this.profileText(w, now) + `Continue task ${now.id}: ${now.title}` : this.taskPrompt(now, w))
             : `${RULES}\n\nYou have no task. Reply with send_message if a reply is needed, then end your turn.`),
       };
     }
@@ -751,7 +751,9 @@ export class Scheduler {
   }
 
   /** The operator-authored profile of the worker's agent, in every prompt kind that addresses a task, or ''. */
-  private profileText(w: Worker) {
+  /** The profile of a session under way is the one it began with; a new task takes the profile as it is now. */
+  private profileText(w: Worker, task?: Task) {
+    if (task?.prepared) return task.profile_text ?? '';
     const profile = w.cfg.profile ? this.cfg.profiles[w.cfg.profile] : undefined;
     return profile
       ? `\n\n## Your profile\nName: ${profile.name}\nMission: ${profile.mission}\nWorking style: ${profile.working_style}`
@@ -864,7 +866,7 @@ export class Scheduler {
     const previous = fresh ? null : this.store.sessionOf(w.cfg.name);
     const started = !previous || !(await w.acp.reopen(previous));
     if (started) this.store.setSession(w.cfg.name, await w.acp.newSession());
-    if (fresh) this.store.markPrepared(task.id);
+    if (fresh) this.store.markPrepared(task.id, this.profileText(w));
     return { acp: w.acp, started };
   }
 
