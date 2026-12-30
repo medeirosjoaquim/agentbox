@@ -49,6 +49,21 @@ CREATE TABLE IF NOT EXISTS stored_secrets (
   name TEXT PRIMARY KEY
 );
 
+-- A run's budget: what every agent together may spend. Opened with the configured limits, open until it is ended. The pause
+-- is saved, so it outlives a hub restart. Cost is kept as a limit only: the hub cannot measure it, so it is reported
+-- as unknown. (A goal run, in `runs`, is a plan of steps; this is the spending side.)
+CREATE TABLE IF NOT EXISTS budgets (
+  id INTEGER PRIMARY KEY,
+  turns_limit INTEGER, -- null: no limit
+  time_limit_ms INTEGER, -- null: no limit
+  cost_limit REAL, -- accepted, never measured
+  turns_used INTEGER NOT NULL DEFAULT 0,
+  active_ms INTEGER NOT NULL DEFAULT 0,
+  paused_reason TEXT,
+  started_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  ended_at INTEGER
+);
+
 -- Mail a turn delivered and has not settled yet. One row per message; the same message under a new turn gets a new row.
 CREATE TABLE IF NOT EXISTS claims (
   recipient TEXT NOT NULL,

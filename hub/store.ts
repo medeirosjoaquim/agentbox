@@ -20,6 +20,9 @@ export type Message = {
 };
 export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms'>;
 
+export type RunLimits = { turns: number | null; timeMs: number | null; cost: number | null };
+/** One row of `budgets`: the limits as columns, what was spent, and why it is paused, if it is. */
+export type Budget = { id: number; turns_limit: number | null; time_limit_ms: number | null; cost_limit: number | null; turns_used: number; active_ms: number; paused_reason: string | null; started_at: number; ended_at: number | null };
 /** A message as delivered: the same delivery_id each time it is delivered again to the same recipient. */
 export type Delivery = Message & { delivery_id: string };
 
@@ -240,6 +243,11 @@ export class Store {
         ORDER BY t.id LIMIT 1)
       RETURNING *`, agent, role, agent, agent);
   }
+  /** Whether `claim` would find a task for this agent now, without giving it one. */
+  claimable(role: string, agent: string) {
+    return !!this.get(`SELECT 1 FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
+      SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done') LIMIT 1`, role, agent, agent);
+  }
   markPrepared(id: number) { this.run('UPDATE tasks SET prepared = 1 WHERE id = ?', id); }
   /** Ask `on` for the task's owner and wait for the answer. The question and the wait are saved together. Returns the message id. */
   ask(taskId: number, on: string, body: string): number {
@@ -305,6 +313,54 @@ export class Store {
     });
   }
 
+// --- budgets ---
+  /** The open run, or a new one with these limits. An open run keeps its budget and its pause across hub restarts. */
+  openBudget(limits: RunLimits): Budget {
+    return this.tx(() => {
+      const open = this.get<Budget>('SELECT * FROM budgets WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1');
+      if (open) return open;
+      this.run('INSERT INTO budgets (turns_limit, time_limit_ms, cost_limit) VALUES (?, ?, ?)', limits.turns, limits.timeMs, limits.cost);
+      return this.get<Budget>('SELECT * FROM budgets ORDER BY id DESC LIMIT 1')!;
+    });
+  }
+  currentBudget() { return this.get<Budget>('SELECT * FROM budgets WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1'); }
+  /**
+   * Take one turn from the run's budget for `agent`, or pause the run if nothing is left. One transaction, so two
+   * workers asking at once never both get the last turn. A pause is saved, and its reason is what was hit.
+   * Returns the budget as it now is; throws 'paused' with the reason otherwise.
+   */
+  reserveTurn(agent: string): Budget {
+    // `agent` is for the log of whoever asks; the budget itself has no owner.
+    let hit: string | null = null;
+    const run = this.tx(() => {
+      const open = this.currentBudget();
+      if (!open) throw new Error('No run is open.');
+      if (open.paused_reason) throw new Error(open.paused_reason);
+      hit = open.turns_limit !== null && open.turns_used >= open.turns_limit ? 'turn limit'
+        : open.time_limit_ms !== null && open.active_ms >= open.time_limit_ms ? 'time limit' : null;
+      if (hit) return open;
+      this.run('UPDATE budgets SET turns_used = turns_used + 1 WHERE id = ?', open.id);
+      return { ...open, turns_used: open.turns_used + 1 };
+    });
+    // Saved outside the reservation: a throw inside it would roll the pause back with it.
+    if (hit) {
+      const reason = `Run limit reached: ${hit}. The run is paused.`;
+      this.run('UPDATE budgets SET paused_reason = ? WHERE id = ?', reason, run.id);
+      throw new Error(reason);
+    }
+    return run;
+  }
+  /** What a turn took, counted when it ends. The next reservation sees it against the time limit. */
+  /** A reservation that found no turn to do, e.g. a task cancelled in between, goes back. */
+  unreserveTurn(runId: number) { this.run('UPDATE budgets SET turns_used = max(turns_used - 1, 0) WHERE id = ?', runId); }
+  endTurn(runId: number, activeMs: number) { this.run('UPDATE budgets SET active_ms = active_ms + ? WHERE id = ?', activeMs, runId); }
+  resumeBudget() { this.run('UPDATE budgets SET paused_reason = NULL WHERE ended_at IS NULL'); }
+  /** The human's override: new limits for the open run. `null' means no limit, as in the config. */
+  setBudgetLimits(limits: RunLimits) {
+    this.run('UPDATE budgets SET turns_limit = ?, time_limit_ms = ?, cost_limit = ? WHERE ended_at IS NULL', limits.turns, limits.timeMs, limits.cost);
+  }
+  /** End the open run; the next turn opens a fresh one with the configured limits. */
+  endBudget() { this.run('UPDATE budgets SET ended_at = unixepoch() WHERE ended_at IS NULL'); }
   // --- blockers ---
   blocker(taskId: number) { return this.get<{ reason: string; since: number }>('SELECT reason, since FROM task_blockers WHERE task_id = ?', taskId); }
   /** Both in one transaction, so the notice for a blocker is sent exactly as often as it is recorded or cleared. */

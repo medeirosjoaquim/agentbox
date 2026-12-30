@@ -1,5 +1,5 @@
 import { ensureVm, listVms, removeVm } from './agents.ts';
-import { CONFIG_PATH, loadConfig } from './config.ts';
+import { CONFIG_PATH, loadConfig, budgetLimits } from './config.ts';
 import { duration, oneLine } from './format.ts';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
@@ -40,6 +40,10 @@ const USAGE = `usage:
   finding search [--all] [--task <id>] [text]  findings, archived ones only with --all; the retention policy is shown
   send <agent> [--reply <id>] <text>   message an agent; --reply answers its message <id>
   mcp                                   how to connect your own MCP client
+  budget                                the budget of the run: turns and time used against the limits, cost, and whether it is paused
+  budget resume                            let a run paused at a limit go on
+  budget limits [--turns N] [--minutes N] [--cost X]   raise or lower the limits; what you leave out stays
+  budget new                               end this run; the next turn opens one with a fresh budget
   retry <id>                            requeue a failed task
   runs                                  every goal run: current step, blockers, next action
   run <id>                              one run in full
@@ -360,6 +364,31 @@ Pi            pi mcp add agentbox -- ${run}
 
 Kimi (~/.kimi-code/mcp.json), Cursor, Claude Desktop and others:
 ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [server] } } }, null, 2)}`);
+    break;
+  }
+  case 'budget': {
+    const shown = store.openBudget(budgetLimits(cfg));
+    const human = (ms: number | null) => (ms === null ? '-' : duration(ms));
+    const row = (r: typeof shown) => ({
+      run: r.id,
+      turns: r.turns_limit === null ? `${r.turns_used}` : `${r.turns_used} of ${r.turns_limit}`,
+      time: r.time_limit_ms === null ? human(r.active_ms) : `${human(r.active_ms)} of ${human(r.time_limit_ms)}`,
+      cost: r.cost_limit === null ? '-' : `unknown of ${r.cost_limit}`, // the hub cannot measure what was spent
+      paused: r.paused_reason ?? 'no',
+    });
+    const [action, ...rest] = args;
+    if (!action) { console.table([row(shown)]); break; }
+    if (action === 'resume') { store.resumeBudget(); console.log('Resumed.'); break; }
+    if (action === 'new') { store.endBudget(); console.log('This run is ended. The next turn opens a new one.'); break; }
+    if (action !== 'limits') die(USAGE);
+    const of = (flag: string) => { const i = rest.indexOf(flag); return i < 0 ? undefined : Number(rest[i + 1]); };
+    const turns = of('--turns'), minutes = of('--minutes'), cost = of('--cost');
+    for (const [flag, v] of [['--turns', turns], ['--minutes', minutes], ['--cost', cost]] as const) {
+      if (v !== undefined && !(v > 0)) die(`${flag} needs a positive number`);
+    }
+    store.setBudgetLimits({ turns: turns ?? shown.turns_limit, timeMs: minutes === undefined ? shown.time_limit_ms : Math.round(minutes * 60_000), cost: cost ?? shown.cost_limit });
+    const now = store.currentBudget()!;
+    console.log('Limits set. ' + (now.paused_reason ? 'The run is still paused: npm run cli -- budget resume' : ''));
     break;
   }
   case 'retry': {
