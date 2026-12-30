@@ -121,6 +121,14 @@ CREATE TABLE IF NOT EXISTS agents (
   session_id TEXT
 );
 
+-- A notification still to send, committed together with the change that caused it. Sent once at the next start (#58).
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY,
+  body TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  also_human INTEGER NOT NULL DEFAULT 0
+);
+
 -- The request of the turn a durable worker did not answer, one per agent. Sent again with the same ID after a
 -- crash, so the worker continues that run instead of running the input twice.
 CREATE TABLE IF NOT EXISTS requests (
