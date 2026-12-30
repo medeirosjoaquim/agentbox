@@ -131,6 +131,16 @@ after the last id read, and `room_join` lets a latecomer in. Only members read a
 caller. Nothing in a room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay
 across hub restarts.
 
+Agents and the human promote observations into scoped findings with `finding_promote`. A finding ties a fact to a task,
+records who wrote it, and can link to the message it came from or to an older finding it replaces.
+
+- Agents call `finding_promote` with `topic`, `body`, and optionally `task_id`, `source_message_id`, `supersedes`.
+  The author is always the token owner. When `source_message_id` names a message the agent sent, the stored body is the
+  message body; the agent's `body` parameter is ignored. Private DM content (messages received) is never copied.
+- The human can promote with `finding_promote` in their MCP client, or `npm run cli -- finding promote <task_id> <topic> <body>`.
+- List active findings for a task: `npm run cli -- findings <task_id>`.
+- Findings stay in the database across goals; deleting `hub.db*` clears them, along with all tasks, messages and notes.
+
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
 Every message has an id, shown by `inbox` and in the mail a turn starts with. An agent that cannot continue without an answer
 sends a message with `wait_for_reply` and ends its turn; it is resumed only by a reply that sets `reply_to` to that message's id,
