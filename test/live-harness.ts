@@ -47,6 +47,8 @@ export type LiveSpec = {
   optIn: string;
   /** Default results file, relative to the working directory. Override with `${optIn}_REPORT`. */
   resultsFile: string;
+  /** The entry file under test/, e.g. codex-live.ts: what the skip message tells the human to run. */
+  entryFile: string;
   /** The agent's name in the plan, also the VM's name. */
   agentName: string;
   configs: LiveConfig[];
@@ -276,7 +278,7 @@ async function oneConfiguration(spec: LiveSpec, config: LiveConfig, storeName: s
 /** What the entry file prints when not opted in. */
 export function skipped(spec: LiveSpec) {
   return `Live check skipped. It spends real model turns in a real VM; opt in explicitly:
-  ${spec.optIn}=1 node test/${spec.agentName}-live.ts
+  ${spec.optIn}=1 node test/${spec.entryFile}
 Needs: the msb CLI, a built image (npm run cli -- build) and a stored key (npm run cli -- login ${spec.configs.map((c) => c.id).join(' | ')}).
 Variables: ${spec.configs.map((c) => `${spec.optIn}_STORE_${c.id.toUpperCase()} (default "${c.store}")`).join(', ')}, ${spec.optIn}_REPORT (results file, default ${spec.resultsFile}), ${spec.optIn}_BUDGET_MS (default 30 min).`;
 }

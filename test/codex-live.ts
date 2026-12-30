@@ -15,6 +15,7 @@ export const CODEX_LIVE: LiveSpec = {
   issue: 77,
   optIn: 'AGENTBOX_CODEX_LIVE',
   resultsFile: 'codex-live-results.json',
+  entryFile: 'codex-live.ts',
   agentName: 'codex-live',
   configs: [
     { id: 'apikey', label: 'OpenAI API key', store: openai.store, kind: 'codex',
