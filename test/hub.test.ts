@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { agentFromHarness, parseConfig } from '../hub/config.ts';
+import { agentFromHarness, parseConfig, profileSummaries } from '../hub/config.ts';
 import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
@@ -3127,4 +3127,27 @@ test('two coders on one harness with different profiles each get their own instr
   assert.equal(second.store.task(t3)!.summary, 'probe new cautious');
   await leadClient.close();
   await second.stop();
+});
+
+test('the profile summary tools and the CLI expose is id, name and mission only: no style text, no secrets, no transcript', async () => {
+  const profiles = { cautious: { name: 'Cautious maintainer', mission: 'Change as little as possible.', working_style: 'Read the tests first.', communication: 'Short and factual.', expertise: ['legacy code'] } };
+  assert.deepEqual(profileSummaries(parseConfig({ ...led, profiles })),
+    [{ id: 'cautious', name: 'Cautious maintainer', mission: 'Change as little as possible.' }]);
+  // The lead tool sees the same, nothing more.
+  const { cfg, store, tokens } = await hub({ ...led, profiles });
+  const leadClient = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const status = JSON.parse(((await leadClient.callTool({ name: 'status', arguments: {} })).content as { text: string }[])[0]!.text);
+  assert.deepEqual(status.profiles, [{ id: 'cautious', name: 'Cautious maintainer', mission: 'Change as little as possible.' }]);
+  await leadClient.close();
+  store.close();
+  // The human CLI prints it; the working style and other prompt-only text stay out of it.
+  const dir = mkdtempSync(join(tmpdir(), 'profiles-'));
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ ...led, db: join(dir, 'hub.db'), profiles }));
+  const cli = spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'profiles'],
+    { env: { ...process.env as Record<string, string>, HUB_CONFIG: join(dir, 'hub.config.json') }, encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.match(cli.stdout, /cautious/);
+  assert.match(cli.stdout, /Cautious maintainer/);
+  assert.match(cli.stdout, /Change as little as possible/);
+  assert.doesNotMatch(cli.stdout, /Read the tests first/); // prompt-only text is not part of the summary
 });

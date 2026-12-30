@@ -4,7 +4,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import type { Bots } from './bots.ts';
-import type { AgentConfig, HubConfig } from './config.ts';
+import { profileSummaries, type AgentConfig, type HubConfig } from './config.ts';
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
 import { notify } from './notify.ts';
@@ -230,11 +230,12 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
   const id = z.number().int();
   const role = z.string().regex(/^[a-z][a-z0-9-]{0,20}$/).refine((r) => r !== 'orchestrator', 'reserved');
 
-  mcp.registerTool('status', { description: 'Overview: agents and what they are doing, tasks, available harnesses and how many agents you may still spawn.' }, async () => ok({
+  mcp.registerTool('status', { description: 'Overview: agents and what they are doing, tasks, available harnesses and profiles, and how many agents you may still spawn.' }, async () => ok({
     agents: scheduler.progress(),
     creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
     capacity: fleet.capacity(),
     harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind, steer: canSteer(h) })),
+    profiles: profileSummaries(cfg),
     // Urgent messages of the last hour: queued, or delivered with the time from sending to arriving.
     urgent: store.urgent(Date.now() - 3_600_000),
     tasks: store.tasks().slice(-50).map((t) => ({
