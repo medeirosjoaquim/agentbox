@@ -17,9 +17,9 @@ export type TaskMetrics = {
 export type Message = {
   id: number; sender: string; recipient: string; task_id: number | null;
   body: string; reply_to: number | null; created_at: number; read_at: number | null;
-  urgent: 0 | 1; sent_ms: number | null; delivered_ms: number | null;
+  urgent: 0 | 1; sent_ms: number | null; delivered_ms: number | null; acknowledged_ms: number | null;
 };
-export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms'>;
+export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms' | 'acknowledged_ms'>;
 
 /** What an agent is doing, as `Scheduler.progress()` and the CLI report it. */
 export type WorkerState = { name: string; role: string; state: string };
@@ -42,6 +42,7 @@ export type TimelineEvent = { id: number; run: string; agent: string | null; kin
 export type HubRun = { id: string; started_at: number; stopped_at: number | null };
 /** Bounds a timeline summary. */
 export const EVENT_SUMMARY = 200;
+
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
 export type Room = { id: number; name: string; created_by: string; members: string[] };
 export type RoomMessage = { id: number; room_id: number; author: string; thread: number | null; body: string; created_at: number };
@@ -761,6 +762,8 @@ export class Store {
   }
   /** An urgent message reached the agent, steered into its turn or read between turns. */
   delivered(id: number) { this.run('UPDATE messages SET delivered_ms = ? WHERE id = ?', Date.now(), id); }
+  /** The agent acknowledged it acted on the urgent message. */
+  acknowledge(id: number) { this.run('UPDATE messages SET acknowledged_ms = ? WHERE id = ?', Date.now(), id); }
   /** Whether one message is still queued or has reached its reader, and when. Only sender and recipient may ask. */
   messageState(id: number) {
     return this.get<{ id: number; sender: string; recipient: string; urgent: number; sent_ms: number | null; delivered_ms: number | null; read_at: number | null }>(
@@ -768,8 +771,8 @@ export class Store {
   }
   /** Urgent messages of this run and earlier ones, newest last, with how long each took to arrive (`null` while queued). */
   urgent(sinceMs: number) {
-    return this.all<UrgentMessage>('SELECT id, sender, recipient, task_id, body, sent_ms, delivered_ms FROM messages WHERE urgent = 1 AND sent_ms >= ? ORDER BY id', sinceMs)
-      .map((m) => ({ ...m, state: m.delivered_ms === null ? 'queued' as const : 'delivered' as const, latency_ms: m.delivered_ms === null ? null : m.delivered_ms - m.sent_ms! }));
+    return this.all<UrgentMessage>('SELECT id, sender, recipient, task_id, body, sent_ms, delivered_ms, acknowledged_ms FROM messages WHERE urgent = 1 AND sent_ms >= ? ORDER BY id', sinceMs)
+      .map((m) => ({ ...m, state: m.acknowledged_ms !== null ? 'acknowledged' as const : m.delivered_ms === null ? 'queued' as const : 'delivered' as const, latency_ms: m.delivered_ms === null ? null : m.delivered_ms - m.sent_ms! }));
   }
   // --- reply loops ---
   /** The agent a stopped reply loop was with, if any. */
@@ -837,11 +840,7 @@ export class Store {
       const mail = this.pageUnread(to, limit, bytes).map(({ id, n }) => {
         const message = this.deliverMessage(id);
         if (turn === null) { this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id); return { ...message, delivery_id: '' }; }
-<<<<<<< HEAD
-        this.run('INSERT OR REPLACE INTO claims (recipient, turn, message_id, delivery_id, claimed_at) VALUES (?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, now);
-=======
         this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, now, 'claimed');
->>>>>>> origin/dev
         return message;
       });
       then?.(mail.map(({ delivery_id: _, ...m }) => m as Message));
@@ -876,11 +875,11 @@ export class Store {
   claims(to: string, turn: number) {
     return this.all<Claim>('SELECT * FROM claims WHERE recipient = ? AND turn = ? ORDER BY message_id', to, turn);
   }
-  /** The turn delivered its messages and the agent acted on them: its claims are settled and the messages read for good. The rows stay, as the record of each delivery. */
+  /** The turn delivered its messages and the agent acted on them: its claims are settled and the messages read for good. The rows stay, as the record of each delivery. Urgent messages are acknowledged. */
   settle(to: string, turn: number) {
     this.tx(() => {
       this.run("UPDATE claims SET state = 'settled' WHERE recipient = ? AND turn = ? AND state = 'claimed'", to, turn);
-      this.run('UPDATE messages SET read_at = unixepoch() WHERE id IN (SELECT message_id FROM claims WHERE recipient = ? AND turn = ?)', to, turn);
+      this.run('UPDATE messages SET read_at = unixepoch(), acknowledged_ms = CASE WHEN urgent = 1 AND acknowledged_ms IS NULL THEN ? ELSE acknowledged_ms END WHERE id IN (SELECT message_id FROM claims WHERE recipient = ? AND turn = ?)', Date.now(), to, turn);
     });
   }
   /**

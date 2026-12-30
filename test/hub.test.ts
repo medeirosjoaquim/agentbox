@@ -12,9 +12,8 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { agentFromHarness, parseConfig, budgetLimits } from '../hub/config.ts';
-import { runLoginLive, skippedLogin } from './login-live.ts';
 import { agentFromHarness, parseConfig, budgetLimits, profileHash } from '../hub/config.ts';
+import { runLoginLive, skippedLogin } from './login-live.ts';
 import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
@@ -5828,7 +5827,6 @@ test('inbox: the scheduler delivers a full mailbox over several turns, in order,
   unlinkSync(pages);
 });
 
-<<<<<<< HEAD
 // --- Live sign-in check (test/login-live.ts, #12): skipped unless opted in and a credential is present; never touches msb here ---
 test('the live sign-in check is skipped without opt-in or credentials, and with a credential it stores, records and clears the missing key', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'login-live-'));
@@ -5864,7 +5862,7 @@ test('the live sign-in check is skipped without opt-in or credentials, and with 
   assert.match(failing.results[1]!.error!, /^msb: store locked/);
   assert.ok(!JSON.stringify(failing).includes('verysecret'));
 });
-=======
+
 // --- Urgent updates: a worker without steering (issue #110) ---
 
 test('an urgent message to a worker without steering is said to be queued, with the reason, and goes out at the end of its turn; nothing is lost on restart', async () => {
@@ -5919,5 +5917,3 @@ test('after a restart an urgent message that was still queued is unread again an
   assert.deepEqual(again.takeUnread('reviewer', again.recordTurn('reviewer')), []); // once
   again.close();
 });
-
->>>>>>> origin/dev

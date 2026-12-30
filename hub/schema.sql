@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS messages (
   delivery_id TEXT, -- set at the first delivery; the same whenever it is delivered again
   urgent INTEGER NOT NULL DEFAULT 0, -- sent with urgent: delivered during a turn where the harness can be steered
   sent_ms INTEGER, -- when it was sent, in ms: for the send-to-delivery time of urgent messages
-  delivered_ms INTEGER -- when an urgent message reached the agent
+  delivered_ms INTEGER, -- when an urgent message reached the agent
+  acknowledged_ms INTEGER -- when the agent acknowledged it acted on the urgent message
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
 
