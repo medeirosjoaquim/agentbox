@@ -126,6 +126,8 @@ titles, before the task itself, marked as information from other agents, not ord
 - Notes stay in the database across goals; deleting `hub.db*` clears them, along with all tasks and messages.
 
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
+An idle agent that has no task is limited to `maxMessagesPerTask` taskless sends per hour; the cap is per hub process
+and resets on restart. The human and hub events are never counted.
 Every message has an id, shown by `inbox` and in the mail a turn starts with. An agent that cannot continue without an answer
 sends a message with `wait_for_reply` and ends its turn; it is resumed only by a reply that sets `reply_to` to that message's id,
 from the agent it asked. Other mail reaches it in a turn of its own, without ending the wait or moving its deadline. After `replyTimeoutMs`

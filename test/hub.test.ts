@@ -750,6 +750,8 @@ test('an idle agent can send only so many messages per hour; the human still can
   assert.match((third.content as { text: string }[])[0]!.text, /limit reached.*2 messages without a task in the last hour/);
   assert.equal(store.lastMessageId(), before + 2); // the third was refused, nothing was sent
   assert.ok(!(await send(lead, 'coder', 'a reply')).isError); // each sender is counted on its own
+  // Human is never counted against the taskless cap
+  store.send({ from: 'human', to: 'coder', body: 'human can still send', taskId: null });
   await coder.close(); await lead.close();
 });
 
