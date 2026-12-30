@@ -1,4 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
+import { oneLine } from './format.ts';
+import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 export type Task = {
@@ -17,6 +19,12 @@ export type Message = {
   body: string; reply_to: number | null; created_at: number; read_at: number | null;
 };
 
+/** A timeline event. `summary` is the hub's own few words, never an agent's text. */
+export type Event = { id: number; run: string; agent: string | null; kind: string; at: number; summary: string };
+export type Run = { id: string; started_at: number; stopped_at: number | null };
+/** Bounds a timeline summary. */
+export const EVENT_SUMMARY = 200;
+
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
 /**
  * count and perAuthor bound the board. promptTitles bounds how many titles go into each task prompt,
@@ -26,11 +34,42 @@ export const NOTE_LIMITS = { title: 100, body: 4000, count: 100, perAuthor: 20, 
 
 export class Store {
   private db: DatabaseSync;
+  /** The run this process started with `startRun`; null in the CLI and before the scheduler starts. */
+  private runId: string | null = null;
 
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
   }
+
+  // --- timeline ---
+  /** A new run of the hub. Every event until `endRun` belongs to it. */
+  startRun(): string {
+    const started = Date.now();
+    const id = `${new Date(started).toISOString().slice(0, 19)}-${randomBytes(3).toString('hex')}`;
+    this.runId = id;
+    this.run('INSERT INTO runs VALUES (?, ?, NULL)', id, started);
+    return id;
+  }
+  endRun() {
+    if (this.runId) this.run('UPDATE runs SET stopped_at = ? WHERE id = ?', Date.now(), this.runId);
+    this.runId = null;
+  }
+  get currentRun() { return this.runId; }
+  /**
+   * Record what happened, in this run. Nothing is recorded outside a run. `summary` is one bounded line; the
+   * caller keeps message bodies, prompts and secrets out of it.
+   */
+  event(kind: string, agent: string | null, summary: string) {
+    if (!this.runId) return;
+    this.run('INSERT INTO events (run, agent, kind, at, summary) VALUES (?, ?, ?, ?, ?)', this.runId, agent, kind, Date.now(), oneLine(summary).slice(0, EVENT_SUMMARY));
+  }
+  /** The events of `run`, or the newest run, in order. */
+  events(run?: string): Event[] {
+    const id = run ?? this.get<{ id: string }>('SELECT id FROM runs ORDER BY started_at DESC LIMIT 1')?.id;
+    return id ? this.all<Event>('SELECT * FROM events WHERE run = ? ORDER BY id', id) : [];
+  }
+  runs(): Run[] { return this.all<Run>('SELECT * FROM runs ORDER BY started_at'); }
 
   close() { this.db.close(); }
 
@@ -168,13 +207,15 @@ export class Store {
   }
   /** Atomically give the oldest unblocked task for this role to the agent. */
   claim(agent: string, role: string) {
-    return this.get<Task>(`
+    const task = this.get<Task>(`
       UPDATE tasks SET status = 'running', owner = ? WHERE id = (
         SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
           SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on
           WHERE d.task_id = t.id AND p.status <> 'done')
         ORDER BY t.id LIMIT 1)
       RETURNING *`, agent, role, agent, agent);
+    if (task) this.event('dispatch', agent, `task ${task.id} (${role})`);
+    return task;
   }
   markPrepared(id: number) { this.run('UPDATE tasks SET prepared = 1 WHERE id = ?', id); }
   /** Ask `on` for the task's owner and wait for the answer. The question and the wait are saved together. Returns the message id. */
@@ -183,11 +224,14 @@ export class Store {
       const task = this.task(taskId)!;
       const id = this.send({ from: task.owner!, to: on, body, taskId: taskId });
       this.run("UPDATE tasks SET status = 'waiting', waiting_on = ?, waiting_for = ?, waiting_since = ? WHERE id = ?", on, id, Date.now(), taskId);
+      this.event('wait', task.owner, `task ${taskId} waits for ${on}`);
       return id;
     });
   }
   resume(agent: string) {
+    const waited = this.all<{ id: number }>("SELECT id FROM tasks WHERE owner = ? AND status = 'waiting'", agent);
     this.run("UPDATE tasks SET status = 'running', waiting_on = NULL, waiting_for = NULL, waiting_since = NULL WHERE owner = ? AND status = 'waiting'", agent);
+    for (const t of waited) this.event('wait', agent, `task ${t.id} answered, resumed`);
   }
   /** Whether `m` is the answer a waiting task waits for: from the one asked, naming its question. */
   isReply(task: Task, m: Message) { return task.status === 'waiting' && m.reply_to !== null && m.reply_to === task.waiting_for && m.sender === task.waiting_on; }
@@ -207,6 +251,8 @@ export class Store {
     this.tx(() => {
       this.run('UPDATE tasks SET status = ?, summary = ?, commit_sha = ? WHERE id = ?', status, summary, commit, id);
       this.run('INSERT OR REPLACE INTO task_outcomes VALUES (?, ?, ?)', id, outcome, Date.now());
+      this.event('result', this.get<{ owner: string | null }>('SELECT owner FROM tasks WHERE id = ?', id)?.owner ?? null,
+        `task ${id} ${status}${outcome !== status ? ` (${outcome})` : ''}${commit ? ` commit ${commit.slice(0, 7)}` : ''}`);
       this.run('DELETE FROM uncommitted_refused WHERE task_id = ?', id);
     });
   }
@@ -220,6 +266,7 @@ export class Store {
     return this.tx(() => {
       const retried = Number(this.run("UPDATE tasks SET status = 'ready', owner = NULL, attempts = 0, prepared = 0 WHERE id = ? AND status = 'failed'", id).changes) > 0;
       if (retried) {
+        this.event('retry', null, `task ${id} requeued`);
         this.run('DELETE FROM task_outcomes WHERE task_id = ?', id);
         this.run('DELETE FROM interrupted WHERE task_id = ?', id); // must not excuse an attempt of the new run
       }
@@ -250,6 +297,8 @@ export class Store {
   // --- messages ---
   /** Returns the new message's id. */
   send(m: { from: string; to: string; body: string; taskId: number | null; replyTo?: number | null }): number {
+    // Who wrote to whom is the timeline's business; what was written is not.
+    this.event('delivery', m.from, `to ${m.to}${m.taskId ? ` about task ${m.taskId}` : ''}${m.replyTo ? ` (reply ${m.replyTo})` : ''}`);
     return Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to) VALUES (?, ?, ?, ?, ?)', m.from, m.to, m.taskId, m.body, m.replyTo ?? null).lastInsertRowid);
   }
   message(id: number) { return this.get<Message>('SELECT * FROM messages WHERE id = ?', id); }

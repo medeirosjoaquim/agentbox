@@ -29,6 +29,7 @@ const USAGE = `usage:
 
   add <role> <title> <spec> [dep,dep]   queue a task
   status                                list tasks, with what each one cost
+  timeline [run]                        what happened, in order: the newest run, or one by its id
   log                                   recent messages
   inbox                                 messages addressed to you
   notes                                 the notes board: id, author, title
@@ -231,6 +232,16 @@ switch (cmd) {
       return { id, status, role, owner, title: printable(title), commit: commit_sha, agents: m.agents,
         harness: m.harness, turns: m.turns, time: duration(m.active_ms), wall: duration(m.wall_ms), outcome: m.outcome };
     }));
+    break;
+  }
+  case 'timeline': {
+    const runs = store.runs();
+    const run = args[0] ? runs.find((r) => r.id === args[0] || r.id.startsWith(args[0]!)) : runs.at(-1);
+    if (!run) die(args[0] ? `No run "${args[0]}".${runs.length ? ` Runs: ${runs.map((r) => r.id).join(', ')}` : ''}` : 'No run yet.');
+    const clock = (ms: number) => new Date(ms).toLocaleTimeString('en-GB', { hour12: false });
+    const shown = run!;
+    console.log(`run ${shown.id}: ${clock(shown.started_at)}${shown.stopped_at ? ` to ${clock(shown.stopped_at)}` : ' (still open, or the hub crashed)'}`);
+    for (const { at, agent, kind, summary } of store.events(shown.id)) console.log(`${clock(at)}  ${(agent ?? 'hub').padEnd(20)} ${kind.padEnd(9)} ${printable(summary)}`);
     break;
   }
   case 'log':

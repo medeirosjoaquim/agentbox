@@ -90,6 +90,25 @@ CREATE TABLE IF NOT EXISTS interrupted (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id)
 );
 
+-- One hub process, for the timeline (`npm run cli -- timeline`). Started by the scheduler, never by the CLI.
+CREATE TABLE IF NOT EXISTS runs (
+  id TEXT PRIMARY KEY,
+  started_at INTEGER NOT NULL, -- ms
+  stopped_at INTEGER -- ms, null while the hub runs or after a crash
+);
+
+-- What happened, in order: dispatch, waits, delivery, retries, decisions, results and turns. Never a message body,
+-- a prompt or anything secret: `summary` is a few words by the hub itself, with names and task ids.
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY,
+  run TEXT NOT NULL REFERENCES runs(id),
+  agent TEXT, -- null for the hub itself
+  kind TEXT NOT NULL,
+  at INTEGER NOT NULL, -- ms
+  summary TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_run ON events(run, id);
+
 CREATE TABLE IF NOT EXISTS turns (
   agent TEXT NOT NULL,
   started_at INTEGER NOT NULL DEFAULT (unixepoch())
