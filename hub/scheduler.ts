@@ -167,7 +167,7 @@ export class Scheduler {
   async steer(id: number, to: string, text: string): Promise<boolean> {
     const w = this.workers.find((x) => x.cfg.name === to);
     if (!w?.busy || !w.acp || w.acp.exited || !canSteer(w.cfg)) return false;
-    try { await w.acp.steer(text); }
+    try { await w.acp.steer?.(text); }
     catch (e) { this.log(w, `urgent message ${id} not steered, it waits for the next turn: ${(e as Error).message}`); return false; }
     this.store.delivered(id);
     this.store.markRead(id);
