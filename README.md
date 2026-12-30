@@ -513,6 +513,29 @@ references (`AGENTBOX_CLAUDE_LIVE_STORE_SUBSCRIPTION`, default `claude`; `AGENTB
 `msb` versions, no credentials and no transcripts — to `AGENTBOX_CLAUDE_LIVE_REPORT` (default
 `claude-live-results.json`). Exit code 0 means every check passed; 2 means skipped (not opted in).
 
+## Live Kimi check
+
+`npm test` never needs a VM, a key or the network. To verify the kimi harness against the real thing — a real
+`kimi acp` in a real microVM, driven over ACP and the hub MCP tools — run the opt-in live check:
+
+    npm run cli -- login kimi          # store the Moonshot key and build the image first
+    AGENTBOX_KIMI_LIVE=1 npm run test:kimi-live
+
+It is written for issue #78 and covers the model-selection regression of #39. With a small turn and time budget
+(one VM, a few short tasks, one turn per task, minutes-long turn cap, idle stop on) it checks that:
+
+- the generated `KIMI_MODEL_NAME` and the allowed host work with the stored key, and that the same key without
+  a model name still fails the turn with the clean "Authentication required" diagnostic, naming no credential;
+- a session opens over ACP and the model calls `list_agents`, sends a unique message to the human and finishes a
+  small task whose commit is collected in the mirror;
+- a task waiting on the human resumes after the idle stop (recording whether the session reopened or a fresh one
+  fell back), and a second task starts on a fresh session.
+
+Pull-request creation is off (the live plan has no `github` section). The run needs an operator-provisioned store
+reference (`AGENTBOX_KIMI_STORE`, default `kimi`) and writes a sanitized report — pass/fail/blocked per check with
+the image, adapter and model versions, no credentials and no transcripts — to `AGENTBOX_KIMI_LIVE_REPORT`
+(default `kimi-live-results.json`). Exit code 0 means every check passed.
+
 ## Runners
 
 `"runner": "local"` runs an agent on this machine with your permissions and **no isolation**.
