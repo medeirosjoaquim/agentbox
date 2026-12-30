@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     CHECK (status IN ('ready', 'running', 'waiting', 'done', 'failed')),
   owner TEXT,
   waiting_on TEXT,
+  waiting_for INTEGER, -- the message the answer must name (messages.reply_to); NULL once resumed
   waiting_since INTEGER, -- ms
   attempts INTEGER NOT NULL DEFAULT 0,
   prepared INTEGER NOT NULL DEFAULT 0, -- branch checked out and session opened
@@ -32,10 +33,12 @@ CREATE TABLE IF NOT EXISTS messages (
   recipient TEXT NOT NULL,
   task_id INTEGER REFERENCES tasks(id),
   body TEXT NOT NULL,
+  reply_to INTEGER REFERENCES messages(id), -- the message this answers, if any
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   read_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
+CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to IS NOT NULL;
 
 -- Names of keys stored through this hub's CLI, never values. msb cannot list its store, so this is all we know.
 CREATE TABLE IF NOT EXISTS stored_secrets (
@@ -55,6 +58,15 @@ CREATE TABLE IF NOT EXISTS agents (
   session_id TEXT
 );
 
+-- The request of the turn a durable worker did not answer, one per agent. Sent again with the same ID after a
+-- crash, so the worker continues that run instead of running the input twice.
+CREATE TABLE IF NOT EXISTS requests (
+  agent TEXT PRIMARY KEY,
+  id TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  prompt TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS spawned (
   name TEXT PRIMARY KEY,
   harness TEXT NOT NULL,
@@ -66,6 +78,11 @@ CREATE TABLE IF NOT EXISTS creating (
   name TEXT PRIMARY KEY,
   id TEXT NOT NULL,
   pid INTEGER NOT NULL
+);
+
+-- Tasks whose `done` was refused for uncommitted changes. Kept in the database, so the refusal survives a hub restart.
+CREATE TABLE IF NOT EXISTS uncommitted_refused (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id)
 );
 
 -- Tasks whose turn a hub shutdown cut off. The next turn on them does not count as an attempt.
@@ -92,4 +109,11 @@ CREATE TABLE IF NOT EXISTS task_outcomes (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
   outcome TEXT NOT NULL CHECK (outcome IN ('done', 'failed', 'cancelled', 'gave_up')),
   finished_at INTEGER NOT NULL -- ms
+);
+
+-- A PR attempt whose gh call may have succeeded without the hub hearing back. A retry looks for that PR before another is opened.
+CREATE TABLE IF NOT EXISTS pr_attempts (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+  branch TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );

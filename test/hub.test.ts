@@ -16,10 +16,10 @@ import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
 import { buildImage } from '../hub/image.ts';
 import { startServer } from '../hub/server.ts';
-import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, startVm, stopVm, sweepSecretDirs } from '../hub/agents.ts';
+import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, removeVm, startVm, stopVm, sweepSecretDirs } from '../hub/agents.ts';
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import type { AgentConfig } from '../hub/config.ts';
-import { Repo } from '../hub/repo.ts';
+import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
@@ -30,10 +30,20 @@ const agent = (name: string, extra = {}) =>
 
 const led = { orchestrator: 'fake', harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } }, agents: [] };
 
-let port = 17777;
+let port = 17777; // for hubs started as their own process below
+
+/** A port nothing listens on yet: another test run on this machine may be counting up from the same first one. */
+async function freePort() {
+  const probe = createServer();
+  probe.listen(0, '127.0.0.1');
+  await new Promise((r) => probe.once('listening', r));
+  const { port } = probe.address() as AddressInfo;
+  probe.close();
+  return port;
+}
 async function hub(overrides = {}) {
   const cfg = parseConfig({
-    port: port++, db: join(mkdtempSync(join(tmpdir(), 'hub-')), 'hub.db'), tickMs: 20, maxAttempts: 2,
+    port: await freePort(), db: join(mkdtempSync(join(tmpdir(), 'hub-')), 'hub.db'), tickMs: 20, maxAttempts: 2,
     agents: [agent('coder'), agent('reviewer'), agent('planner')], ...overrides,
   });
   const store = new Store(cfg.db);
@@ -224,6 +234,34 @@ function collecting() {
   };
   return { dir, sh, commit, start, collect, files, tip, code };
 }
+
+test('a refusal for uncommitted changes is remembered across a hub restart and cleared on retry', async () => {
+  const { sh, commit, start, collect, files, tip, dir } = collecting();
+  const id = await start();
+  commit('late');
+  sh('echo more > extra.txt');
+  await assert.rejects(collect(id), UncommittedChanges);
+  assert.equal(tip(id), ''); // nothing was collected
+
+  // A new store and Repo, as after a hub restart: the refusal is not repeated and the change is left out.
+  const store = new Store(join(dir, 'hub.db'));
+  const repo = new Repo({ path: join(dir, 'src'), mirror: join(dir, 'repo.git'), branch: 'main' }, store);
+  const a = agent('w', { cwd: join(dir, 'w'), runner: 'local' }) as AgentConfig;
+  const told: string[] = [];
+  assert.equal(await repo.collect(a, id, null, 'done', (c) => told.push(c)), sh('git rev-parse HEAD'));
+  assert.deepEqual(told, ['?? extra.txt']);
+  assert.deepEqual(files(id), ['init', 'late']);
+  store.finish(id, 'done', 's', null);
+  assert.equal(store.uncommittedRefused(id), false); // finished: nothing left to remember
+
+  // A retried task gets its refusal again.
+  const next = await start();
+  sh('echo x > x.txt');
+  await assert.rejects(repo.collect(a, next, null, 'done'), UncommittedChanges);
+  assert.ok(store.uncommittedRefused(next));
+  await repo.prepare(a, store.task(next)!); // the retry starts over
+  assert.equal(store.uncommittedRefused(next), false);
+});
 
 test('work is collected without a hash after an amend or a rebase', async () => {
   const { sh, commit, start, collect, files, code } = collecting();
@@ -579,6 +617,45 @@ elif [ -e ${dir}/created ]; then echo https://example.test/pr/1; fi
     await until(() => store.task(later)!.status === 'done');
     await assert.rejects(openPr(cfg, store, repo!, later), /not on GitHub/);
     assert.ok(!heads().includes(`task-${later}`));
+  } finally { process.env.PATH = path; }
+});
+
+test('a PR call whose reply is lost is reconciled on retry, never opened twice', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'prlost-'));
+  const sh = (c: string) => execSync(c, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
+  sh('git init -q --bare -b main origin.git && git init -q -b main src && cd src && git remote add origin ../origin.git');
+  sh(`cd src && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init`);
+  sh(`cd src && git remote set-url origin ${join(dir, 'origin.git')} && git push -q origin main`);
+  for (const n of ['w1', 'bin']) mkdirSync(join(dir, n));
+  // Stand-in gh: the first `pr create` opens the PR and then its reply is lost; afterwards `pr list` reports it.
+  writeFileSync(join(dir, 'bin', 'gh'), `#!/bin/bash
+echo "$*" >> ${dir}/gh.log
+if [ "$2" = create ]; then cat > /dev/null
+  if [ ! -e ${dir}/lost ]; then touch ${dir}/lost; echo "gh: lost" >&2; exit 1; fi
+  touch ${dir}/created; echo https://example.test/pr/1
+elif [ -e ${dir}/lost ]; then echo https://example.test/pr/1; fi
+`);
+  chmodSync(join(dir, 'bin', 'gh'), 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${join(dir, 'bin')}:${path}`;
+  try {
+    const { cfg, store, repo } = await hub({
+      repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') },
+      github: { repo: 'me/app', autoPrAfter: 'coder' },
+      agents: [agent('coder', { cwd: join(dir, 'w1') })],
+    });
+    const id = store.createTask({ title: 'Add login', spec: 'GITWRITE', role: 'coder', createdBy: 'human' });
+    let told: string[] = [];
+    await until(() => { told = store.takeUnread('human').map((m) => m.body); return told.some((b) => /No PR for task/.test(b)); });
+    assert.match(told.find((b) => /No PR for task/.test(b))!, /No PR for task \d+: gh: gh: lost/);
+    // The attempt is on record before gh was called, so the retry knows which branch to look for.
+    assert.equal(store.prAttempt(id), `agentbox/task-${id}`);
+    assert.equal(readFileSync(join(dir, 'gh.log'), 'utf8').match(/pr create/g)!.length, 1);
+
+    assert.equal(await openPr(cfg, store, repo!, id), 'https://example.test/pr/1');
+    const log = readFileSync(join(dir, 'gh.log'), 'utf8').trim().split('\n');
+    assert.equal(log.filter((l) => l.startsWith('pr create')).length, 1); // the only PR is the one from the lost call
+    assert.match(log.at(-1)!, new RegExp(`^pr list --repo me/app --head agentbox/task-${id} --state all`));
   } finally { process.env.PATH = path; }
 });
 
@@ -1527,6 +1604,12 @@ test('missing keys are named with the harness, the variable and the login, from 
     'harness c: no key configured. claude reads CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY. Run: npm run cli -- login claude, or npm run cli -- login anthropic, then add the "secrets" it prints to harness c']);
   assert.deepEqual(problems({ orchestrator: 'k', harnesses: { k: { kind: 'kimi', env: { KIMI_MODEL_NAME: 'kimi-k3' } } } }),
     ['harness k: no key configured. kimi reads KIMI_MODEL_API_KEY. Run: npm run cli -- login kimi, then add the "secrets" it prints to harness k']);
+  // A secret its kind does not read as a key is no key: the key is asked for, and the record of the other secret too.
+  assert.deepEqual(problems({ orchestrator: 'k', harnesses: { k: { kind: 'kimi', secrets: { TOKEN: key('tok', ['x.com']) } } } }), [
+    'harness k: no key configured. kimi reads KIMI_MODEL_API_KEY. Run: npm run cli -- login kimi, then add the "secrets" it prints to harness k',
+    'harness k: key "tok" for TOKEN is not stored by this hub. Run: npm run cli -- secret set tok']);
+  assert.deepEqual(problems({ orchestrator: 'k', harnesses: { k: { kind: 'kimi', secrets: { TOKEN: key('tok', ['x.com']) } } } }, ['tok']),
+    ['harness k: no key configured. kimi reads KIMI_MODEL_API_KEY. Run: npm run cli -- login kimi, then add the "secrets" it prints to harness k']);
   // An agent listed without a harness is told the same, for the agent itself.
   assert.deepEqual(problems({ orchestrator: 'k', harnesses: { k: openai }, agents: [agent('t', { kind: 'codex', runner: 'msb', command: undefined })] }, ['openai']),
     ['agent t: no key configured. codex reads OPENAI_API_KEY. Run: npm run cli -- login openai, then add the "secrets" it prints to agent t']);
@@ -1736,6 +1819,21 @@ test('what a cancelled or given-up task committed is read from the VM before the
   assert.deepEqual(files(b), ['README', 'login.txt']); // the stand-in refuses to read a stopped VM
 });
 
+test('a task given up on after its turns crashed keeps what its agent committed: its stopped VM is started to be read, then stopped', async () => {
+  const { store, scheduler, dir, task, head, files, calls } = await gitHub('msb');
+  // Every attempt commits, then dies, which stops the VM. The give-up comes on the next tick, with the VM down.
+  const a = task('GITPART CRASH');
+  await until(() => store.task(a)!.commit_sha !== null);
+  assert.equal(store.task(a)!.status, 'failed');
+  assert.deepEqual(store.taskMetrics().map((m) => [m.turns, m.outcome]), [[2, 'gave_up']]);
+  assert.equal(store.task(a)!.commit_sha, head());
+  assert.deepEqual(files(a), ['README', 'login.txt']);
+  await until(() => scheduler.progress()[0]!.state !== 'working' && existsSync(join(dir, 'stopped')));
+  const c = calls();
+  const last = (x: string) => c.lastIndexOf(x);
+  assert.ok(last('start') < last('exec') && c.slice(last('exec') + 1).length > 0 && c.slice(last('exec') + 1).every((x) => x === 'stop'), c.join(' '));
+});
+
 test('a retried task that is cancelled with its VM gone keeps on task/<id> what its earlier run left', async () => {
   const { store, scheduler, dir, task, last, head, branch, files } = await gitHub();
   const a = task('GITPART HANG');
@@ -1748,6 +1846,8 @@ test('a retried task that is cancelled with its VM gone keeps on task/<id> what 
   await until(() => store.task(a)!.prepared === 1);
   rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // the VM is gone, with the second run
   await scheduler.cancel(a, 'VM removed');
+  assert.equal(branch(a), first); // the failed collect reads nothing, so it does not lower the branch
+  assert.deepEqual(files(a), ['README', 'login.txt']);
 });
 
 test('the refusal names several missing dependencies as tasks, and one as a task', async () => {
@@ -1900,14 +2000,14 @@ test('log, inbox, chat and status print agent text without terminal commands', (
   send(); // `inbox` marks what it prints as read, so each command gets its own message
   const inbox = cli('inbox');
   assert.equal(inbox.status, 0, inbox.stderr);
-  assert.equal(inbox.stdout, `orchestrator-fake: ${shown}\n`);
+  assert.equal(inbox.stdout, `[2] orchestrator-fake: ${shown}\n`); // the id, to answer by
   safe(inbox.stdout, 'inbox');
 
   send();
   const chat = cli('chat');
   assert.equal(chat.status, 0, chat.stderr);
   assert.ok(chat.stdout.includes('Talking to orchestrator-fake.'), chat.stdout);
-  assert.ok(chat.stdout.includes(`orchestrator-fake: ${shown}\n`), JSON.stringify(chat.stdout));
+  assert.ok(chat.stdout.includes(`[3] orchestrator-fake: ${shown}\n`), JSON.stringify(chat.stdout));
   safe(chat.stdout, 'chat');
 
   store.createTask({ title: 'Fix \x1b[2J\x1b[31mlogin\x1b[0m\x1b]0;pwned\x07 now', spec: 'x', role: 'coder', createdBy: 'orchestrator-fake' });
@@ -1960,4 +2060,293 @@ test('a second done with uncommitted changes goes through, and the human and the
   assert.match(toHuman(store)[0]![1]!, new RegExp(`${warning}\n\\?\\? late\\.txt\n`));
   assert.deepEqual(firstLines(toHuman(store)), [warning]);
   assert.deepEqual(firstLines(toLead(store)), [warning, `Task ${a} "insist" done by coder: finished anyway`]);
+});
+
+// --- Durable workers (#69): hub/durable.ts, with the scripted stand-in test/fake-durable.ts ---
+const durable = [process.execPath, fileURLToPath(new URL('./fake-durable.ts', import.meta.url))];
+/** A worker's storage and the trace of the steps that ran, as the two paths below leave them. */
+function durableDir() {
+  const dir = mkdtempSync(join(tmpdir(), 'durable-'));
+  const store = join(dir, 'store'), log = join(dir, 'steps.log');
+  const text = (f: string) => (existsSync(f) ? readFileSync(f, 'utf8') : '');
+  return {
+    dir, env: { DURABLE_STORE: store, STEP_LOG: log }, ran: () => text(log),
+    journal: () => text(join(store, 'journal.jsonl')).split('\n').filter(Boolean).map((l) => JSON.parse(l)),
+  };
+}
+
+test('a turn cut off in its tool step: ACP redoes all of it, a durable worker continues from what it committed', async () => {
+  const d = durableDir();
+  const acp = durableDir();
+  const { store, scheduler } = await hub({ agents: [agent('coder', { command: durable, durable: true, env: d.env })] });
+  const b = await hub({ agents: [agent('coder', { env: acp.env })] });
+  const a = b.store;
+  const mine = store.createTask({ title: 'steps', spec: 'DURABLE: a text, a tool step that dies the first time, a text', role: 'coder', createdBy: 'human' });
+  const theirs = a.createTask({ title: 'steps', spec: 'DURABLE: the same steps over ACP', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(mine)!.status === 'done' && a.task(theirs)!.status === 'done');
+  await until(() => scheduler.progress().find((p) => p.name === 'coder')!.state !== 'working'); // its turn goes on with the re-prompt
+  assert.equal(a.task(theirs)!.summary, 'ran ABABC'); // the text before the crash was made again
+  assert.equal(store.task(mine)!.summary, 'ran ABBC'); // only the step that was not committed
+  const steps = d.journal().filter((e: { e: string }) => e.e === 'step');
+  assert.deepEqual(steps.map((e: { name: string; state: string; attempt: number }) => [e.name, e.state, e.attempt]),
+    [['A', 'running', 1], ['A', 'done', 1], ['B', 'running', 1], ['B', 'running', 2], ['B', 'done', 2], ['C', 'running', 1], ['C', 'done', 1]]);
+  const admits = d.journal().filter((e: { e: string }) => e.e === 'admit');
+  assert.equal(admits.length, 2); // the input that was cut off, and the hub's "still open" prompt after it: nothing more
+  assert.equal(new Set(admits.map((e: { id: string }) => e.id)).size, 2);
+  assert.equal(store.pendingRequest('coder'), null); // answered, so nothing is kept to send again
+});
+
+test('a request the hub itself died on is answered once, with the same ID, by the next hub', async () => {
+  const d = durableDir();
+  const { cfg, store, tokens, scheduler } = await hub({ agents: [agent('coder', { command: durable, durable: true, env: d.env })] });
+  const a = store.createTask({ title: 'hang', spec: 'DURABLE-HANG: dies in its tool step, then goes on', role: 'coder', createdBy: 'human' });
+  await until(() => d.journal().some((e: { e: string; name: string; state: string }) => e.e === 'step' && e.name === 'B' && e.state === 'running'));
+  const first = store.pendingRequest('coder')!;
+  assert.equal(first.task_id, a);
+  await scheduler.stop(); // Ctrl-C: the worker is killed without an abort, its run stays unfinished
+
+  const next = new Scheduler(cfg, store, tokens);
+  next.start();
+  after(() => next.stop());
+  await until(() => store.task(a)!.status === 'done');
+  assert.equal(d.ran(), 'ABBC');
+  const admits = d.journal().filter((e: { e: string }) => e.e === 'admit');
+  assert.equal(admits[0]!.id, first.id); // the request went in again with its ID: answered from the committed state, not run again
+  assert.equal(new Set(admits.map((e: { id: string }) => e.id)).size, admits.length); // and no input was admitted twice
+  assert.equal(new Set(admits.map((e: { conversation?: string }) => e.conversation)).size, 1); // both processes: one conversation
+});
+
+test('cancelling aborts the run: it is not continued at the next turn', async () => {
+  const d = durableDir();
+  const { store, scheduler } = await hub({ agents: [agent('coder', { command: durable, durable: true, env: d.env })] });
+  const a = store.createTask({ title: 'hang', spec: 'DURABLE-HANG', role: 'coder', createdBy: 'human' });
+  await until(() => d.journal().some((e: { e: string; name: string; state: string }) => e.e === 'step' && e.name === 'B' && e.state === 'running'));
+  await scheduler.cancel(a, 'enough');
+  await until(() => d.journal().some((e: { e: string }) => e.e === 'end')); // the worker recorded the abort before it was killed
+  assert.deepEqual(d.journal().filter((e: { e: string }) => ['step', 'end'].includes(e.e)).slice(-2).map((e: { state?: string; status?: string }) => e.state ?? e.status),
+    ['aborted', 'aborted']);
+  assert.equal(store.pendingRequest('coder'), null);
+
+  // The next task starts a run of its own: nothing of the cancelled one is continued.
+  const b = store.createTask({ title: 'next', spec: 'DURABLE', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(b)!.status === 'done');
+  await until(() => d.journal().filter((e: { e: string }) => e.e === 'end').length >= 2);
+  assert.equal(d.ran(), 'ABABBC');
+  assert.deepEqual(d.journal().filter((e: { e: string }) => e.e === 'end').map((e: { id: string; status: string }) => e.status).slice(0, 2), ['aborted', 'done']);
+});
+
+test('a step that keeps crashing ends at its restart limit, and the hub gives up by its own count', async () => {
+  const d = durableDir();
+  const { store } = await hub({ agents: [agent('coder', { command: durable, durable: true, env: { ...d.env, DURABLE_RESTART_LIMIT: '1' } })] }); // pi-durable's default is 5
+  const a = store.createTask({ title: 'loop', spec: 'DURABLE-LOOP', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'failed');
+  assert.equal(store.taskMetrics()[0]!.outcome, 'gave_up');
+  assert.equal(d.ran(), 'AB'); // B was started once and never again: not at its limit, and the re-prompt has nothing left to do
+  assert.deepEqual(d.journal().filter((e: { e: string }) => e.e === 'end').map((e: { status: string; reason?: string }) => [e.status, e.reason ?? null]),
+    [['unanswered', 'restart_limit'], ['done', null]]);
+});
+
+test('storage that cannot be opened fails the turn and the task, not the hub', async () => {
+  const d = durableDir();
+  writeFileSync(join(d.dir, 'file'), ''); // a folder under a file cannot be made
+  const { store, scheduler } = await hub({ agents: [agent('coder', { command: durable, durable: true, env: { ...d.env, DURABLE_STORE: join(d.dir, 'file', 'store') } }), agent('reviewer')] });
+  const a = store.createTask({ title: 'x', spec: 'DURABLE', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'failed');
+  assert.match(scheduler.progress().find((p) => p.name === 'coder')!.last_error!, /storage unavailable: ENOTDIR/);
+  const b = store.createTask({ title: 'r', spec: 'LEAD-check', role: 'reviewer', createdBy: 'human' });
+  await until(() => store.task(b)!.status === 'done'); // everyone else goes on
+});
+
+test('an ACP worker takes part unchanged beside a durable one', async () => {
+  const d = durableDir();
+  const { store } = await hub({ agents: [agent('coder', { command: durable, durable: true, env: d.env }), agent('reviewer')] });
+  const a = store.createTask({ title: 'tell', spec: 'DURABLE-TELL: its tool step writes to the reviewer', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done' && store.recentMessages().some((m) => m.sender === 'reviewer' && m.body === 'ACP reviewer saw step B done'));
+  assert.equal(store.task(a)!.summary, 'ran ABC');
+  assert.deepEqual(store.recentMessages().map((m) => [m.sender, m.recipient]), [['coder', 'reviewer'], ['reviewer', 'human']]);
+});
+
+test('a durable worker keeps its storage while its VM is stopped, and loses it with the VM (msb stand-in)', async () => {
+  const d = durableDir();
+  mkdirSync(join(d.dir, 'w'));
+  writeFileSync(join(d.dir, 'msb'), `#!/bin/bash
+echo "$*" >> "${d.dir}/calls"
+[ "$1" != rm ] || { rm -rf "${d.env.DURABLE_STORE}"; exit 0; } # the VM's disk goes with the VM
+[ "$1" = exec ] || exit 0
+export DURABLE_STORE="${d.env.DURABLE_STORE}" STEP_LOG="${d.env.STEP_LOG}" # set by msb create in a real VM
+shift
+while [ "$1" != -- ]; do case "$1" in
+  -w) cd "$2"; shift 2;; *) shift;; esac; done
+shift; exec "$@"
+`);
+  chmodSync(join(d.dir, 'msb'), 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${d.dir}:${path}`;
+  try {
+    const coder = agent('coder', { command: durable, durable: true, runner: 'msb', cwd: join(d.dir, 'w') });
+    const { cfg, store, scheduler } = await hub({ agents: [coder], idleStopMs: 0 });
+    // The token comes in on stdin, as for every agent; the URL is set by `msb create -e` in a real VM.
+    const script = readFileSync(join(d.dir, 'msb'), 'utf8').replace('shift\nwhile', `export HUB_URL="http://127.0.0.1:${cfg.port}/mcp"\nshift\nwhile`);
+    writeFileSync(join(d.dir, 'msb'), script);
+    const asleep = () => scheduler.progress().find((p) => p.name === 'coder')!.state === 'asleep';
+    const run = async (spec: string) => {
+      const id = store.createTask({ title: spec, spec, role: 'coder', createdBy: 'human' });
+      await until(() => store.task(id)!.status === 'done');
+      await until(asleep); // stopped between turns: the next one starts a new process in the VM
+      return store.task(id)!.summary;
+    };
+    const admits = () => d.journal().filter((e: { e: string }) => e.e === 'admit').length;
+    // Each run dies once in B and continues from there, in a new process each time.
+    assert.equal(await run('DURABLE'), 'ran ABBC');
+    assert.equal(await run('DURABLE'), 'ran ABBCABBC'); // the VM's disk, and with it the storage, outlived the stop
+    assert.equal(admits(), 4);
+    assert.ok(readFileSync(join(d.dir, 'calls'), 'utf8').includes('exec --stream -q -w')); // the real command line, token on stdin
+
+    await removeVm('coder'); // npm run cli -- rm coder: the hub's record of the session now points at nothing
+    assert.equal(existsSync(d.env.DURABLE_STORE!), false);
+    assert.equal(await run('DURABLE'), 'ran ABBCABBCABBC'); // started from nothing, as a new agent would
+    assert.equal(admits(), 2);
+  } finally { process.env.PATH = path; }
+});
+
+test('durable agents and harnesses name a command that speaks the protocol', () => {
+  assert.throws(() => parseConfig({ agents: [{ name: 'a', kind: 'pi', role: 'coder', runner: 'local', durable: true }] }), /durable agents need a command/);
+  assert.throws(() => parseConfig({ orchestrator: 'd', harnesses: { d: { kind: 'pi', durable: true } } }), /durable harnesses need a command/);
+  assert.equal((agent('a', { durable: true }) as AgentConfig).durable, true);
+});
+
+/** A waiting task, with what must not change while unrelated mail arrives. */
+
+const waitingFor = (store: Store, id: number) => {
+  const t = store.task(id)!;
+  assert.equal(t.status, 'waiting');
+  assert.ok(t.waiting_for !== null);
+  assert.ok(t.waiting_since !== null);
+  return { on: t.waiting_on, for: t.waiting_for!, since: t.waiting_since!, attempts: t.attempts };
+};
+const still = (store: Store, id: number, w: ReturnType<typeof waitingFor>) => {
+  const t = store.task(id)!;
+  assert.deepEqual({ on: t.waiting_on, for: t.waiting_for!, since: t.waiting_since!, attempts: t.attempts }, w);
+};
+
+test('unrelated mail, hub traffic and a stale reply from the same agent leave the wait and its deadline intact, on both delivery paths', async () => {
+  const { store, scheduler } = await hub({ replyTimeoutMs: 1200, agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const old = store.send({ from: 'planner', to: 'coder', body: 'earlier note', taskId: null });
+  store.takeUnread('coder');
+  const a = store.createTask({ title: 'x', spec: 'WAIT-PEER planner', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'waiting');
+  const w = waitingFor(store, a);
+  assert.equal(w.on, 'planner');
+  const idle = () => scheduler.progress().find((p) => p.name === 'coder')!.state !== 'working';
+
+  // Delivered by the scheduler, then more read with inbox during that turn.
+  const fyi = store.send({ from: 'reviewer', to: 'coder', body: 'fyi', taskId: null });
+  await until(() => store.message(fyi)!.read_at !== null);
+  store.send({ from: 'hub', to: 'coder', body: 'hub traffic', taskId: null });
+  await until(() => !store.hasUnread('coder') && idle());
+  still(store, a, w);
+
+  // A reply of the asked agent that names another message is stale: it does not resume the task.
+  store.send({ from: 'planner', to: 'coder', body: 'spaces', taskId: a, replyTo: old });
+  await until(() => !store.hasUnread('coder') && idle());
+  still(store, a, w);
+  await new Promise((r) => setTimeout(r, 200));
+  still(store, a, w);
+  assert.equal(store.turnsLastHour('coder'), 4); // the question, and one turn per delivery
+
+  // The deadline is the original one: the wait ends when it would have without the mail.
+  await until(() => store.task(a)!.status === 'done');
+  assert.equal(store.task(a)!.summary, 'went ahead alone');
+  assert.ok(Date.now() - w.since < 1200 + 700, `resumed ${Date.now() - w.since}ms after the question`);
+  assert.equal(store.messagesOnTask(a), 2); // the question and the stale reply
+});
+
+test('a matching reply resumes the task once, also across a restart; a human wait never times out', async () => {
+  const db = join(mkdtempSync(join(tmpdir(), 'reply-')), 'hub.db');
+  const first = await hub({ db, replyTimeoutMs: 100 });
+  const a = first.store.createTask({ title: 'x', spec: 'ASK-HUMAN', role: 'coder', createdBy: 'human' });
+  await until(() => first.store.task(a)!.status === 'waiting');
+  const w = waitingFor(first.store, a);
+  assert.equal(w.on, 'human');
+  await new Promise((r) => setTimeout(r, 300));
+  still(first.store, a, w); // past replyTimeoutMs: waiting on the human never times out
+  await first.scheduler.stop();
+
+  // The answer arrives while the hub is down; a restart delivers it and resumes the task once.
+  first.store.send({ from: 'human', to: 'coder', body: 'spaces', taskId: a, replyTo: w.for });
+  first.store.close();
+  const { store } = await hub({ db, replyTimeoutMs: 100 });
+  await until(() => store.task(a)!.status === 'done');
+  assert.equal(store.task(a)!.summary, 'answered');
+  assert.equal(store.task(a)!.waiting_for, null);
+  assert.equal(store.turnsLastHour('coder'), 2); // the question, then one resumed turn
+  assert.deepEqual(store.takeUnread('coder'), []);
+});
+
+test('reading unrelated messages cannot make the scheduler retry or give up the waiting task', async () => {
+  const { store, scheduler } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const a = store.createTask({ title: 'x', spec: 'WAIT-INBOX', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'waiting');
+  const w = waitingFor(store, a);
+  const idle = () => scheduler.progress().find((p) => p.name === 'coder')!.state !== 'working';
+  for (const from of ['reviewer', 'planner', 'human']) { // more than maxAttempts turns that only read mail
+    const m = store.send({ from, to: 'coder', body: 'unrelated', taskId: null });
+    await until(() => store.message(m)!.read_at !== null);
+    store.send({ from: 'planner', to: 'coder', body: 'also unrelated', taskId: a, replyTo: m }); // read with inbox in that turn
+    await until(() => !store.hasUnread('coder') && idle());
+  }
+  await new Promise((r) => setTimeout(r, 300));
+  still(store, a, w); // waiting, no attempt spent, so nothing to retry or give up
+  assert.equal(store.task(a)!.status, 'waiting');
+  assert.equal(store.turnsLastHour('coder'), 4); // the question, then one turn per delivery
+});
+
+test('the human answers by message id from the CLI and the MCP client; without it the wait stays and the hint says how', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'reply-cli-'));
+  const file = join(dir, 'c.json');
+  writeFileSync(file, JSON.stringify({ ...led, db: 'hub.db', agents: [agent('coder')] }));
+  const { store } = await hub({ db: join(dir, 'hub.db'), agents: [agent('coder')] });
+  const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args], {
+    env: { ...process.env, HUB_CONFIG: file }, encoding: 'utf8', cwd: dir });
+  const a = store.createTask({ title: 'x', spec: 'WAIT-INBOX', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'waiting');
+  const q = store.task(a)!.waiting_for!;
+  const idle = () => store.task(a)!.status === 'waiting' && store.task(a)!.attempts === 0;
+
+  const plain = cli('send', 'coder', 'spaces');
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stdout, new RegExp(`coder is waiting for your answer to message ${q}\\. To give it: npm run cli -- send coder --reply ${q} <text>`));
+  const wrong = cli('send', 'coder', '--reply', String(q + 1), 'spaces');
+  assert.notEqual(wrong.status, 0);
+  assert.match(wrong.stderr, /is not a message you got from "coder"/);
+  await until(() => !store.hasUnread('coder'));
+  await until(() => store.recentMessages().filter((m) => m.recipient === 'coder' && m.read_at !== null).length === 1);
+  await new Promise((r) => setTimeout(r, 700));
+  assert.ok(idle(), 'a message without reply_to resumed the task');
+
+  const box = cli('inbox');
+  assert.equal(box.status, 0, box.stderr);
+  assert.match(box.stdout, new RegExp(`\\[${q}\\] coder \\(task ${a}\\): which tabs\\?\\n  \\(it waits for your answer: npm run cli -- send coder --reply ${q} <text>\\)`));
+
+  // The human's own MCP client answers the same way; a reply must name a message that agent sent.
+  const c = new Client({ name: 't', version: '0' });
+  await c.connect(new StdioClientTransport({
+    command: process.execPath, args: [fileURLToPath(new URL('../hub/mcp.ts', import.meta.url))], stderr: 'ignore', cwd: dir,
+    env: { ...process.env as Record<string, string>, HUB_CONFIG: file },
+  }));
+  const call = async (name: string, args = {}) => (await c.callTool({ name, arguments: args })).content as { text: string }[];
+  assert.match((await call('ask', { message: 'no', reply_to: q }))[0]!.text, /is not a message you got from orchestrator-fake/);
+  const fromLead = store.send({ from: 'orchestrator-fake', to: 'human', body: 'ready?', taskId: null });
+  const sent = (await call('ask', { message: 'go on', reply_to: fromLead }));
+  assert.match(sent[0]!.text, new RegExp(`^Sent to orchestrator-fake as message \\d+\\. `));
+  assert.equal(store.recentMessages().find((m) => m.sender === 'human' && m.recipient === 'orchestrator-fake')!.reply_to, fromLead);
+  assert.ok(JSON.parse((await call('inbox', { wait_seconds: 5 }))[0]!.text).some((m: { id: number; reply_to: number | null; waiting_for_reply: boolean }) =>
+    m.id === fromLead && m.reply_to === null && m.waiting_for_reply === false));
+  await c.close();
+
+  const answer = cli('send', 'coder', '--reply', String(q), 'spaces');
+  assert.equal(answer.status, 0, answer.stderr);
+  assert.equal(answer.stdout, '');
+  await until(() => store.task(a)!.status === 'done');
+  assert.equal(store.task(a)!.summary, 'answered');
 });

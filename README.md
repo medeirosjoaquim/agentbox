@@ -131,6 +131,13 @@ titles, before the task itself, marked as information from other agents, not ord
 - Notes stay in the database across goals; deleting `hub.db*` clears them, along with all tasks and messages.
 
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
+Every message has an id, shown by `inbox` and in the mail a turn starts with. An agent that cannot continue without an answer
+sends a message with `wait_for_reply` and ends its turn; it is resumed only by a reply that sets `reply_to` to that message's id,
+from the agent it asked. Other mail reaches it in a turn of its own, without ending the wait or moving its deadline. After `replyTimeoutMs`
+it goes ahead without an answer; waiting on you never times out, so answer by id: `npm run cli -- send <agent> --reply <id> <text>`,
+`npm run cli -- ask --reply <id> <text>`, or `reply_to` on `ask` in your own MCP client. Your inbox shows the id and says when an
+agent waits for your answer. A message sent without `reply_to` is plain mail: older clients that cannot send it reach the agent at its
+next turn, or when the wait ends.
 
 ## Working on agentbox
 
@@ -227,9 +234,10 @@ Each step of `build` (Docker build, save, `msb load`) is ended after an hour. Cr
 
 The hub keeps a bare mirror (`repo.git`) and runs git through `msb exec`, so VMs need no git credentials.
 Each task gets a branch `task/<id>`, starting from the task it depends on, or from your main branch.
-A cancelled or given-up task keeps on it what its agent had committed, as long as the agent's VM could still be
-read. A VM that was already stopped adds nothing: a new branch is where the task started, and the branch of a retried
-task keeps what an earlier run left.
+A cancelled or given-up task keeps on it what its agent had committed. To read it, the hub starts the agent's VM if it
+was stopped, by a failed turn or an idle stop, and stops it again; a VM that is gone, or does not start, adds nothing:
+a new branch is where the task started, and the branch of a retried task keeps what an earlier run left.
+Starting a stopped VM to read it is tested against a stand-in `msb` only.
 Your own working copy is only read.
 
 An agent that finishes a task as `done` with uncommitted changes in its working tree is refused once and told to
