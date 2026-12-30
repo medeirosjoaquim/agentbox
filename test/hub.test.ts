@@ -16,6 +16,7 @@ import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
 import { buildImage } from '../hub/image.ts';
 import { startServer } from '../hub/server.ts';
+import { Bots, startBotServer } from '../hub/bots.ts';
 import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, startVm, stopVm, sweepSecretDirs } from '../hub/agents.ts';
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import type { AgentConfig } from '../hub/config.ts';
@@ -39,12 +40,15 @@ async function hub(overrides = {}) {
   const store = new Store(cfg.db);
   const repo = cfg.repo && new Repo(cfg.repo, store);
   const tokens = new Tokens(cfg.agents.map((a) => a.name));
+  const bots = new Bots();
+  for (const b of cfg.bots) bots.register(b.name, b.role);
   const orch = new Scheduler(cfg, store, tokens, repo);
   const fleet = new Fleet(cfg, store, tokens, orch);
-  const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet, repo });
+  const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet, repo, bots });
+  const botHttp = await startBotServer({ cfg, store, bots });
   orch.start();
-  after(() => { orch.stop(); http.closeAllConnections(); http.close(); });
-  return { cfg, store, tokens, repo, scheduler: orch, fleet };
+  after(() => { orch.stop(); http.closeAllConnections(); http.close(); botHttp.closeAllConnections(); botHttp.close(); });
+  return { cfg, store, tokens, repo, scheduler: orch, fleet, bots, botHttp };
 }
 async function until(cond: () => boolean) {
   const end = Date.now() + 20_000;
@@ -56,6 +60,12 @@ async function until(cond: () => boolean) {
 async function client(p: number, token: string) {
   const c = new Client({ name: 't', version: '0' });
   await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${p}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+  return c;
+}
+/** A bot connects to the loopback bot endpoint with its token. */
+async function botClient(p: number, token: string) {
+  const c = new Client({ name: 'bot', version: '0' });
+  await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${p}/bots`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
   return c;
 }
 
@@ -687,6 +697,44 @@ test('auth, per-agent tools and message limits', async () => {
   store.claim('coder', 'coder');
   await refused(coder, 'send_message', { to: 'reviewer', body: 'hi' });
   await coder.close(); await lead.close();
+});
+
+test('a service bot subscribes over the loopback endpoint, receives a request and replies in-thread linked to the task', async () => {
+  const { cfg, store, tokens, bots, botHttp } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const task = store.createTask({ title: 'build', spec: 's', role: 'coder', createdBy: 'human' });
+  store.claim('coder', 'coder');
+
+  // The request: coder messages the bot on its task. Bots are a valid recipient.
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const asked = await coder.callTool({ name: 'send_message', arguments: { to: 'reporter', body: 'please report' } });
+  assert.equal(asked.isError, undefined);
+  const askId = Number((asked.content as { text: string }[])[0]!.text.match(/message (\d+)/)![1]);
+
+  // A bot connects with its token and reads its inbox.
+  const token = bots.get('reporter')!.token;
+  const bot = await botClient((botHttp.address() as AddressInfo).port, token);
+  const inbox = await bot.callTool({ name: 'subscribe', arguments: {} });
+  assert.equal(inbox.isError, undefined);
+  const mail = JSON.parse((inbox.content as { text: string }[])[0]!.text);
+  assert.equal(mail.length, 1);
+  assert.equal(mail[0].id, askId);
+  assert.equal(mail[0].from, 'coder');
+  assert.equal(mail[0].task_id, task);
+
+  // The bot replies in-thread: reply_to names the request, so the reply is linked to the task.
+  const reply = await bot.callTool({ name: 'reply', arguments: { to: 'coder', body: 'RESULT', reply_to: mail[0].id } });
+  assert.equal(reply.isError, undefined);
+  const sent = Number((reply.content as { text: string }[])[0]!.text.match(/message (\d+)/)![1]);
+  const stored = store.message(sent)!;
+  assert.equal(stored.sender, 'reporter');
+  assert.equal(stored.recipient, 'coder');
+  assert.equal(stored.task_id, task);
+  assert.equal(stored.reply_to, mail[0].id);
+
+  // Agents can list the bot as a bot.
+  const listed = JSON.parse(((await coder.callTool({ name: 'list_agents', arguments: {} })).content as { text: string }[])[0]!.text);
+  assert.ok(listed.some((a: { name: string; bot?: boolean }) => a.name === 'reporter' && a.bot === true));
+  await bot.close(); await coder.close();
 });
 
 test('a note from one agent is listed in the next task prompt of another, which can read it', async () => {
