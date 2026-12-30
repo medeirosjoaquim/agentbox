@@ -64,6 +64,11 @@ async function steps() {
 }
 
 async function act(prompt: string) {
+  const part = /GITPART(?::(\w+))?/.exec(prompt); // commits, then the rest of the spec decides; nothing to commit is fine
+  if (part) {
+    const file = part[1] ? `${part[1]}.txt` : 'login.txt';
+    execSync(`date +%s%N > ${file} && git add ${file} && git -c user.name=a -c user.email=a@a commit -qm login || true`);
+  }
   const OPEN = /^ROOM-OPEN (\S+) (\S+) (.*)$/m.exec(prompt), OTHER = /^ROOM-(THREAD|READ) (\S+) ?(.*)$/m.exec(prompt);
   if (OPEN || OTHER) {
     // OPEN names the first members in its second word; the others have only the room and the text.
@@ -161,6 +166,17 @@ async function act(prompt: string) {
     execSync('git add late.txt && git -c user.name=a -c user.email=a@a commit -qm late');
     return void await call('finish_task', { status: 'done', summary: 'committed', commit: execSync('git rev-parse HEAD').toString().trim() });
   }
+  // Both markers sit beside the working tree: a retried task starts from a clean branch, which removes its files.
+  if (prompt.includes('GITFAIL') && !existsSync('../failed.txt')) { // fails the first time only
+    execSync('touch ../failed.txt && echo fail > failed.txt && git add failed.txt && git -c user.name=a -c user.email=a@a commit -qm failed');
+    return void await call('finish_task', { status: 'failed', summary: 'gave up' });
+  }
+  if (prompt.includes('HANGONCE') && !existsSync('../hung.txt')) { // hangs the first time only; the next turn goes on
+    writeFileSync('../hung.txt', 'hung');
+    return void await new Promise(() => {});
+  }
+  if (prompt.includes('MERGE-DEPS')) // a task with several parents, as its prompt asks: merge each, then finish
+    for (const [, id] of prompt.matchAll(/^- Task (\d+) ".*?" by /gm)) execSync(`git merge -q --no-edit hub/task/${id}`);
   if (prompt.includes('GITREAD')) return void await call('finish_task', { status: existsSync('login.txt') ? 'done' : 'failed', summary: 'read' });
   if (prompt.includes('GITNOHASH')) {
     execSync('echo forgot > forgot.txt && git add forgot.txt && git -c user.name=a -c user.email=a@a commit -qm forgot');
