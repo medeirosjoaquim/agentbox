@@ -2377,6 +2377,36 @@ test('a retried task that is cancelled with its VM gone keeps on task/<id> what 
   assert.deepEqual(files(a), ['README', 'login.txt']);
 });
 
+test('two idle agents that reply to each other are stopped with a visible reason, one notice, and still get the human\'s mail', async () => {
+  const logs: string[] = [];
+  const log = console.log;
+  console.log = (...a: unknown[]) => { logs.push(a.join(' ')); };
+  try {
+    const { store, scheduler } = await hub({ maxReplyLoop: 3 });
+    const a = store.createTask({ title: 'x', spec: 'PING reviewer', role: 'coder', createdBy: 'human' });
+    await until(() => store.task(a)!.status === 'done');
+    const pair = () => store.recentMessages().filter((m) => [m.sender, m.recipient].every((x) => x === 'coder' || x === 'reviewer'));
+    const states = () => scheduler.progress().filter((p) => ['coder', 'reviewer'].includes(p.name)).map((p) => p.state);
+    await until(() => states().every((s) => s.startsWith('stopped (reply loop with')));
+    assert.deepEqual(pair().map((m) => [m.sender, m.recipient, m.reply_to !== null]), // the ping and two replies; the third was refused
+      [['coder', 'reviewer', false], ['reviewer', 'coder', true], ['coder', 'reviewer', true]]);
+    assert.ok(logs.includes('[coder] reply loop with reviewer stopped by the hub; it stays stopped until the human writes'));
+    assert.ok(logs.includes('[reviewer] reply loop with coder stopped by the hub; it stays stopped until the human writes'));
+    await new Promise((r) => setTimeout(r, 400)); // long enough for a further reply
+    assert.equal(pair().length, 3); // the loop is over
+    const notices = () => store.recentMessages().filter((m) => m.sender === 'hub' && m.recipient === 'human' && m.body.includes('kept replying'));
+    assert.equal(notices().length, 1); // no alert storm
+
+    for (const name of ['reviewer', 'coder']) { // the human still reaches both, and that ends the stop
+      store.send({ from: 'human', to: name, body: 'ECHO are you there?', taskId: null });
+      await until(() => store.recentMessages().some((m) => m.sender === name && m.recipient === 'human' && m.reply_to !== null));
+    }
+    await until(() => states().every((s) => s === 'idle' || s === 'asleep')); // both turns over, neither stopped any more
+    assert.equal(notices().length, 1);
+    assert.equal(pair().length, 3);
+  } finally { console.log = log; }
+});
+
 test('the refusal names several missing dependencies as tasks, and one as a task', async () => {
   const { sh, start, collect, code } = collecting();
   const a = await code('a');

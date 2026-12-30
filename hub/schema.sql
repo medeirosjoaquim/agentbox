@@ -44,6 +44,14 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
 CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to IS NOT NULL;
 
+-- Two agents that replied to each other in a loop, ended by the hub. last_id: the newest message of that loop. A human message to either clears it.
+CREATE TABLE IF NOT EXISTS reply_stops (
+  a TEXT NOT NULL,
+  b TEXT NOT NULL,
+  last_id INTEGER NOT NULL REFERENCES messages(id),
+  PRIMARY KEY (a, b)
+);
+
 -- Names of keys stored through this hub's CLI, never values. msb cannot list its store, so this is all we know.
 CREATE TABLE IF NOT EXISTS stored_secrets (
   name TEXT PRIMARY KEY
