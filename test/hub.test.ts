@@ -879,6 +879,70 @@ test('a service bot subscribes over the loopback endpoint, receives a request an
   await bot.close(); await coder.close();
 });
 
+test('a bot cannot message itself (self-trigger denied)', async () => {
+  const { bots, botHttp } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const token = bots.get('reporter')!.token;
+  const bot = await botClient((botHttp.address() as AddressInfo).port, token);
+  const res = await bot.callTool({ name: 'reply', arguments: { to: 'reporter', body: 'loop' } });
+  assert.ok(res.isError);
+  assert.match((res.content as { text: string }[])[0]!.text, /cannot message yourself/);
+  await bot.close();
+});
+
+test('a bot does not have fleet tools (create_task, spawn_agent, etc.)', async () => {
+  const { bots, botHttp } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const token = bots.get('reporter')!.token;
+  const bot = await botClient((botHttp.address() as AddressInfo).port, token);
+  const fleetTools = ['create_task', 'cancel_task', 'retry_task', 'spawn_agent', 'remove_agent', 'status', 'start_run', 'get_run'];
+  for (const tool of fleetTools) {
+    const res = await bot.callTool({ name: tool, arguments: {} });
+    assert.ok(res.isError, `${tool} should not be available to a bot`);
+    assert.match((res.content as { text: string }[])[0]!.text, /not found/i);
+  }
+  await bot.close();
+});
+
+test('a bot does not have PR tools (open_pr, etc.)', async () => {
+  const { bots, botHttp } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const token = bots.get('reporter')!.token;
+  const bot = await botClient((botHttp.address() as AddressInfo).port, token);
+  const prTools = ['open_pr'];
+  for (const tool of prTools) {
+    const res = await bot.callTool({ name: tool, arguments: {} });
+    assert.ok(res.isError, `${tool} should not be available to a bot`);
+    assert.match((res.content as { text: string }[])[0]!.text, /not found/i);
+  }
+  await bot.close();
+});
+
+test('a bot does not have human MCP access (agent endpoint rejects bot token)', async () => {
+  const { cfg, bots } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const token = bots.get('reporter')!.token;
+  // A bot token must not work on the agent MCP endpoint.
+  const c = new Client({ name: 't', version: '0' });
+  await assert.rejects(
+    c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${cfg.port}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    })),
+    /401|Unauthorized|invalid/i,
+  );
+});
+
+test('a bot cannot impersonate an agent (its token is its identity, not input)', async () => {
+  const { cfg, store, bots, botHttp } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const token = bots.get('reporter')!.token;
+  const bot = await botClient((botHttp.address() as AddressInfo).port, token);
+  // Try to send a message pretending to be the coder agent.
+  const res = await bot.callTool({ name: 'reply', arguments: { to: 'coder', body: 'pretend' } });
+  assert.equal(res.isError, undefined);
+  const sent = Number((res.content as { text: string }[])[0]!.text.match(/message (\d+)/)![1]);
+  // The stored message sender must be the bot's name, not whatever was in the input.
+  const stored = store.message(sent)!;
+  assert.equal(stored.sender, 'reporter');
+  assert.notEqual(stored.sender, 'coder');
+  await bot.close();
+});
+
 test('a bot subscribing to one room leaves mail in another room unread', async () => {
   const { cfg, store, bots, botHttp } = await hub({ bots: [{ name: 'reporter', role: 'test-reporter' }] });
   const roomA = store.createTask({ title: 'a', spec: 's', role: 'coder', createdBy: 'human' });
