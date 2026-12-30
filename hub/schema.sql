@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   waiting_since INTEGER, -- ms
   attempts INTEGER NOT NULL DEFAULT 0,
   prepared INTEGER NOT NULL DEFAULT 0, -- branch checked out and session opened
+  profile_text TEXT, -- the agent's profile as the session began: a change applies to the next new task
   created_by TEXT NOT NULL,
   summary TEXT,
   commit_sha TEXT
