@@ -761,6 +761,11 @@ export class Store {
   }
   /** An urgent message reached the agent, steered into its turn or read between turns. */
   delivered(id: number) { this.run('UPDATE messages SET delivered_ms = ? WHERE id = ?', Date.now(), id); }
+  /** Whether one message is still queued or has reached its reader, and when. Only sender and recipient may ask. */
+  messageState(id: number) {
+    return this.get<{ id: number; sender: string; recipient: string; urgent: number; sent_ms: number | null; delivered_ms: number | null; read_at: number | null }>(
+      'SELECT id, sender, recipient, urgent, sent_ms, delivered_ms, read_at FROM messages WHERE id = ?', id);
+  }
   /** Urgent messages of this run and earlier ones, newest last, with how long each took to arrive (`null` while queued). */
   urgent(sinceMs: number) {
     return this.all<UrgentMessage>('SELECT id, sender, recipient, task_id, body, sent_ms, delivered_ms FROM messages WHERE urgent = 1 AND sent_ms >= ? ORDER BY id', sinceMs)

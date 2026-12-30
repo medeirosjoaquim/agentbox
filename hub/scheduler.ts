@@ -295,6 +295,14 @@ export class Scheduler {
    * Bring an urgent message to a busy agent at once, where its harness can be steered. It is marked delivered and
    * read, so the next turn does not bring it again. Returns whether it was steered; otherwise it stays queued mail.
    */
+  /** Why an urgent message to `to` cannot be steered into a turn right now, or null when a steer could be tried. */
+  whyNotSteered(to: string): string | null {
+    const w = this.workers.find((x) => x.cfg.name === to);
+    if (!w || !canSteer(w.cfg)) return 'its harness takes no steering, so it reads the message at the end of its turn or at its next turn';
+    if (!w.prompting || w.acp?.exited) return 'it is not in a turn, so it reads the message at its next turn';
+    return null;
+  }
+
   async steer(id: number, to: string, text: string): Promise<boolean> {
     const w = this.workers.find((x) => x.cfg.name === to);
     // Only a prompt in flight can take it. A worker is also busy while it collects a failed task or stops its VM:

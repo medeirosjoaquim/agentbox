@@ -5775,3 +5775,59 @@ test('inbox: the scheduler delivers a full mailbox over several turns, in order,
   assert.equal(store.turnsLastHour('coder'), 3); // four, four and three messages: no turn without a page
   unlinkSync(pages);
 });
+
+// --- Urgent updates: a worker without steering (issue #110) ---
+
+test('an urgent message to a worker without steering is said to be queued, with the reason, and goes out at the end of its turn; nothing is lost on restart', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')] }); // neither harness steers
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const r = await coder.callTool({ name, arguments: args });
+    return { error: !!r.isError, text: (r.content as { text: string }[])[0]!.text };
+  };
+  const slow = store.createTask({ title: 'slow', spec: 'HANG-THEN', role: 'reviewer', createdBy: 'human' });
+  await until(() => store.turnsLastHour('reviewer') === 1); // its turn is in flight
+
+  const sent = await call('send_message', { to: 'reviewer', body: 'stop, the benchmark is wrong', urgent: true });
+  assert.ok(!sent.error, sent.text);
+  assert.match(sent.text, /Status: queued: its harness takes no steering, so it reads the message at the end of its turn or at its next turn\. Nothing is lost/);
+  const id = Number(/urgent message (\d+)/.exec(sent.text)![1]);
+  const status = () => call('message_status', { id });
+  assert.deepEqual(JSON.parse((await status()).text), { id, state: 'queued', sent_ms: store.messageState(id)!.sent_ms, delivered_ms: null, latency_ms: null });
+  assert.equal(store.hasUnread('reviewer'), true); // it waits as ordinary unread mail; no second turn is started beside the one in flight
+  assert.equal(store.turnsLastHour('reviewer'), 1);
+
+  // The safe boundary: the turn ends, and the turn after it takes the message.
+  await until(() => store.task(slow)!.status === 'done');
+  await until(() => store.messageState(id)!.delivered_ms !== null);
+  const after = JSON.parse((await status()).text);
+  assert.equal(after.state, 'delivered');
+  assert.ok(after.latency_ms !== null && after.latency_ms >= 0);
+  assert.ok(after.delivered_ms >= store.outcomesOf([slow]).get(slow)!.finished_at - 50, 'delivered after the turn that was in flight had ended');
+  assert.equal(store.hasUnread('reviewer'), false);
+
+  // Only sender and reader may ask; an unknown id is refused.
+  const reviewer = await client(cfg.port, tokens.of('reviewer'));
+  const r = await reviewer.callTool({ name: 'message_status', arguments: { id } });
+  assert.equal(!!r.isError, false);
+  assert.match((await call('message_status', { id: 999_999 })).text, /No message 999999/);
+  await coder.close(); await reviewer.close();
+
+});
+
+test('after a restart an urgent message that was still queued is unread again and goes out once', () => {
+  const db = join(mkdtempSync(join(tmpdir(), 'urgent-')), 'hub.db');
+  const first = new Store(db);
+  const id = first.send({ from: 'coder', to: 'reviewer', body: 'still queued when the hub died', taskId: null, urgent: true });
+  first.close();
+
+  const again = new Store(db); // the next run of the hub
+  assert.equal(again.messageState(id)!.delivered_ms, null); // never reached the reader
+  assert.equal(again.hasUnread('reviewer'), true); // and no turn had claimed it
+  const turn = again.recordTurn('reviewer');
+  assert.deepEqual(again.takeUnread('reviewer', turn).map((m) => m.id), [id]);
+  assert.ok(again.messageState(id)!.delivered_ms !== null); // reading it is delivery
+  assert.deepEqual(again.takeUnread('reviewer', again.recordTurn('reviewer')), []); // once
+  again.close();
+});
+
