@@ -8,7 +8,8 @@
   "scripts": {
     "start": "node hub/main.ts",
     "cli": "node hub/cli.ts",
-    "test": "node --test test/hub.test.ts test/vm-lifecycle.test.ts",
+    "test": "node --test test/hub.test.ts test/vm-lifecycle.test.ts test/live-harness.test.ts",
+    "test:claude-live": "node test/claude-live.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
