@@ -95,7 +95,12 @@ async function hub(overrides = {}, now?: () => number) {
   const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet, repo, bots });
   const botHttp = await startBotServer({ cfg, store, bots });
   orch.start();
-  after(() => { orch.stop(); http.closeAllConnections(); http.close(); botHttp.closeAllConnections(); botHttp.close(); });
+  // Awaited, so a stop that fails fails its test instead of leaving an unhandled rejection that only sets the exit code.
+  // A test that closed the database itself (to read it from the CLI) leaves nothing for the hub to record at shutdown.
+  after(async () => {
+    await orch.stop().catch((e: Error) => { if (!/database is not open/.test(e.message)) throw e; });
+    http.closeAllConnections(); http.close(); botHttp.closeAllConnections(); botHttp.close();
+  });
   return { cfg, store, tokens, repo, scheduler: orch, fleet, bots, botHttp };
 }
 async function until(cond: () => boolean, ms = 20_000, detail: () => string = () => '') {
@@ -4572,7 +4577,7 @@ test('a profile is in the first prompt of a new session only: a changed one appl
     const orch = new Scheduler(cfg, store, tokens);
     const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet: new Fleet(cfg, store, tokens, orch), bots: new Bots() });
     orch.start();
-    after(() => { void orch.stop(); http.closeAllConnections(); http.close(); });
+    after(async () => { await orch.stop().catch(() => {}); http.closeAllConnections(); http.close(); }); // these stop a hub on a closed database
     return { store, stop: async () => { await orch.stop(); http.closeAllConnections(); http.close(); store.close(); } };
   };
   const first = await start(conf(1));
