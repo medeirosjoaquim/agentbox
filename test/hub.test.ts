@@ -4277,7 +4277,7 @@ test('a heartbeat is due at a stored time: a restart across several intervals fi
   after(() => next.stop());
   clock.set(clock.now() + 5 * interval);
   await until(() => checkIns(h.store) === 2);
-  await until(() => next.progress().find((p) => p.name === 'orchestrator-fake')!.!['active', 'suspect'].includes(state));
+  await until(() => !['active', 'suspect'].includes(next.progress().find((p) => p.name === 'orchestrator-fake')!.state));
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(checkIns(h.store), 2);
   clock.set(clock.now() + interval - 1);
@@ -4295,7 +4295,7 @@ test('a clock that jumps forward fires one heartbeat, and one that jumps back do
   store.createTask({ title: 'open', spec: 'x', role: 'nobody', createdBy: 'human' });
   clock.set(clock.now() + 10 * interval); // forward: the intervals in between are not five turns
   await until(() => checkIns(store) === 1);
-  await until(() => scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.!['active', 'suspect'].includes(state));
+  await until(() => !['active', 'suspect'].includes(scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.state));
   assert.equal(store.heartbeatDue('orchestrator-fake'), clock.now() + interval);
 
   await scheduler.stop();
