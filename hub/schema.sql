@@ -85,6 +85,13 @@ CREATE TABLE IF NOT EXISTS room_messages (
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX IF NOT EXISTS room_messages_room ON room_messages (room_id, id);
+-- A post the sender may send twice (a lost reply): the same key in the same room is stored once.
+CREATE TABLE IF NOT EXISTS room_receipts (
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  key TEXT NOT NULL,
+  message_id INTEGER NOT NULL REFERENCES room_messages(id),
+  PRIMARY KEY (room_id, key)
+);
 
 CREATE TABLE IF NOT EXISTS notes (
   id INTEGER PRIMARY KEY,
@@ -97,6 +104,14 @@ CREATE TABLE IF NOT EXISTS notes (
 CREATE TABLE IF NOT EXISTS agents (
   name TEXT PRIMARY KEY,
   session_id TEXT
+);
+
+-- A notification still to send, committed together with the change that caused it. Sent once at the next start (#58).
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY,
+  body TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  also_human INTEGER NOT NULL DEFAULT 0
 );
 
 -- The request of the turn a durable worker did not answer, one per agent. Sent again with the same ID after a
