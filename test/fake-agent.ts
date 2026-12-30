@@ -108,6 +108,11 @@ async function act(prompt: string) {
   }
   if (prompt.includes('MUTTER')) // one chunk of text, then the rest of the spec decides
     send({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working on it' } } } });
+
+  if (prompt.includes('Heartbeat check')) { // a scheduled check: say something to the human, or nothing at all
+    if (prompt.includes('SAY')) await call('send_message', { to: 'human', body: 'heartbeat: found work' });
+    return;
+  }
   if (prompt.includes('CRASH')) process.exit(3);
   if (prompt.includes('CRASH-ONCE')) { // dies the first time this hub gives it this prompt
     const marker = `/tmp/agentbox-crashed-${new URL(hub.url).port}`;
@@ -156,6 +161,19 @@ async function act(prompt: string) {
     const end = Date.now() + 5000;
     while (Date.now() < end && (await call('inbox') as any).content[0].text === 'No new messages.') await new Promise((r) => setTimeout(r, 20));
     return void await call('finish_task', { status: 'done', summary: `peer: ${Date.now() < end ? 'yes' : 'no'}` });
+  }
+  if (prompt.includes('RUN-XCHANGE')) { // two harnesses exchange a message and a reply through the hub
+    // The spec names the peer: RUN-XCHANGE <peer>. Each side writes to the other and waits for the reply.
+    const peer = (prompt.match(/RUN-XCHANGE (\S+)/) ?? [])[1] ?? '';
+    if (peer) await call('send_message', { to: peer, body: 'ping from the other harness', wait_for_reply: false });
+    const end = Date.now() + 5000;
+    let replied = false;
+    while (Date.now() < end) {
+      const mail = await inbox();
+      if (mail.length) { replied = true; break; }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    return void await call('finish_task', { status: 'done', summary: `xchange: ${replied ? 'replied' : 'no reply'}` });
   }
   if (prompt.includes('RUN-DEPS')) return void await call('finish_task', { status: 'done', summary: `deps: ${(prompt.match(/^- Task \d+ "/gm) ?? []).length}` });
   if (prompt.includes('RUN-HANDOFF-RECV')) { // verifies the commit from the dependency info in the prompt
@@ -258,6 +276,11 @@ async function act(prompt: string) {
   }
   if (prompt.includes('RULESCHECK'))
     return void await call('finish_task', { status: prompt.includes('Call inbox between major steps and before finish_task') ? 'done' : 'failed', summary: 'rules' });
+  if (prompt.includes('QUIETTOOL')) { // one tool call that takes long: quiet, but at work
+    send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call', toolCallId: 'slow', title: 'slow' } } });
+    await new Promise((r) => setTimeout(r, 1500));
+    send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'slow', status: 'completed' } } });
+  }
   if (prompt.includes('HANG-THEN')) { // silent for a while, then finishes; HANG-THEN-HUB does one hub tool call first
     if (prompt.includes('HANG-THEN-HUB')) await call('get_task');
     await new Promise((r) => setTimeout(r, 700));
@@ -282,6 +305,11 @@ async function act(prompt: string) {
     return;
   }
   if (prompt.includes('NO-TASK-REPLY')) return void await call('send_message', { to: 'human', body: 'no task, replied' });
+  if (prompt.includes('PROFILE-MAIL')) { // asks the reviewer, then reports whether the profile reached the mail turn
+    if (!prompt.includes('New messages:')) return void await call('send_message', { to: 'reviewer', body: 'tabs or spaces?', wait_for_reply: true });
+    const name = /^Name: (.+)$/m.exec(prompt)?.[1] ?? 'none';
+    return void await call('finish_task', { status: 'done', summary: `mail-turn profile name=${name}` });
+  }
   if (/^From reviewer \(.*\):\nuse tabs$/m.test(prompt)) return void await call('finish_task', { status: 'done', summary: 'built with tabs', commit: 'abc1234' });
   const answered = /^From human \(.*re: \d+\):$/m.test(prompt); // the hub delivered the human's answer to its question
   if (prompt.includes('ASK-HUMAN')) { // asks the human, and finishes once the answer resumes the task
@@ -303,6 +331,7 @@ async function act(prompt: string) {
     if (answered) await call('finish_task', { status: 'done', summary: 'answered' }); // only the answer does
     return;
   }
+  if (prompt.includes('ASKHUMAN')) return void await call('send_message', { to: 'human', body: 'which?', wait_for_reply: true });
   if (prompt.includes('ASK')) return void await call('send_message', { to: 'reviewer', body: 'tabs or spaces?', wait_for_reply: true });
   if (prompt.includes('REVIEW-TO-LEAD')) {
     const sawCommit = prompt.includes('abc1234');

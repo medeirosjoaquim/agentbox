@@ -270,6 +270,8 @@ It can create, assign, cancel and retry tasks, and spawn or remove agents. It ca
 or VM size: those come from `harnesses` in your config. The hub also enforces `maxSpawned`, `maxTurnsPerHour`
 (per agent), `maxAttempts` and `turnTimeoutMs`, whatever the orchestrator decides.
 
+Its `status` shows each agent as active, suspect, waiting, paused, idle or sleeping VM. Suspect means a turn is open
+but the agent has said nothing and run no tool for `stallMs` (5 minutes): a sign to look, never a reason to stop it.
 An urgent message (`urgent: true` on `send_message`) is brought into the recipient's open turn when its harness can be
 steered (`steer: true` on the agent or harness in the config); the orchestrator's `status` lists urgent messages as queued
 or delivered, with the time from sending to arriving. No built-in harness is known to support steering yet, so this was
@@ -312,6 +314,15 @@ If it reaches `maxTurnsPerHour` while something is waiting for it, the hub tells
 Two idle agents that keep replying to each other are stopped after `maxReplyLoop` messages in a row: the next reply is
 refused, `status` shows why on both, and you are told once. Your message to either of them ends the stop.
 
+### Heartbeat turns
+
+An agent in `agents` may have `heartbeat: { intervalMinutes, purpose }`: every so often, when it has no task and no
+mail, it gets a turn with that purpose as its prompt and nothing else. Such a turn that sends nothing is a fine
+no-op: the hub notifies nobody about it, in either case. `maxTurnsPerRun` (default 0, no limit) caps how many
+heartbeat turns one hub run spends on the agent. A heartbeat that falls due while the agent is busy, paused by
+`maxTurnsPerHour`, waiting on the human, or out of its run budget is skipped and rescheduled; a heartbeat turn
+counts as a turn like any other. `status` shows when the next one is due. Due times are kept in memory for now, so
+they restart with the hub. An agent without `heartbeat` never gets one.
 When a turn is cut off (cancel, `turnTimeoutMs`) or fails, the hub stops the agent's VM, so no command it
 started keeps running; Ctrl-C on the hub stops every agent's VM. Files and the saved session stay
 on the VM's disk, and the next turn starts it again. Background processes, such as a dev server, do not come back.
@@ -501,6 +512,29 @@ references (`AGENTBOX_CLAUDE_LIVE_STORE_SUBSCRIPTION`, default `claude`; `AGENTB
 `anthropic`) and writes a sanitized report — pass/fail/blocked per check and configuration with the image, adapter and
 `msb` versions, no credentials and no transcripts — to `AGENTBOX_CLAUDE_LIVE_REPORT` (default
 `claude-live-results.json`). Exit code 0 means every check passed; 2 means skipped (not opted in).
+
+## Live Kimi check
+
+`npm test` never needs a VM, a key or the network. To verify the kimi harness against the real thing — a real
+`kimi acp` in a real microVM, driven over ACP and the hub MCP tools — run the opt-in live check:
+
+    npm run cli -- login kimi          # store the Moonshot key and build the image first
+    AGENTBOX_KIMI_LIVE=1 npm run test:kimi-live
+
+It is written for issue #78 and covers the model-selection regression of #39. With a small turn and time budget
+(one VM, a few short tasks, one turn per task, minutes-long turn cap, idle stop on) it checks that:
+
+- the generated `KIMI_MODEL_NAME` and the allowed host work with the stored key, and that the same key without
+  a model name still fails the turn with the clean "Authentication required" diagnostic, naming no credential;
+- a session opens over ACP and the model calls `list_agents`, sends a unique message to the human and finishes a
+  small task whose commit is collected in the mirror;
+- a task waiting on the human resumes after the idle stop (recording whether the session reopened or a fresh one
+  fell back), and a second task starts on a fresh session.
+
+Pull-request creation is off (the live plan has no `github` section). The run needs an operator-provisioned store
+reference (`AGENTBOX_KIMI_STORE`, default `kimi`) and writes a sanitized report — pass/fail/blocked per check with
+the image, adapter and model versions, no credentials and no transcripts — to `AGENTBOX_KIMI_LIVE_REPORT`
+(default `kimi-live-results.json`). Exit code 0 means every check passed.
 
 ## Runners
 

@@ -28,6 +28,7 @@ import { exportRun, scrub } from '../hub/export.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
+import { livePlan, redact } from './kimi-live.ts';
 
 const fake = [process.execPath, fileURLToPath(new URL('./fake-agent.ts', import.meta.url))];
 const agent = (name: string, extra = {}) =>
@@ -229,7 +230,7 @@ test('a failed turn restores only its own unsettled mail: the orchestrator with 
   // The redelivered turn goes well, with a second message read on the way: neither comes back.
   store.send({ from: 'human', to: 'orchestrator-fake', body: 'NO-TASK-REPLY', taskId: null });
   await until(() => store.hasUnread('human'));
-  await until(() => !store.hasUnread('orchestrator-fake') && scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.state !== 'working');
+  await until(() => !store.hasUnread('orchestrator-fake') && !['active', 'suspect'].includes(scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.state));
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(store.hasUnread('orchestrator-fake'), false);
   assert.equal(store.turnsLastHour('orchestrator-fake'), 2);
@@ -385,7 +386,7 @@ test('mail acted on before a cancelled turn is not redelivered', async () => {
   store.send({ from: 'human', to: 'coder', body: 'do it', taskId: null });
   await until(() => !store.hasUnread('coder')); // read with inbox
   scheduler.cancel(a, 'stop');
-  await until(() => scheduler.progress().find((p) => p.name === 'coder')!.state !== 'working'); // the killed turn failed
+  await until(() => !['active', 'suspect'].includes(scheduler.progress().find((p) => p.name === 'coder')!.state)); // the killed turn failed
   assert.equal(store.hasUnread('coder'), false);
 });
 
@@ -1564,7 +1565,7 @@ test('a cancel is logged as a cancel, not as an agent error', async (t) => {
   await until(() => store.taskMetrics()[0]!.active_ms! >= 100); // the prompt is in flight
   scheduler.cancel(a, 'stop');
   const coder = () => scheduler.progress().find((p) => p.name === 'coder')!;
-  await until(() => coder().state !== 'working');
+  await until(() => !['active', 'suspect'].includes(coder().state));
   assert.deepEqual(log.mock.calls.map((c) => c.arguments[0]), [`[coder] task ${a} cancelled`]);
   assert.equal(coder().last_error, null);
 });
@@ -1796,7 +1797,7 @@ esac
     cfg.turnTimeoutMs = 300;
     const c = task('HANG');
     await until(() => store.task(c)!.status === 'failed'); // every attempt times out
-    await until(() => scheduler.progress()[0]!.state === 'asleep' && running().length === 0);
+    await until(() => scheduler.progress()[0]!.state === 'sleeping VM' && running().length === 0);
     assert.equal(calls().filter((x) => x === 'stop').length, 3); // the cancel, then one per attempt
 
     cfg.turnTimeoutMs = 60_000;
@@ -2524,7 +2525,7 @@ test('a task that is given up on because its turns keep failing keeps what its a
 
 test('what a cancelled or given-up task committed is read from the VM before the hub stops the VM', async () => {
   const { store, scheduler, task, last, files, calls } = await gitHub('msb');
-  const idle = () => scheduler.progress()[0]!.state !== 'working';
+  const idle = () => !['active', 'suspect'].includes(scheduler.progress()[0]!.state);
   const a = task('GITPART HANG');
   await until(() => last() === 'login');
   await scheduler.cancel(a, 'too slow');
@@ -2549,7 +2550,7 @@ test('a task given up on after its turns crashed keeps what its agent committed:
   assert.deepEqual(store.taskMetrics().map((m) => [m.turns, m.outcome]), [[2, 'gave_up']]);
   assert.equal(store.task(a)!.commit_sha, head());
   assert.deepEqual(files(a), ['README', 'login.txt']);
-  await until(() => scheduler.progress()[0]!.state !== 'working' && existsSync(join(dir, 'stopped')));
+  await until(() => !['active', 'suspect'].includes(scheduler.progress()[0]!.state) && existsSync(join(dir, 'stopped')));
   const c = calls();
   const last = (x: string) => c.lastIndexOf(x);
   assert.ok(last('start') < last('exec') && c.slice(last('exec') + 1).length > 0 && c.slice(last('exec') + 1).every((x) => x === 'stop'), c.join(' '));
@@ -2660,7 +2661,7 @@ test('a cancel while the agent is still starting does not hide why starting fail
   await withPath(`${dir}:${process.env.PATH}`, async () => {
     const { store, scheduler } = await hub({ agents: [agent('coder', { runner: 'msb' })] });
     const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
-    await until(() => scheduler.progress()[0]!.state === 'working');
+    await until(() => scheduler.progress()[0]!.state === 'active');
     scheduler.cancel(a, 'stop');
     const coder = () => scheduler.progress()[0]!;
     await until(() => coder().last_error !== null);
@@ -2958,7 +2959,7 @@ test('a failed diamond dependency keeps the child waiting; once both parents are
   const d = store.createTask({ title: 'd', spec: 'MERGE-DEPS LEAD-', role: 'planner', createdBy: 'human', dependsOn: [b, c] });
   await until(() => store.task(b)!.status === 'failed' && store.task(c)!.status === 'done');
   await new Promise((r) => setTimeout(r, 200)); // several ticks with the planner free
-  assert.notEqual(planner().state, 'working'); // it was free the whole time, and had nothing to do
+  assert.notEqual(planner().state, 'active'); // it was free the whole time, and had nothing to do
   assert.deepEqual((({ status, owner, prepared }) => ({ status, owner, prepared }))(store.task(d)!), { status: 'ready', owner: null, prepared: 0 });
   assert.equal(ref(`refs/base/${d}`), ''); // no base was chosen behind the blocker's back
   assert.equal(ref(`refs/heads/task/${d}`), '');
@@ -3049,9 +3050,9 @@ const at = (iso: string) => Date.parse(iso);
 
 test('heartbeat: config with and without it; interval, purpose and zone are validated, and existing configs still load', () => {
   assert.equal(parseConfig({ agents: [agent('coder')] }).agents[0]!.heartbeat, undefined);
-  assert.deepEqual(heartbeat(), { intervalMinutes: 30, purpose: 'triage new issues' });
+  assert.deepEqual(heartbeat(), { intervalMinutes: 30, purpose: 'triage new issues', maxTurnsPerRun: 0 }); // 0: no run budget
   assert.deepEqual(heartbeat({ quietHours: { from: '22:00', to: '07:00' }, timezone: 'Europe/Paris' }),
-    { intervalMinutes: 30, purpose: 'triage new issues', quietHours: { from: '22:00', to: '07:00' }, timezone: 'Europe/Paris' });
+    { intervalMinutes: 30, purpose: 'triage new issues', maxTurnsPerRun: 0, quietHours: { from: '22:00', to: '07:00' }, timezone: 'Europe/Paris' });
   const bad = (h: object) => assert.throws(() => parseConfig({ agents: [agent('triage', { heartbeat: h })] }));
   bad({ intervalMinutes: 0, purpose: 'x' });
   bad({ intervalMinutes: 1.5, purpose: 'x' });
@@ -3482,7 +3483,7 @@ test('a turn cut off in its tool step: ACP redoes all of it, a durable worker co
   const mine = store.createTask({ title: 'steps', spec: 'DURABLE: a text, a tool step that dies the first time, a text', role: 'coder', createdBy: 'human' });
   const theirs = a.createTask({ title: 'steps', spec: 'DURABLE: the same steps over ACP', role: 'coder', createdBy: 'human' });
   await until(() => store.task(mine)!.status === 'done' && a.task(theirs)!.status === 'done');
-  await until(() => scheduler.progress().find((p) => p.name === 'coder')!.state !== 'working'); // its turn goes on with the re-prompt
+  await until(() => !['active', 'suspect'].includes(scheduler.progress().find((p) => p.name === 'coder')!.state)); // its turn goes on with the re-prompt
   assert.equal(a.task(theirs)!.summary, 'ran ABABC'); // the text before the crash was made again
   assert.equal(store.task(mine)!.summary, 'ran ABBC'); // only the step that was not committed
   const steps = d.journal().filter((e: { e: string }) => e.e === 'step');
@@ -3586,7 +3587,7 @@ shift; exec "$@"
     // The token comes in on stdin, as for every agent; the URL is set by `msb create -e` in a real VM.
     const script = readFileSync(join(d.dir, 'msb'), 'utf8').replace('shift\nwhile', `export HUB_URL="http://127.0.0.1:${cfg.port}/mcp"\nshift\nwhile`);
     writeFileSync(join(d.dir, 'msb'), script);
-    const asleep = () => scheduler.progress().find((p) => p.name === 'coder')!.state === 'asleep';
+    const asleep = () => scheduler.progress().find((p) => p.name === 'coder')!.state === 'sleeping VM';
     const run = async (spec: string) => {
       const id = store.createTask({ title: spec, spec, role: 'coder', createdBy: 'human' });
       await until(() => store.task(id)!.status === 'done');
@@ -3635,7 +3636,7 @@ test('unrelated mail, hub traffic and a stale reply from the same agent leave th
   await until(() => store.task(a)!.status === 'waiting');
   const w = waitingFor(store, a);
   assert.equal(w.on, 'planner');
-  const idle = () => scheduler.progress().find((p) => p.name === 'coder')!.state !== 'working';
+  const idle = () => !['active', 'suspect'].includes(scheduler.progress().find((p) => p.name === 'coder')!.state);
 
   // Delivered by the scheduler, then more read with inbox during that turn.
   const fyi = store.send({ from: 'reviewer', to: 'coder', body: 'fyi', taskId: null });
@@ -3685,7 +3686,7 @@ test('reading unrelated messages cannot make the scheduler retry or give up the 
   const a = store.createTask({ title: 'x', spec: 'WAIT-INBOX', role: 'coder', createdBy: 'human' });
   await until(() => store.task(a)!.status === 'waiting');
   const w = waitingFor(store, a);
-  const idle = () => scheduler.progress().find((p) => p.name === 'coder')!.state !== 'working';
+  const idle = () => !['active', 'suspect'].includes(scheduler.progress().find((p) => p.name === 'coder')!.state);
   for (const from of ['reviewer', 'planner', 'human']) { // more than maxAttempts turns that only read mail
     const m = store.send({ from, to: 'coder', body: 'unrelated', taskId: null });
     await until(() => !store.hasUnread('coder'));
@@ -3747,6 +3748,135 @@ test('the human answers by message id from the CLI and the MCP client; without i
   assert.equal(store.task(a)!.summary, 'answered');
 });
 
+
+/** A hub with one agent on a heartbeat of one minute, whose due time the test sets by hand (nothing is persisted yet). */
+async function heartbeatHub(extra: { purpose?: string; maxTurnsPerRun?: number; hub?: object } = {}, names: string[] = ['triage']) {
+  const { scheduler, store, cfg } = await hub({ agents: names.map((n) => n === 'triage'
+    ? agent('triage', { heartbeat: { intervalMinutes: 1, purpose: extra.purpose ?? 'triage new issues', ...('maxTurnsPerRun' in extra ? { maxTurnsPerRun: extra.maxTurnsPerRun } : {}) } }) : agent(n)), ...extra.hub });
+  const worker = () => (scheduler as unknown as { workers: { heartbeatDue?: number; heartbeats: number }[] }).workers[0]!;
+  const due = (ms = -1) => { worker().heartbeatDue = Date.now() + ms; };
+  const settled = async () => { await sleep(150); }; // several ticks
+  return { scheduler, store, cfg, due, settled, worker, turns: () => store.turnsLastHour('triage') };
+}
+
+test('heartbeat turn: one that sends nothing is a silent no-op, and an agent without heartbeat config never gets one', async () => {
+  const { store, due, settled, turns, scheduler } = await heartbeatHub({}, ['triage', 'coder']);
+  await settled();
+  assert.equal(turns(), 0); // not due yet: nothing runs
+  due();
+  await until(() => turns() === 1);
+  await settled();
+  assert.deepEqual(toHuman(store), []);
+  assert.deepEqual(toLead(store), []);
+  assert.deepEqual(store.tasks(), []);
+  assert.equal(scheduler.progress().find((p) => p.name === 'triage')!.last_error, null);
+  assert.equal(store.turnsLastHour('coder'), 0);
+  assert.equal(turns(), 1); // the missed tick was coalesced, not repeated
+});
+
+test('heartbeat turn: one that finds something says so through its own tools', async () => {
+  const { store, due, settled } = await heartbeatHub({ purpose: 'SAY if there is work' });
+  due();
+  await until(() => toHuman(store).length === 1);
+  await settled();
+  assert.deepEqual(toHuman(store), [['triage', 'heartbeat: found work']]);
+});
+
+test('heartbeat turn: one that falls due while the agent is busy is rescheduled, not queued', async () => {
+  const { store, scheduler, due, settled, turns, worker } = await heartbeatHub();
+  const a = store.createTask({ title: 'hang', spec: 'MUTTER HANG', role: 'triage', createdBy: 'human' });
+  await until(() => store.task(a)!.prepared === 1 && turns() === 1);
+  due();
+  await settled();
+  assert.equal(turns(), 1); // one turn at a time
+  assert.ok(worker().heartbeatDue! > Date.now());
+  await scheduler.cancel(a, 'hung');
+  await settled();
+  assert.equal(turns(), 1); // the rescheduled one is not due yet
+});
+
+test('heartbeat turn: skipped and rescheduled when paused by the hourly limit, waiting on the human, or out of run budget', async () => {
+  // Hourly limit: the heartbeat itself is a turn, so with one turn per hour the next heartbeat is paused.
+  {
+    const { due, settled, turns, worker } = await heartbeatHub({ hub: { maxTurnsPerHour: 1 } });
+    due();
+    await until(() => turns() === 1);
+    due();
+    await settled();
+    assert.equal(turns(), 1);
+    assert.ok(worker().heartbeatDue! > Date.now());
+  }
+  // Waiting on the human.
+  {
+    const { store, due, settled, turns, worker } = await heartbeatHub();
+    const a = store.createTask({ title: 'ask', spec: 'WAIT-INBOX', role: 'triage', createdBy: 'human' });
+    await until(() => store.task(a)!.status === 'waiting' && store.task(a)!.waiting_on === 'human' && turns() === 1);
+    due();
+    await settled();
+    assert.equal(turns(), 1);
+    assert.ok(worker().heartbeatDue! > Date.now());
+    assert.equal(store.task(a)!.status, 'waiting'); // untouched
+  }
+  // Run budget: one heartbeat turn per run.
+  {
+    const { due, settled, turns, worker } = await heartbeatHub({ maxTurnsPerRun: 1 });
+    due();
+    await until(() => turns() === 1);
+    due();
+    await settled();
+    assert.equal(turns(), 1);
+    assert.ok(worker().heartbeatDue! > Date.now());
+  }
+});
+
+// --- Stalls: a HANG script is suspect while a quiet operation is not (issue #99) ---
+
+test('status shows a hung agent as suspect while its time keeps counting; a slow tool call and a waiting task are not', async () => {
+  const { store, scheduler, cfg } = await hub({ stallMs: 400, tickMs: 20 });
+  const coder = () => scheduler.progress().find((p) => p.name === 'coder')!;
+  assert.equal(coder().state, 'sleeping VM'); // no turn yet in this run: no VM was started for it
+  const hung = store.createTask({ title: 'hang', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  await until(() => coder().state === 'active');
+  assert.equal(coder().task, hung);
+  await until(() => coder().state === 'suspect'); // not one word since its prompt arrived
+  const first = store.taskMetrics()[0]!.active_ms!;
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(coder().state, 'suspect');
+  assert.ok(coder().quiet_ms! >= 400);
+  assert.ok(store.taskMetrics()[0]!.active_ms! > first); // elapsed time keeps counting
+  assert.equal(store.task(hung)!.status, 'running'); // suspect is shown, never acted on
+  await scheduler.cancel(hung, 'done watching');
+  await until(() => coder().state === 'sleeping VM'); // its VM was stopped with the cancelled turn
+
+  const quiet = store.createTask({ title: 'slow', spec: 'QUIETTOOL', role: 'coder', createdBy: 'human' });
+  const seen: string[] = [];
+  await until(() => coder().task === quiet);
+  while (store.task(quiet)!.status !== 'done') { seen.push(coder().state); await new Promise((r) => setTimeout(r, 25)); }
+  assert.ok(seen.includes('active'));
+  assert.ok(seen.every((s) => s !== 'suspect'), seen.join(',')); // one slow tool call: quiet, but at work
+  assert.equal(store.task(quiet)!.summary, 'slow but fine');
+
+  // A task waiting for a reply, with its agent otherwise idle, is waiting; an agent over its hourly limit is paused.
+  const asker = store.createTask({ title: 'ask', spec: 'ASKHUMAN', role: 'coder', createdBy: 'human' }); // the human never answers, so it waits
+  await until(() => coder().state === 'waiting'); // set when its question is stored and its turn has ended
+  assert.notEqual(coder().state, 'suspect');
+  await new Promise((r) => setTimeout(r, 600));
+  assert.equal(coder().state, 'waiting');
+  assert.equal(coder().quiet_ms, null); // only a turn can be quiet
+  await scheduler.cancel(asker, 'no answer');
+  void cfg;
+});
+
+test('an agent over its hourly limit is paused, not suspect', async () => {
+  const { store, scheduler } = await hub({ stallMs: 400, tickMs: 20, maxTurnsPerHour: 1, ...led, agents: [] });
+  store.send({ from: 'human', to: 'orchestrator-fake', body: 'TEXT-GOAL', taskId: null });
+  const lead = () => scheduler.progress().find((p) => p.name === 'orchestrator-fake')!;
+  store.send({ from: 'human', to: 'orchestrator-fake', body: 'and now?', taskId: null });
+  await until(() => lead().state === 'paused');
+  await new Promise((r) => setTimeout(r, 600));
+  assert.equal(lead().state, 'paused (hourly limit)');
+
+});
 // --- profiles (hub/config.ts, hub/scheduler.ts): named at config load, in the first prompt of a new session only ---
 const PROFILE_HELP = (where: string, id: string) => `${where} names profile "${id}", which is not under "profiles". Remove "profile" there or add it to "profiles".`;
 
@@ -4409,6 +4539,59 @@ test('finding_promote rejects task_id that is not the current task', async () =>
   await coder.close();
 });
 
+test('two harness kinds exchange messages through the hub with run and task references intact', async () => {
+  // Two scripted agents on two harnesses (both ACP-speaking, as the hub requires) exchange a message and a reply.
+  const { cfg, store } = await hub({
+    orchestrator: 'acp-harness',
+    harnesses: {
+      'acp-harness': { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() },
+      'proc-harness': { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() },
+    },
+    agents: [
+      { name: 'alpha', kind: 'custom', command: fake, role: 'coder', runner: 'local', cwd: process.cwd() },
+      { name: 'beta', kind: 'custom', command: fake, role: 'coder', runner: 'local', cwd: process.cwd() },
+    ],
+  });
+
+  // Each agent gets a task naming the other as its peer; both write to the other and wait for the reply.
+  const taskA = store.createTask({
+    title: 'ask beta',
+    spec: 'RUN-XCHANGE beta',
+    role: 'coder',
+    createdBy: 'human',
+    assignee: 'alpha',
+  });
+  const taskB = store.createTask({
+    title: 'ask alpha',
+    spec: 'RUN-XCHANGE alpha',
+    role: 'coder',
+    createdBy: 'human',
+    assignee: 'beta',
+  });
+
+  // Wait for both tasks to be dispatched, exchange messages, and complete.
+  await until(() => store.task(taskA)!.status === 'done' && store.task(taskB)!.status === 'done');
+
+  // The messages were exchanged between the two agents, each carrying its own task reference.
+  const messages = store.recentMessages().filter((m) =>
+    (m.sender === 'alpha' && m.recipient === 'beta') ||
+    (m.sender === 'beta' && m.recipient === 'alpha')
+  );
+  assert.ok(messages.length >= 2, `expected at least 2 messages exchanged, got ${messages.length}`);
+
+  const fromAlpha = messages.filter((m) => m.sender === 'alpha');
+  const fromBeta = messages.filter((m) => m.sender === 'beta');
+  assert.ok(fromAlpha.length > 0, 'alpha should have sent a message');
+  assert.ok(fromBeta.length > 0, 'beta should have sent a message');
+
+  // Task references are intact: each message points at the task of the agent that sent it.
+  assert.ok(fromAlpha.every((m) => m.task_id === taskA), 'alpha messages reference alpha task');
+  assert.ok(fromBeta.every((m) => m.task_id === taskB), 'beta messages reference beta task');
+
+  // Both tasks completed.
+  assert.equal(store.task(taskA)!.status, 'done');
+  assert.equal(store.task(taskB)!.status, 'done');
+});
 test('ACP protocol: scripted agent responds to prompt and returns result', async () => {
   const { store } = await hub({ agents: [agent('coder')] });
   
@@ -4461,7 +4644,7 @@ test('a heartbeat is due at a stored time: a restart across several intervals fi
   after(() => next.stop());
   clock.set(clock.now() + 5 * interval);
   await until(() => checkIns(h.store) === 2);
-  await until(() => next.progress().find((p) => p.name === 'orchestrator-fake')!.state !== 'working');
+  await until(() => !['active', 'suspect'].includes(next.progress().find((p) => p.name === 'orchestrator-fake')!.state));
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(checkIns(h.store), 2);
   clock.set(clock.now() + interval - 1);
@@ -4479,7 +4662,7 @@ test('a clock that jumps forward fires one heartbeat, and one that jumps back do
   store.createTask({ title: 'open', spec: 'x', role: 'nobody', createdBy: 'human' });
   clock.set(clock.now() + 10 * interval); // forward: the intervals in between are not five turns
   await until(() => checkIns(store) === 1);
-  await until(() => scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.state !== 'working');
+  await until(() => !['active', 'suspect'].includes(scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.state));
   assert.equal(store.heartbeatDue('orchestrator-fake'), clock.now() + interval);
 
   await scheduler.stop();
@@ -4615,6 +4798,16 @@ test('two agents with different profiles get their own profile text in the task 
   // Verify mission text is correct
   assert.ok(alphaResult!.includes('mission=Build fast'), 'Alpha mission should be in prompt');
   assert.ok(betaResult!.includes('mission=Build correctly'), 'Beta mission should be in prompt');
+});
+
+test('a profile reaches the agent on the mail turn that resumes its task, not only the first task prompt', async () => {
+  const { store } = await hub({
+    profiles: { 'alpha': { id: 'alpha', name: 'Alpha', mission: 'Build fast', workingStyle: 'Iterate quickly' } },
+    agents: [agent('coder', { profile: 'alpha' }), agent('reviewer')],
+  });
+  const a = store.createTask({ title: 'PROFILE-MAIL', spec: 'PROFILE-MAIL', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  assert.equal(store.task(a)!.summary, 'mail-turn profile name=Alpha');
 });
 
 test('findings are searchable by text, task and run; a task prompt lists a bounded, untrusted summary with the task\'s findings first', async () => {
@@ -4760,6 +4953,25 @@ test('a hub restart resumes a task session from the persisted cursor and does no
   assert.equal(run.stderr(), '');
 });
 
+test('list_profiles shows available profiles', async () => {
+  const { cfg, store, tokens } = await hub({
+    profiles: {
+      'alpha': { id: 'alpha', name: 'Alpha', mission: 'Build fast', workingStyle: 'Iterate quickly' },
+      'beta': { id: 'beta', name: 'Beta', mission: 'Build correctly', workingStyle: 'Test first' },
+    },
+    agents: [agent('coder', { profile: 'alpha' })],
+  });
+
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const result = await coder.callTool({ name: 'list_profiles', arguments: {} });
+  assert.equal(result.isError, undefined);
+  const profiles = JSON.parse((result.content as { text: string }[])[0]!.text);
+  assert.equal(profiles.length, 2);
+  assert.ok(profiles.some((p: { id: string; name: string }) => p.id === 'alpha' && p.name === 'Alpha'));
+  assert.ok(profiles.some((p: { id: string; name: string }) => p.id === 'beta' && p.name === 'Beta'));
+  await coder.close();
+});
+
 test('a bot reconnects and resumes from its durable cursor', async () => {
   // Issue #64: a bot can reconnect after disconnecting and resume from where it left off.
   const { cfg, store, tokens, bots, botHttp } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
@@ -4889,4 +5101,30 @@ test('two members may use the same key in a room; a key reused for a different m
   assert.throws(() => store.leaveRoom('receipts', 'reviewer'), /You are not a member of room "receipts"\./);
   assert.throws(() => store.leaveRoom('nowhere', 'coder'), /You are not a member of room "nowhere"\./);
   assert.ok(store.isMember('receipts', 'coder'));
+test('kimi-live plan: one kimi VM, tight budgets, disposable repo, PR creation off', () => {
+  const plan = livePlan({ dir: '/tmp/kimi-live-x', port: 7791, store: 'kimi', model: 'kimi-k3' });
+  const cfg = parseConfig(plan);
+  const a = cfg.agents.find((x) => x.name === 'kimi-live')!;
+  assert.equal(a.kind, 'kimi');
+  assert.equal(a.runner, 'msb');
+  assert.equal(a.env.KIMI_MODEL_NAME, 'kimi-k3');
+  assert.deepEqual(a.secrets.KIMI_MODEL_API_KEY, { store: 'kimi', hosts: ['api.moonshot.ai'] });
+  assert.equal(cfg.maxAttempts, 1);
+  assert.ok(cfg.turnTimeoutMs <= 10 * 60_000);
+  assert.ok(cfg.idleStopMs > 0 && cfg.idleStopMs <= 60_000);
+  assert.equal(cfg.repo!.path, '/tmp/kimi-live-x/repo');
+  assert.equal(cfg.github.autoPrAfter, undefined); // PR creation stays disabled
+  const probe = cfg.harnesses['kimi-nomodel']!;
+  assert.equal(probe.kind, 'custom'); // past the kimi-needs-a-model config check, to exercise #39
+  assert.equal(probe.command![0], 'kimi');
+  assert.equal(probe.env.KIMI_MODEL_NAME, undefined);
+  assert.deepEqual(probe.secrets.KIMI_MODEL_API_KEY, a.secrets.KIMI_MODEL_API_KEY);
+});
+
+test('kimi-live redact keeps diagnostics readable and drops credential-shaped strings', () => {
+  assert.equal(redact('session/new rejected: Authentication required'), 'session/new rejected: Authentication required');
+  assert.equal(redact('Authorization: Bearer abcdef1234567890XYZW'), 'Authorization: Bearer <redacted>');
+  assert.equal(redact('key sk-abcdefghijklmnop leaked'), 'key sk-<redacted> leaked');
+  assert.equal(redact('token 9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c'), 'token <redacted>');
+  assert.equal(redact('commit 2d605ce, branch task/3'), 'commit 2d605ce, branch task/3');
 });

@@ -11,6 +11,8 @@ export const Heartbeat = z.object({
   intervalMinutes: z.number().int().min(1),
   /** What such a turn is for, in one line: it becomes the prompt once turns are scheduled. */
   purpose: z.string().min(1).max(500),
+  /** Heartbeat turns this hub run may spend on the agent; 0, the default, is no limit. */
+  maxTurnsPerRun: z.number().int().min(0).default(0),
   /** No heartbeat turn starts between these clock times; the next one waits until `to`. */
   quietHours: z.object({ from: Clock, to: Clock }).strict().optional(),
   /** An IANA zone such as "Europe/Paris" that quiet hours are read in. The host's zone when omitted. */
