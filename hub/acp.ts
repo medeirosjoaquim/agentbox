@@ -13,16 +13,15 @@ export interface AgentChannel {
   exited: boolean;
   onText: (text: string) => void;
   onBreak: () => void;
-  /** Called when the agent starts or updates a tool call, with its title when it has one. */
-  onToolCall: (title: string) => void;
   initialize(): Promise<void>;
   newSession(): Promise<string>;
   /** Reopen an earlier session. Returns false if the agent no longer has it. */
   reopen(sessionId: string): Promise<boolean>;
   /** `requestId` is for durable workers: the same ID always gets the same run. Returns the stop reason. */
   prompt(text: string, timeoutMs: number, requestId?: string): Promise<string>;
-  /** ACP agents only: bring a text into the prompt in flight. */
+  /** ACP agents only: bring a text into the prompt in flight. `toolRunning`: a tool call is open, so silence is work. */
   steer?(text: string): Promise<void>;
+  toolRunning?: boolean;
   kill(): void;
   /** Durable workers only: after `initialize`, the runs the storage holds that no turn finished, and how to end them. */
   unfinished?: number;
@@ -44,7 +43,10 @@ export class AcpAgent implements AgentChannel {
   onText: (text: string) => void = () => {};
   /** Called when the agent does something else than write, so later text is a new message. */
   onBreak: () => void = () => {};
-  onToolCall: (title: string) => void = () => {};
+  /** When the agent last said anything to the hub, whether text, a tool update or a request. */
+  lastActivity = Date.now();
+  /** A tool call is running: an agent may be quiet for a long while then, which alone is not a stall. */
+  toolRunning = false;
   private messageId: unknown;
 
   private hub: { url: string; token: string };
@@ -94,6 +96,8 @@ export class AcpAgent implements AgentChannel {
   private receive(line: string) {
     let m: Json;
     try { m = JSON.parse(line); } catch { return; } // stray log line
+    if (m.method) this.lastActivity = Date.now();
+    const toolStatus = (u: Json) => (typeof u?.status === 'string' ? u.status : u?.status?.status);
     if (m.method === 'session/update') {
       const u = m.params?.update;
       if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') {
@@ -101,8 +105,9 @@ export class AcpAgent implements AgentChannel {
         this.messageId = u.messageId;
         this.onText(u.content.text);
       } else if (['agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan'].includes(u?.sessionUpdate)) {
+        if (u.sessionUpdate === 'tool_call') this.toolRunning = true;
+        if (u.sessionUpdate === 'tool_call_update' && ['completed', 'failed'].includes(toolStatus(u))) this.toolRunning = false;
         this.onBreak();
-        if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') this.onToolCall(typeof u.title === 'string' ? u.title : typeof u.kind === 'string' ? u.kind : 'tool');
       }
     } else if (m.method === 'session/request_permission') {
       // The VM is the boundary, so approve once. Never pick "always".

@@ -1,7 +1,8 @@
 import { ensureVm, listVms, removeVm } from './agents.ts';
-import { CONFIG_PATH, loadConfig, budgetLimits } from './config.ts';
+import { CONFIG_PATH, budgetLimits, loadConfig, profileSummaries } from './config.ts';
 import { duration, oneLine } from './format.ts';
 import { fileURLToPath } from 'node:url';
+import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { restoreSpawned } from './fleet.ts';
@@ -10,6 +11,7 @@ import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
+import { exportRunJson } from './export.ts';
 import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
 import { isKeyed, missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
 import { Store, type WorkerState } from './store.ts';
@@ -30,6 +32,7 @@ const USAGE = `usage:
 
   add <role> <title> <spec> [dep,dep]   queue a task
   status                                list tasks, with what each one cost and why one is not running
+  profiles                              the profiles an agent can be given: id, name, mission
   log                                   recent messages
   inbox                                 messages addressed to you
   notes                                 the notes board: id, author, title
@@ -50,6 +53,7 @@ const USAGE = `usage:
   run decide <id> <answer>              answer the step that waits for you
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
   run cancel <id>                       stop a run
+  run export <id> [file]               a redacted export of the run, as JSON: no message bodies or secrets
   pr <id> [--allow-workflows]           push a finished task and open a PR`;
 
 const cfg = loadConfig(CONFIG_PATH);
@@ -255,6 +259,12 @@ switch (cmd) {
     for (const t of open) {
       for (const line of store.blockers(t, ctx!)) console.log(`#${t.id} blocked_by: ${printable(line)}`);
     }
+    const activity = new Map(store.activity().map((a) => [a.name, a]));
+    console.table(cfg.agents.map(({ name }) => {
+      const a = activity.get(name);
+      const at = a?.last_activity_at == null ? 'unknown' : new Date(a.last_activity_at).toLocaleString();
+      return { agent: name, last_activity: at, last_progress: printable(a?.last_progress ?? 'unknown') };
+    }));
     break;
   }
   case 'log':
@@ -262,6 +272,10 @@ switch (cmd) {
     break;
   case 'inbox':
     showInbox();
+    break;
+  case 'profiles':
+    if (!Object.keys(cfg.profiles).length) console.log('No profiles in the config. Add them under "profiles" to give agents a mission besides their role.');
+    console.table(profileSummaries(cfg));
     break;
   case 'notes': {
     const notes = store.noteTitles();
@@ -354,7 +368,15 @@ switch (cmd) {
       break;
     }
     if (action === 'cancel') { await cancelRun(store, cfg, one().id); console.log(`run ${id} cancelled.`); break; }
-    if (!['retry', 'decide', 'cancel'].includes(action ?? '')) die(Number.isInteger(shown) ? `No run ${action}` : USAGE);
+    if (action === 'export') {
+      const text = exportRunJson(store, one().id);
+      const file = rest[0];
+      if (!file) { process.stdout.write(text); break; }
+      writeFileSync(file, text, { mode: 0o600 });
+      console.log(`Run ${id} exported to ${file}: structure, times and counts only.`);
+      break;
+    }
+    if (!['retry', 'decide', 'cancel', 'export'].includes(action ?? '')) die(Number.isInteger(shown) ? `No run ${action}` : USAGE);
     one(); // a command with a run that is not there
     break;
   }
