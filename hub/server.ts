@@ -8,6 +8,7 @@ import type { Fleet } from './fleet.ts';
 import { notify } from './notify.ts';
 import { UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
+import { cancelRun, retryRun, reviseRun, runView, runsSummary, startRun, StepInput } from './runs.ts';
 import type { Scheduler } from './scheduler.ts';
 import { NOTE_LIMITS, type Store } from './store.ts';
 import type { Tokens } from './tokens.ts';
@@ -144,6 +145,8 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
       id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
       depends_on: store.dependencies(t.id).map((d) => d.id),
     })),
+    runs: runsSummary(store).filter((r) => r.status !== 'done' && r.status !== 'cancelled').map(({ id, goal, status, current, blockers, next_action }) =>
+      ({ id, goal, status, current, blockers, next_action })),
   }));
 
   mcp.registerTool('create_task', {
@@ -183,6 +186,41 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
       const text = scheduler.output(name);
       if (text === undefined) throw new Error(`No agent "${name}".`);
       return text || '(nothing yet)';
+    }));
+
+  // --- goal runs: a plan of steps that the hub carries along, whatever happens to your session ---
+  const step = StepInput;
+  mcp.registerTool('start_run', {
+    description: 'Plan a goal as steps the hub runs in order, each as a task for a role, until the goal is done or a step fails. ' +
+      'It survives restarts and your own session: status and get_run show it. Kinds: work and review (spec + role), decision (question for the human), ' +
+      'timer (wait_seconds). A failed review gets up to max_fixes fix tasks before it fails. depends_on names step numbers that must be done first.',
+    inputSchema: { goal: z.string().min(1).max(4000), steps: z.array(step).min(1).max(20) },
+  }, ({ goal, steps }) => attempt(() => runView(store, store.getRun(startRun(store, goal, steps, me.name))!)));
+
+  mcp.registerTool('revise_run', {
+    description: 'Replace the steps of a run that have not started with a new plan. Steps underway or finished stay. New steps may build on them by number.',
+    inputSchema: { id, steps: z.array(step).min(1).max(20) },
+  }, ({ id, steps }) => attempt(() => { reviseRun(store, id, steps); return runView(store, store.getRun(id)!); }));
+
+  mcp.registerTool('get_run', { description: 'One run: every step with its task and result, what is current, what blocks it and the next action.', inputSchema: { id } },
+  ({ id }) => attempt(() => {
+    const run = store.getRun(id);
+    if (!run) throw new Error(`No run ${id}.`);
+    return runView(store, run);
+  }));
+
+  mcp.registerTool('retry_run', {
+    description: 'Queue a failed step\'s task again (all failed steps without a step number) and let what waited on it start.',
+    inputSchema: { id, step: z.number().int().optional() },
+  }, ({ id, step }) => attempt(() => { retryRun(store, cfg, id, step); return runView(store, store.getRun(id)!); }));
+
+  mcp.registerTool('cancel_run', { description: 'Stop a run for good: its open tasks are cancelled and its other unfinished steps marked cancelled.', inputSchema: { id } },
+    ({ id }) => attempt(async () => {
+      await cancelRun(store, cfg, id, async (taskId, reason) => {
+        const t = store.task(taskId);
+        if (t && t.status !== 'done' && t.status !== 'failed') await scheduler.cancel(taskId, reason);
+      });
+      return runView(store, store.getRun(id)!);
     }));
 }
 
