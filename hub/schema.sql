@@ -163,10 +163,12 @@ CREATE TABLE IF NOT EXISTS requests (
 );
 
 -- When each agent's next heartbeat turn is due, in ms. Survives a restart, so a hub that was down does not fire
--- one per interval it missed (#67).
+-- one per interval it missed (#67). `last_run` and `occurrences` track opt-in heartbeat turns for non-lead agents.
 CREATE TABLE IF NOT EXISTS heartbeats (
   name TEXT PRIMARY KEY,
-  due_at INTEGER NOT NULL
+  due_at INTEGER NOT NULL,
+  last_run INTEGER,
+  occurrences INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS spawned (

@@ -174,7 +174,7 @@ export class Store {
 
   // --- heartbeats ---
   heartbeatDue(name: string) { return this.get<{ due_at: number }>('SELECT due_at FROM heartbeats WHERE name = ?', name)?.due_at ?? null; }
-  setHeartbeatDue(name: string, at: number) { this.run('INSERT OR REPLACE INTO heartbeats (name, due_at) VALUES (?, ?)', name, at); }
+  setHeartbeatDue(name: string, at: number) { this.run('INSERT INTO heartbeats (name, due_at) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET due_at = excluded.due_at', name, at); }
   /** The agent is gone for good: drop its due time, so a name is never held by a stale row. */
   removeHeartbeatDue(name: string) { this.run('DELETE FROM heartbeats WHERE name = ?', name); }
 
@@ -202,6 +202,19 @@ export class Store {
   turnFreeAt(name: string, max: number) {
     return this.get<{ t: number }>(`SELECT started_at + 3600 t FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600
       ORDER BY started_at DESC LIMIT 1 OFFSET ?`, name, max - 1)?.t;
+  }
+
+  // --- heartbeats (opt-in turn tracking) ---
+  /** The persisted heartbeat state of `name`, or null before its first turn. `due_at` is ms. */
+  heartbeatOf(name: string) {
+    return this.get<{ due_at: number | null; last_run: number | null; occurrences: number }>(
+      'SELECT due_at, last_run, occurrences FROM heartbeats WHERE name = ?', name);
+  }
+  /** Record that `name`'s heartbeat ran at `now` (ms): advance the schedule and count one occurrence. */
+  recordHeartbeatRun(name: string, now: number, dueAt: number) {
+    this.run(`INSERT INTO heartbeats (name, due_at, last_run, occurrences)
+      VALUES (?, ?, ?, 1) ON CONFLICT(name) DO UPDATE SET due_at = excluded.due_at, last_run = excluded.last_run, occurrences = occurrences + 1`,
+      name, dueAt, now);
   }
 
   // --- secrets ---
