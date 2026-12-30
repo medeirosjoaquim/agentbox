@@ -64,21 +64,29 @@ const zoneTime = (ms: number, tz?: string) => {
 
 /**
  * When the next heartbeat turn of `a` would be due, counting from `now`; null without a `heartbeat`.
- * A due time inside the quiet hours moves to their end. In memory only: nothing is scheduled yet (1/3 of #67).
+ * A due time inside the quiet hours moves to their end. If the end falls in a DST skipped hour,
+ * it moves to the first valid local time after the jump. In memory only: nothing is scheduled yet (1/3 of #67).
  */
 export function nextHeartbeat(a: AgentConfig, now = Date.now()): number | null {
   const h = a.heartbeat;
   if (!h) return null;
-  let due = now + h.intervalMinutes * 60_000;
-  if (h.quietHours) {
-    const from = clock(h.quietHours.from);
-    const to = clock(h.quietHours.to);
-    const local = zoneTime(due, h.timezone).minutes;
-    // Quiet from `from` up to, not including, `to`; a window that passes midnight wraps.
-    const inside = from < to ? local >= from && local < to : local >= from || local < to;
-    if (inside) due += ((to - local + 1440) % 1440) * 60_000;
+  const due = now + h.intervalMinutes * 60_000;
+  if (!h.quietHours) return due;
+  const from = clock(h.quietHours.from);
+  const to = clock(h.quietHours.to);
+  const mins = (d: number) => zoneTime(d, h.timezone).minutes;
+  const inside = (m: number) => from === to ? true : (from < to ? (m >= from && m < to) : (m >= from || m < to));
+  if (!inside(mins(due))) return due;
+  let c = due + ((to - mins(due) + 1440) % 1440) * 60_000;
+  if (from === to && c <= due) c += 1440 * 60_000;
+  if (mins(c) === to) return c;
+  // DST gap: step forward minute by minute until outside the window, up to 180 times.
+  let s = due;
+  for (let i = 0; i < 180; i++) {
+    s += 60_000;
+    if (!inside(mins(s))) return s;
   }
-  return due;
+  return c;
 }
 
 /** For `status`: "next heartbeat at HH:MM" in the heartbeat's zone, or "disabled". */

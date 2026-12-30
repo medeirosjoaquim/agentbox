@@ -2286,6 +2286,48 @@ test('heartbeat: status shows the next due time in the configured zone, or disab
   store.close();
 });
 
+test('heartbeat: whole-day quiet hours (from equal to) pin the next due time to the end of the window the next day', () => {
+  const h = (extra: object, now: string) => nextHeartbeat(parseConfig({ agents: [agent('triage', { heartbeat: heartbeat(extra) })] }).agents[0]!, at(now));
+  // When from == to, the quiet window covers the whole day. The next due time is the end of that window the next day.
+  // In UTC: from '00:00' to '00:00' means the entire day is quiet, so due is 00:00 the next day.
+  assert.equal(h({ quietHours: { from: '00:00', to: '00:00' }, timezone: 'UTC' }, '2025-01-10T10:00:00Z'), at('2025-01-11T00:00:00Z'));
+  // In a non-UTC zone: 10:00 UTC is 11:00 in Europe/Paris (winter). from '00:00' to '00:00' means whole day quiet.
+  // Due is 10:30 UTC = 11:30 Paris, which is inside the whole-day window, so it waits until 00:00 Paris = 23:00 UTC.
+  assert.equal(h({ quietHours: { from: '00:00', to: '00:00' }, timezone: 'Europe/Paris' }, '2025-01-10T10:00:00Z'), at('2025-01-10T23:00:00Z'));
+});
+
+test('heartbeat: quiet hours across a DST jump move the due time to the first valid local time', () => {
+  const h = (extra: object, now: string) => nextHeartbeat(parseConfig({ agents: [agent('triage', { heartbeat: heartbeat(extra) })] }).agents[0]!, at(now));
+  // Spring forward in Europe/Paris: 2025-03-30 02:00 -> 03:00 (clocks jump from 01:59 to 03:00).
+  // Quiet hours 00:30-02:30, now 2025-03-29T23:00Z (00:00 local before DST), interval 30 min.
+  // Due 23:30Z = 00:30 local (before DST), inside the quiet window.
+  // c = due + ((02:30 - 00:30 + 1440) % 1440) * 60000 = 23:30Z + 120 min = 01:30Z = 02:30 local.
+  // But 02:30 local on jump day is skipped (01:59 -> 03:00), so mins(c) is not 02:30.
+  // DST gap: step forward from due (23:30Z) until outside the window.
+  // 23:31, 23:32, ..., 00:59, then 01:00 (after jump = 03:00 local).
+  // At 03:00 local, inside(03:00) is false (03:00 >= 02:30), so we return 01:00Z.
+  assert.equal(h({ quietHours: { from: '00:30', to: '02:30' }, timezone: 'Europe/Paris' }, '2025-03-29T23:00:00Z'), at('2025-03-30T01:00:00Z'));
+  // Quiet hours 01:00-04:00: now 2025-03-30T00:40Z (01:40 local before DST), interval 30 min.
+  // Due 01:10Z = 02:10 local (before DST), inside quiet hours.
+  // c = due + ((04:00 - 02:10 + 1440) % 1440) * 60000 = 01:10Z + 110 min = 03:00Z = 05:00 local.
+  // But 04:00 local on jump day is 02:00Z, not 03:00Z. The arithmetic gives 05:00 local.
+  // So mins(c) is not 04:00. DST gap: step forward from due (01:10Z) until outside the window.
+  // 01:11, 01:12, ..., 01:59, then 02:00 (after jump = 04:00 local).
+  // At 04:00 local, inside(04:00) is false (04:00 >= 04:00), so we return 02:00Z.
+  assert.equal(h({ quietHours: { from: '01:00', to: '04:00' }, timezone: 'Europe/Paris' }, '2025-03-30T00:40:00Z'), at('2025-03-30T02:00:00Z'));
+});
+
+test('heartbeat: a window end inside a DST repeated hour (fall back) keeps the earlier local time', () => {
+  const h = (extra: object, now: string) => nextHeartbeat(parseConfig({ agents: [agent('triage', { heartbeat: heartbeat(extra) })] }).agents[0]!, at(now));
+  // Fall back in Europe/Paris: 2025-10-26 02:00 -> 01:00 (clocks repeat 02:00-02:59, not 01:00-01:59).
+  // Quiet hours 01:00-02:30, now 2025-10-25T23:20Z (01:20 CEST), interval 30 min.
+  // Due 23:50Z = 01:50 CEST (before fall back), inside quiet hours.
+  // End of window is 02:30 local, which is in the repeated hour (02:00-02:59 occurs twice).
+  // The code keeps the earlier local time (first occurrence, before fall back = CEST).
+  // 02:30 CEST on 2025-10-26 = 00:30Z on 2025-10-26.
+  assert.equal(h({ quietHours: { from: '01:00', to: '02:30' }, timezone: 'Europe/Paris' }, '2025-10-25T23:20:00Z'), at('2025-10-26T00:30:00Z'));
+});
+
 // --- goal runs (hub/runs.ts) ---
 const runners = { ...led, agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('reviewer')] };
 const leadClient = async (cfg: { port: number }, tokens: Tokens) => {
