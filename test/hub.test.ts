@@ -835,13 +835,16 @@ test('a service bot subscribes over the loopback endpoint, receives a request an
   // A bot connects with its token and reads its inbox.
   const token = bots.get('reporter')!.token;
   const bot = await botClient((botHttp.address() as AddressInfo).port, token);
-  const inbox = await bot.callTool({ name: 'subscribe', arguments: {} });
+  // Subscribed to the room: taken through the claim-aware path, so nothing of it is left for a turn.
+  const inbox = await bot.callTool({ name: 'subscribe', arguments: { task_id: task } });
   assert.equal(inbox.isError, undefined);
   const mail = JSON.parse((inbox.content as { text: string }[])[0]!.text);
   assert.equal(mail.length, 1);
   assert.equal(mail[0].id, askId);
   assert.equal(mail[0].from, 'coder');
   assert.equal(mail[0].task_id, task);
+  assert.equal(store.hasUnread('reporter'), false);
+  assert.equal(store.message(askId)!.read_at !== null, true);
 
   // The bot replies in-thread: reply_to names the request, so the reply is linked to the task.
   const reply = await bot.callTool({ name: 'reply', arguments: { to: 'coder', body: 'RESULT', reply_to: mail[0].id } });
@@ -3083,4 +3086,38 @@ test('finding supersedes links are stored and readable', async () => {
   const f = store.finding(sup)!;
   assert.equal(f.supersedes, old);
   assert.equal(store.finding(old)!.supersedes, null);
+});
+
+test('a service bot reading a room leaves claimed messages to the live turn, claims what it takes, and marks urgent ones delivered', () => {
+  const store = new Store(join(mkdtempSync(join(tmpdir(), 'bot-claim-')), 'hub.db'));
+  after(() => store.close());
+  const task = store.createTask({ title: 'build', spec: 's', role: 'coder', createdBy: 'human' });
+  const claimed = store.send({ from: 'human', to: 'reporter', body: 'a turn of the reporter has this', taskId: task });
+  const free = store.send({ from: 'coder', to: 'reporter', body: 'for the bot', taskId: task });
+  const urgent = store.send({ from: 'coder', to: 'reporter', body: 'urgent!', taskId: task, urgent: true });
+  const other = store.send({ from: 'coder', to: 'reporter', body: 'another room', taskId: null });
+  const turn = store.recordTurn('reporter');
+  const held = store.takeUnread('reporter', turn);
+  assert.deepEqual(held.map((m) => m.id), [claimed]); // claimed by the turn, not read
+
+  // subscribe(task): the claimed message is skipped; the rest of the room is taken, claimed under a bot turn and read.
+  const before = store.turnsLastHour('reporter');
+  const got = store.takeUnreadForTask('reporter', task);
+  assert.deepEqual(got.map((m) => m.id), [free, urgent]);
+  assert.ok(got.every((m) => m.read_at !== null && m.delivery_id));
+  assert.equal(store.turnsLastHour('reporter'), before + 1);
+  const botTurn = turn + 1; // recorded for the bot right after the reporter's turn
+  assert.deepEqual(store.claims('reporter', turn).map((c) => c.message_id), [claimed]); // the turn's own claim is untouched
+  const botClaims = [free, urgent].map((id) => store.claims('reporter', botTurn).find((c) => c.message_id === id));
+  assert.ok(botClaims.every((c) => c && c.delivery_id));
+  // Urgent messages record when they reached the bot, as they do for a turn or the human.
+  const delivered = (id: number) => store.recentMessages().find((m) => m.id === id)!.delivered_ms !== null;
+  assert.deepEqual([claimed, free, urgent, other].map(delivered), [false, true, true, false]);
+  assert.deepEqual(store.takeUnreadForTask('reporter', task), []);
+
+  // What the bot took is not handed to a turn again; the claimed one still is, once that turn fails.
+  assert.deepEqual(store.takeUnread('reporter', store.recordTurn('reporter')).map((m) => m.id), [other]);
+  store.markUnread([claimed]);
+  assert.deepEqual(store.takeUnread('reporter', store.recordTurn('reporter')).map((m) => m.id), [claimed]);
+  assert.equal(store.hasUnread('reporter'), false);
 });

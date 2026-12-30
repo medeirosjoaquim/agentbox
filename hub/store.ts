@@ -472,15 +472,19 @@ export class Store {
     }
     return this.tx(() => this.all<{ id: number }>(`SELECT m.id FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id) ORDER BY m.id`, to)
-      .map(({ id }) => {
-        // A message put back keeps the id it was delivered under, so a repeated delivery can be told apart from a new one.
-        this.run('UPDATE messages SET delivery_id = coalesce(delivery_id, ?) WHERE id = ?', randomUUID(), id);
-        if (this.get('SELECT 1 FROM messages WHERE id = ? AND urgent = 1', id)) this.delivered(id);
-        const row = this.get<Message & { delivery_id: string }>('SELECT * FROM messages WHERE id = ?', id)!;
-        const { delivery_id, ...message } = row;
-        this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?)', to, turn, id, delivery_id, Date.now());
-        return { ...message, delivery_id };
-      }));
+      .map(({ id }) => this.claimMessage(to, turn, id)));
+  }
+  /**
+   * Claims message `id` for `to` under `turn`, inside the caller's transaction: the message keeps the delivery id it was
+   * first delivered under, an urgent one records when it reached the reader, and the claim row names the turn that holds it.
+   */
+  private claimMessage(to: string, turn: number, id: number): Delivery {
+    // A message put back keeps the id it was delivered under, so a repeated delivery can be told apart from a new one.
+    this.run('UPDATE messages SET delivery_id = coalesce(delivery_id, ?) WHERE id = ?', randomUUID(), id);
+    if (this.get('SELECT 1 FROM messages WHERE id = ? AND urgent = 1', id)) this.delivered(id);
+    const { delivery_id, ...message } = this.get<Message & { delivery_id: string }>('SELECT * FROM messages WHERE id = ?', id)!;
+    this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?)', to, turn, id, delivery_id, Date.now());
+    return { ...message, delivery_id };
   }
   /** What `to` holds under `turn`, oldest message first. */
   claims(to: string, turn: number) {
@@ -500,12 +504,21 @@ export class Store {
    */
   recoverClaims() { return Number(this.run('DELETE FROM claims').changes); }
 
-  /** Take only the unread messages of one room (task). Other rooms stay unread. */
+  /**
+   * A service bot reading one room (task): only that room's unread messages, other rooms stay unread. Claim-aware like a turn:
+   * a message a live turn has claimed is left to it, and what the bot takes is claimed under a turn recorded for the bot
+   * and read at once, so no turn is handed it again. An urgent message records when it reached the bot.
+   */
   takeUnreadForTask(to: string, taskId: number, then?: (mail: Message[]) => void) {
     return this.tx(() => {
-      const mail = this.all<Message>(
-        'UPDATE messages SET read_at = unixepoch() WHERE recipient = ? AND read_at IS NULL AND task_id = ? RETURNING *', to, taskId)
-        .sort((a, b) => a.id - b.id);
+      const turn = Number(this.run('INSERT INTO turns (agent) VALUES (?)', to).lastInsertRowid);
+      const mail = this.all<{ id: number }>(`SELECT m.id FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL AND m.task_id = ?
+        AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id) ORDER BY m.id`, to, taskId)
+        .map(({ id }) => {
+          const { delivery_id: _, ...message } = this.claimMessage(to, turn, id);
+          return message as Message;
+        });
+      for (const m of mail) this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', m.id);
       then?.(mail);
       return mail;
     });
