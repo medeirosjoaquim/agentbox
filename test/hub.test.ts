@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -2904,6 +2905,438 @@ test('a second done with uncommitted changes goes through, and the human and the
   assert.match(toHuman(store)[0]![1]!, new RegExp(`${warning}\n\\?\\? late\\.txt\n`));
   assert.deepEqual(firstLines(toHuman(store)), [warning]);
   assert.deepEqual(firstLines(toLead(store)), [warning, `Task ${a} "insist" done by coder: finished anyway`]);
+});
+
+// --- The human runs the team: CLI and own MCP client, through the running hub ---
+
+const CLI = fileURLToPath(new URL('../hub/cli.ts', import.meta.url));
+const MCP = fileURLToPath(new URL('../hub/mcp.ts', import.meta.url));
+const stateOf = (scheduler: Scheduler, name: string) => scheduler.progress().find((p) => p.name === name)!.state;
+/** The CLI, run to its end with this config, while the hub in this process keeps running. */
+function cliWith(config: string) {
+  return (...args: string[]) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+    const p = spawn(process.execPath, [CLI, ...args], { env: { ...process.env as Record<string, string>, HUB_CONFIG: config } });
+    let stdout = '', stderr = '';
+    p.stdout.on('data', (d) => { stdout += d; });
+    p.stderr.on('data', (d) => { stderr += d; });
+    p.on('close', (code) => resolve({ code, stdout, stderr }));
+  });
+}
+/** The human's own MCP client, on stdio, with this config. `call` returns the first text and whether it is an error. */
+async function humanClient(config: string) {
+  const c = new Client({ name: 'human', version: '0' });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [MCP], stderr: 'ignore',
+    env: { ...process.env as Record<string, string>, HUB_CONFIG: config } }));
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const r = await c.callTool({ name, arguments: args });
+    return { text: (r.content as { text: string }[])[0]!.text, error: !!r.isError };
+  };
+  return { call, names: async () => (await c.listTools()).tools.map((t) => t.name), close: () => c.close() };
+}
+/** Idle, or asleep because a cancel killed its process: either way it has no turn. */
+const resting = (scheduler: Scheduler, name: string) => ['idle', 'asleep'].includes(stateOf(scheduler, name));
+/** A team without an orchestrator: one coder from the config, and harnesses to spawn more from. */
+const solo = { harnesses: led.harnesses, agents: [agent('coder')] };
+/** A hub with its config also in a file, for the CLI and the MCP client. */
+async function filedHub(conf: Record<string, unknown>) {
+  const dir = mkdtempSync(join(tmpdir(), 'filed-'));
+  const file = join(dir, 'c.json');
+  writeFileSync(file, JSON.stringify(conf));
+  const h = await hub({ ...conf, db: join(dir, "hub.db") });
+  return { ...h, file, cli: cliWith(file) };
+}
+
+test('from the CLI: spawn, inspect readiness, pin work, steer, cancel, drain and remove an idle worker', async () => {
+  const { store, cfg, tokens, scheduler, cli } = await filedHub({ ...solo, port: port++, maxSpawned: 3 });
+  const ok = (r: { code: number | null; stdout: string; stderr: string }) => { assert.equal(r.code, 0, r.stderr); return r.stdout; };
+
+  // Spawn returns the name at once; readiness is a separate look, or waited for.
+  assert.match(ok(await cli('spawn', 'fake', 'coder')), /^coder-1: being created\. Run `agents` to see when it is ready\.\n$/);
+  assert.match(ok(await cli('spawn', 'fake', 'coder', '--wait')), /^coder-2: (idle|asleep)\n$/);
+  const list = ok(await cli('agents'));
+  assert.match(list, /coder-1/); assert.match(list, /coder-2/); assert.match(list, /Spawned agents: 2 of 3\./);
+
+  // Pin work to one agent, even by a name the hub gave it: only that agent takes it, and it owns it.
+  const queued = ok(await cli('add', 'coder', 'fix', 'LEAD-', '--agent', 'coder-1'));
+  const id = Number(/task (\d+)/.exec(queued)![1]);
+  assert.equal(store.task(id)!.assignee, 'coder-1');
+  await until(() => store.task(id)!.status === 'done');
+  assert.equal(store.task(id)!.owner, 'coder-1');
+  assert.equal(store.task(id)!.summary, 'ok');
+
+  // Guidance reaches the agent, and is told apart from what the orchestrator says.
+  assert.match(ok(await cli('send', 'coder-2', 'the login must go first')), /^Sent to coder-2\.\n$/);
+  await until(() => !store.hasUnread('coder-2'));
+
+  // Cancel interrupts a hung agent; the task is failed as cancelled and what it committed is kept.
+  const hung = store.createTask({ title: 'hang', spec: 'HANG', role: 'coder', assignee: 'coder-2', createdBy: 'human' });
+  await until(() => store.task(hung)!.prepared === 1);
+  assert.equal(ok(await cli('cancel', String(hung), 'too slow')), `Task ${hung} cancelled.\n`);
+  assert.equal(store.task(hung)!.status, 'failed');
+  assert.equal(store.task(hung)!.summary, 'Cancelled: too slow');
+
+  // Drain: it takes no new work after this. It was idle, so it is paused at once.
+  assert.equal(ok(await cli('drain', 'coder-2')), 'coder-2: paused\n');
+  assert.equal(stateOf(scheduler, 'coder-2'), 'paused');
+  assert.ok(store.isPaused('coder-2'));
+
+  // A busy agent is not removed: its task and name stay its own. Once idle, it goes, and its name is never reused.
+  assert.match(ok(await cli('resume', 'coder-2')), /^coder-2: (idle|asleep)\n$/);
+  const busy = store.createTask({ title: 'busy', spec: 'HANG', role: 'coder', assignee: 'coder-2', createdBy: 'human' });
+  await until(() => stateOf(scheduler, 'coder-2') === 'working');
+  const refused = await cli('remove', 'coder-2');
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, new RegExp(`coder-2 is working on task ${busy}\\. Cancel it first\\.`));
+  assert.equal(store.task(busy)!.owner, 'coder-2');
+  await cli('cancel', String(busy), 'done for today');
+  await until(() => resting(scheduler, 'coder-2'));
+  assert.equal(ok(await cli('remove', 'coder-2')), 'coder-2 removed.\n');
+  assert.deepEqual(store.spawned().map((s) => s.name), ['coder-1']);
+  assert.deepEqual(cfg.agents.map((a) => a.name), ['coder', 'coder-1']);
+  assert.throws(() => tokens.of('coder-2'), /Unknown agent coder-2/);
+  assert.match(ok(await cli('spawn', 'fake', 'coder')), /^coder-3: being created/);
+});
+
+test('from your own MCP client: spawn, inspect, pin, steer, cancel, drain and remove', async () => {
+  const { store, scheduler, file } = await filedHub({ ...solo, port: port++ });
+  const human = await humanClient(file);
+  try {
+  const names = await human.names();
+  for (const t of ['spawn_agent', 'agents', 'pause_agent', 'resume_agent', 'send_message', 'cancel_task', 'drain_agent', 'remove_agent']) assert.ok(names.includes(t), t);
+
+  const made = JSON.parse((await human.call('spawn_agent', { harness: 'fake', role: 'coder', wait: true })).text);
+  assert.equal(made.name, 'coder-1');
+  assert.ok(['idle', 'asleep'].includes(made.state), made.state);
+  const seen = JSON.parse((await human.call('agents')).text);
+  assert.deepEqual(seen.agents.map((a: { name: string; state: string }) => [a.name, a.state]), [['coder', 'asleep'], ['coder-1', made.state]]);
+  assert.deepEqual(seen.capacity, { used: 1, max: 4 });
+  assert.ok(seen.harnesses.some((h: { name: string }) => h.name === 'fake'));
+
+  const queued = JSON.parse((await human.call('add_task', { title: 'fix', spec: 'LEAD-', role: 'coder', agent: 'coder-1' })).text);
+  await until(() => store.task(queued.id)!.status === 'done');
+  assert.equal(store.task(queued.id)!.owner, 'coder-1');
+  assert.match((await human.call('add_task', { title: 'x', spec: 'x', role: 'coder', agent: 'nope' })).text, /No agent "nope" with role "coder"/);
+
+  assert.equal((await human.call('send_message', { to: 'coder-1', body: 'keep the login first' })).text, 'Sent to coder-1.');
+  assert.equal((await human.call('send_message', { to: 'nobody', body: 'x' })).text, 'No agent "nobody".');
+  await until(() => !store.hasUnread('coder-1'));
+
+  const hung = store.createTask({ title: 'hang', spec: 'HANG', role: 'coder', assignee: 'coder-1', createdBy: 'human' });
+  await until(() => store.task(hung)!.prepared === 1);
+  assert.equal((await human.call('cancel_task', { id: hung, reason: 'too slow' })).text, `Task ${hung} cancelled.`);
+  assert.match((await human.call('cancel_task', { id: 99, reason: 'x' })).text, /Task 99 is not open/);
+  await until(() => resting(scheduler, 'coder-1'));
+
+  const drained = JSON.parse((await human.call('drain_agent', { name: 'coder-1' })).text);
+  assert.deepEqual(drained, { name: 'coder-1', state: 'paused' });
+  assert.match((await human.call('drain_agent', { name: 'ghost' })).text, /No agent "ghost"/);
+  await human.call('resume_agent', { name: 'coder-1' });
+  assert.equal((await human.call('remove_agent', { name: 'coder-1' })).text, 'coder-1 removed.');
+  assert.match((await human.call('remove_agent', { name: 'coder' })).text, /not a spawned agent/);
+  assert.deepEqual(store.spawned(), []);
+  } finally { await human.close(); }
+});
+
+test('pause after a turn lets it finish; pause now cuts the turn off without blame, and resume delivers what it read once', async (t) => {
+  const log = t.mock.method(console, 'log', () => {});
+  const { store, scheduler, file } = await filedHub({ ...solo, port: port++, maxAttempts: 1 });
+  const human = await humanClient(file);
+  const lines = () => log.mock.calls.map((c) => String(c.arguments[0]));
+  const coder = () => scheduler.progress().find((p) => p.name === 'coder')!;
+  try {
+    // After its turn: the task is finished as if nothing had happened. Then the agent rests.
+    const calm = store.createTask({ title: 'calm', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
+    await until(() => store.task(calm)!.prepared === 1);
+    assert.match((await human.call('pause_agent', { name: 'coder' })).text, /"state": "paused"/);
+    await until(() => store.task(calm)!.status === 'done');
+    assert.equal(store.task(calm)!.summary, 'ok');
+    await until(() => !scheduler.worker('coder').busy);
+    assert.equal(stateOf(scheduler, 'coder'), 'paused');
+    assert.equal(store.turnsLastHour('coder'), 1);
+    assert.ok(lines().includes('[coder] pausing after its turn'));
+    assert.ok(lines().some((l) => l.startsWith('[coder] turn ended (end_turn)')));
+
+    // Now: the agent has read a message and hangs. The turn is cut off and excused; the message is unread again.
+    await human.call('resume_agent', { name: 'coder' });
+    const stuck = store.createTask({ title: 'stuck', spec: 'INBOX-HANG', role: 'coder', createdBy: 'human' });
+    await until(() => store.task(stuck)!.prepared === 1);
+    store.send({ from: 'human', to: 'coder', body: 'read me twice: once in vain', taskId: null });
+    await until(() => !store.hasUnread('coder')); // read with inbox
+    assert.match((await human.call('pause_agent', { name: 'coder', now: true })).text, /"state": "paused"/);
+    await until(() => !scheduler.worker('coder').busy);
+    assert.equal(store.task(stuck)!.status, 'running');
+    assert.equal(store.task(stuck)!.attempts, 0); // not its fault, so not an attempt
+    assert.ok(store.hasUnread('coder'));
+    assert.equal(coder().last_error, null);
+    assert.equal(coder().unread, true);
+    assert.ok(lines().includes('[coder] paused by the human, its turn cut off'));
+    assert.ok(!lines().some((l) => l.includes('error')));
+    const turns = store.turnsLastHour('coder');
+    await pause(300); // many ticks
+    assert.equal(store.turnsLastHour('coder'), turns); // no turn while paused, however much waits
+    assert.equal(stateOf(scheduler, 'coder'), 'paused');
+
+    // Resume: one turn, with the message, once.
+    assert.match((await human.call('resume_agent', { name: 'coder' })).text, /"unread": true/);
+    await until(() => !store.hasUnread('coder'));
+    await until(() => store.turnsLastHour('coder') === turns + 1);
+    await pause(300);
+    assert.equal(store.turnsLastHour('coder'), turns + 1);
+    assert.equal(store.task(stuck)!.attempts, 0);
+    assert.equal(coder().paused, false);
+    assert.equal(store.isPaused('coder'), false);
+    await scheduler.cancel(stuck, 'enough');
+  } finally { await human.close(); }
+});
+
+test('from the CLI: a paused agent gets no turn and its mail waits; an unknown name is refused', async () => {
+  const { store, scheduler, cli } = await filedHub({ ...solo, port: port++ });
+  const ok = (r: { code: number | null; stdout: string; stderr: string }) => { assert.equal(r.code, 0, r.stderr); return r.stdout; };
+  const turns = store.turnsLastHour('coder');
+  assert.equal(ok(await cli('pause', 'coder')), 'coder: paused\n');
+  assert.equal(stateOf(scheduler, 'coder'), 'paused');
+  ok(await cli('send', 'coder', 'first note'));
+  assert.match(ok(await cli('send', 'coder', 'second note')), /^Sent to coder\. It is paused and reads it once resumed\.\n$/);
+  await pause(300);
+  assert.equal(store.turnsLastHour('coder'), turns);
+  assert.equal(store.recentMessages().filter((m) => m.recipient === 'coder' && m.read_at === null).length, 2);
+  const list = ok(await cli('agents'));
+  assert.match(list, /'coder'\s+│[^\n]*'paused'[^\n]*│\s*true\s+│\s*true\s+│/); // paused, with mail waiting
+  const ghost = await cli('pause', 'ghost');
+  assert.equal(ghost.code, 1);
+  assert.match(ghost.stderr, /No agent "ghost"\./);
+  assert.match(ok(await cli('resume', 'coder')), /^coder: (idle|asleep|working), reading the mail that waited\n$/);
+  await until(() => !store.hasUnread('coder'));
+  await until(() => store.turnsLastHour('coder') === turns + 1);
+  assert.equal(stateOf(scheduler, 'coder') !== 'paused', true);
+});
+
+test('a pause outlives a hub restart, and nothing it was sent is read until it is resumed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'restart-'));
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ ...solo, port: port++, tickMs: 20 }));
+  const store = new Store(join(dir, 'hub.db'));
+  const cli = cliWith(join(dir, 'hub.config.json'));
+  const up = async () => {
+    const run = hubProcess(dir, process.env.PATH!);
+    await until(() => existsSync(join(dir, 'hub.db.operator')) && run.code() === null);
+    return run;
+  };
+  const first = await up();
+  const out = await cli('pause', 'coder');
+  assert.equal(out.code, 0, out.stderr);
+  assert.equal(out.stdout, 'coder: paused\n');
+  const turns = store.turnsLastHour('coder');
+  await cli('send', 'coder', 'wait for me');
+  assert.ok(store.isPaused('coder'));
+  await first.signal('SIGINT');
+
+  // A new hub reads the pause, and the mail is still there, unread.
+  const again = await up();
+  await pause(600); // plenty of ticks
+  assert.equal(store.turnsLastHour('coder'), turns);
+  assert.ok(store.hasUnread('coder'));
+  const agents = await cli('agents');
+  assert.match(agents.stdout, /'coder'\s+│[^\n]*'paused'[^\n]*│\s*true\s+│\s*true\s+│/);
+  const back = await cli('resume', 'coder');
+  assert.equal(back.code, 0, back.stderr);
+  assert.match(back.stdout, /^coder: \w+, reading the mail that waited\n$/);
+  await until(() => store.turnsLastHour('coder') === turns + 1);
+  await until(() => !store.hasUnread('coder'));
+  await pause(300);
+  assert.equal(store.turnsLastHour('coder'), turns + 1); // once
+  await again.signal('SIGINT');
+  assert.equal(existsSync(join(dir, 'hub.db.operator')), false); // a stale key would look like another hub
+});
+
+// --- Offline, concurrency, capacity, busy removal and authority ---
+
+test('offline: the CLI and your MCP client say the hub is down and change nothing; reading and queueing still work', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'offline-'));
+  const file = join(dir, 'c.json');
+  writeFileSync(file, JSON.stringify({ ...solo, port: port++, db: 'hub.db' }));
+  const store = new Store(join(dir, 'hub.db'));
+  // Without the hub there is nothing to wait for, so the CLI may run synchronously here.
+  const cli = (...args: string[]) => spawnSync(process.execPath, [CLI, ...args], { env: { ...process.env, HUB_CONFIG: file }, encoding: 'utf8' });
+  const down = /The hub is not running, so nothing will happen until the user starts it with `npm start`/;
+  for (const args of [['spawn', 'fake', 'coder'], ['agents'], ['pause', 'coder'], ['resume', 'coder'], ['drain', 'coder'], ['remove', 'coder'], ['cancel', '1', 'why']]) {
+    const r = cli(...args);
+    assert.equal(r.status, 1, args.join(' '));
+    assert.match(r.stderr, down);
+    assert.equal(r.stdout, '');
+  }
+  // Nothing was made, paused or pinned: the config is all there is.
+  const cfg = parseConfig({ ...solo, db: 'hub.db' });
+  restoreSpawned(cfg, store);
+  assert.deepEqual(cfg.agents.map((a) => a.name), ['coder']);
+  assert.deepEqual(store.spawned(), []);
+  assert.equal(store.isPaused('coder'), false);
+  assert.equal(store.tasks().length, 0);
+  // A key left by a hub that died is not mistaken for another hub.
+  writeFileSync(join(dir, 'hub.db.operator'), 'stale');
+  assert.match(cli('spawn', 'fake', 'coder').stderr, down);
+  // Mail is queued for when the hub comes back, and a task can be pinned from here.
+  assert.match(cli('send', 'coder', 'later').stdout, /^Sent to coder\. The hub is not running/m);
+  assert.match(cli('add', 'coder', 't', 'LEAD-', '--agent', 'coder').stdout, /^task 1\n$/);
+  assert.equal(store.task(1)!.assignee, 'coder');
+  assert.equal(cli('add', 'coder', 't', 's', '--agent', 'ghost').status, 1);
+
+  const human = await humanClient(file);
+  try {
+    for (const [name, args] of [['spawn_agent', { harness: 'fake', role: 'coder' }], ['agents', {}], ['pause_agent', { name: 'coder' }], ['drain_agent', { name: 'coder' }]] as const) {
+      const r = await human.call(name, args);
+      assert.equal(r.error, true, name);
+      assert.match(r.text, down);
+    }
+    // Reading still works, from the config and the database, and says that the hub is down.
+    const status = JSON.parse((await human.call('status')).text);
+    assert.match(status.hub, /^The hub is not running/);
+    assert.deepEqual(status.agents.map((a: { name: string; task: number | null }) => [a.name, a.task]), [['coder', null]]); // nobody owns it yet
+    assert.equal(status.tasks[0].status, 'ready');
+    assert.deepEqual(store.spawned(), []);
+  } finally { await human.close(); }
+});
+
+test('another hub on the port is named, not obeyed', async () => {
+  // Two configs, one port: the second hub runs; a client of the first must not reach it with the first's key.
+  const dir = mkdtempSync(join(tmpdir(), 'foreign-'));
+  writeFileSync(join(dir, 'c.json'), JSON.stringify({ ...solo, port: port, db: 'hub.db' }));
+  writeFileSync(join(dir, 'hub.db.operator'), 'a-key-this-hub-never-wrote');
+  const { cfg } = await hub({ ...solo, port: port++ });
+  const cli = cliWith(join(dir, 'c.json'));
+  const r = await cli('spawn', 'fake', 'coder');
+  assert.equal(r.code, 1);
+  assert.ok(r.stderr.endsWith(`The hub on port ${cfg.port} does not accept this hub's key. Is it another hub?\n`), r.stderr);
+  assert.equal(cfg.agents.length, 1);
+  // Another program on the port, speaking HTTP or not: said so too, and still nothing happened.
+  const plain = createServer((socket) => socket.end('hello'));
+  const site = createHttpServer((_q, s) => s.end('hello'));
+  await new Promise<void>((r) => plain.listen(0, '127.0.0.1', r));
+  await new Promise<void>((r) => site.listen(0, '127.0.0.1', r));
+  try {
+    for (const [other, said] of [[plain, /Something is wrong on port \d+: .*\. Is the hub there, or another program\? Check "port" in the config\.\n$/],
+      [site, /Something answers on port \d+, but it is not an agentbox hub\. Check "port" in the config\.\n$/]] as const) {
+      const dir2 = mkdtempSync(join(tmpdir(), 'foreign-'));
+      writeFileSync(join(dir2, 'c.json'), JSON.stringify({ ...solo, port: (other.address() as AddressInfo).port, db: 'hub.db' }));
+      writeFileSync(join(dir2, 'hub.db.operator'), 'a-key-this-hub-never-wrote');
+      const r2 = await cliWith(join(dir2, 'c.json'))('spawn', 'fake', 'coder');
+      assert.equal(r2.code, 1);
+      assert.match(r2.stderr, said);
+    }
+  } finally { plain.close(); site.close(); }
+});
+
+test('concurrent commands: the capacity holds under a rush, names stay unique, and each task keeps its owner', async () => {
+  const { store, cfg, scheduler, cli, file } = await filedHub({ ...solo, port: port++, maxSpawned: 2 });
+  const human = await humanClient(file);
+  try {
+    // Eight spawns at once, from both clients: two are made and six refused, each with the limit named.
+    const rush = await Promise.all([
+      ...Array.from({ length: 4 }, () => cli('spawn', 'fake', 'coder')),
+      ...Array.from({ length: 4 }, () => human.call('spawn_agent', { harness: 'fake', role: 'reviewer' })),
+    ]);
+    const text = (r: { stderr?: string; text?: string }) => r.stderr ?? r.text!;
+    const won = rush.filter((r) => ('code' in r ? r.code === 0 : !r.error));
+    assert.equal(won.length, 2);
+    for (const r of rush.filter((r) => !won.includes(r))) assert.match(text(r), /Limit of 2 spawned agents reached\. Remove one first\./);
+    await until(() => cfg.agents.length === 3 && scheduler.progress().filter((p) => p.name !== 'coder').every((p) => p.state !== 'waiting for its VM'));
+    const names = store.spawned().map((s) => s.name);
+    assert.equal(names.length, 2);
+    assert.equal(new Set(names).size, 2); // never the same name twice, however close together
+    for (const n of names) assert.match(n, /^(coder|reviewer)-\d+$/); // the two that got there first, under fresh names
+
+    // Work pinned to each at once is taken by its owner only.
+    const queued = await Promise.all(names.map((n) => human.call('add_task', { title: 't', spec: 'LEAD-', role: n.split('-')[0]!, agent: n })));
+    const ids = queued.map((r) => JSON.parse(r.text).id);
+    await until(() => ids.every((id) => store.task(id)!.status === 'done'));
+    assert.deepEqual(ids.map((id) => store.task(id)!.owner), names);
+
+    // A rush on one agent: every command is answered, the refusals are the right ones, and nothing is lost.
+    const [target, other] = names as [string, string];
+    const many = await Promise.all([
+      human.call('send_message', { to: target, body: 'one' }), human.call('send_message', { to: target, body: 'two' }),
+      cli('send', target, 'three'), human.call('pause_agent', { name: target }),
+      human.call('cancel_task', { id: 99, reason: 'x' }), cli('spawn', 'fake', 'coder'),
+      human.call('add_task', { title: 't2', spec: 'LEAD-', role: other.split('-')[0]!, agent: other }),
+      human.call('send_message', { to: target, body: 'four' }),
+    ]);
+    assert.equal(many.filter((r) => 'code' in r ? r.code === 0 : !r.error).length, 6, JSON.stringify(many));
+    assert.match(text(many[4]!), /Task 99 is not open/);
+    assert.match(text(many[5]!), /Limit of 2/);
+    await until(() => !scheduler.worker(target).busy);
+    assert.equal(stateOf(scheduler, target), 'paused');
+    const toTarget = (read: boolean) => store.recentMessages().filter((m) => m.recipient === target && !!m.read_at === read).length;
+    assert.equal(toTarget(true) + toTarget(false), 4); // nothing is lost, however the pause and the mail raced
+    // Once resumed, what waited is delivered, and nothing is delivered twice.
+    await human.call('resume_agent', { name: target });
+    await until(() => toTarget(false) === 0 && !scheduler.worker(target).busy);
+    await pause(300);
+    assert.equal(toTarget(true), 4);
+
+    // A busy agent is not removed; its task stays its own. Idle, it goes, and its queued work is unpinned.
+    const pinned = JSON.parse((await human.call('add_task', { title: 'hang', spec: 'HANG', role: other.split('-')[0]!, agent: other })).text).id;
+    await until(() => stateOf(scheduler, other) === 'working');
+    const busy = await human.call('remove_agent', { name: other });
+    assert.equal(busy.error, true);
+    assert.match(busy.text, new RegExp(`${other} is working on task ${pinned}\\. Cancel it first\\.`));
+    assert.equal(store.task(pinned)!.owner, other);
+    assert.deepEqual(store.spawned().map((s) => s.name), names);
+    await human.call('cancel_task', { id: pinned, reason: 'stop' });
+    await until(() => resting(scheduler, other));
+    // Paused, it leaves the next task queued, so removing it unpins that task for the others.
+    await human.call('pause_agent', { name: other });
+    const queuedAfter = JSON.parse((await human.call('add_task', { title: 'later', spec: 'LEAD-', role: other.split('-')[0]!, agent: other })).text).id;
+    assert.match((await human.call('remove_agent', { name: other })).text, new RegExp(`${other} removed\\. Tasks ${queuedAfter} were pinned to it`));
+    assert.equal(store.task(queuedAfter)!.assignee, null);
+    assert.equal(store.task(queuedAfter)!.status, 'ready');
+    assert.equal(store.task(pinned)!.owner, other); // finished work keeps its author
+    assert.equal((await human.call('remove_agent', { name: target })).text, `${target} removed.`);
+    assert.deepEqual(store.spawned(), []);
+    // The freed capacity is usable at once, under a name that was never used.
+    const again = JSON.parse((await human.call('spawn_agent', { harness: 'fake', role: 'coder', wait: true })).text);
+    assert.match(again.name, /^coder-\d+$/);
+    assert.ok(!names.includes(again.name)); // a name is never given twice
+  } finally { await human.close(); }
+});
+
+test('only the human gets through: agent tokens are refused on the operator route, its key on /mcp, and no agent sees these tools', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')] });
+  const keyFile = `${cfg.db}.operator`;
+  const key = readFileSync(keyFile, 'utf8').trim();
+  assert.equal(statSync(keyFile).mode & 0o777, 0o600); // your user alone can read it; no VM can
+  const post = (path: string, auth: string | undefined, body: unknown, method = 'POST') =>
+    fetch(`http://127.0.0.1:${cfg.port}${path}`, { method, headers: { ...(auth ? { authorization: `Bearer ${auth}` } : {}), 'content-type': 'application/json' }, body: method === 'GET' ? undefined : JSON.stringify(body) });
+  const spawn = { cmd: 'spawn', args: { harness: 'fake', role: 'coder' } };
+
+  // An agent's token, a wrong key or none: refused, and nothing happened.
+  for (const auth of [tokens.of('coder'), tokens.of('orchestrator-fake'), 'wrong', undefined]) {
+    assert.equal((await post('/operator', auth, spawn)).status, 401);
+  }
+  assert.deepEqual(store.spawned(), []);
+  // The human's key opens no agent session.
+  assert.equal((await post('/mcp', key, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status, 401);
+  // No agent's tool list has the human's tools, not even the orchestrator's.
+  for (const a of ['coder', 'orchestrator-fake']) {
+    const c = await client(cfg.port, tokens.of(a));
+    const names = (await c.listTools()).tools.map((t) => t.name);
+    await c.close();
+    for (const t of ['agents', 'pause_agent', 'resume_agent', 'drain_agent']) assert.ok(!names.includes(t), `${a} has ${t}`);
+  }
+  // The key is in no agent's command line, environment or standard input.
+  const spec = launchSpec({ ...cfg.agents[0]!, runner: 'msb' }, cfg.port, tokens.of('coder'));
+  assert.ok(!JSON.stringify(spec).includes(key));
+
+  // With the key, every command is checked before it runs: a wrong one is answered, never obeyed.
+  const run = (cmd: string, args: unknown, method = 'POST') => post('/operator', key, { cmd, args }, method);
+  assert.equal((await run('status', {}, 'GET')).status, 405);
+  assert.deepEqual(await (await run('fly', {})).json(), { ok: false, error: `Unknown command "fly". Known: ${['status', 'spawn', 'pause', 'resume', 'send', 'cancel', 'drain', 'remove'].join(', ')}.` });
+  assert.match((await (await run('spawn', { role: 'coder' })).json()).error, /harness/);
+  assert.match((await (await run('pause', { name: 'coder', now: 'yes' })).json()).error, /now/);
+  assert.match((await (await run('send', { to: 'coder', body: 'x'.repeat(8001) })).json()).error, /8000/);
+  assert.deepEqual(await (await run('pause', { name: 'nope' })).json(), { ok: false, error: 'No agent "nope".' });
+  const fine = await (await run('status', {})).json();
+  assert.equal(fine.ok, true);
+  assert.deepEqual(fine.data.agents.map((a: { name: string }) => a.name), ['orchestrator-fake', 'coder', 'reviewer']);
+  assert.equal(store.tasks().length, 0);
 });
 
 test('last activity: a turn that hangs goes stale while it keeps running, and each tool call is the last progress', async () => {

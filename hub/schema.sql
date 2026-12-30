@@ -143,6 +143,7 @@ CREATE TABLE IF NOT EXISTS notes (
 CREATE TABLE IF NOT EXISTS agents (
   name TEXT PRIMARY KEY,
   session_id TEXT,
+  paused INTEGER NOT NULL DEFAULT 0 , -- set by the human; no turn runs until it is cleared
   last_activity_at INTEGER, -- ms, set by the hub from any ACP or tool event; not by hub timers
   last_progress TEXT -- "<source>: <text>", bounded, from the agent's last event
 );

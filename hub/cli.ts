@@ -9,6 +9,7 @@ import { restoreSpawned } from './fleet.ts';
 import { freeName, login, pickStrategies, providerStates, RECORD_NOTE, secretNames, STRATEGIES } from './login.ts';
 import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
+import { NOT_RUNNING, operator, type OperatorCommand } from './operator.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
 import { exportRunJson } from './export.ts';
@@ -30,7 +31,16 @@ const USAGE = `usage:
   up [agent...]                         create missing VMs
   rm <agent...>                         delete VMs and any work not collected by the hub
 
-  add <role> <title> <spec> [dep,dep]   queue a task
+  spawn <harness> <role> [--wait]       create an agent from a harness; --wait until it is ready
+  agents                                the agents of the running hub: state, task, unread mail
+  pause <agent> [--now]                 no new turns; --now cuts off a running turn. Mail waits
+  resume <agent>                        let a paused agent work again; its mail is delivered
+  drain <agent>                         let it finish its turn, then pause it
+  remove <agent>                        delete a spawned agent and its VM, when it is idle
+  send <agent> <text>                   message an agent; it reads this before its next step
+  cancel <id> <reason>                  stop an open task; what was committed is kept
+
+  add <role> <title> <spec> [dep,dep] [--agent name]   queue a task, for one agent only with --agent
   status                                list tasks, with what each one cost and why one is not running
   profiles                              the profiles an agent can be given: id, name, mission
   log                                   recent messages
@@ -54,7 +64,9 @@ const USAGE = `usage:
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
   run cancel <id>                       stop a run
   run export <id> [file]               a redacted export of the run, as JSON: no message bodies or secrets
-  pr <id> [--allow-workflows]           push a finished task and open a PR`;
+  pr <id> [--allow-workflows]           push a finished task and open a PR
+  pr <id> [--allow-workflows]           push a finished task and open a PR
+spawn, agents, pause, resume, drain, remove, cancel and send go through the running hub: start it first (npm start).`;
 
 const cfg = loadConfig(CONFIG_PATH);
 const store = new Store(cfg.db);
@@ -89,9 +101,12 @@ const say = (to: string, body: string, replyTo?: number) => {
     const asked = store.message(replyTo);
     if (!asked || asked.recipient !== 'human' || asked.sender !== to) die(`Message ${replyTo} is not a message you got from "${to}".`);
   }
-  const id = store.send({ from: 'human', to, body, taskId: store.currentTask(to)?.id ?? null, replyTo: replyTo ?? null });
+  waitingForAnswer(to, store.send({ from: 'human', to, body, taskId: store.currentTask(to)?.id ?? null, replyTo: replyTo ?? null }), replyTo);
+};
+/** Where the agent is waiting for the human, say how to answer. `sent` is the message just sent to it. */
+const waitingForAnswer = (to: string, sent: number, replyTo?: number) => {
   const open = store.waitingOn('human').filter((t) => t.owner === to);
-  if (open.length && !open.some((t) => t.waiting_for === id || t.waiting_for === replyTo)) {
+  if (open.length && !open.some((t) => t.waiting_for === sent || t.waiting_for === replyTo)) {
     console.log(`${to} is waiting for your answer to message ${open[0]!.waiting_for}. To give it: npm run cli -- ${cmd === 'send' ? `send ${to}` : 'ask'} --reply ${open[0]!.waiting_for} <text>`);
   }
 };
@@ -104,6 +119,12 @@ const howToReply = (m: { id: number; sender: string }) => {
   const t = store.waitingOn('human').find((x) => x.waiting_for === m.id);
   return t ? `\n  (it waits for your answer: npm run cli -- send ${m.sender} --reply ${m.id} <text>)` : '';
 };
+/** One command for the running hub. It says so when that hub is down. */
+const through = async (cmd: OperatorCommand, args: unknown) => {
+  try { return await operator(cfg, cmd, args); }
+  catch (e) { die((e as Error).message); }
+};
+const stateOf = (s: { name: string; state: string }) => `${s.name}: ${s.state}`;
 
 switch (cmd) {
   case 'chat': {
@@ -231,13 +252,56 @@ switch (cmd) {
     }
     break;
   case 'add': {
-    const [role, title, spec, deps] = args;
-    if (!role || !title || !spec) die(USAGE);
-    if (!cfg.agents.some((a) => a.role === role)) die(`No agent has the role "${role}"`);
+    const pinned = args.indexOf('--agent');
+    const rest = pinned < 0 ? args : args.filter((_, i) => i !== pinned && i !== pinned + 1);
+    const [role, title, spec, deps] = rest;
+    if (!role || !title || !spec || (pinned >= 0 && !args[pinned + 1])) die(USAGE);
     const dependsOn = deps ? deps.split(',').map(Number) : [];
-    const id = store.createTask({ role: role!, title: title!, spec: spec!, createdBy: 'human', dependsOn });
-    tellLead(cfg, store, `The human queued task ${id} "${title}" for role ${role}.`, id);
+    const agent = pinned < 0 ? undefined : args[pinned + 1];
+    if (agent ? !cfg.agents.some((a) => a.name === agent && a.role === role) : !cfg.agents.some((a) => a.role === role)) {
+      die(agent ? `No agent "${agent}" with role "${role}"` : `No agent has the role "${role}"`);
+    }
+    const id = store.createTask({ role: role!, title: title!, spec: spec!, assignee: agent, createdBy: 'human', dependsOn });
+    tellLead(cfg, store, `The human queued task ${id} "${title}" for role ${role}${agent ? `, pinned to ${agent}` : ''}.`, id);
     console.log(`task ${id}`);
+    break;
+  }
+  case 'spawn': {
+    const [harness, role] = args;
+    if (!harness || !role) die(USAGE);
+    const made = await through('spawn', { harness, role, wait: args.includes('--wait') }) as { name: string; state: string };
+    console.log(made.state === 'waiting for its VM' ? `${made.name}: being created. Run \`agents\` to see when it is ready.` : stateOf(made));
+    break;
+  }
+  case 'agents': {
+    const { agents, creating, capacity } = await through('status', {}) as { agents: { name: string; harness: string | null; role: string; state: string; task: number | null; unread: boolean; last_error: string | null }[]; creating: string[]; capacity: { used: number; max: number } };
+    console.table(agents.map(({ name, ...a }) => ({ name, ...a, error: a.last_error })));
+    if (creating.length) console.log(`Still being created: ${creating.join(', ')}`);
+    console.log(`Spawned agents: ${capacity.used} of ${capacity.max}.`);
+    break;
+  }
+  case 'pause':
+    if (!args[0]) die(USAGE);
+    console.log(stateOf(await through('pause', { name: args[0], now: args.includes('--now') }) as { name: string; state: string }));
+    break;
+  case 'resume': {
+    if (!args[0]) die(USAGE);
+    const back = await through('resume', { name: args[0] }) as { name: string; state: string; unread: boolean };
+    console.log(stateOf(back) + (back.unread ? ', reading the mail that waited' : ''));
+    break;
+  }
+  case 'drain':
+    if (!args[0]) die(USAGE);
+    console.log(stateOf(await through('drain', { name: args[0] }) as { name: string; state: string }));
+    break;
+  case 'remove':
+    if (!args[0]) die(USAGE);
+    console.log(await through('remove', { name: args[0] }));
+    break;
+  case 'cancel': {
+    const [raw, ...why] = args;
+    if (!raw || !why.length) die(USAGE);
+    console.log(await through('cancel', { id: Number(raw), reason: why.join(' ') }));
     break;
   }
   case 'status': {
@@ -339,7 +403,17 @@ switch (cmd) {
     if (!Number.isInteger(replyTo) && replyTo !== undefined) die(USAGE);
     if (!to || !text.length) die(USAGE);
     if (!cfg.agents.some((a) => a.name === to)) die(`Unknown agent "${to}"`);
-    say(to!, text.join(' '), replyTo);
+    // An answer goes as before: it may resume an agent that waits for the human.
+    if (replyTo !== undefined) { say(to!, text.join(' '), replyTo); break; }
+    // Any other message goes through the hub while it runs, so an agent it is still creating is found and a paused one is named.
+    try {
+      console.log(await operator(cfg, 'send', { to, body: text.join(' ') }));
+      waitingForAnswer(to!, store.lastMessageId());
+    } catch (e) {
+      if ((e as Error).message !== NOT_RUNNING) die((e as Error).message);
+      say(to!, text.join(' '));
+      console.log(`Sent to ${to}. ${NOT_RUNNING}`);
+    }
     break;
   }
   case 'runs': {

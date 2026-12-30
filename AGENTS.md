@@ -36,7 +36,8 @@ pull request and on every push to `main`.
 | `hub/repo.ts` | Bare git mirror that relays commits |
 | `hub/github.ts` | Opens PRs with the user's own `gh` login |
 | `hub/image.ts` | Builds the VM image and loads it into microsandbox |
-| `hub/cli.ts` | Human CLI; opens the database directly |
+| `hub/operator.ts` | The human's commands to the running hub (spawn, inspect, steer, pause, retire) and their key check |
+| `hub/cli.ts` | Human CLI; reads the database directly, sends commands to the hub through `operator.ts` |
 | `scripts/gate-isolation.ts` | Isolation gate for #75: two real VMs, a controlled endpoint and a synthetic credential; `npm run gate:isolation` |
 | `scripts/gate-worker.mjs` | Scripted ACP agent the gate injects into the VMs; runs the checks and reports through `finish_task` |
 | `hub/export.ts` | Redacted export of one run for sharing: structure, times and counts; never a body, spec or answer |
@@ -57,6 +58,7 @@ pull request and on every push to `main`.
 
 - An agent's identity comes from its bearer token, never from tool input.
 - `hub/mcp.ts` acts with the human's authority. Never expose it to agents in VMs or over the network.
+- The same goes for `POST /operator`: its key is in `<db>.operator`, readable by your user only. No agent gets it.
 - Everything from an agent is untrusted: messages, summaries, commit hashes, git objects.
 - Secret values never go into VM arguments, files, logs or the database. The hub handles
   store references only; `msb` reads the values itself.
