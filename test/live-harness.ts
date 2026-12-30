@@ -130,7 +130,7 @@ async function oneConfiguration(spec: LiveSpec, config: LiveConfig, storeName: s
     return end;
   };
   /** One check: `fn` returns the verdict, throws when it cannot run at all. */
-  const check = async (id: string, title: string, fn: () => Promise<{ status: Check['status']; note: string }>) => {
+  const check = async (id: string, title: string, fn: () => Promise<{ status: Check['status']; note: string }> | { status: Check['status']; note: string }) => {
     try {
       const r = await fn();
       checks.push({ id: `${config.id}:${id}`, title, status: r.status, note: redact(r.note).slice(0, 500) });

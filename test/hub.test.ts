@@ -2623,6 +2623,46 @@ test('a retried task that is cancelled with its VM gone keeps on task/<id> what 
   assert.deepEqual(files(a), ['README', 'login.txt']);
 });
 
+test('a cancelled turn spends no attempt, and the retries after it are bounded by maxAttempts (#172)', async () => {
+  const { store, scheduler } = await hub();
+  const a = store.createTask({ title: 'crash', spec: 'CRASH', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'running');
+  await scheduler.cancel(a, 'too slow'); // the turn is killed, so it is not counted as an attempt
+  assert.equal(store.task(a)!.attempts, 0);
+  assert.equal(store.taskMetrics()[0]!.outcome, 'cancelled');
+
+  // Retried, the run keeps dying: every turn is an attempt, and at maxAttempts it gives up. The bound holds
+  // across the interruption: the cancel spent nothing, and the retried run still ends at exactly maxAttempts.
+  assert.ok(store.retry(a));
+  await until(() => store.taskMetrics()[0]!.outcome === 'gave_up');
+  assert.equal(store.taskMetrics()[0]!.turns, 3); // the cancelled turn, then two counted attempts
+});
+
+test('a branch stays continuous across an interrupted and restarted run (#172)', async () => {
+  const { store, scheduler, dir, task, last, head, branch, files, calls } = await gitHub('msb');
+  const a = task('GITPART HANG');
+  await until(() => last() === 'login'); // the first run committed, then hangs
+  const first = head();
+  await scheduler.cancel(a, 'too slow'); // interrupted: the branch keeps what the run left
+  assert.equal(branch(a), first);
+  assert.deepEqual(files(a), ['README', 'login.txt']);
+
+  assert.ok(store.retry(a)); // restarted on the same branch
+  await until(() => store.task(a)!.prepared === 1);
+  await until(() => last() === 'login'); // the retried run commits on the branch it started from
+  const second = head();
+  assert.ok(first !== second); // a new commit, on top of the first run's
+  assert.deepEqual(files(a), ['README', 'login.txt']);
+
+  // The VM is gone, with what the second run committed in it. The collect that follows reads nothing, so the
+  // branch is left exactly where the last collected run left it: never moved back, never lost.
+  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 });
+  await scheduler.cancel(a, 'VM removed');
+  // The branch stays at the last collected commit (first), not reset to base or lost.
+  assert.equal(branch(a), first);
+  assert.deepEqual(files(a), ['README', 'login.txt']);
+});
+
 test('two idle agents that reply to each other are stopped with a visible reason, one notice, and still get the human\'s mail', async () => {
   const logs: string[] = [];
   const log = console.log;
