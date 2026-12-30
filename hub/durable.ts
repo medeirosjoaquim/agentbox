@@ -31,6 +31,7 @@ export class DurableAgent implements AgentChannel {
   unfinished = 0;
   onText: (text: string) => void = () => {};
   onBreak: () => void = () => {};
+  onToolCall: (title: string) => void = () => {};
 
   constructor({ argv, env, stdin, spawnCwd }: {
     argv: string[]; env: Record<string, string>;

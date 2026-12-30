@@ -13,6 +13,8 @@ export interface AgentChannel {
   exited: boolean;
   onText: (text: string) => void;
   onBreak: () => void;
+  /** Called when the agent starts or updates a tool call, with its title when it has one. */
+  onToolCall: (title: string) => void;
   initialize(): Promise<void>;
   newSession(): Promise<string>;
   /** Reopen an earlier session. Returns false if the agent no longer has it. */
@@ -42,6 +44,7 @@ export class AcpAgent implements AgentChannel {
   onText: (text: string) => void = () => {};
   /** Called when the agent does something else than write, so later text is a new message. */
   onBreak: () => void = () => {};
+  onToolCall: (title: string) => void = () => {};
   private messageId: unknown;
 
   private hub: { url: string; token: string };
@@ -97,7 +100,10 @@ export class AcpAgent implements AgentChannel {
         if (u.messageId !== this.messageId) this.onBreak(); // optional in ACP
         this.messageId = u.messageId;
         this.onText(u.content.text);
-      } else if (['agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan'].includes(u?.sessionUpdate)) this.onBreak();
+      } else if (['agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan'].includes(u?.sessionUpdate)) {
+        this.onBreak();
+        if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') this.onToolCall(typeof u.title === 'string' ? u.title : typeof u.kind === 'string' ? u.kind : 'tool');
+      }
     } else if (m.method === 'session/request_permission') {
       // The VM is the boundary, so approve once. Never pick "always".
       const opt = m.params?.options?.find((o: Json) => o.kind === 'allow_once');

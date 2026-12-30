@@ -4,7 +4,7 @@ import { AcpAgent, type AgentChannel } from './acp.ts';
 import { DurableAgent } from './durable.ts';
 import { canSteer, hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
 import { budgetLimits, type AgentConfig, type HubConfig } from './config.ts';
-import { oneLine, tail } from './format.ts';
+import { duration, oneLine, tail } from './format.ts';
 import { checkBlockers } from './blockers.ts';
 import { deliverEvents, notify } from './notify.ts';
 import type { Repo } from './repo.ts';
@@ -14,8 +14,8 @@ import type { Tokens } from './tokens.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
 type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>;
-    /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
-    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; runPaused?: boolean };
+    /** In a turn: when text, a tool call or a hub tool was last seen, the last tool seen, when the prompt started, and when a stall was reported. `stalled`: the human was told about the silence, once per incident. */
+    lastActivity: number; lastTool: string; turnStarted: number; prompting: boolean; stalled: boolean; stalledAt?: number; runPaused?: boolean };
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -130,7 +130,7 @@ export class Scheduler {
     this.store.registerAgent(a.name);
     this.workers.push({
       cfg: a, token: this.tokens.of(a.name), acp: null, busy: false, idleSince: Date.now(), retryAt: 0, limited: false, output: '', lastError: null, mail: [],
-      lastActivity: 0, turnStarted: 0, prompting: false, stalled: false, up: a.runner === 'msb', // just created, or left running by an earlier run
+      lastActivity: 0, lastTool: '', turnStarted: 0, prompting: false, stalled: false, stalledAt: undefined, up: a.runner === 'msb', // just created, or left running by an earlier run
     });
   }
 
@@ -345,25 +345,29 @@ export class Scheduler {
     if (w) this.seen(w);
   }
   /** The agent was seen doing something: text or a tool call over ACP, or a hub tool. Ends a stall incident. */
-  private seen(w: Worker) {
+  private seen(w: Worker, tool?: string) {
     w.lastActivity = Date.now();
-    if (!w.stalled) return;
+    if (tool !== undefined) w.lastTool = tool;
+    if (!w.stalled || !w.prompting) return;
+    const silentMs = Date.now() - (w.stalledAt ?? w.lastActivity);
     w.stalled = false;
     this.store.send({ from: 'hub', to: 'human', taskId: this.store.currentTask(w.cfg.name)?.id ?? null,
-      body: `${w.cfg.name} is active again after ${Math.round(this.cfg.stallMs / 60_000)} min without a sign of life.` });
+      body: `${w.cfg.name} is active again after ${duration(silentMs)} without a sign of life.` });
   }
   /** One alert per incident. Waiting, paused and sleeping agents have no open turn, so they are never suspect. */
   private checkStall(w: Worker) {
     if (w.stalled) return;
     if (!w.prompting) { w.lastActivity = Date.now(); return; } // nothing is expected from it
     if (Date.now() - w.lastActivity < this.cfg.stallMs) return;
+    const silentMs = Date.now() - w.lastActivity;
     w.stalled = true;
+    w.stalledAt = Date.now();
     const task = this.store.currentTask(w.cfg.name);
-    const minutes = Math.round(this.cfg.stallMs / 60_000);
     const ends = new Date(w.turnStarted + this.cfg.turnTimeoutMs).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
-    this.log(w, `no activity for ${minutes} min: telling the human once`);
+    const sign = w.lastTool ? `last tool call: ${w.lastTool}` : `no text or tool call for ${duration(silentMs)}`;
+    this.log(w, `no activity for ${duration(silentMs)}: telling the human once`);
     this.store.send({ from: 'hub', to: 'human', taskId: task?.id ?? null,
-      body: `${w.cfg.name} may be stuck: no text or tool call for ${minutes} min while working on ${task ? `task ${task.id} "${task.title}"` : 'its turn'}. `
+      body: `${w.cfg.name} may be stuck: ${sign} while working on ${task ? `task ${task.id} "${task.title}"` : 'its turn'}. `
         + `The hub waits: the turn is ended at ${ends} and its task retried as usual. Cancel the task if it should not go on. You are told when it is active again.` });
   }
 
@@ -476,6 +480,7 @@ export class Scheduler {
     w.output = '';
     let gap = false;
     acp.onBreak = () => { gap = true; this.seen(w); };
+    acp.onToolCall = (title) => { this.seen(w, title); };
     acp.onText = (t) => {
       this.seen(w);
       w.output = (w.output + (gap && w.output ? ' | ' : '') + t).slice(-4000);
@@ -505,7 +510,7 @@ export class Scheduler {
     this.seen(w);
     let reason = '';
     try { reason = await acp.prompt(prompt, this.cfg.turnTimeoutMs, requestId); }
-    finally { w.prompting = false; w.stalled = false; } // the incident ended with the turn
+    finally { w.prompting = false; w.stalled = false; w.stalledAt = undefined; w.lastTool = ''; } // the incident ended with the turn
     if (w.cfg.durable) this.store.endRequest(w.cfg.name);
     this.log(w, `turn ended (${reason}) ${tail(oneLine(w.output), 300)}`);
     w.lastError = null;
