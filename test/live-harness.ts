@@ -155,7 +155,7 @@ async function oneConfiguration(spec: LiveSpec, config: LiveConfig, storeName: s
     git(['add', 'README.md']);
     git(['commit', '-qm', 'seed']);
 
-    await check('setup', 'operator-provisioned store reference, only this configuration, disposable repo, PR creation off', () => {
+    await check('setup', 'operator-provisioned store reference, only this configuration, disposable repo, PR creation off', async () => {
       const a = cfg.agents[0]!;
       const missing = missingKeys(keyUsers(cfg), store.storedSecrets());
       if (missing.length) return { status: 'blocked', note: `store reference not provisioned: ${missing.join(' | ')}` };
