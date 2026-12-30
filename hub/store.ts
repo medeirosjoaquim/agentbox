@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 export type Task = {
   id: number; title: string; spec: string; role: string; assignee: string | null;
   status: 'ready' | 'running' | 'waiting' | 'done' | 'failed';
-  owner: string | null; waiting_on: string | null; waiting_since: number | null; attempts: number; prepared: 0 | 1; created_by: string;
+  owner: string | null; waiting_on: string | null; waiting_for: number | null; waiting_since: number | null; attempts: number; prepared: 0 | 1; created_by: string;
   summary: string | null; commit_sha: string | null;
 };
 export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
@@ -14,7 +14,7 @@ export type TaskMetrics = {
 };
 export type Message = {
   id: number; sender: string; recipient: string; task_id: number | null;
-  body: string; created_at: number; read_at: number | null;
+  body: string; reply_to: number | null; created_at: number; read_at: number | null;
 };
 
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
@@ -166,26 +166,44 @@ export class Store {
       RETURNING *`, agent, role, agent, agent);
   }
   markPrepared(id: number) { this.run('UPDATE tasks SET prepared = 1 WHERE id = ?', id); }
-  wait(id: number, on: string) {
-    this.run("UPDATE tasks SET status = 'waiting', waiting_on = ?, waiting_since = ? WHERE id = ?", on, Date.now(), id);
+  /** Ask `on` for the task's owner and wait for the answer. The question and the wait are saved together. Returns the message id. */
+  ask(taskId: number, on: string, body: string): number {
+    return this.tx(() => {
+      const task = this.task(taskId)!;
+      const id = this.send({ from: task.owner!, to: on, body, taskId: taskId });
+      this.run("UPDATE tasks SET status = 'waiting', waiting_on = ?, waiting_for = ?, waiting_since = ? WHERE id = ?", on, id, Date.now(), taskId);
+      return id;
+    });
   }
   resume(agent: string) {
-    this.run("UPDATE tasks SET status = 'running', waiting_on = NULL, waiting_since = NULL WHERE owner = ? AND status = 'waiting'", agent);
+    this.run("UPDATE tasks SET status = 'running', waiting_on = NULL, waiting_for = NULL, waiting_since = NULL WHERE owner = ? AND status = 'waiting'", agent);
   }
+  /** Whether `m` is the answer a waiting task waits for: from the one asked, naming its question. */
+  isReply(task: Task, m: Message) { return task.status === 'waiting' && m.reply_to !== null && m.reply_to === task.waiting_for && m.sender === task.waiting_on; }
+  /** The open tasks that wait for `name` to answer, oldest first. */
+  waitingOn(name: string) { return this.all<Task>("SELECT * FROM tasks WHERE status = 'waiting' AND waiting_on = ? ORDER BY id", name); }
   addAttempt(id: number) {
     return this.get<{ attempts: number }>('UPDATE tasks SET attempts = attempts + 1 WHERE id = ? RETURNING attempts', id)!.attempts;
   }
   markInterrupted(id: number) { this.run('INSERT OR IGNORE INTO interrupted VALUES (?)', id); }
+  /** Remembers a refused `done` across hub restarts, so the next one goes through. Cleared by prepare and finish. */
+  markUncommittedRefused(id: number) { this.run('INSERT OR IGNORE INTO uncommitted_refused VALUES (?)', id); }
+  clearUncommittedRefused(id: number) { this.run('DELETE FROM uncommitted_refused WHERE task_id = ?', id); }
+  uncommittedRefused(id: number) { return !!this.get('SELECT 1 FROM uncommitted_refused WHERE task_id = ?', id); }
   /** True once after markInterrupted. */
   takeInterrupted(id: number) { return Number(this.run('DELETE FROM interrupted WHERE task_id = ?', id).changes) > 0; }
   finish(id: number, status: 'done' | 'failed', summary: string, commit: string | null, outcome: Outcome = status) {
     this.tx(() => {
       this.run('UPDATE tasks SET status = ?, summary = ?, commit_sha = ? WHERE id = ?', status, summary, commit, id);
       this.run('INSERT OR REPLACE INTO task_outcomes VALUES (?, ?, ?)', id, outcome, Date.now());
+      this.run('DELETE FROM uncommitted_refused WHERE task_id = ?', id);
     });
   }
   /** Work that was collected after `finish` ended a task: a cancelled or given-up task is collected afterwards. */
   setCommit(id: number, commit: string) { this.run('UPDATE tasks SET commit_sha = ? WHERE id = ?', commit, id); }
+  /** The branch a PR was asked for, before gh is called: a retry looks for that PR first. */
+  recordPrAttempt(id: number, branch: string) { this.run('INSERT OR REPLACE INTO pr_attempts VALUES (?, ?, unixepoch())', id, branch); }
+  prAttempt(id: number) { return this.get<{ branch: string }>('SELECT branch FROM pr_attempts WHERE task_id = ?', id)?.branch ?? null; }
   /** Turns already spent stay counted; only the outcome is cleared. */
   retry(id: number) {
     return this.tx(() => {
@@ -237,9 +255,11 @@ export class Store {
   deleteNote(id: number) { return Number(this.run('DELETE FROM notes WHERE id = ?', id).changes) > 0; }
 
   // --- messages ---
-  send(m: { from: string; to: string; body: string; taskId: number | null }) {
-    this.run('INSERT INTO messages (sender, recipient, task_id, body) VALUES (?, ?, ?, ?)', m.from, m.to, m.taskId, m.body);
+  /** Returns the new message's id. */
+  send(m: { from: string; to: string; body: string; taskId: number | null; replyTo?: number | null }): number {
+    return Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to) VALUES (?, ?, ?, ?, ?)', m.from, m.to, m.taskId, m.body, m.replyTo ?? null).lastInsertRowid);
   }
+  message(id: number) { return this.get<Message>('SELECT * FROM messages WHERE id = ?', id); }
   lastMessageId() { return this.get<{ id: number }>('SELECT coalesce(max(id), 0) id FROM messages')!.id; }
   /** The newest of these messages that the human wrote. */
   lastFromHuman(ids: number[]) {
@@ -254,9 +274,14 @@ export class Store {
   hasUnread(to: string) {
     return !!this.get('SELECT 1 FROM messages WHERE recipient = ? AND read_at IS NULL LIMIT 1', to);
   }
-  takeUnread(to: string) {
-    return this.all<Message>('UPDATE messages SET read_at = unixepoch() WHERE recipient = ? AND read_at IS NULL RETURNING *', to)
-      .sort((a, b) => a.id - b.id);
+  /** `then` runs in the same transaction, so a reply taken is also acted on, or neither. */
+  takeUnread(to: string, then?: (mail: Message[]) => void) {
+    return this.tx(() => {
+      const mail = this.all<Message>('UPDATE messages SET read_at = unixepoch() WHERE recipient = ? AND read_at IS NULL RETURNING *', to)
+        .sort((a, b) => a.id - b.id);
+      then?.(mail);
+      return mail;
+    });
   }
   /** Put messages back when the turn that should have delivered them failed. */
   markUnread(ids: number[]) { for (const id of ids) this.run('UPDATE messages SET read_at = NULL WHERE id = ?', id); }

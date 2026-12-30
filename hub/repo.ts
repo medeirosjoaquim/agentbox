@@ -39,8 +39,6 @@ export class Repo {
   private main: string;
   private store: Store;
   private queue: Promise<unknown> = Promise.resolve();
-  /** Tasks whose `done` was refused for uncommitted changes in this run. Their next `done` goes through, with a warning. */
-  private uncommittedRefused = new Set<number>();
 
   constructor(cfg: NonNullable<HubConfig['repo']>, store: Store) {
     this.dir = resolve(cfg.mirror);
@@ -97,7 +95,7 @@ export class Repo {
       await inAgent(a, `if git rev-parse -q --verify HEAD >/dev/null; then git stash push -q -u -m "before ${branch(task.id)}"; fi
         git checkout -q -f --no-track -B ${branch(task.id)} refs/remotes/hub/${base}`);
       await this.git('update-ref', `refs/base/${task.id}`, `refs/heads/${base}`);
-      this.uncommittedRefused.delete(task.id); // a retry starts over
+      this.store.clearUncommittedRefused(task.id); // a retry starts over
     });
   }
 
@@ -157,8 +155,8 @@ export class Repo {
       if (status === 'done') {
         const changes = await this.uncommitted(a);
         if (changes.length) {
-          if (!this.uncommittedRefused.has(taskId)) {
-            this.uncommittedRefused.add(taskId);
+          if (!this.store.uncommittedRefused(taskId)) {
+            this.store.markUncommittedRefused(taskId);
             throw new UncommittedChanges(taskId, listed(changes));
           }
           onUncommitted?.(listed(changes));
