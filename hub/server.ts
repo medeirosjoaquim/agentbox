@@ -6,7 +6,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import type { Bots } from './bots.ts';
-import { profileSummaries, type AgentConfig, HubConfig } from './config.ts';
+import { profileSummaries, type AgentConfig, type HubConfig } from './config.ts';
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
 import { deliverEvents, notify } from './notify.ts';
@@ -337,15 +337,6 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
         ? `Findings older than ${cfg.findingsRetentionDays} days are archived: kept and searchable, no longer shown in prompts. At most ${cfg.maxFindings} current findings.`
         : `Findings are never archived. At most ${cfg.maxFindings} current findings.`,
     },
-    tasks: (() => {
-      const all = store.tasks().slice(-50);
-      const ctx = all.some((t) => t.status === 'ready' || t.status === 'waiting') ? store.blockerContext(scheduler.progress(), Object.keys(cfg.harnesses)) : undefined;
-      return all.map((t) => ({
-      id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
-      depends_on: store.dependencies(t.id).map((d) => d.id),
-      blocked_by: ctx && (t.status === 'ready' || t.status === 'waiting') ? store.blockers(t, ctx) : null,
-      }));
-    })(),
     runs: runsSummary(store).filter((r) => r.status !== 'done' && r.status !== 'cancelled').map(({ id, goal, status, current, blockers, next_action }) =>
       ({ id, goal, status, current, blockers, next_action })),
     });
