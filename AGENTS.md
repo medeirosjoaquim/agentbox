@@ -21,6 +21,7 @@ pull request and on every push to `main`.
 | `hub/config.ts` | Zod schema for `hub.config.json` |
 | `hub/schema.sql`, `hub/store.ts` | SQLite; the only place that contains SQL |
 | `hub/scheduler.ts` | Plain code that decides who runs next; prompts, retries, limits, idle stop |
+| `hub/blockers.ts` | Says once why a ready task cannot start (failed prerequisite, no agent with the role) and once when it can again |
 | `hub/fleet.ts` | Spawns and removes agents while the hub runs |
 | `hub/notify.ts` | Sends hub events to the orchestrator, or to the human if there is none |
 | `hub/acp.ts` | ACP client: hub to agent, JSON-RPC over stdio |

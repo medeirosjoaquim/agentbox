@@ -1,6 +1,7 @@
 // A scripted ACP agent. It drives the real hub over real MCP, without an LLM.
 import { execSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -49,6 +50,12 @@ async function act(prompt: string) {
   if (prompt.includes('GITPART')) // commits, then the rest of the spec decides; nothing to commit is fine
     execSync('date +%s%N > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login || true');
   if (prompt.includes('CRASH')) process.exit(3);
+  if (prompt.includes('FAIL-ONCE')) { // fails, and passes the next time, marked by a file
+    const once = join('.fail-once');
+    if (existsSync(once)) return void await call('finish_task', { status: 'done', summary: 'ok now' });
+    writeFileSync(once, 'x');
+    return void await call('finish_task', { status: 'failed', summary: 'broken' });
+  }
   if (prompt.includes('CHATTY')) { // two messages around a tool call, with line breaks and terminal escapes
     const update = (u: object) => send({ method: 'session/update', params: { update: u } });
     const say = (text: string) => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });

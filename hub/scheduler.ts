@@ -3,6 +3,7 @@ import { AcpAgent } from './acp.ts';
 import { hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
 import type { AgentConfig, HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
+import { checkBlockers } from './blockers.ts';
 import { notify } from './notify.ts';
 import type { Repo } from './repo.ts';
 import { NOTE_LIMITS, type Message, type Store, type Task } from './store.ts';
@@ -173,6 +174,8 @@ export class Scheduler {
 
   /** Plain code decides who runs next. Each worker does at most one turn at a time. */
   private tick() {
+    // Blockers first: a task that can start again is claimed in this same pass.
+    try { checkBlockers(this.cfg, this.store); } catch (e) { console.log(`[hub] blockers not checked: ${(e as Error).message}`); }
     for (const w of this.workers) {
       if (w.busy || Date.now() < w.retryAt) continue;
       // A VM whose creation or setup is not finished may still be removed and made again, with any work done in it.

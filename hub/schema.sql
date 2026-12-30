@@ -91,6 +91,13 @@ CREATE TABLE IF NOT EXISTS task_turns (
   ended_at INTEGER NOT NULL -- ms, moved forward while the turn runs, so a hub crash keeps it
 );
 
+-- Why a ready task cannot start, as long as it cannot: one notice when it is recorded, one when the row goes.
+CREATE TABLE IF NOT EXISTS task_blockers (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+  reason TEXT NOT NULL,
+  since INTEGER NOT NULL -- ms
+);
+
 CREATE TABLE IF NOT EXISTS task_outcomes (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
   outcome TEXT NOT NULL CHECK (outcome IN ('done', 'failed', 'cancelled', 'gave_up')),

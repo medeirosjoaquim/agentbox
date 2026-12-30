@@ -211,6 +211,17 @@ export class Store {
     });
   }
 
+  // --- blockers ---
+  blocker(taskId: number) { return this.get<{ reason: string; since: number }>('SELECT reason, since FROM task_blockers WHERE task_id = ?', taskId); }
+  /** Both in one transaction, so the notice for a blocker is sent exactly as often as it is recorded or cleared. */
+  setBlocker(taskId: number, reason: string | null, change: () => void) {
+    this.tx(() => {
+      if (reason === null) this.run('DELETE FROM task_blockers WHERE task_id = ?', taskId);
+      else this.run('INSERT OR REPLACE INTO task_blockers VALUES (?, ?, ?)', taskId, reason, Date.now());
+      change();
+    });
+  }
+
   // --- notes ---
   addNote(author: string, title: string, body: string): number {
     return this.tx(() => {

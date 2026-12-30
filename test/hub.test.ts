@@ -2075,3 +2075,60 @@ test('the human answers by message id from the CLI and the MCP client; without i
   await until(() => store.task(a)!.status === 'done');
   assert.equal(store.task(a)!.summary, 'answered');
 });
+
+// --- blockers (hub/blockers.ts): one notice when a ready task cannot start, one when it can again ---
+const MARKER = join(process.cwd(), '.fail-once');
+const notices = (store: Store, prefix: string) => toHuman(store).filter(([, b]) => b.startsWith(prefix));
+
+test('a task behind a failed prerequisite is announced once, not on every pass, and again once when a retry clears it', async () => {
+  rmSync(MARKER, { force: true });
+  const { cfg, store } = await hub({ ...led, agents: [agent('coder')] });
+  const api = store.createTask({ title: 'api', spec: 'FAIL-ONCE', role: 'coder', createdBy: 'human' });
+  const ui = store.createTask({ title: 'ui', spec: 'LEAD-OK', role: 'coder', dependsOn: [api], createdBy: 'human' });
+  await until(() => notices(store, `Task ${ui} "ui" cannot start`).length === 1);
+  assert.deepEqual(notices(store, `Task ${ui} "ui" cannot start`), [['hub', `Task ${ui} "ui" cannot start: task ${api} "api" failed. Retry it, or cancel what waits on it.`]]);
+  assert.ok(toLead(store).some(([, b]) => b === `Task ${ui} "ui" cannot start: task ${api} "api" failed. Retry it, or cancel what waits on it.`));
+  assert.equal(store.blocker(ui)!.reason, `task ${api} "api" failed`);
+  await pause(300); // many passes
+  assert.equal(notices(store, `Task ${ui} "ui" cannot start`).length, 1);
+  assert.equal(store.task(ui)!.status, 'ready'); // it never ran, nor changed its branch base
+  // While the prerequisite merely runs again, the blocker is gone: said once, and the task starts by itself.
+  store.retry(api);
+  await until(() => store.task(ui)!.status === 'done');
+  assert.deepEqual(notices(store, `Task ${ui} "ui" can start again`), [['hub', `Task ${ui} "ui" can start again: task ${api} "api" failed is no longer in the way.`]]);
+  assert.equal(store.blocker(ui), undefined);
+  assert.equal(store.task(api)!.status, 'done');
+  rmSync(MARKER, { force: true });
+});
+
+test('a cancelled prerequisite blocks its dependents; a role nobody has blocks a task until an agent with it exists', async () => {
+  const { cfg, store, tokens, scheduler } = await hub({ ...led, agents: [agent('coder')] });
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const hang = store.createTask({ title: 'hang', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  const after = store.createTask({ title: 'after', spec: 'LEAD-OK', role: 'coder', dependsOn: [hang], createdBy: 'human' });
+  const ghostTask = store.createTask({ title: 'ghost work', spec: 'LEAD-OK', role: 'ghost', createdBy: 'human' });
+  // Only the lasting blocker is said; a task whose prerequisite is still running gets no notice.
+  await until(() => notices(store, `Task ${ghostTask} "ghost work" cannot start`).length === 1);
+  await pause(200);
+  assert.equal(notices(store, `Task ${after} "after"`).length, 0);
+  assert.equal(store.blocker(after), undefined);
+  assert.equal(store.blocker(ghostTask)!.reason, 'no agent has the role "ghost"');
+  // Cancelling the running prerequisite blocks what waits on it, once.
+  await lead.callTool({ name: 'cancel_task', arguments: { id: hang, reason: 'enough' } });
+  await until(() => notices(store, `Task ${after} "after" cannot start`).length === 1);
+  assert.match(notices(store, `Task ${after} "after" cannot start`)[0]![1], new RegExp(`task ${hang} "hang" failed\\. Retry it`));
+  await pause(200);
+  assert.equal(notices(store, `Task ${after} "after" cannot start`).length, 1);
+  // An agent with the missing role arrives: the task starts, and the clear is said once.
+  const ghost = parseConfig({ ...led, agents: [agent('ghost', { role: 'ghost' })] }).agents.find((a) => a.name === 'ghost')!; // as Fleet does it
+  tokens.add('ghost');
+  cfg.agents.push(ghost);
+  scheduler.add(ghost);
+  await until(() => store.task(ghostTask)!.status === 'done');
+  assert.deepEqual(notices(store, `Task ${ghostTask} "ghost work" can start again`), [['hub', `Task ${ghostTask} "ghost work" can start again: no agent has the role "ghost" is no longer in the way.`]]);
+  assert.equal(store.blocker(ghostTask), undefined);
+  await pause(200);
+  assert.equal(notices(store, `Task ${ghostTask} "ghost work"`).length, 2);
+  await lead.close();
+  rmSync(MARKER, { force: true });
+});
