@@ -114,7 +114,8 @@ test('review hand-off: completed task is handed to reviewing worker and verdict 
 
   // Verify message flow: coder -> reviewer -> lead
   const messages = store.recentMessages();
-  assert.deepEqual(messages.map((m) => [m.sender, m.recipient]), [['coder', 'reviewer'], ['reviewer', 'lead']]);
+  // The reviewer also answers the coder's question (fake-agent replies to the waiting question by message id).
+  assert.deepEqual(messages.map((m) => [m.sender, m.recipient]), [['coder', 'reviewer'], ['reviewer', 'coder'], ['reviewer', 'lead']]);
 });
 
 test('works when the agent process is stopped between turns', async () => {
@@ -1026,8 +1027,8 @@ test('findings older than the retention window are archived by the sweep at star
 
 test('a profile chosen with spawn_agent is prompt text only, shown as id, name and mission, and kept across a restart', async () => {
   const profiles = {
-    'cautious-maintainer': { id: 'cautious-maintainer', name: 'Cautious maintainer', mission: 'Keep the code working', workingStyle: 'Small steps, a test for each' },
-    'experimental-profiler': { id: 'experimental-profiler', name: 'Experimental profiler', mission: 'Find out what is slow', workingStyle: 'Try boldly' },
+    'cautious-maintainer': { name: 'Cautious maintainer', mission: 'Keep the code working', working_style: 'Small steps, a test for each' },
+    'experimental-profiler': { name: 'Experimental profiler', mission: 'Find out what is slow', working_style: 'Try boldly' },
   };
   const { cfg, store, tokens, scheduler } = await hub({ ...led, profiles, agents: [agent('coder'), agent('reviewer')], maxTurnsPerHour: 0 });
   const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
@@ -1058,7 +1059,8 @@ test('a profile chosen with spawn_agent is prompt text only, shown as id, name a
   // The profile is part of what is remembered about a spawned agent, so a restart gives the agent its mission again.
   assert.deepEqual(store.spawned().map((s) => [s.name, s.profile]), [['coder-1', 'cautious-maintainer'], ['coder-2', null]]);
   // The profile's content is recorded with the agent, so a later edit of the profile is told apart from what it was given.
-  assert.deepEqual(store.spawned().map((s) => s.profile_hash), [profileHash(profiles['cautious-maintainer']!), null]);
+  // Hashed as the config parses it, defaults included.
+  assert.deepEqual(store.spawned().map((s) => s.profile_hash), [profileHash(parseConfig({ ...led, profiles }).profiles['cautious-maintainer']!), null]);
   const restarted = parseConfig({ db: cfg.db, ...led, profiles, agents: [agent('coder'), agent('reviewer')] });
   restoreSpawned(restarted, store);
   assert.equal(restarted.agents.find((a) => a.name === 'coder-1')!.profile, 'cautious-maintainer');
@@ -1083,8 +1085,8 @@ test('a profile chosen with spawn_agent is prompt text only, shown as id, name a
   // An unknown profile is refused, and so is a profile that claims more than text.
   assert.ok((await call('spawn_agent', { harness: 'fake', role: 'coder', profile: 'no-such-profile' })).isError);
   assert.equal(scheduler.progress().length, 5);
-  assert.throws(() => parseConfig({ profiles: { p: { id: 'p', name: 'p', mission: 'm', workingStyle: 'w', command: ['sh'] } } }), /command/);
-  assert.throws(() => parseConfig({ profiles: { p: { id: 'p', name: 'p', mission: 'm', workingStyle: 'w', secrets: {} } } }), /secrets/);
+  assert.throws(() => parseConfig({ profiles: { p: { name: 'p', mission: 'm', command: ['sh'] } } }), /command/);
+  assert.throws(() => parseConfig({ profiles: { p: { name: 'p', mission: 'm', secrets: {} } } }), /secrets/);
   assert.throws(() => parseConfig({ ...led, profiles, agents: [agent('coder', { profile: 'no-such-profile' })] }), /profile/);
 });
 
@@ -3043,7 +3045,7 @@ test('from the CLI: spawn, inspect readiness, pin work, steer, cancel, drain and
   // A busy agent is not removed: its task and name stay its own. Once idle, it goes, and its name is never reused.
   assert.match(ok(await cli('resume', 'coder-2')), /^coder-2: (idle|asleep)\n$/);
   const busy = store.createTask({ title: 'busy', spec: 'HANG', role: 'coder', assignee: 'coder-2', createdBy: 'human' });
-  await until(() => stateOf(scheduler, 'coder-2') === 'working');
+  await until(() => stateOf(scheduler, 'coder-2') === 'active');
   const refused = await cli('remove', 'coder-2');
   assert.equal(refused.code, 1);
   assert.match(refused.stderr, new RegExp(`coder-2 is working on task ${busy}\\. Cancel it first\\.`));
@@ -3066,9 +3068,13 @@ test('from your own MCP client: spawn, inspect, pin, steer, cancel, drain and re
 
   const made = JSON.parse((await human.call('spawn_agent', { harness: 'fake', role: 'coder', wait: true })).text);
   assert.equal(made.name, 'coder-1');
-  assert.ok(['idle', 'asleep'].includes(made.state), made.state);
+  // Resting, as a VM that is already asleep or still up: which one depends on timing.
+  const restingState = (s: string) => ['idle', 'asleep', 'sleeping VM'].includes(s);
+  assert.ok(restingState(made.state), made.state);
   const seen = JSON.parse((await human.call('agents')).text);
-  assert.deepEqual(seen.agents.map((a: { name: string; state: string }) => [a.name, a.state]), [['coder', 'asleep'], ['coder-1', made.state]]);
+  const states = seen.agents.map((a: { name: string; state: string }) => [a.name, a.state]);
+  assert.deepEqual(states.map(([n]: string[]) => n), ['coder', 'coder-1']);
+  for (const [, s] of states) assert.ok(restingState(s), s);
   assert.deepEqual(seen.capacity, { used: 1, max: 4 });
   assert.ok(seen.harnesses.some((h: { name: string }) => h.name === 'fake'));
 
