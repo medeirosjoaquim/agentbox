@@ -305,6 +305,11 @@ async function act(prompt: string) {
     return;
   }
   if (prompt.includes('NO-TASK-REPLY')) return void await call('send_message', { to: 'human', body: 'no task, replied' });
+  if (prompt.includes('PROFILE-MAIL')) { // asks the reviewer, then reports whether the profile reached the mail turn
+    if (!prompt.includes('New messages:')) return void await call('send_message', { to: 'reviewer', body: 'tabs or spaces?', wait_for_reply: true });
+    const name = /^Name: (.+)$/m.exec(prompt)?.[1] ?? 'none';
+    return void await call('finish_task', { status: 'done', summary: `mail-turn profile name=${name}` });
+  }
   if (/^From reviewer \(.*\):\nuse tabs$/m.test(prompt)) return void await call('finish_task', { status: 'done', summary: 'built with tabs', commit: 'abc1234' });
   const answered = /^From human \(.*re: \d+\):$/m.test(prompt); // the hub delivered the human's answer to its question
   if (prompt.includes('ASK-HUMAN')) { // asks the human, and finishes once the answer resumes the task
