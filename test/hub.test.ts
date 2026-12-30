@@ -390,6 +390,12 @@ test('login gives the key to a harness of its kind that has none, instead of a s
   assert.ok(out.includes(`To use it, add to harness "kimi" in your config:\n\n  ${secret}`), out);
   assert.ok(!out.includes('kimi-2') && !out.includes('add under "harnesses"'), out);
 
+  // A harness with only an unrelated secret is keyless too: the hub's start check refuses it, so the key goes in beside that secret.
+  const unrelated = '{"store":"other","hosts":["x.com"]}';
+  const out3 = login({ kimi: { kind: 'kimi', env: { KIMI_MODEL_NAME: 'mine' }, secrets: { OTHER_TOKEN: { store: 'other', hosts: ['x.com'] } } } });
+  assert.ok(out3.includes(`To use it, add to harness "kimi" in your config:\n\n  "secrets": {"OTHER_TOKEN":${unrelated},"KIMI_MODEL_API_KEY":{"store":"kimi","hosts":["api.moonshot.ai"]}}`), out3);
+  assert.ok(!out3.includes('kimi-2') && !out3.includes('add under "harnesses"'), out3);
+
   // Without one, the model name comes with the key, and what it prints makes a config the hub accepts.
   const out2 = login({ kimi: { kind: 'kimi' } });
   assert.ok(out2.includes(`To use it, add to harness "kimi" in your config:\n\n  "env": {"KIMI_MODEL_NAME":"kimi-k3"},\n  ${secret}`), out2);
