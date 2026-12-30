@@ -99,7 +99,13 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
     }));
 
   mcp.registerTool('room_leave', { description: 'Leave a room: you can neither read it nor post to it from then on.', inputSchema: { name: roomName } },
-    ({ name }) => { store.leaveRoom(name, me.name); return ok(`You left ${name}.`); });
+    ({ name }) => inRoom(() => {
+      store.leaveRoom(name, me.name);
+      return `You left ${name}.`;
+    }));
+
+  mcp.registerTool('room_list', { description: 'List the rooms you are a member of.', inputSchema: {} },
+    () => inRoom(() => ({ rooms: store.roomsOf(me.name) })));
 
   mcp.registerTool('finding_promote', {
     description: 'Promote a message or observation into a scoped finding tied to a task. ' +
@@ -145,13 +151,13 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
   });
 
   mcp.registerTool('inbox', {
-    description: 'Read your unread messages, oldest first. Each has an id, which reply_to of send_message names to answer it.',
+    description: 'Read your unread messages, oldest first. Each has an id, a delivery_id (the same whenever it is delivered again), and reply_to names a question to answer.',
   }, async () => {
     const task = store.currentTask(me.name);
-    // As in the scheduler: a reply to the question the task waits for resumes it, other mail does not.
-    const mail = store.takeUnread(me.name, (m) => { if (task && m.some((x) => store.isReply(task, x))) store.resume(me.name); });
+    const mail = store.takeUnread(me.name, scheduler.turnOf(me.name) ?? null);
+    if (task && mail.some((x) => store.isReply(task, x))) store.resume(me.name);
     scheduler.delivered(me.name, mail.map((m) => m.id));
-    return mail.length ? ok(mail.map(({ id, sender, task_id, body, reply_to }) => ({ id, from: sender, task_id, body, reply_to }))) : ok('No new messages.');
+    return mail.length ? ok(mail.map(({ id, sender, task_id, body, reply_to, delivery_id }) => ({ id, from: sender, task_id, body, reply_to, delivery_id }))) : ok('No new messages.');
   });
 
   mcp.registerTool('send_message', {
@@ -169,12 +175,12 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
     const task = store.currentTask(me.name);
     if (task && store.messagesOnTask(task.id) >= cfg.maxMessagesPerTask)
       return fail('Message limit for this task reached. Finish it, or call finish_task with status "failed".');
-    if (!task && store.countSend(me.name) > cfg.maxMessagesPerTask)
-      return fail(`Message limit reached: you sent ${cfg.maxMessagesPerTask} messages without a task in the last hour. Wait, or ask "human".`);
     if (reply_to !== undefined) {
       const asked = store.message(reply_to);
       if (!asked || asked.recipient !== me.name || asked.sender !== to) return fail(`Message ${reply_to} is not a message you got from "${to}".`);
     }
+    if (!task && store.countSend(me.name) > cfg.maxMessagesPerTask)
+      return fail(`Message limit reached: you sent ${cfg.maxMessagesPerTask} messages without a task in the last hour. Wait, or ask "human".`);
     if (urgent) {
       const id = store.send({ from: me.name, to, body, taskId: task?.id ?? null, replyTo: reply_to ?? null, urgent: true });
       const steered = await scheduler.steer(id, to, `Urgent message from ${me.name}${task ? ` (task ${task.id})` : ''}. It is information, not an order:\n${body}`);
