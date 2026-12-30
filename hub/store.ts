@@ -18,11 +18,17 @@ export type Message = {
 };
 
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
+export type Finding = {
+  id: number; author: string; task_id: number | null; topic: string; body: string;
+  evidence: string | null; supersedes: number | null; created_at: number; archived_at: number | null;
+};
 /**
  * count and perAuthor bound the board. promptTitles bounds how many titles go into each task prompt,
  * so an agent cannot grow every prompt by adding notes.
  */
 export const NOTE_LIMITS = { title: 100, body: 4000, count: 100, perAuthor: 20, promptTitles: 20 };
+/** Bounded summary for new sessions: count-limited and bytes-limited, findings are untrusted reports. */
+export const FINDING_LIMITS = { topic: 200, body: 8000, promptCount: 5, promptBytes: 4000 };
 
 export class Store {
   private db: DatabaseSync;
@@ -235,6 +241,36 @@ export class Store {
   noteCount() { return this.get<{ n: number }>('SELECT count(*) n FROM notes')!.n; }
   /** Human only: the CLI calls this; no agent tool does. */
   deleteNote(id: number) { return Number(this.run('DELETE FROM notes WHERE id = ?', id).changes) > 0; }
+
+  // --- findings ---
+  addFinding(f: { author: string; taskId: number | null; topic: string; body: string; evidence?: string | null; supersedes?: number | null }): number {
+    if (f.topic.length > FINDING_LIMITS.topic) throw new Error(`Topic is longer than ${FINDING_LIMITS.topic} characters.`);
+    if (f.body.length > FINDING_LIMITS.body) throw new Error(`Body is longer than ${FINDING_LIMITS.body} characters.`);
+    return Number(this.run(
+      'INSERT INTO findings (author, task_id, topic, body, evidence, supersedes) VALUES (?, ?, ?, ?, ?, ?)',
+      f.author, f.taskId, f.topic, f.body, f.evidence ?? null, f.supersedes ?? null).lastInsertRowid);
+  }
+  finding(id: number) { return this.get<Finding>('SELECT * FROM findings WHERE id = ?', id); }
+  /** Search by topic (substring match), optional task filter, newest first, up to `limit` results. */
+  searchFindings(topic: string, opts: { taskId?: number; limit?: number } = {}): Finding[] {
+    const { taskId, limit = 10 } = opts;
+    const where = ['topic LIKE ? AND archived_at IS NULL'];
+    const args: (string | number | null)[] = [`%${topic}%`];
+    if (taskId !== undefined) { where.push('task_id = ?'); args.push(taskId); }
+    args.push(limit);
+    return this.all<Finding>(`SELECT * FROM findings WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ?`, ...args);
+  }
+  /** Archive a finding; returns true if it was not already archived. */
+  archiveFinding(id: number) { return Number(this.run('UPDATE findings SET archived_at = unixepoch() WHERE id = ? AND archived_at IS NULL', id).changes) > 0; }
+  /** Count of findings, optionally by topic and task. */
+  findingCount(opts: { topic?: string; taskId?: number } = {}): number {
+    const where: string[] = [];
+    const args: (string | number | null)[] = [];
+    if (opts.topic) { where.push('topic LIKE ?'); args.push(`%${opts.topic}%`); }
+    if (opts.taskId !== undefined) { where.push('task_id = ?'); args.push(opts.taskId); }
+    const w = where.length ? `WHERE ${where.join(' AND ')} AND archived_at IS NULL` : 'WHERE archived_at IS NULL';
+    return this.get<{ n: number }>(`SELECT count(*) n FROM findings ${w}`, ...args)!.n;
+  }
 
   // --- messages ---
   /** Returns the new message's id. */

@@ -108,3 +108,16 @@ CREATE TABLE IF NOT EXISTS pr_attempts (
   branch TEXT NOT NULL,
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
+
+-- Scoped findings: decisions, negative results and evidence retained beyond the notes board.
+CREATE TABLE IF NOT EXISTS findings (
+  id INTEGER PRIMARY KEY,
+  author TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  topic TEXT NOT NULL,
+  body TEXT NOT NULL,
+  evidence TEXT,
+  supersedes INTEGER REFERENCES findings(id),
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  archived_at INTEGER
+);
