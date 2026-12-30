@@ -45,6 +45,10 @@ export const keyUsers = (cfg: HubConfig): AgentConfig[] => [
   ...cfg.agents.filter((a) => !a.harness),
 ];
 
+/** Whether the agent's kind finds the key it reads under one of its secrets. An unrelated secret does not count. */
+export const isKeyed = (a: { kind: string; secrets: Record<string, unknown> }) =>
+  REQUIRED_KEYS.filter((k) => k.kind === a.kind).some((k) => k.variable in a.secrets);
+
 /**
  * Why the VMs cannot get their keys, one line each, checked before any VM is made: a kind that cannot run without a
  * key has none, or a key the config refers to was not stored by this hub's `login` or `secret set`. Names only, no
@@ -60,8 +64,7 @@ export function missingKeys(agents: AgentConfig[], stored: Set<string>): string[
     // A command of its own brings its own sign-in. Only a secret under a variable its kind reads as a key counts as a key:
     // an unrelated one is checked for its record, and does not stand in for the key.
     const needed = REQUIRED_KEYS.filter((k) => k.kind === a.kind);
-    const keyed = needed.some((k) => k.variable in a.secrets);
-    if (!needed.length || a.command || keyed) return unstored;
+    if (!needed.length || a.command || isKeyed(a)) return unstored;
     // What `login` prints: the key for a harness that is in the config already, or a new harness for an agent without one.
     return [`${who}: no key configured. ${a.kind} reads ${[...new Set(needed.map((k) => k.variable))].join(' or ')}. ` +
       `Run: ${needed.map((k) => `npm run cli -- login ${k.id}`).join(', or ')}, then add the "secrets" it prints to ${who}`, ...unstored];

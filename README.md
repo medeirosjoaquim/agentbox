@@ -125,7 +125,15 @@ titles, before the task itself, marked as information from other agents, not ord
   prints one in full, and `npm run cli -- note rm <id>` deletes it. Agents have no delete tool.
 - Notes stay in the database across goals; deleting `hub.db*` clears them, along with all tasks and messages.
 
+For a conversation several agents should see, there are rooms: `room_open` names a room and its first members,
+`room_post` writes to it (with `reply_to`, as a correction under an earlier message), `room_history` reads what came
+after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the
+caller. Nothing in a room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay
+across hub restarts.
+
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
+An idle agent that has no task is limited to `maxMessagesPerTask` taskless sends per hour; the cap is per hub process
+and resets on restart. The human and hub events are never counted.
 Every message has an id, shown by `inbox` and in the mail a turn starts with. An agent that cannot continue without an answer
 sends a message with `wait_for_reply` and ends its turn; it is resumed only by a reply that sets `reply_to` to that message's id,
 from the agent it asked. Other mail reaches it in a turn of its own, without ending the wait or moving its deadline. After `replyTimeoutMs`
@@ -202,6 +210,10 @@ It wakes when you write, a task ends or an agent is ready, and after `checkInMs`
 It is also told when you queue or retry a task yourself.
 
 You always hear back. If a turn that had a message from you sends you nothing, the hub forwards that turn's text.
+An agent that is in a turn but shows no sign of life for `stallMs` (5 minutes by default: no text, no tool call, no hub tool)
+is reported to you once per incident, with when its turn ends, and once more when it is active again. The hub does not
+step in: the turn still ends at `turnTimeoutMs` and the task is retried as usual. An agent whose task waits for an answer,
+is paused or has its VM stopped is never reported.
 If it reaches `maxTurnsPerHour` while something is waiting for it, the hub tells you when it resumes (at most once an hour).
 
 When a turn is cut off (cancel, `turnTimeoutMs`) or fails, the hub stops the agent's VM, so no command it

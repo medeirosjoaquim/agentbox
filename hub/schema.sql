@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS messages (
   reply_to INTEGER REFERENCES messages(id), -- the message this answers, if any
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   read_at INTEGER,
+  delivery_id TEXT, -- set at the first delivery; the same whenever it is delivered again
   urgent INTEGER NOT NULL DEFAULT 0, -- sent with urgent: delivered during a turn where the harness can be steered
   sent_ms INTEGER, -- when it was sent, in ms: for the send-to-delivery time of urgent messages
   delivered_ms INTEGER -- when an urgent message reached the agent
@@ -47,6 +48,43 @@ CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to 
 CREATE TABLE IF NOT EXISTS stored_secrets (
   name TEXT PRIMARY KEY
 );
+
+-- Mail a turn delivered and has not settled yet. One row per message; the same message under a new turn gets a new row.
+CREATE TABLE IF NOT EXISTS claims (
+  recipient TEXT NOT NULL,
+  turn INTEGER NOT NULL REFERENCES turns(id),
+  message_id INTEGER NOT NULL REFERENCES messages(id),
+  delivery_id TEXT NOT NULL,
+  claimed_at INTEGER NOT NULL, -- ms
+  PRIMARY KEY (recipient, message_id)
+);
+CREATE INDEX IF NOT EXISTS claims_turn ON claims (recipient, turn);
+
+
+-- Rooms: persistent conversation beside the DMs. Members read and post; messages keep their order by id, so a
+-- reader asks for what came after the last id it saw, across hub restarts. `thread` is the message answered.
+CREATE TABLE IF NOT EXISTS rooms (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS room_members (
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  agent TEXT NOT NULL,
+  PRIMARY KEY (room_id, agent)
+);
+
+CREATE TABLE IF NOT EXISTS room_messages (
+  id INTEGER PRIMARY KEY,
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  author TEXT NOT NULL,
+  thread INTEGER REFERENCES room_messages(id),
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX IF NOT EXISTS room_messages_room ON room_messages (room_id, id);
 
 CREATE TABLE IF NOT EXISTS notes (
   id INTEGER PRIMARY KEY,
@@ -94,6 +132,7 @@ CREATE TABLE IF NOT EXISTS interrupted (
 );
 
 CREATE TABLE IF NOT EXISTS turns (
+  id INTEGER PRIMARY KEY,
   agent TEXT NOT NULL,
   started_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
@@ -106,6 +145,13 @@ CREATE TABLE IF NOT EXISTS task_turns (
   harness TEXT NOT NULL, -- kept here because spawned agents are deleted
   started_at INTEGER NOT NULL, -- ms
   ended_at INTEGER NOT NULL -- ms, moved forward while the turn runs, so a hub crash keeps it
+);
+
+-- Why a ready task cannot start, as long as it cannot: one notice when it is recorded, one when the row goes.
+CREATE TABLE IF NOT EXISTS task_blockers (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+  reason TEXT NOT NULL,
+  since INTEGER NOT NULL -- ms
 );
 
 -- A plan for one goal. Steps map to tasks; the hub moves them on from the database alone, so a restart resumes them.

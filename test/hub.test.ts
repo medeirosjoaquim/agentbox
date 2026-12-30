@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,11 +11,12 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { parseConfig } from '../hub/config.ts';
-import { Scheduler } from '../hub/scheduler.ts';
+import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
 import { buildImage } from '../hub/image.ts';
 import { startServer } from '../hub/server.ts';
+import { Bots, startBotServer } from '../hub/bots.ts';
 import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, removeVm, startVm, stopVm, sweepSecretDirs } from '../hub/agents.ts';
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import type { AgentConfig } from '../hub/config.ts';
@@ -31,7 +32,7 @@ const agent = (name: string, extra = {}) =>
 
 const led = { orchestrator: 'fake', harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } }, agents: [] };
 
-let port = 17777; // for hubs started as their own process below
+let port = Number(process.env.HUB_TEST_PORT ?? 17777); // a different base lets two test runs share a machine // for hubs started as their own process below
 
 /** A port nothing listens on yet: another test run on this machine may be counting up from the same first one. */
 async function freePort() {
@@ -50,12 +51,15 @@ async function hub(overrides = {}) {
   const store = new Store(cfg.db);
   const repo = cfg.repo && new Repo(cfg.repo, store);
   const tokens = new Tokens(cfg.agents.map((a) => a.name));
+  const bots = new Bots();
+  for (const b of cfg.bots) bots.register(b.name, b.role);
   const orch = new Scheduler(cfg, store, tokens, repo);
   const fleet = new Fleet(cfg, store, tokens, orch);
-  const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet, repo });
+  const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet, repo, bots });
+  const botHttp = await startBotServer({ cfg, store, bots });
   orch.start();
-  after(() => { orch.stop(); http.closeAllConnections(); http.close(); });
-  return { cfg, store, tokens, repo, scheduler: orch, fleet };
+  after(() => { orch.stop(); http.closeAllConnections(); http.close(); botHttp.closeAllConnections(); botHttp.close(); });
+  return { cfg, store, tokens, repo, scheduler: orch, fleet, bots, botHttp };
 }
 async function until(cond: () => boolean) {
   const end = Date.now() + 20_000;
@@ -67,6 +71,12 @@ async function until(cond: () => boolean) {
 async function client(p: number, token: string) {
   const c = new Client({ name: 't', version: '0' });
   await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${p}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+  return c;
+}
+/** A bot connects to the loopback bot endpoint with its token. */
+async function botClient(p: number, token: string) {
+  const c = new Client({ name: 'bot', version: '0' });
+  await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${p}/bots`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
   return c;
 }
 
@@ -101,6 +111,111 @@ for (const mode of ['CRASH', 'LAZY']) {
     assert.equal(cost().turns, 4); // retries add up
   });
 }
+
+test('mail is claimed under a turn, not read, until the turn is settled or put back', () => {
+  const store = new Store(join(mkdtempSync(join(tmpdir(), 'hub-')), 'hub.db'));
+  after(() => store.close());
+  store.send({ from: 'human', to: 'coder', body: 'one', taskId: null });
+  store.send({ from: 'human', to: 'coder', body: 'two', taskId: null });
+  assert.equal(store.hasUnread('coder'), true);
+
+  // A claim names the turn; the message is not read until the turn settles.
+  const first = store.recordTurn('coder');
+  const mail = store.takeUnread('coder', first);
+  assert.deepEqual(mail.map((m) => m.body), ['one', 'two']);
+  assert.ok(mail.every((m) => m.read_at === null && m.delivery_id));
+  assert.equal(store.hasUnread('coder'), false);
+  assert.deepEqual(store.takeUnread('coder', first), []);
+  assert.deepEqual(store.claims('coder', first).map((c) => [c.turn, c.message_id, c.delivery_id]), mail.map((m) => [first, m.id, m.delivery_id]));
+
+  // The turn failed: back to unread, and delivered again under the same ids, by a later turn.
+  store.markUnread(mail.map((m) => m.id));
+  assert.equal(store.hasUnread('coder'), true);
+  assert.deepEqual(store.claims('coder', first), []);
+  const second = store.recordTurn('coder');
+  const again = store.takeUnread('coder', second);
+  assert.deepEqual(again.map((m) => m.delivery_id), mail.map((m) => m.delivery_id));
+  assert.deepEqual(again.map((m) => m.read_at), [null, null]);
+  assert.deepEqual(store.claims('coder', second).map((c) => c.message_id), mail.map((m) => m.id));
+  assert.deepEqual(store.claims('coder', first), []);
+
+  // Settled by finish_task: read for good, and the claims of that turn are gone.
+  store.settle('coder', second);
+  assert.deepEqual(store.claims('coder', second), []);
+  assert.ok(store.recentMessages().every((m) => m.read_at !== null));
+  assert.equal(store.hasUnread('coder'), false);
+  store.markUnread(mail.map((m) => m.id)); // a late failure of that turn must not put them back
+  assert.equal(store.hasUnread('coder'), false);
+
+  // Without a turn, as the human reads, mail is read at once.
+  store.send({ from: 'coder', to: 'human', body: 'done', taskId: null });
+  assert.equal(store.takeUnread('human').length, 1);
+  assert.equal(store.hasUnread('human'), false);
+  assert.deepEqual(store.claims('human', first), []);
+});
+
+test('mail claimed by a turn the hub died in is delivered again after a restart, under the same id', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'restart-'));
+  const config = (command: string[]) => writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({
+    port: port++, tickMs: 20, agents: [agent('coder', { command })] }));
+  // The agent starts slowly, so the hub is killed after the claim and long before the prompt.
+  const slow = ['sh', '-c', 'sleep 30 && exec "$0" "$1"', 'sh', ...fake];
+  config(slow);
+  const store = new Store(join(dir, 'hub.db'));
+  store.send({ from: 'human', to: 'coder', body: 'LOST-MAIL', taskId: null });
+  const claimed = () => new DatabaseSync(join(dir, 'hub.db')).prepare('SELECT turn, message_id, delivery_id FROM claims').all() as { turn: number; message_id: number; delivery_id: string }[];
+
+  const first = hubProcess(dir, process.env.PATH!);
+  await until(() => claimed().length === 1);
+  const [claim] = claimed();
+  assert.equal(store.hasUnread('coder'), false);
+  await first.signal('SIGKILL'); // the hub cannot put the mail back
+  assert.deepEqual(claimed(), [claim]);
+
+  config(fake);
+  const second = hubProcess(dir, process.env.PATH!);
+  // The claim of the dead turn is given to the turn that delivers it again: same message, same delivery id.
+  await until(() => claimed().length === 1 && claimed()[0]!.turn > claim!.turn);
+  const [again] = claimed();
+  assert.equal(again.message_id, claim!.message_id);
+  assert.equal(again.delivery_id, claim!.delivery_id);
+  assert.equal(store.recentMessages().find((m) => m.id === claim!.message_id)!.body, 'LOST-MAIL');
+  await until(() => store.turnsLastHour('coder') >= 2);
+  await second.signal('SIGINT');
+  assert.equal(second.stderr(), '');
+});
+
+for (const spec of ['HANG', 'HANG-THEN', 'HANG-THEN-HUB']) {
+  test(`${spec}: a silent agent is reported once per incident, recovered once, and the turn timeout is unchanged`, async () => {
+    const { store } = await hub({ stallMs: 200, tickMs: 20, turnTimeoutMs: 1500, maxAttempts: 1, agents: [agent('coder')] });
+    const id = store.createTask({ title: 'silent', spec, role: 'coder', createdBy: 'human' });
+    await until(() => ['done', 'failed'].includes(store.task(id)!.status));
+    const all = store.recentMessages(1000).filter((m) => m.sender === 'hub' && m.recipient === 'human');
+    const alerts = all.filter((m) => m.body.startsWith('coder may be stuck:'));
+    const recovered = all.filter((m) => m.body.startsWith('coder is active again'));
+    assert.equal(alerts.length, 1, JSON.stringify(all.map((m) => m.body)));
+    assert.match(alerts[0]!.body, new RegExp(`no text or tool call for 0 min while working on task ${id} "silent"`));
+    assert.equal(recovered.length, spec === 'HANG' ? 0 : 1, JSON.stringify(all.map((m) => m.body)));
+    if (spec === 'HANG') assert.equal(store.task(id)!.status, 'failed');
+    else assert.equal(store.task(id)!.status, 'done');
+    // One alert only, although the stall lasts several ticks; the turn itself ran for its full length, no longer.
+    const turn = store.taskMetrics().find((m) => m.task_id === id)!;
+    assert.equal(turn.turns, 1);
+    assert.ok(turn.active_ms! >= (spec === 'HANG' ? 1400 : 650), String(turn.active_ms));
+    assert.ok(turn.active_ms! <= (spec === 'HANG' ? 2200 : 1400), String(turn.active_ms)); // a HANG-THEN turn cut short would fail the task
+    if (spec !== 'HANG') assert.ok(recovered[0]!.created_at * 1000 >= alerts[0]!.created_at * 1000);
+  });
+}
+
+test('an agent that is waiting, paused or asleep is never reported as stuck', async () => {
+  const { store } = await hub({ stallMs: 100, tickMs: 20, replyTimeoutMs: 60_000, maxTurnsPerHour: 1, agents: [agent('coder'), agent('planner')] });
+  const wait = store.createTask({ title: 'ask', spec: 'SILENT', role: 'coder', createdBy: 'human' });
+  const paused = store.createTask({ title: 'q', spec: 'LEAD-quiet', role: 'planner', createdBy: 'human' });
+  await until(() => store.task(wait)!.status === 'waiting' && store.task(paused)!.status === 'done');
+  const end = Date.now() + 500;
+  while (Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(store.recentMessages(1000).filter((m) => m.recipient === 'human' && m.sender === 'hub' && /stuck|active again/.test(m.body)), []);
+});
 
 test('mail survives a crashed turn', async () => {
   const { store } = await hub();
@@ -389,6 +504,12 @@ test('login gives the key to a harness of its kind that has none, instead of a s
   const out = login({ kimi: { kind: 'kimi', env: { KIMI_MODEL_NAME: 'mine' } } });
   assert.ok(out.includes(`To use it, add to harness "kimi" in your config:\n\n  ${secret}`), out);
   assert.ok(!out.includes('kimi-2') && !out.includes('add under "harnesses"'), out);
+
+  // A harness with only an unrelated secret is keyless too: the hub's start check refuses it, so the key goes in beside that secret.
+  const unrelated = '{"store":"other","hosts":["x.com"]}';
+  const out3 = login({ kimi: { kind: 'kimi', env: { KIMI_MODEL_NAME: 'mine' }, secrets: { OTHER_TOKEN: { store: 'other', hosts: ['x.com'] } } } });
+  assert.ok(out3.includes(`To use it, add to harness "kimi" in your config:\n\n  "secrets": {"OTHER_TOKEN":${unrelated},"KIMI_MODEL_API_KEY":{"store":"kimi","hosts":["api.moonshot.ai"]}}`), out3);
+  assert.ok(!out3.includes('kimi-2') && !out3.includes('add under "harnesses"'), out3);
 
   // Without one, the model name comes with the key, and what it prints makes a config the hub accepts.
   const out2 = login({ kimi: { kind: 'kimi' } });
@@ -697,6 +818,99 @@ test('auth, per-agent tools and message limits', async () => {
   store.createTask({ title: 'x', spec: 'x', role: 'coder', createdBy: 'human' });
   store.claim('coder', 'coder');
   await refused(coder, 'send_message', { to: 'reviewer', body: 'hi' });
+  await coder.close(); await lead.close();
+});
+
+test('a service bot subscribes over the loopback endpoint, receives a request and replies in-thread linked to the task', async () => {
+  const { cfg, store, tokens, bots, botHttp } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const task = store.createTask({ title: 'build', spec: 's', role: 'coder', createdBy: 'human' });
+  store.claim('coder', 'coder');
+
+  // The request: coder messages the bot on its task. Bots are a valid recipient.
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const asked = await coder.callTool({ name: 'send_message', arguments: { to: 'reporter', body: 'please report' } });
+  assert.equal(asked.isError, undefined);
+  const askId = Number((asked.content as { text: string }[])[0]!.text.match(/message (\d+)/)![1]);
+
+  // A bot connects with its token and reads its inbox.
+  const token = bots.get('reporter')!.token;
+  const bot = await botClient((botHttp.address() as AddressInfo).port, token);
+  const inbox = await bot.callTool({ name: 'subscribe', arguments: {} });
+  assert.equal(inbox.isError, undefined);
+  const mail = JSON.parse((inbox.content as { text: string }[])[0]!.text);
+  assert.equal(mail.length, 1);
+  assert.equal(mail[0].id, askId);
+  assert.equal(mail[0].from, 'coder');
+  assert.equal(mail[0].task_id, task);
+
+  // The bot replies in-thread: reply_to names the request, so the reply is linked to the task.
+  const reply = await bot.callTool({ name: 'reply', arguments: { to: 'coder', body: 'RESULT', reply_to: mail[0].id } });
+  assert.equal(reply.isError, undefined);
+  const sent = Number((reply.content as { text: string }[])[0]!.text.match(/message (\d+)/)![1]);
+  const stored = store.message(sent)!;
+  assert.equal(stored.sender, 'reporter');
+  assert.equal(stored.recipient, 'coder');
+  assert.equal(stored.task_id, task);
+  assert.equal(stored.reply_to, mail[0].id);
+
+  // Agents can list the bot as a bot.
+  const listed = JSON.parse(((await coder.callTool({ name: 'list_agents', arguments: {} })).content as { text: string }[])[0]!.text);
+  assert.ok(listed.some((a: { name: string; bot?: boolean }) => a.name === 'reporter' && a.bot === true));
+  await bot.close(); await coder.close();
+});
+
+test('a bot subscribing to one room leaves mail in another room unread', async () => {
+  const { cfg, store, bots, botHttp } = await hub({ bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const roomA = store.createTask({ title: 'a', spec: 's', role: 'coder', createdBy: 'human' });
+  const roomB = store.createTask({ title: 'b', spec: 's', role: 'coder', createdBy: 'human' });
+  // One request in each room, addressed to the bot.
+  store.send({ from: 'human', to: 'reporter', body: 'A', taskId: roomA });
+  store.send({ from: 'human', to: 'reporter', body: 'B', taskId: roomB });
+
+  const token = bots.get('reporter')!.token;
+  const bot = await botClient((botHttp.address() as AddressInfo).port, token);
+  // Subscribe to room A only.
+  const inbox = await bot.callTool({ name: 'subscribe', arguments: { task_id: roomA } });
+  const mail = JSON.parse((inbox.content as { text: string }[])[0]!.text);
+  assert.equal(mail.length, 1);
+  assert.equal(mail[0].body, 'A');
+  assert.equal(mail[0].task_id, roomA);
+
+  // Room B is still unread: a second subscribe without task_id returns it.
+  const rest = await bot.callTool({ name: 'subscribe', arguments: {} });
+  const restMail = JSON.parse((rest.content as { text: string }[])[0]!.text);
+  assert.equal(restMail.length, 1);
+  assert.equal(restMail[0].body, 'B');
+  assert.equal(restMail[0].task_id, roomB);
+  await bot.close();
+});
+
+test('bot tokens are written next to the database with mode 0600', async () => {
+  const { cfg, store, bots } = await hub({ bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const dir = join(cfg.db, '..', 'bot-tokens');
+  const paths = bots.writeTokens(dir);
+  assert.equal(paths.length, 1);
+  const token = readFileSync(paths[0]!, 'utf8').trim();
+  assert.equal(token, bots.get('reporter')!.token);
+  // Mode 0600: owner read/write only.
+  assert.equal(statSync(paths[0]!).mode & 0o777, 0o600);
+  store.close();
+});
+
+test('an idle agent can send only so many messages per hour; the human still can', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')], maxMessagesPerTask: 2 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const send = (c: Client, to: string, body: string) => c.callTool({ name: 'send_message', arguments: { to, body } });
+  const before = store.lastMessageId();
+  for (let i = 0; i < 2; i++) assert.ok(!(await send(coder, 'human', `note ${i}`)).isError);
+  const third = await send(coder, 'orchestrator-fake', 'one too many');
+  assert.ok(third.isError);
+  assert.match((third.content as { text: string }[])[0]!.text, /limit reached.*2 messages without a task in the last hour/);
+  assert.equal(store.lastMessageId(), before + 2); // the third was refused, nothing was sent
+  assert.ok(!(await send(lead, 'coder', 'a reply')).isError); // each sender is counted on its own
+  // Human is never counted against the taskless cap
+  store.send({ from: 'human', to: 'coder', body: 'human can still send', taskId: null });
   await coder.close(); await lead.close();
 });
 
@@ -1997,6 +2211,61 @@ test('a second done with uncommitted changes goes through, and the human and the
   assert.deepEqual(firstLines(toLead(store)), [warning, `Task ${a} "insist" done by coder: finished anyway`]);
 });
 
+const heartbeat = (extra = {}) => parseConfig({ agents: [agent('triage', { heartbeat: { intervalMinutes: 30, purpose: 'triage new issues', ...extra } })] }).agents[0]!.heartbeat!;
+const at = (iso: string) => Date.parse(iso);
+
+test('heartbeat: config with and without it; interval, purpose and zone are validated, and existing configs still load', () => {
+  assert.equal(parseConfig({ agents: [agent('coder')] }).agents[0]!.heartbeat, undefined);
+  assert.deepEqual(heartbeat(), { intervalMinutes: 30, purpose: 'triage new issues' });
+  assert.deepEqual(heartbeat({ quietHours: { from: '22:00', to: '07:00' }, timezone: 'Europe/Paris' }),
+    { intervalMinutes: 30, purpose: 'triage new issues', quietHours: { from: '22:00', to: '07:00' }, timezone: 'Europe/Paris' });
+  const bad = (h: object) => assert.throws(() => parseConfig({ agents: [agent('triage', { heartbeat: h })] }));
+  bad({ intervalMinutes: 0, purpose: 'x' });
+  bad({ intervalMinutes: 1.5, purpose: 'x' });
+  bad({ intervalMinutes: 5 });
+  bad({ intervalMinutes: 5, purpose: '' });
+  bad({ intervalMinutes: 5, purpose: 'x', quietHours: { from: '7:00', to: '24:00' } });
+  bad({ intervalMinutes: 5, purpose: 'x', timezone: 'Mars/Olympus' });
+  bad({ intervalMinutes: 5, purpose: 'x', every: 'day' }); // unknown keys are refused
+  // A config written before heartbeats existed loads as it did.
+  assert.deepEqual(parseConfig({ port: 1, agents: [agent('coder')] }).agents.map((a) => a.name), ['coder']);
+});
+
+test('heartbeat: the next due time is one interval from now, and outside quiet hours it waits for their end', () => {
+  const h = (extra: object, now: string) => nextHeartbeat(parseConfig({ agents: [agent('triage', { heartbeat: heartbeat(extra) })] }).agents[0]!, at(now));
+  assert.equal(h({}, '2025-01-10T10:00:00Z'), at('2025-01-10T10:30:00Z'));
+  // Inside a daytime window: due at its end, the same day.
+  assert.equal(h({ quietHours: { from: '12:00', to: '13:00' }, timezone: 'UTC' }, '2025-01-10T11:50:00Z'), at('2025-01-10T13:00:00Z'));
+  // Quiet hours in the zone, not in UTC: 16:50 in New York, so 17:20 falls in a window that passes midnight.
+  assert.equal(h({ quietHours: { from: '17:00', to: '09:00' }, timezone: 'America/New_York' }, '2025-01-10T21:50:00Z'), at('2025-01-11T14:00:00Z'));
+  // Already past midnight inside the window: the end is later today.
+  assert.equal(h({ quietHours: { from: '22:00', to: '07:00' }, timezone: 'UTC' }, '2025-01-10T23:50:00Z'), at('2025-01-11T07:00:00Z'));
+  // The due time is the end of the window itself: not inside it.
+  assert.equal(h({ quietHours: { from: '12:00', to: '13:00' }, timezone: 'UTC' }, '2025-01-10T12:30:00Z'), at('2025-01-10T13:00:00Z'));
+  // Outside the window, also just before it starts and just after it ends.
+  assert.equal(h({ quietHours: { from: '12:00', to: '13:00' }, timezone: 'UTC' }, '2025-01-10T11:20:00Z'), at('2025-01-10T11:50:00Z'));
+  assert.equal(h({ quietHours: { from: '12:00', to: '13:00' }, timezone: 'UTC' }, '2025-01-10T12:40:00Z'), at('2025-01-10T13:10:00Z'));
+});
+
+test('heartbeat: status shows the next due time in the configured zone, or disabled; nothing is scheduled', () => {
+  const cfg = parseConfig({ agents: [agent('coder'), agent('triage', {
+    heartbeat: { intervalMinutes: 30, purpose: 'triage', quietHours: { from: '02:00', to: '06:00' }, timezone: 'Asia/Tokyo' } })] });
+  const dir = mkdtempSync(join(tmpdir(), 'heartbeat-'));
+  const store = new Store(join(dir, 'hub.db'));
+  const progress = () => new Scheduler(cfg, store, new Tokens(cfg.agents.map((a) => a.name))).progress();
+  const coder = () => progress().find((p) => p.name === 'coder')!;
+  const triage = () => progress().find((p) => p.name === 'triage')!;
+  assert.equal(coder().heartbeat, 'disabled');
+  assert.match(triage().heartbeat, /^next heartbeat at \d\d:\d\d \(Asia\/Tokyo\)$/);
+  // 10:20 in Tokyo: the due time 10:50 is outside 02:00-06:00. An hour earlier it would have waited for 06:00.
+  const triageAt = (iso: string) => heartbeatStatus(cfg.agents[1]!, at(iso));
+  assert.equal(triageAt('2025-01-10T01:20:00Z'), 'next heartbeat at 10:50 (Asia/Tokyo)');
+  assert.equal(triageAt('2024-12-31T19:50:00Z'), 'next heartbeat at 06:00 (Asia/Tokyo)'); // 04:50 in Tokyo, on New Year's Day
+  assert.equal(store.turnsLastHour('triage'), 0);
+  assert.deepEqual(store.tasks(), []);
+  store.close();
+});
+
 // --- goal runs (hub/runs.ts) ---
 const runners = { ...led, agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('reviewer')] };
 const leadClient = async (cfg: { port: number }, tokens: Tokens) => {
@@ -2553,6 +2822,133 @@ test('the human answers by message id from the CLI and the MCP client; without i
   assert.equal(answer.stdout, '');
   await until(() => store.task(a)!.status === 'done');
   assert.equal(store.task(a)!.summary, 'answered');
+});
+
+// --- blockers (hub/blockers.ts): one notice when a ready task cannot start, one when it can again ---
+const BLOCKER_MARKER = join(process.cwd(), '.fail-once');
+const notices = (store: Store, prefix: string) => toHuman(store).filter(([, b]) => b.startsWith(prefix));
+
+test('a task behind a failed prerequisite is announced once, not on every pass, and again once when a retry clears it', async () => {
+  rmSync(BLOCKER_MARKER, { force: true });
+  const { cfg, store } = await hub({ ...led, agents: [agent('coder')] });
+  const api = store.createTask({ title: 'api', spec: 'FAIL-ONCE', role: 'coder', createdBy: 'human' });
+  const ui = store.createTask({ title: 'ui', spec: 'LEAD-OK', role: 'coder', dependsOn: [api], createdBy: 'human' });
+  await until(() => notices(store, `Task ${ui} "ui" cannot start`).length === 1);
+  assert.deepEqual(notices(store, `Task ${ui} "ui" cannot start`), [['hub', `Task ${ui} "ui" cannot start: task ${api} "api" failed. Retry it, or cancel what waits on it.`]]);
+  assert.ok(toLead(store).some(([, b]) => b === `Task ${ui} "ui" cannot start: task ${api} "api" failed. Retry it, or cancel what waits on it.`));
+  assert.equal(store.blocker(ui)!.reason, `task ${api} "api" failed`);
+  await pause(300); // many passes
+  assert.equal(notices(store, `Task ${ui} "ui" cannot start`).length, 1);
+  assert.equal(store.task(ui)!.status, 'ready'); // it never ran, nor changed its branch base
+  // While the prerequisite merely runs again, the blocker is gone: said once, and the task starts by itself.
+  store.retry(api);
+  await until(() => store.task(ui)!.status === 'done');
+  assert.deepEqual(notices(store, `Task ${ui} "ui" can start again`), [['hub', `Task ${ui} "ui" can start again: task ${api} "api" failed is no longer in the way.`]]);
+  assert.equal(store.blocker(ui), undefined);
+  assert.equal(store.task(api)!.status, 'done');
+  rmSync(BLOCKER_MARKER, { force: true });
+});
+
+test('a cancelled prerequisite blocks its dependents; a role nobody has blocks a task until an agent with it exists', async () => {
+  const { cfg, store, tokens, scheduler } = await hub({ ...led, agents: [agent('coder')] });
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const hang = store.createTask({ title: 'hang', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  const after = store.createTask({ title: 'after', spec: 'LEAD-OK', role: 'coder', dependsOn: [hang], createdBy: 'human' });
+  const ghostTask = store.createTask({ title: 'ghost work', spec: 'LEAD-OK', role: 'ghost', createdBy: 'human' });
+  // Only the lasting blocker is said; a task whose prerequisite is still running gets no notice.
+  await until(() => notices(store, `Task ${ghostTask} "ghost work" cannot start`).length === 1);
+  await pause(200);
+  assert.equal(notices(store, `Task ${after} "after"`).length, 0);
+  assert.equal(store.blocker(after), undefined);
+  assert.equal(store.blocker(ghostTask)!.reason, 'no agent has the role "ghost"');
+  // Cancelling the running prerequisite blocks what waits on it, once.
+  await lead.callTool({ name: 'cancel_task', arguments: { id: hang, reason: 'enough' } });
+  await until(() => notices(store, `Task ${after} "after" cannot start`).length === 1);
+  assert.match(notices(store, `Task ${after} "after" cannot start`)[0]![1], new RegExp(`task ${hang} "hang" failed\\. Retry it`));
+  await pause(200);
+  assert.equal(notices(store, `Task ${after} "after" cannot start`).length, 1);
+  // An agent with the missing role arrives: the task starts, and the clear is said once.
+  const ghost = parseConfig({ ...led, agents: [agent('ghost', { role: 'ghost' })] }).agents.find((a) => a.name === 'ghost')!; // as Fleet does it
+  tokens.add('ghost');
+  cfg.agents.push(ghost);
+  scheduler.add(ghost);
+  await until(() => store.task(ghostTask)!.status === 'done');
+  assert.deepEqual(notices(store, `Task ${ghostTask} "ghost work" can start again`), [['hub', `Task ${ghostTask} "ghost work" can start again: no agent has the role "ghost" is no longer in the way.`]]);
+  assert.equal(store.blocker(ghostTask), undefined);
+  await pause(200);
+  assert.equal(notices(store, `Task ${ghostTask} "ghost work"`).length, 2);
+  await lead.close();
+  rmSync(BLOCKER_MARKER, { force: true });
+});
+
+// --- Rooms: findings and corrections shared without the lead, kept across restarts ---
+
+test('three workers share a finding in a room and thread a correction without the lead; a late joiner reads it all after a restart', async () => {
+  const { store, cfg, tokens, scheduler } = await hub(); // there is no lead here at all, so nobody relays
+  const work = (spec: string, role: string) => store.createTask({ title: 'room', spec, role, createdBy: 'human' });
+  // The maker names a first member; both are in from the start.
+  const finding = work('ROOM-OPEN findings coder,reviewer login breaks on an empty email|it only fails on the second try', 'coder');
+  await until(() => store.task(finding)!.status === 'done');
+  assert.equal(store.task(finding)!.summary, 'posted');
+  assert.deepEqual(store.room('findings')!.members, ['coder', 'reviewer']);
+  // A correction goes under the finding it is about, by the other member, with nobody relaying it.
+  const fix = work('ROOM-THREAD findings only when the field is missing altogether', 'reviewer');
+  await until(() => store.task(fix)!.status === 'done');
+  const [first, detail, correction] = store.history('findings', 'coder');
+  assert.deepEqual([first, detail, correction].map((m) => [m.author, m.thread, m.body]), [
+    ['coder', null, 'login breaks on an empty email'], ['coder', null, 'it only fails on the second try'],
+    ['reviewer', first.id, 'only when the field is missing altogether'],
+  ]);
+  assert.deepEqual(store.roomsOf('planner'), []);
+
+  // room_list returns the rooms the caller is a member of.
+  const coderClient = await client(cfg.port, tokens.of('coder'));
+  const coderText = async (name: string, args: Record<string, unknown>) => ((await coderClient.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
+  const coderList = JSON.parse(await coderText('room_list', {}));
+  assert.deepEqual(coderList.rooms, ['findings']);
+  await coderClient.close();
+
+  // Who is not in the room neither reads nor posts, and a thread must be a message of that room.
+  const outsider = await client(cfg.port, tokens.of('planner'));
+  const text = async (name: string, args: Record<string, unknown>) => ((await outsider.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
+  const plannerList = JSON.parse(await text('room_list', {}));
+  assert.deepEqual(plannerList.rooms, []);
+  assert.equal(await text('room_history', { room: 'findings' }), 'You are not a member of room "findings".');
+  assert.equal(await text('room_post', { room: 'findings', body: 'me too' }), 'You are not a member of room "findings".');
+  assert.equal(await text('room_post', { room: 'nope', body: 'x' }), 'You are not a member of room "nope".');
+  await outsider.close();
+  assert.throws(() => store.post('findings', 'planner', 'me too'), /not a member/);
+  assert.throws(() => store.post('findings', 'coder', 'x', 9999), /Message 9999 is not in room/);
+  assert.throws(() => store.post('findings', 'coder', '  '), /empty message/);
+  assert.throws(() => store.createRoom('findings', ['coder'], 'coder'), /Room "findings" exists/);
+  assert.equal(store.history('findings', 'coder').length, 3); // reading took nothing away
+
+  // The hub restarts. A late joiner comes in, and reads the whole room from the start, page by page.
+  await scheduler.stop();
+  const again = await hub({ db: cfg.db });
+  const late = again.store.createTask({ title: 'catch up', spec: 'ROOM-READ findings', role: 'planner', createdBy: 'human' });
+  await until(() => again.store.task(late)!.status === 'done');
+  assert.deepEqual(JSON.parse(again.store.task(late)!.summary!), [
+    ['coder', null, 'login breaks on an empty email'], ['coder', null, 'it only fails on the second try'],
+    ['reviewer', first.id, 'only when the field is missing altogether'],
+  ]);
+  assert.deepEqual(again.store.room('findings')!.members, ['coder', 'reviewer', 'planner']);
+  const late_ = again.store.post('findings', 'coder', 'late thought', first.id); // an id from before the restart still threads
+  assert.equal(again.store.room('findings')!.members.includes('planner'), true);
+
+  // Leaving is at once, and for good: no reading, no posting, and no way back except joining again.
+  again.store.leaveRoom('findings', 'reviewer');
+  assert.throws(() => again.store.history('findings', 'reviewer'), /not a member/);
+  assert.throws(() => again.store.post('findings', 'reviewer', 'still here?'), /not a member/);
+  again.store.joinRoom('findings', 'reviewer');
+  assert.equal(again.store.history('findings', 'reviewer').length, 4);
+
+  // Pages: nothing after the last id read, and a reader that asks again from the start sees the same, once each.
+  const page = again.store.history('findings', 'coder', 0, 2);
+  assert.deepEqual(page.map((m) => m.id), [first.id, detail.id]);
+  assert.deepEqual(again.store.history('findings', 'coder', detail.id).map((m) => m.id), [correction.id, late_]);
+  assert.deepEqual(again.store.history('findings', 'coder', late_), []); // up to date: nothing is repeated
+  assert.equal(again.store.history('findings', 'coder').filter((m) => m.id === first.id).length, 1);
 });
 
 // --- Urgent updates: steered into a long turn where the harness supports it (issue #109) ---
