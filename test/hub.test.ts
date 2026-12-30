@@ -23,6 +23,7 @@ import type { AgentConfig } from '../hub/config.ts';
 import { deliverEvents } from '../hub/notify.ts';
 import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
+import { exportRun, scrub } from '../hub/export.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
@@ -4209,3 +4210,70 @@ test('two agents with different profiles get their own profile text in the task 
   assert.ok(alphaResult!.includes('mission=Build fast'), 'Alpha mission should be in prompt');
   assert.ok(betaResult!.includes('mission=Build correctly'), 'Beta mission should be in prompt');
 });
+
+// --- Redacted export of a run (hub/export.ts): structure, times and counts, never a payload ---
+
+test('a run exports redacted: steps, tasks, timeline and spend, with no body, spec, answer or credential', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'export-'));
+  const store = new Store(join(dir, 'hub.db'));
+  const cfg = parseConfig({ ...led, db: join(dir, 'hub.db') });
+  const secret = 'sk-live-abcdefghijklmnop1234';
+  const goal = `Ship the login fix\nsecond line api_key=${secret}`;
+  const run = startRun(store, goal, [
+    { n: 1, title: `api ${secret}`, spec: 'PRIVATE-SPEC-1', role: 'coder' },
+    { n: 2, title: 'ui', spec: 'PRIVATE-SPEC-2', role: 'coder', depends_on: [1] },
+    { n: 3, title: 'ship?', kind: 'decision', question: 'PRIVATE-QUESTION', depends_on: [1] },
+  ], 'human');
+  advanceRuns(cfg, store); // task 1 exists, queued; the question is asked
+  const api = store.runSteps(run).find((s) => s.n === 1)!.task_id!;
+  const turn = store.startTaskTurn(api, 'coder', 'custom');
+  store.send({ from: 'human', to: 'coder', body: `PRIVATE-BODY-HUMAN ${secret}`, taskId: api });
+  store.send({ from: 'reviewer', to: 'coder', body: 'PRIVATE-BODY-PEER', taskId: null });
+  store.send({ from: 'reviewer', to: 'planner', body: 'PRIVATE-BODY-UNRELATED', taskId: null }); // neither end worked on the run
+  store.touchTaskTurn(turn);
+  store.finish(api, 'done', 'PRIVATE-SUMMARY', 'a'.repeat(40), 'done');
+  advanceRuns(cfg, store); // step 1 done, task 2 queued, question asked
+
+  const text = JSON.stringify(exportRun(store, run));
+  for (const hidden of ['PRIVATE-', secret, 'api_key=sk']) assert.ok(!text.includes(hidden), `${hidden} leaked: ${text}`);
+  assert.ok(!text.includes('sk-'), 'a provider key is replaced');
+  const x = exportRun(store, run);
+  assert.equal(x.redacted, true);
+  assert.equal(x.run.goal, 'Ship the login fix second line api_key=[hidden]'); // one line, the key's value gone
+  assert.equal(x.steps[0]!.title, 'api [token]');
+  assert.deepEqual(x.steps.map((s) => [s.n, s.status, s.task]), [[1, 'done', api], [2, 'queued', x.steps[1]!.task], [3, 'waiting', null]]);
+  assert.deepEqual(x.tasks.map((t) => [t.id, t.step, t.status, t.outcome, t.turns]), [[api, 1, 'done', 'done', 1], [x.steps[1]!.task, 2, 'ready', null, 0]]);
+  assert.equal(x.tasks[0]!.commit, 'a'.repeat(40)); // commits are shared work, not a secret
+  assert.equal(x.agents.length, 1); // only who turned
+  assert.equal(x.agents[0]!.name, 'coder');
+  assert.equal(x.agents[0]!.turns, 1);
+  assert.ok(x.agents[0]!.active_ms! >= 0);
+  assert.deepEqual(x.spend.by_harness, { custom: { turns: 1, active_ms: x.agents[0]!.active_ms } });
+  assert.equal(x.spend.turns, 1);
+  assert.equal(x.spend.usage, null); // unknown, said so
+  assert.equal(x.spend.cost, null);
+  assert.deepEqual(x.communication.by_kind, { human_to_agent: 1, agent_to_agent: 1 }); // the human and the reviewer wrote to coder; the outsiders' mail is not this run's
+  assert.equal(x.communication.messages, 2);
+  // What happened, oldest first. A step keeps its latest change only: step 1 queued became done, so three step changes, not four.
+  assert.deepEqual(x.timeline.map((e) => e.type).slice().sort(), ['message', 'message', 'run_created', 'step_changed', 'step_changed', 'step_changed', 'task_finished', 'turn_ended', 'turn_started']);
+  assert.equal(x.timeline.at(-1)!.type, 'step_changed'); // the second tick's changes are the newest
+  const msg = x.timeline.filter((e) => e.type === 'message');
+  assert.deepEqual(msg.map((m) => (m as { characters: number }).characters), [`PRIVATE-BODY-HUMAN ${secret}`.length, 'PRIVATE-BODY-PEER'.length]); // the size, not the text
+  for (let i = 1; i < x.timeline.length; i++) assert.ok(x.timeline[i]!.at >= x.timeline[i - 1]!.at, 'oldest first');
+  assert.throws(() => exportRun(store, run + 1), /No run 2/);
+  assert.equal(scrub('token=abc123 Bearer xyz.hji eyJhbGciOi.eyJzdWIi.SflKxw 01234567890abcdef01234567890abcdef 12345678901234567890 skillful_worker'),
+    'token=[hidden] Bearer [token] [jwt] [hex] 12345678901234567890 skillful_worker');
+  store.close();
+
+  // The CLI writes the same document, to a file only its user can read.
+  const file = join(dir, 'hub.config.json');
+  writeFileSync(file, JSON.stringify({ ...led, port: port + 600, db: 'hub.db' }));
+  const out = join(dir, 'run.json');
+  const saved = cliRun(file, 'run', 'export', String(run), out);
+  assert.equal(saved.status, 0, saved.stderr);
+  const written = readFileSync(out, 'utf8');
+  assert.ok(written.includes('"format": "agentbox-run-export"') && !written.includes('PRIVATE-'));
+  assert.equal(statSync(out).mode & 0o777, 0o600);
+  assert.match(cliRun(file, 'run', 'export', '99').stderr, /No run 99/);
+});
+

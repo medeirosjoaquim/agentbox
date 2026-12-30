@@ -214,6 +214,35 @@ export class Store {
       GROUP BY t.id ORDER BY t.id`, Date.now());
   }
 
+  // --- export (hub/export.ts): counts and times only, never a body ---
+  /** The given tasks, by id. */
+  tasksByIds(ids: number[]) {
+    if (!ids.length) return [];
+    return this.all<Task>(`SELECT * FROM tasks WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY id`, ...ids);
+  }
+  /** One row per agent turn spent on the given tasks, oldest first. */
+  taskTurnsOf(ids: number[]) {
+    if (!ids.length) return [];
+    return this.all<{ task_id: number; agent: string; harness: string; started_at: number; ended_at: number }>(
+      `SELECT task_id, agent, harness, started_at, ended_at FROM task_turns WHERE task_id IN (${ids.map(() => '?').join(',')}) ORDER BY started_at, id`, ...ids);
+  }
+  /** The outcomes of the given tasks: when each ended and how. */
+  outcomesOf(ids: number[]) {
+    return new Map(this.all<{ task_id: number; outcome: Outcome; finished_at: number }>(
+      `SELECT task_id, outcome, finished_at FROM task_outcomes WHERE task_id IN (${ids.map(() => '?').join(',')})`, ...ids).map((o) => [o.task_id, o] as const));
+  }
+  /** Messages about the given tasks, or to or from the given agents, oldest first. Only the size of each body. */
+  messagesAbout(ids: number[], agents: string[]) {
+    const where: string[] = [];
+    const args: (number | string)[] = [];
+    if (ids.length) { where.push(`task_id IN (${ids.map(() => '?').join(',')})`); args.push(...ids); }
+    if (agents.length) { where.push(`sender IN (${agents.map(() => '?').join(',')})`, `recipient IN (${agents.map(() => '?').join(',')})`); args.push(...agents, ...agents); }
+    if (!where.length) return [];
+    return this.all<{ id: number; sender: string; recipient: string; task_id: number | null; characters: number; reply_to: number | null; created_at: number; urgent: number;
+      sent_ms: number | null; delivered_ms: number | null }>(
+      `SELECT id, sender, recipient, task_id, length(body) characters, reply_to, created_at, urgent, sent_ms, delivered_ms FROM messages WHERE ${where.join(' OR ')} ORDER BY id`, ...args);
+  }
+
   // --- tasks ---
   createTask(t: { title: string; spec: string; role: string; assignee?: string; createdBy: string; dependsOn?: number[] }): number {
     return this.tx(() => {

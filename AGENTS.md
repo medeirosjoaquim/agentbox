@@ -37,6 +37,7 @@ pull request and on every push to `main`.
 | `hub/github.ts` | Opens PRs with the user's own `gh` login |
 | `hub/image.ts` | Builds the VM image and loads it into microsandbox |
 | `hub/cli.ts` | Human CLI; opens the database directly |
+| `hub/export.ts` | Redacted export of one run for sharing: structure, times and counts; never a body, spec or answer |
 | `template/Dockerfile` | Base VM image with pinned agent CLIs |
 | `test/fake-agent.ts` | Scripted ACP agent; keywords in a task's spec select its behaviour |
 | `test/fake-durable.ts` | Scripted durable worker for the protocol in `hub/durable.ts`, with a JSONL journal as its storage |
