@@ -22,6 +22,10 @@ export type HubDeps = { cfg: HubConfig; store: Store; tokens: Tokens; scheduler:
 /** The tools one agent sees. `me` comes from its token, never from tool input. */
 function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDeps) {
   const mcp = new McpServer({ name: 'hub', version: '0.1.0' });
+  // Every tool call is a sign of life, saved before the tool runs.
+  const register = mcp.registerTool.bind(mcp) as unknown as (name: string, config: object, cb: (args: never, extra: never) => unknown) => unknown;
+  mcp.registerTool = ((name: string, config: object, cb: (args: never, extra: never) => unknown) =>
+    register(name, config, (args: never, extra: never) => { scheduler.tooled(me.name, name); return cb(args, extra); })) as unknown as McpServer['registerTool'];
 
   mcp.registerTool('list_agents', { description: 'List the agents you can message, with their roles.' }, async () =>
     ok([...cfg.agents.map(({ name, role }) => ({ name, role })), { name: 'human', role: 'owner' }]));

@@ -5,11 +5,11 @@ import type { AgentConfig, HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
 import { notify } from './notify.ts';
 import type { Repo } from './repo.ts';
-import { NOTE_LIMITS, type Message, type Store, type Task } from './store.ts';
+import { ACTIVITY, NOTE_LIMITS, type Message, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[] };
-type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void> };
+type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void>; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -100,14 +100,37 @@ export class Scheduler {
 
   /** What each agent is doing, for the orchestrator. */
   progress() {
+    const activity = new Map(this.store.activity().map((a) => [a.name, a]));
     return this.workers.map((w) => ({
       name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role,
       state: w.unmade ? 'waiting for its VM' : w.limited ? 'paused (hourly limit)' : w.busy ? 'working' : w.acp ? 'idle' : 'asleep',
       task: this.store.currentTask(w.cfg.name)?.id ?? null,
       turns_last_hour: this.store.turnsLastHour(w.cfg.name),
       last_error: w.lastError,
+      last_activity_at: activity.get(w.cfg.name)?.last_activity_at ?? null,
+      last_progress: activity.get(w.cfg.name)?.last_progress ?? 'unknown',
     }));
   }
+  /**
+   * The agent showed life: an ACP update or a hub tool call. Saved as one write, at most one per `ACTIVITY.writeMs`;
+   * a later event within that time is written when it ends, so the last one is kept too. Never thrown.
+   */
+  private observed(w: Worker, source: 'acp' | 'tool', text: string) {
+    const save = () => {
+      w.beatAt = Date.now();
+      try { this.store.setActivity(w.cfg.name, `${source}: ${text || source}`); } catch (e) { this.log(w, `activity not saved: ${(e as Error).message}`); }
+    };
+    const now = Date.now();
+    if (now - (w.beatAt ?? 0) >= ACTIVITY.writeMs) { clearTimeout(w.beat?.timer); w.beat = undefined; return save(); }
+    clearTimeout(w.beat?.timer);
+    w.beat = { timer: setTimeout(() => { w.beat = undefined; save(); }, ACTIVITY.writeMs - (now - w.beatAt!)) };
+  }
+  /** A hub tool call by the named agent. */
+  tooled(name: string, tool: string) {
+    const w = this.workers.find((x) => x.cfg.name === name);
+    if (w) this.observed(w, 'tool', tool);
+  }
+
   /** Mail an agent read during its turn goes back to unread if that turn fails. */
   delivered(name: string, ids: number[]) { this.workers.find((w) => w.cfg.name === name)?.mail.push(...ids); }
   /** The agent finished its task, so the mail it read was acted on: a later failure of that turn must not redeliver it. */
@@ -291,10 +314,11 @@ export class Scheduler {
     const acp = await this.connect(w, job.task);
     w.output = '';
     let gap = false;
-    acp.onBreak = () => { gap = true; };
+    acp.onBreak = () => { gap = true; this.observed(w, 'acp', 'tool call or thought'); };
     acp.onText = (t) => {
       w.output = (w.output + (gap && w.output ? ' | ' : '') + t).slice(-4000);
       gap = false;
+      this.observed(w, 'acp', t);
     };
     const before = this.store.lastMessageId();
     const reason = await acp.prompt(job.prompt, this.cfg.turnTimeoutMs);

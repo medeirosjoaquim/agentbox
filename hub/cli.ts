@@ -208,6 +208,12 @@ switch (cmd) {
       return { id, status, role, owner, title: printable(title), commit: commit_sha, agents: m.agents,
         harness: m.harness, turns: m.turns, time: duration(m.active_ms), wall: duration(m.wall_ms), outcome: m.outcome };
     }));
+    const activity = new Map(store.activity().map((a) => [a.name, a]));
+    console.table(cfg.agents.map(({ name }) => {
+      const a = activity.get(name);
+      const at = a?.last_activity_at == null ? 'unknown' : new Date(a.last_activity_at).toLocaleString();
+      return { agent: name, last_activity: at, last_progress: printable(a?.last_progress ?? 'unknown') };
+    }));
     break;
   }
   case 'log':

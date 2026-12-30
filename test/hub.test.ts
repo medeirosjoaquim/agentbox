@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -21,7 +22,7 @@ import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import type { AgentConfig } from '../hub/config.ts';
 import { Repo } from '../hub/repo.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
-import { NOTE_LIMITS, Store } from '../hub/store.ts';
+import { ACTIVITY, NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 
 const fake = [process.execPath, fileURLToPath(new URL('./fake-agent.ts', import.meta.url))];
@@ -1900,4 +1901,29 @@ test('a second done with uncommitted changes goes through, and the human and the
   assert.match(toHuman(store)[0]![1]!, new RegExp(`${warning}\n\\?\\? late\\.txt\n`));
   assert.deepEqual(firstLines(toHuman(store)), [warning]);
   assert.deepEqual(firstLines(toLead(store)), [warning, `Task ${a} "insist" done by coder: finished anyway`]);
+});
+
+test('last activity: a turn that hangs goes stale while it keeps running, and each tool call is the last progress', async () => {
+  const { store, scheduler } = await hub();
+  const coder = () => scheduler.progress().find((p) => p.name === 'coder')!;
+  assert.equal(coder().last_activity_at, null);
+  assert.equal(coder().last_progress, 'unknown');
+
+  const a = store.createTask({ title: 'hang', spec: 'MUTTER HANG', role: 'coder', createdBy: 'human' }); // says once, then hangs
+  await until(() => coder().last_activity_at !== null && store.task(a)!.prepared === 1);
+  await sleep(ACTIVITY.writeMs * 1.5); // a write held back by the rate has landed
+  const at = coder().last_activity_at!;
+  assert.equal(coder().last_progress, 'acp: working on it');
+  await sleep(1500);
+  assert.equal(coder().state, 'working'); // the turn runs on, and the hub's own timers do not count as life
+  assert.equal(coder().last_activity_at, at);
+  await scheduler.cancel(a, 'hung');
+  assert.equal(store.activity().find((x) => x.name === 'coder')!.last_activity_at, at);
+
+  const b = store.createTask({ title: 'ask', spec: 'ASK first', role: 'coder', createdBy: 'human' }); // ends with a tool call
+  await until(() => store.task(b)!.status === 'done');
+  const tool = coder();
+  assert.ok(tool.last_activity_at! > at);
+  assert.match(tool.last_progress, /^tool: (finish_task|send_message)$/); // its last hub tool call;
+  assert.ok(coder().last_progress.length <= ACTIVITY.progress);
 });
