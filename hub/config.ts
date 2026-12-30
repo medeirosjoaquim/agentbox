@@ -12,14 +12,30 @@ const Profile = z.object({
   expertise: z.array(z.string().min(1).max(100)).max(20).default([]),
 }).strict();
 const profileId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/);
+/** "HH:MM", 00:00 to 23:59. */
+const Clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
+const timezone = z.string().min(1).refine((tz) => { try { new Intl.DateTimeFormat('en-GB', { timeZone: tz }); return true; } catch { return false; } }, 'unknown time zone');
+/** Turns of its own between tasks (1/3 of #67: config and display only, nothing is scheduled yet). */
+export const Heartbeat = z.object({
+  intervalMinutes: z.number().int().min(1),
+  /** What such a turn is for, in one line: it becomes the prompt once turns are scheduled. */
+  purpose: z.string().min(1).max(500),
+  /** No heartbeat turn starts between these clock times; the next one waits until `to`. */
+  quietHours: z.object({ from: Clock, to: Clock }).strict().optional(),
+  /** An IANA zone such as "Europe/Paris" that quiet hours are read in. The host's zone when omitted. */
+  timezone: timezone.optional(),
+}).strict();
 
 const Agent = z.object({
+  heartbeat: Heartbeat.optional(),
   name: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
   /** One of the kinds in agents.ts; ignored when `command` is set. */
   kind: z.enum(['claude', 'codex', 'kimi', 'pi', 'custom']),
   /** ACP command for `custom` agents, or to override a built-in kind. */
   command: z.array(z.string()).min(1).optional(),
   role: z.string(),
+  /** The agent answers ACP `session/steer` requests during a turn, so urgent messages reach it at once. See agents.ts. */
+  steer: z.boolean().optional(),
   /** The model a Pi agent starts with, as "provider/model". */
   model: z.string().regex(/^[a-z0-9-]+\/[\w.:-]+$/).optional(),
   /** Set by the hub, from the top-level `orchestrator`. */
@@ -83,6 +99,8 @@ const Config = z.object({
   }).prefault({}),
   tickMs: z.number().default(500),
   turnTimeoutMs: z.number().default(30 * 60_000),
+  /** During an open turn, no text, tool call or hub tool for this long makes an agent suspect: the human is told once, and again once it is active. The turn still ends at turnTimeoutMs. */
+  stallMs: z.number().default(5 * 60_000),
   /** How long `msb create` may take for one VM. Pulling a large image is slow: raise it if a creation is cut short. */
   vmCreateTimeoutMs: z.number().default(30 * 60_000),
   /** On Ctrl-C, how long to wait for turns and VM creations before ending them and stopping the VMs. */
@@ -104,8 +122,12 @@ const Config = z.object({
   agents: z.array(Agent).default([]),
   /** Personalities agents and harnesses may name in `profile`. */
   profiles: z.record(profileId, Profile).default({}),
+  /** Service bots: scripts that read their inbox and reply over the loopback bot endpoint (hub/bots.ts). */
+  bots: z.array(z.object({ name: z.string().regex(/^[a-z][a-z0-9-]{0,20}$/), role: z.string().regex(/^[a-z][a-z0-9-]{0,20}$/) })).default([]),
 }).refine((c) => new Set(c.agents.map((a) => a.name)).size === c.agents.length, 'agent names must be unique')
   .refine((c) => !c.agents.some((a) => a.name === 'human' || a.name === 'hub'), '"human" and "hub" are reserved names')
+  .refine((c) => new Set(c.bots.map((b) => b.name)).size === c.bots.length, 'bot names must be unique')
+  .refine((c) => !c.bots.some((b) => c.agents.some((a) => a.name === b.name) || b.name === 'human' || b.name === 'hub'), 'a bot cannot reuse an agent or reserved name')
   .refine((c) => !c.github.autoPrAfter || c.repo, 'github.autoPrAfter needs `repo`')
   .refine((c) => !c.orchestrator || c.harnesses[c.orchestrator], '`orchestrator` must name one of `harnesses`')
   .refine((c) => c.orchestrator || c.agents.length, 'set `orchestrator`, or list at least one agent')
@@ -124,6 +146,7 @@ const Config = z.object({
 
 /** `harness` is set by the hub for agents made from a harness; agents listed in `agents` have none. */
 export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean; harness?: string };
+export type BotConfig = z.infer<typeof Config>['bots'][number];
 export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: AgentConfig[] };
 
 export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string): AgentConfig =>
