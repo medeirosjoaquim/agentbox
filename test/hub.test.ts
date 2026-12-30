@@ -943,6 +943,14 @@ test('a note from one agent is listed in the next task prompt of another, which 
   assert.equal(store.task(b)!.summary, 'run make first');
 });
 
+test('store reference injection: a task can read its own task via get_task', async () => {
+  const { store } = await hub();
+  const a = store.createTask({ title: 'verify ref', spec: 'STORE-REF check that this task is readable', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  const summary = store.task(a)!.summary!;
+  assert.match(summary, /^store ref ok: task \d+ "verify ref"$/);
+});
+
 test('notes: every agent has the tools, the author is the token owner, sizes and count are capped', async () => {
   const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')], maxTurnsPerHour: 0 });
   const coder = await client(cfg.port, tokens.of('coder'));

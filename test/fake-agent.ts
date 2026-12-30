@@ -148,6 +148,15 @@ async function act(prompt: string) {
     const body = id ? data(await call('note_list', { id: Number(id) })).note.body : 'not listed';
     return void await call('finish_task', { status: 'done', summary: body });
   }
+  if (prompt.includes('STORE-REF')) {
+    const match = /Task (\d+): /.exec(prompt);
+    if (!match) return void await call('finish_task', { status: 'failed', summary: 'no task id in prompt' });
+    const taskId = Number(match[1]);
+    const task = data(await call('get_task', { id: taskId }));
+    if (!task || task.id !== taskId) return void await call('finish_task', { status: 'failed', summary: `task ${taskId} not found` });
+    if (!task.title || !task.spec) return void await call('finish_task', { status: 'failed', summary: 'task has no title or spec' });
+    return void await call('finish_task', { status: 'done', summary: `store ref ok: task ${taskId} "${task.title}"` });
+  }
   if (prompt.includes('UNCOMMITTED')) { // edits a file and forgets to commit. The refusal must name it.
     execSync('echo late > late.txt');
     const refused = await call('finish_task', { status: 'done', summary: 'forgot to commit' });
