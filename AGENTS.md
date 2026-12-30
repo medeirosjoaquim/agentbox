@@ -22,10 +22,12 @@ pull request and on every push to `main`.
 | `hub/schema.sql`, `hub/store.ts` | SQLite; the only place that contains SQL |
 | `hub/scheduler.ts` | Plain code that decides who runs next; prompts, retries, limits, idle stop |
 | `hub/blockers.ts` | Says once why a ready task cannot start (failed prerequisite, no agent with the role) and once when it can again |
+| `hub/runs.ts` | Goal runs: a validated plan of steps, each one task; moved on from the database on every tick, so restarts resume |
 | `hub/fleet.ts` | Spawns and removes agents while the hub runs |
 | `hub/notify.ts` | Sends hub events to the orchestrator, or to the human if there is none |
 | `hub/acp.ts` | ACP client: hub to agent, JSON-RPC over stdio |
 | `hub/server.ts` | MCP server: agent to hub, the tools agents call |
+| `hub/durable.ts` | The same interface for a durable worker (prototype): it commits each step to storage it keeps |
 | `hub/mcp.ts` | MCP server for the human's own client, over stdio. Never print to stdout here |
 | `hub/agents.ts` | Per-agent commands and VM lifecycle through `msb` |
 | `hub/secrets.ts` | References to keys in microsandbox's host secret store |
@@ -37,6 +39,7 @@ pull request and on every push to `main`.
 | `hub/cli.ts` | Human CLI; opens the database directly |
 | `template/Dockerfile` | Base VM image with pinned agent CLIs |
 | `test/fake-agent.ts` | Scripted ACP agent; keywords in a task's spec select its behaviour |
+| `test/fake-durable.ts` | Scripted durable worker for the protocol in `hub/durable.ts`, with a JSONL journal as its storage |
 
 ## Code rules
 
@@ -78,5 +81,49 @@ pull request and on every push to `main`.
   command like Pi's.
 - **New hub tool:** register it in `toolsFor` in `hub/server.ts` (`leadTools` if only the orchestrator may use it) and cover it in `test/hub.test.ts`.
 - **New `msb` flag:** confirm it with `msb <command> --help`. The CLI is beta and its flags change.
+
+## Durable workers (prototype, #69)
+
+`durable: true` on an agent or harness makes the scheduler talk to its `command` with `hub/durable.ts` instead of ACP.
+The command is required, because no built-in kind ships a durable worker yet. Same interface as `AcpAgent`
+(`AgentChannel` in `hub/acp.ts`), same `HUB_URL` and `HUB_TOKEN`, so the worker's hub calls are under the same network and
+secret policy as an ACP agent's, and both take part in one hub.
+
+**Protocol** (newline JSON-RPC on stdio): `open` -> `{ pending }`, `conversation/new`, `conversation/open`,
+`submit { conversationId, requestId, prompt }` -> `{ submissionId, reused }`, `wait { submissionId }` -> `{ status, reason }`,
+`abort {}` -> `{ aborted }`, and notifications `entry { kind: text | tool }`. `open` runs nothing.
+
+**Who owns what.** The worker commits each step before it reports it and never continues a run on its own; the hub
+owns retries. Each turn is one request with a UUID, recorded in `requests` before it is sent with its prompt. After a
+crash of the worker, the hub or the VM, the next turn sends that request again: the worker answers it from its
+committed state (`reused: true`) and only the step that was not committed runs again. A run nothing waits for is
+`abort`ed: on `cancel_task`, on giving up, and at `open` when the hub holds no request for it. Hub IDs map like this:
+hub turn = request (`requests.id`), task = `requests.task_id`, session = conversation (`agents.session_id`), hub run =
+one `open` of the worker. External effects need operation IDs of their own (#58): a step that died after its effect
+is redone, once per attempt.
+
+**Evaluation of [@earendil-works/pi-durable](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md)**
+(read at 1.12.0, the version of `pi-coding-agent` the image pins; the API is marked experimental and changes between
+releases; it needs Node >= 22.19): a Harness over Node SQLite or JSONL storage gives this shape: `submit` with a `requestId` admits an
+input once, `wait` settles it, `resume()` continues what a crash cut off, a model request died in counts as a failed
+attempt up to `restartLimit` (default 5), and `abort` ends a run. It would replace `pi-acp` for a Pi worker, with
+the hub reached through Pi's own `mcp.json` as now; `resume()` is not called, as the hub says what goes on. **Not added:** it is a new
+dependency and needs approval first. The protocol above is what an adapter would speak.
+
+**Storage lifetime.** The worker's storage is on the VM's root disk: it outlives `msb stop` and a hub restart, and is
+gone with `msb rm`. The hub's `session_id` and request then point at nothing: the worker opens a new conversation and
+runs the request once, as a new agent would. `runner: "local"` keeps it in the worker's own folder.
+
+**Works with the fake runner** (`test/fake-durable.ts`, `runner: "local"` and through the stand-in `msb`): a scripted
+text, tool, text run cut off in its tool step and continued from the committed step, where the ACP path redoes the
+turn; the hub dying on a wait and the next hub answering the same request once; abort on cancel; unavailable storage
+failing the turn and the task, not the hub; a restart limit beside the hub's own attempt count; a stop between turns
+keeping the storage; `msb rm` losing it; an ACP worker beside it.
+
+**Still needs a real VM and the real package:** that `@earendil-works/pi-durable` runs in the image and resumes from
+its SQLite file after a real `msb stop` and start; its model requests and tool calls under the VM's egress rules and
+key handling; tokens passed on stdin through `msb exec`; how Pi's own `mcp.json` and the harness's tools agree; memory
+and disk use over long runs; and a crash loop of the real process against `restartLimit` and `maxAttempts`. #68's goal
+runs would store their steps the same way, with the hub owning them.
 
 Tests use a stand-in `msb`. A pass does not prove that a real VM works, so say so when you change VM code.

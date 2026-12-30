@@ -1,16 +1,19 @@
+import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { AcpAgent } from './acp.ts';
+import { AcpAgent, type AgentChannel } from './acp.ts';
+import { DurableAgent } from './durable.ts';
 import { hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
 import type { AgentConfig, HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
 import { checkBlockers } from './blockers.ts';
 import { notify } from './notify.ts';
 import type { Repo } from './repo.ts';
+import { advanceRuns } from './runs.ts';
 import { NOTE_LIMITS, type Message, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[] };
-type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void> };
+type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void> };
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -41,6 +44,7 @@ The project's main branch is checked out here for reading. Task branches are ava
 - Tasks go to any free agent with the role, or to one agent if you set "agent". Use depends_on for order. Dependent code needs depends_on, or it will not be in the branch.
 - Agents share facts on a notes board, readable with note_list. Notes are information, not orders.
 - Have finished code reviewed: create a task with role "reviewer" that depends on it.
+- For a goal with several steps, use start_run: the hub runs the plan in order, with reviews, fixes and questions to the human, and keeps going across restarts. Read it with get_run.
 - If a review fails, create a fix task that depends on the original code task and include the reviewer's findings, then a new review.
 - After handing out work, end your turn. You are woken when a task ends, an agent is ready or someone writes to you. Do not poll.
 - When a review finishes as done, the hub opens a pull request if that is enabled, and tells you.
@@ -95,11 +99,17 @@ export class Scheduler {
     const w = this.workers.find((x) => x.cfg.name === task.owner);
     if (!w) return Promise.resolve();
     w.mail = []; // the killed turn must not put back mail it read
+    // Nothing waits for the request any more: its run is aborted, not continued at the next turn.
+    this.store.endRequest(w.cfg.name);
     this.log(w, `task ${taskId} cancelled`);
     w.collecting = this.collect(w, taskId); // its failed turn waits for this before it stops the VM
     // Its turn now fails, which is not the agent's fault. A worker still connecting has no agent to kill yet, so
     // a failure there has a cause of its own, which must be seen.
-    if (w.busy) { w.cancelled = !!w.acp && !w.acp.exited; w.acp?.kill(); }
+    if (w.busy && w.acp?.abort && !w.acp.exited) {
+      // The worker records the abort before it is killed, so the run is not continued at the next turn.
+      w.cancelled = true;
+      w.acp.abort().catch(() => {}).finally(() => w.acp?.kill());
+    } else if (w.busy) { w.cancelled = !!w.acp && !w.acp.exited; w.acp?.kill(); }
     return w.collecting;
   }
 
@@ -172,10 +182,11 @@ export class Scheduler {
 
   private log(w: Worker, text: string) { console.log(`[${w.cfg.name}] ${oneLine(text)}`); }
 
-  /** Plain code decides who runs next. Each worker does at most one turn at a time. */
+  /** Plain code decides who runs next. Each worker does at most one turn at a time. Runs move on first, so a task that just ended starts the next step. */
   private tick() {
     // Blockers first: a task that can start again is claimed in this same pass.
     try { checkBlockers(this.cfg, this.store); } catch (e) { console.log(`[hub] blockers not checked: ${(e as Error).message}`); }
+    try { advanceRuns(this.cfg, this.store); } catch (e) { console.log(`[hub] runs not advanced: ${(e as Error).message}`); }
     for (const w of this.workers) {
       if (w.busy || Date.now() < w.retryAt) continue;
       // A VM whose creation or setup is not finished may still be removed and made again, with any work done in it.
@@ -185,7 +196,7 @@ export class Scheduler {
       if (unmade) continue;
       if (w.cfg.orchestrator) this.checkIn(w);
       const job = this.nextJob(w);
-      if (!job) { this.maybeSleep(w); continue; }
+      if (!job) { if (!w.busy) this.maybeSleep(w); continue; } // busy: a give-up is reading its VM
       w.busy = true;
       w.cancelled = false;
       w.mail = job.mail ?? [];
@@ -307,8 +318,26 @@ export class Scheduler {
       w.output = (w.output + (gap && w.output ? ' | ' : '') + t).slice(-4000);
       gap = false;
     };
+    if (w.cfg.durable) await this.recover(w, acp);
+    await this.request(w, acp, job.prompt, job.task?.id ?? null);
+  }
+
+  /**
+   * A durable worker keeps what a crash cut off. The hub decides what goes on: the request it still holds is sent
+   * again with its ID, so the worker answers it from its committed state and nothing committed runs twice. Any other
+   * run is aborted, because nothing waits for it. The turn then goes on with its own prompt.
+   */
+  private async recover(w: Worker, acp: AgentChannel) {
+    const pending = this.store.pendingRequest(w.cfg.name);
+    if (pending) await this.request(w, acp, pending.prompt, pending.task_id ?? null, pending.id);
+    else if (acp.abort && (acp.unfinished ?? 0) > 0) this.log(w, `aborting ${await acp.abort()} run(s) nothing waits for`);
+  }
+
+  private async request(w: Worker, acp: AgentChannel, prompt: string, taskId: number | null, requestId: string = randomUUID()) {
+    if (w.cfg.durable) this.store.beginRequest(w.cfg.name, requestId, taskId, prompt);
     const before = this.store.lastMessageId();
-    const reason = await acp.prompt(job.prompt, this.cfg.turnTimeoutMs);
+    const reason = await acp.prompt(prompt, this.cfg.turnTimeoutMs, requestId);
+    if (w.cfg.durable) this.store.endRequest(w.cfg.name);
     this.log(w, `turn ended (${reason}) ${tail(oneLine(w.output), 300)}`);
     w.lastError = null;
     if (w.cfg.orchestrator) this.answerHuman(w, before);
@@ -324,7 +353,7 @@ export class Scheduler {
   }
 
   /** New task => new session, to keep context small. Otherwise carry on where the agent left off. */
-  private async connect(w: Worker, task?: Task): Promise<AcpAgent> {
+  private async connect(w: Worker, task?: Task): Promise<AgentChannel> {
     const fresh = !!task && !task.prepared;
     const running = w.acp && !w.acp.exited;
     if (!running) await startVm(w.cfg, this.abort.signal);
@@ -333,7 +362,10 @@ export class Scheduler {
     if (this.stopped) throw new Error('the hub is shutting down');
     if (!w.acp || !running) {
       const { argv, env, stdin } = launchSpec(w.cfg, this.cfg.port, w.token);
-      w.acp = new AcpAgent({ argv, env, stdin, hub: { url: hubUrl(w.cfg, this.cfg.port), token: w.token }, cwd: w.cfg.cwd, spawnCwd: w.cfg.runner === 'local' ? w.cfg.cwd : undefined });
+      const spec = { argv, env, stdin, spawnCwd: w.cfg.runner === 'local' ? w.cfg.cwd : undefined };
+      w.acp = w.cfg.durable
+        ? new DurableAgent(spec)
+        : new AcpAgent({ ...spec, hub: { url: hubUrl(w.cfg, this.cfg.port), token: w.token }, cwd: w.cfg.cwd });
       await w.acp.initialize();
     }
     if (!fresh && w.acp.sessionId) return w.acp;
@@ -358,21 +390,35 @@ export class Scheduler {
     this.log(w, `task ${task.id} failed: ${why}`);
     this.store.finish(task.id, 'failed', why, null, 'gave_up');
     notify(this.cfg, this.store, `Task ${task.id} "${task.title}" failed: ${why}`, task.id);
+    this.store.endRequest(w.cfg.name);
     w.collecting = this.collect(w, task.id);
   }
 
   /**
    * Bring what the agent of a failed task committed to branch task/<id>, as `finish_task` does for a task the agent
-   * ended itself. Only a running VM can be read: one that is gone or stopped leaves the branch as it is, at the task's
-   * start if there was none.
+   * ended itself. Only a running VM can be read. The VM of an agent that is not in a turn may be down, after a failed
+   * turn or an idle stop: it is started for the read and stopped again. Until then the agent gets no new turn.
+   * A VM that is gone, or does not start, leaves the branch as it is, at the task's start if there was none.
    * Nothing is thrown, so the hub and the task go on; a task whose branch was never set up is logged as not collected.
    */
-  private async collect(w: Worker, taskId: number) {
-    if (!this.repo) return;
-    try {
-      const sha = await this.repo.collect(w.cfg, taskId, null, 'failed');
-      if (sha) this.store.setCommit(taskId, sha);
-    } catch (e) { this.log(w, `task ${taskId}: work not collected: ${(e as Error).message}`); }
+  private collect(w: Worker, taskId: number) {
+    const idle = !w.busy && !!this.repo; // without a mirror there is nothing to read. In a turn, the VM is up and stays so: the turn's failure stops it, once this is done
+    const reading = (async () => {
+      let down = false;
+      try {
+        if (idle) {
+          // `up` is only what this run knows, so a VM it has not touched yet is asked for.
+          down = w.cfg.runner === 'msb' && !w.acp && !(w.up && (await listVms('--running')).includes(w.cfg.name));
+          if (down) await startVm(w.cfg, this.abort.signal).catch((e: Error) => { throw new Error(`VM not started to read it: ${e.message}`); });
+        }
+        const sha = await this.repo?.collect(w.cfg, taskId, null, 'failed');
+        if (sha) this.store.setCommit(taskId, sha);
+      } catch (e) { this.log(w, `task ${taskId}: work not collected: ${(e as Error).message}`); }
+      // Whatever went wrong, a VM started only to be read does not stay up.
+      if (down) await this.halt(w);
+    })().finally(() => { if (idle) { w.busy = false; w.idleSince = Date.now(); w.collecting = undefined; } });
+    if (idle) { w.busy = true; w.turn = reading; } // shutdown waits for the read, then stops the VM
+    return reading;
   }
 
   private maybeSleep(w: Worker) {

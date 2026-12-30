@@ -209,6 +209,35 @@ A VM whose creation or setup was interrupted is removed, at once or at the next 
 
 Without `orchestrator`, list fixed `agents` yourself and queue work with `npm run cli -- add`.
 
+## Goal runs
+
+A goal with several steps is a **run**: the orchestrator plans it with `start_run` (you can read it with `get_run`),
+and the hub carries it along from then on, whatever happens to the orchestrator's session or the hub process.
+Each step becomes one task, so it gets its own branch (`hub/task/<id>`) and any agent can run it:
+
+- `work` and `review`: a spec for a role. A failed review gets up to `max_fixes` fix tasks, then fails.
+- `decision`: a question for you. The run waits until you answer.
+- `timer`: a pause of `wait_seconds`.
+
+`depends_on` names steps that must be done first; steps without dependencies run in parallel, and a step that waits for
+several is the join. Agents message each other as on any task. The hub enforces the limits: at most 10 open runs,
+20 steps per plan, 3 fixes per review, an hour per timer, one line per title. `revise_run` replaces the steps that
+have not started.
+
+When a step fails, the steps behind it are blocked and you are told once, with the command to retry it
+(`npm run cli -- run retry <run> <step>`) or to stop the run (`run cancel <run>`). `npm run cli -- runs` and
+`run <id>`, and `runs`, `get_run`, `decide_run`, `retry_run` and `cancel_run` in your MCP client, show the current
+step, the blockers and the next action from the database alone, so they work while the hub or the orchestrator is down.
+Tasks outside a run are not affected.
+
+**Recovery contract.** Everything about a run lives in `hub.db` (`runs`, `run_steps`): the plan and its version, each
+step's state, attempts, outputs, wake-up time and answer, and the run's result. A step's task, the question to you and
+the failure report are written in the same transaction as the step change that causes them, and each is marked on the
+step (`task_id`, `asked_at`, `told_at`), so after a restart the hub only ever does what is not yet recorded: a timer
+that has passed ends, a step behind a finished one is dispatched, and nothing completed is made again. The hub owns
+this state; an agent's own durable session (issue #69) is a worker behind the same task interface and never the
+source of truth for a run. Replaying a tool call that was answered with a lost response (issue #58) is not covered yet.
+
 ## Your project's tools
 
 Put a Dockerfile in your project and point `vm.dockerfile` at it (paths in the config are relative to the config file).
@@ -229,9 +258,10 @@ Each step of `build` (Docker build, save, `msb load`) is ended after an hour. Cr
 
 The hub keeps a bare mirror (`repo.git`) and runs git through `msb exec`, so VMs need no git credentials.
 Each task gets a branch `task/<id>`, starting from the task it depends on, or from your main branch.
-A cancelled or given-up task keeps on it what its agent had committed, as long as the agent's VM could still be
-read. A VM that was already stopped adds nothing: a new branch is where the task started, and the branch of a retried
-task keeps what an earlier run left.
+A cancelled or given-up task keeps on it what its agent had committed. To read it, the hub starts the agent's VM if it
+was stopped, by a failed turn or an idle stop, and stops it again; a VM that is gone, or does not start, adds nothing:
+a new branch is where the task started, and the branch of a retried task keeps what an earlier run left.
+Starting a stopped VM to read it is tested against a stand-in `msb` only.
 Your own working copy is only read.
 
 An agent that finishes a task as `done` with uncommitted changes in its working tree is refused once and told to
