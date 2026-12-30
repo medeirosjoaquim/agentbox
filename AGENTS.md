@@ -40,6 +40,7 @@ pull request and on every push to `main`.
 | `hub/cli.ts` | Human CLI; reads the database directly, sends commands to the hub through `operator.ts` |
 | `scripts/gate-isolation.ts` | Isolation gate for #75: two real VMs, a controlled endpoint and a synthetic credential; `npm run gate:isolation` |
 | `scripts/gate-worker.mjs` | Scripted ACP agent the gate injects into the VMs; runs the checks and reports through `finish_task` |
+| `scripts/compare-runs.ts` | Issue #46: runs one goal solo and as a mixed team, recording quality, wall time and turns; `npm run compare:runs` |
 | `hub/export.ts` | Redacted export of one run for sharing: structure, times and counts; never a body, spec or answer |
 | `template/Dockerfile` | Base VM image with pinned agent CLIs |
 | `test/fake-agent.ts` | Scripted ACP agent; keywords in a task's spec select its behaviour |
