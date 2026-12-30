@@ -130,11 +130,10 @@ async function act(prompt: string) {
     if (prompt.includes('SAY')) await call('send_message', { to: 'human', body: 'heartbeat: found work' });
     return;
   }
-  if (prompt.includes('CRASH')) process.exit(3);
-  if (prompt.includes('CRASH-ONCE')) { // dies the first time this hub gives it this prompt
+  if (prompt.includes('CRASH-ONCE')) { // dies the first time this hub gives it this prompt; before CRASH, which it contains
     const marker = `/tmp/agentbox-crashed-${new URL(hub.url).port}`;
     if (!existsSync(marker)) { writeFileSync(marker, ''); process.exit(3); }
-  }
+  } else if (prompt.includes('CRASH')) process.exit(3);
   if (prompt.includes('FAIL-ONCE')) { // fails, and passes the next time, marked by a file
     const once = join(tmpdir(), 'agentbox-fail-once');
     if (existsSync(once)) return void await call('finish_task', { status: 'done', summary: 'ok now' });
@@ -331,7 +330,7 @@ async function act(prompt: string) {
 
   if (prompt.includes('You have no task')) { // an idle agent answers the coder's question by naming it; other mail gets no reply
     // ECHO mail is answered with ECHO, naming the message, whoever sent it: two such agents would go on forever
-    for (const m of prompt.matchAll(/^From (\S+) \((?:message (\d+)(?:, task \d+)?(?:, re: \d+)?)\):\nECHO[^\n]*(?:\n|$)/gm)) {
+    for (const m of prompt.matchAll(/^From (\S+) \((?:message (\d+)(?:, task \d+)?(?:, delivery \S+)?(?:, re: \d+)?)\):\nECHO[^\n]*(?:\n|$)/gm)) {
       await call('send_message', { to: m[1], body: 'ECHO', reply_to: Number(m[2]) });
     }
     const q = /^From coder \(message (\d+)/m.exec(prompt); // the id the prompt names, to answer by
