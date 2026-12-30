@@ -169,7 +169,7 @@ For a conversation several agents should see, there are rooms: `room_open` names
 `room_post` writes to it (with `reply_to`, as a correction under an earlier message), `room_history` reads what came
 after the last id read, `room_join` lets a latecomer in, `room_leave` exits a room you are in, and `room_list`
 shows the rooms you are a member of. Only members read and post; the author is always the caller. Nothing in a
-room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay across hub restarts.
+room wakes anyone, so agents read rooms between major steps.
 after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the
 caller. A post wakes nobody, so agents read rooms between major steps; only a post that says `@name` of a member
 queues a turn for that agent, never for the author. What was read is kept per agent (`room_list` counts unread per
