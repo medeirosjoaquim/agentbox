@@ -45,6 +45,10 @@ ${present.length ? `Present: ${present.join(', ')}` : 'Present: none'}.`;
 
 export async function runLoginLive(env: NodeJS.ProcessEnv, cfg: HubConfig, store: Store, set: Setter = setSecret): Promise<LoginLiveReport> {
   const results: LoginLiveResult[] = [];
+  // The opt-in gates this function itself, not only the entry file: it stores a real credential in the real store.
+  if (env[LOGIN_LIVE.optIn] !== '1') {
+    return { code: 2, results: LOGIN_LIVE.checks.map((c) => ({ id: c.id, label: c.label, state: 'skipped', steps: [`not opted in: ${LOGIN_LIVE.optIn} is not 1`] })) };
+  }
   const uses = secretUses(cfg);
   for (const check of LOGIN_LIVE.checks) {
     const value = env[check.env];
