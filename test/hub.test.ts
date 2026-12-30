@@ -2663,6 +2663,66 @@ test('the human answers by message id from the CLI and the MCP client; without i
   assert.equal(store.task(a)!.summary, 'answered');
 });
 
+// --- Rooms: findings and corrections shared without the lead, kept across restarts ---
+
+test('three workers share a finding in a room and thread a correction without the lead; a late joiner reads it all after a restart', async () => {
+  const { store, cfg, tokens, scheduler } = await hub(); // there is no lead here at all, so nobody relays
+  const work = (spec: string, role: string) => store.createTask({ title: 'room', spec, role, createdBy: 'human' });
+  // The maker names a first member; both are in from the start.
+  const finding = work('ROOM-OPEN findings coder,reviewer login breaks on an empty email|it only fails on the second try', 'coder');
+  await until(() => store.task(finding)!.status === 'done');
+  assert.equal(store.task(finding)!.summary, 'posted');
+  assert.deepEqual(store.room('findings')!.members, ['coder', 'reviewer']);
+  // A correction goes under the finding it is about, by the other member, with nobody relaying it.
+  const fix = work('ROOM-THREAD findings only when the field is missing altogether', 'reviewer');
+  await until(() => store.task(fix)!.status === 'done');
+  const [first, detail, correction] = store.history('findings', 'coder');
+  assert.deepEqual([first, detail, correction].map((m) => [m.author, m.thread, m.body]), [
+    ['coder', null, 'login breaks on an empty email'], ['coder', null, 'it only fails on the second try'],
+    ['reviewer', first.id, 'only when the field is missing altogether'],
+  ]);
+  assert.deepEqual(store.roomsOf('planner'), []);
+
+  // Who is not in the room neither reads nor posts, and a thread must be a message of that room.
+  const outsider = await client(cfg.port, tokens.of('planner'));
+  const text = async (name: string, args: Record<string, unknown>) => ((await outsider.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
+  assert.equal(await text('room_history', { room: 'findings' }), 'You are not a member of room "findings".');
+  assert.equal(await text('room_post', { room: 'findings', body: 'me too' }), 'You are not a member of room "findings".');
+  assert.equal(await text('room_post', { room: 'nope', body: 'x' }), 'You are not a member of room "nope".');
+  await outsider.close();
+  assert.throws(() => store.post('findings', 'planner', 'me too'), /not a member/);
+  assert.throws(() => store.post('findings', 'coder', 'x', 9999), /Message 9999 is not in room/);
+  assert.throws(() => store.post('findings', 'coder', '  '), /empty message/);
+  assert.throws(() => store.createRoom('findings', ['coder'], 'coder'), /Room "findings" exists/);
+  assert.equal(store.history('findings', 'coder').length, 3); // reading took nothing away
+
+  // The hub restarts. A late joiner comes in, and reads the whole room from the start, page by page.
+  await scheduler.stop();
+  const again = await hub({ db: cfg.db });
+  const late = again.store.createTask({ title: 'catch up', spec: 'ROOM-READ findings', role: 'planner', createdBy: 'human' });
+  await until(() => again.store.task(late)!.status === 'done');
+  assert.deepEqual(JSON.parse(again.store.task(late)!.summary!), [
+    ['coder', null, 'login breaks on an empty email'], ['coder', null, 'it only fails on the second try'],
+    ['reviewer', first.id, 'only when the field is missing altogether'],
+  ]);
+  assert.deepEqual(again.store.room('findings')!.members, ['coder', 'reviewer', 'planner']);
+  const late_ = again.store.post('findings', 'coder', 'late thought', first.id); // an id from before the restart still threads
+  assert.equal(again.store.room('findings')!.members.includes('planner'), true);
+
+  // Leaving is at once, and for good: no reading, no posting, and no way back except joining again.
+  again.store.leaveRoom('findings', 'reviewer');
+  assert.throws(() => again.store.history('findings', 'reviewer'), /not a member/);
+  assert.throws(() => again.store.post('findings', 'reviewer', 'still here?'), /not a member/);
+  again.store.joinRoom('findings', 'reviewer');
+  assert.equal(again.store.history('findings', 'reviewer').length, 4);
+
+  // Pages: nothing after the last id read, and a reader that asks again from the start sees the same, once each.
+  const page = again.store.history('findings', 'coder', 0, 2);
+  assert.deepEqual(page.map((m) => m.id), [first.id, detail.id]);
+  assert.deepEqual(again.store.history('findings', 'coder', detail.id).map((m) => m.id), [correction.id, late_]);
+  assert.deepEqual(again.store.history('findings', 'coder', late_), []); // up to date: nothing is repeated
+  assert.equal(again.store.history('findings', 'coder').filter((m) => m.id === first.id).length, 1);
+
 // --- Urgent updates: steered into a long turn where the harness supports it (issue #109) ---
 
 for (const steer of [true, false]) {
