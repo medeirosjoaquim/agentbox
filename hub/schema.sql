@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     CHECK (status IN ('ready', 'running', 'waiting', 'done', 'failed')),
   owner TEXT,
   waiting_on TEXT,
+  waiting_for INTEGER, -- the message the answer must name (messages.reply_to); NULL once resumed
   waiting_since INTEGER, -- ms
   attempts INTEGER NOT NULL DEFAULT 0,
   prepared INTEGER NOT NULL DEFAULT 0, -- branch checked out and session opened
@@ -32,10 +33,12 @@ CREATE TABLE IF NOT EXISTS messages (
   recipient TEXT NOT NULL,
   task_id INTEGER REFERENCES tasks(id),
   body TEXT NOT NULL,
+  reply_to INTEGER REFERENCES messages(id), -- the message this answers, if any
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   read_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
+CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to IS NOT NULL;
 
 -- Names of keys stored through this hub's CLI, never values. msb cannot list its store, so this is all we know.
 CREATE TABLE IF NOT EXISTS stored_secrets (
