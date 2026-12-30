@@ -1,6 +1,7 @@
 // A scripted ACP agent. It drives the real hub over real MCP, without an LLM.
 import { execSync } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -91,7 +92,7 @@ async function act(prompt: string) {
     execSync('date +%s%N > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login || true');
   if (prompt.includes('CRASH')) process.exit(3);
   if (prompt.includes('FAIL-ONCE')) { // fails, and passes the next time, marked by a file
-    const once = join('.fail-once');
+    const once = join(tmpdir(), 'agentbox-fail-once');
     if (existsSync(once)) return void await call('finish_task', { status: 'done', summary: 'ok now' });
     writeFileSync(once, 'x');
     return void await call('finish_task', { status: 'failed', summary: 'broken' });
