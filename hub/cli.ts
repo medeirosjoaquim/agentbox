@@ -249,7 +249,11 @@ switch (cmd) {
     const workers: WorkerState[] = [
       ...cfg.agents.map((a) => ({ name: a.name, role: a.role, harness: a.harness ?? null })),
       ...store.spawned().filter((s) => !cfg.agents.some((a) => a.name === s.name)).map((s) => ({ ...s })),
-    ].map((a) => ({ name: a.name, role: a.role, state: store.creation(a.name) ? 'waiting for its VM' : 'unknown' }));
+    ].map((a) => {
+      const activity = store.getActivity(a.name);
+      return { name: a.name, role: a.role, state: store.creation(a.name) ? 'waiting for its VM' : 'unknown',
+        last_activity_ms: activity?.last_activity_ms ?? null, activity_source: activity?.source ?? null };
+    });
     const open = store.tasks().filter((t) => t.status === 'ready' || t.status === 'waiting');
     const ctx = open.length ? store.blockerContext(workers, Object.keys(cfg.harnesses)) : undefined;
     for (const t of open) {

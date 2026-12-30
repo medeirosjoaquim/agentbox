@@ -21,7 +21,7 @@ export type Message = {
 export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms'>;
 
 /** What an agent is doing, as `Scheduler.progress()` and the CLI report it. */
-export type WorkerState = { name: string; role: string; state: string };
+export type WorkerState = { name: string; role: string; state: string; last_activity_ms?: number | null; activity_source?: string | null };
 export type RunLimits = { turns: number | null; timeMs: number | null; cost: number | null };
 /** One row of `budgets`: the limits as columns, what was spent, and why it is paused, if it is. */
 export type Budget = { id: number; turns_limit: number | null; time_limit_ms: number | null; cost_limit: number | null; turns_used: number; active_ms: number; paused_reason: string | null; started_at: number; ended_at: number | null };
@@ -188,6 +188,18 @@ export class Store {
   recordTurn(name: string): number { return Number(this.run('INSERT INTO turns (agent) VALUES (?)', name).lastInsertRowid); }
   turnsLastHour(name: string) {
     return this.get<{ n: number }>('SELECT count(*) n FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600', name)!.n;
+  }
+
+  // --- agent activity ---
+  /** Record the last time an agent was seen doing something (ACP text, tool call, hub tool). */
+  recordActivity(agent: string, source: string) {
+    this.run('INSERT OR REPLACE INTO agent_activity (agent, last_activity_ms, source) VALUES (?, ?, ?)',
+      agent, Date.now(), source);
+  }
+  /** Read the persisted activity for an agent, or null if never seen. */
+  getActivity(agent: string): { last_activity_ms: number; source: string } | null {
+    return this.get<{ last_activity_ms: number; source: string }>(
+      'SELECT last_activity_ms, source FROM agent_activity WHERE agent = ?', agent) ?? null;
   }
 
   /** When an agent at its limit may run again, in seconds: once the `max`th newest turn is an hour old. */

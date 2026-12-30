@@ -263,3 +263,11 @@ CREATE TABLE IF NOT EXISTS operations (
   PRIMARY KEY (caller, operation_id)
 );
 CREATE INDEX IF NOT EXISTS findings_current ON findings (archived_at) WHERE archived_at IS NULL;
+
+-- Last observed activity per agent, persisted across restarts. `source` is what was seen: "acp" for ACP text/tool
+-- events, "hub_tool" for a hub MCP call, "turn" for a turn starting. NULL means never seen since the table was added.
+CREATE TABLE IF NOT EXISTS agent_activity (
+  agent TEXT PRIMARY KEY,
+  last_activity_ms INTEGER NOT NULL,
+  source TEXT NOT NULL
+);

@@ -128,9 +128,10 @@ export class Scheduler {
 
   add(a: AgentConfig) {
     this.store.registerAgent(a.name);
+    const persisted = this.store.getActivity(a.name);
     this.workers.push({
       cfg: a, token: this.tokens.of(a.name), acp: null, busy: false, idleSince: Date.now(), retryAt: 0, limited: false, output: '', lastError: null, mail: [],
-      lastActivity: 0, turnStarted: 0, prompting: false, stalled: false, up: a.runner === 'msb', // just created, or left running by an earlier run
+      lastActivity: persisted?.last_activity_ms ?? 0, turnStarted: 0, prompting: false, stalled: false, up: a.runner === 'msb', // just created, or left running by an earlier run
     });
   }
 
@@ -171,14 +172,19 @@ export class Scheduler {
 
   /** What each agent is doing, for the orchestrator. */
   progress() {
-    return this.workers.map((w) => ({
-      name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role,
-      state: w.unmade ? 'waiting for its VM' : w.runPaused ? 'paused (run limit)' : w.limited ? 'paused (hourly limit)' : w.busy ? 'working' : w.acp ? 'idle' : 'asleep',
-      task: this.store.currentTask(w.cfg.name)?.id ?? null,
-      turns_last_hour: this.store.turnsLastHour(w.cfg.name),
-      last_error: w.lastError,
-      heartbeat: heartbeatStatus(w.cfg),
-    }));
+    return this.workers.map((w) => {
+      const persisted = this.store.getActivity(w.cfg.name);
+      return {
+        name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role,
+        state: w.unmade ? 'waiting for its VM' : w.runPaused ? 'paused (run limit)' : w.limited ? 'paused (hourly limit)' : w.busy ? 'working' : w.acp ? 'idle' : 'asleep',
+        task: this.store.currentTask(w.cfg.name)?.id ?? null,
+        turns_last_hour: this.store.turnsLastHour(w.cfg.name),
+        last_error: w.lastError,
+        heartbeat: heartbeatStatus(w.cfg),
+        last_activity_ms: persisted?.last_activity_ms ?? null,
+        activity_source: persisted?.source ?? null,
+      };
+    });
   }
   /**
    * Bring an urgent message to a busy agent at once, where its harness can be steered. It is marked delivered and
@@ -342,11 +348,12 @@ export class Scheduler {
   /** The agent called a hub tool: a sign of life. */
   activity(name: string) {
     const w = this.workers.find((x) => x.cfg.name === name);
-    if (w) this.seen(w);
+    if (w) this.seen(w, 'hub_tool');
   }
   /** The agent was seen doing something: text or a tool call over ACP, or a hub tool. Ends a stall incident. */
-  private seen(w: Worker) {
+  private seen(w: Worker, source = 'acp') {
     w.lastActivity = Date.now();
+    this.store.recordActivity(w.cfg.name, source);
     if (!w.stalled) return;
     w.stalled = false;
     this.store.send({ from: 'hub', to: 'human', taskId: this.store.currentTask(w.cfg.name)?.id ?? null,
@@ -475,9 +482,9 @@ export class Scheduler {
     const acp = await this.connect(w, job.task);
     w.output = '';
     let gap = false;
-    acp.onBreak = () => { gap = true; this.seen(w); };
+    acp.onBreak = () => { gap = true; this.seen(w, 'acp_break'); };
     acp.onText = (t) => {
-      this.seen(w);
+      this.seen(w, 'acp_text');
       w.output = (w.output + (gap && w.output ? ' | ' : '') + t).slice(-4000);
       gap = false;
     };
@@ -502,7 +509,7 @@ export class Scheduler {
     // The prompt started: the turn has turnTimeoutMs left from now, whatever happens. A sign of life never extends it.
     w.turnStarted = Date.now();
     w.prompting = true;
-    this.seen(w);
+    this.seen(w, 'turn_start');
     let reason = '';
     try { reason = await acp.prompt(prompt, this.cfg.turnTimeoutMs, requestId); }
     finally { w.prompting = false; w.stalled = false; } // the incident ended with the turn
