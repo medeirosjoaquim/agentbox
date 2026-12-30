@@ -1489,7 +1489,9 @@ test('one author can keep at most 20 notes; the others can still add', async () 
 
 test('task prompts put the notes first, labelled as not orders, and only when there are notes', async () => {
   const { store, scheduler } = await hub();
-  const prompt = (id: number) => (scheduler as unknown as { taskPrompt(t: unknown): string }).taskPrompt(store.task(id)!);
+  // The prompt is made for one worker, whose profile is part of it.
+  const coder = (scheduler as unknown as { workers: { cfg: { name: string } }[] }).workers.find((w) => w.cfg.name === 'coder')!;
+  const prompt = (id: number) => (scheduler as unknown as { taskPrompt(t: unknown, w: unknown): string }).taskPrompt(store.task(id)!, coder);
   const t = store.createTask({ title: 'plain', spec: 'SPEC-HERE', role: 'coder', createdBy: 'human' });
   assert.doesNotMatch(prompt(t), /Shared notes/);
 
@@ -1548,7 +1550,8 @@ test('the CLI says when the notes board is empty', () => {
 
 test('task prompts list only the newest 20 note titles, and say how many there are', async () => {
   const { store, scheduler } = await hub();
-  const prompt = (id: number) => (scheduler as unknown as { taskPrompt(t: unknown): string }).taskPrompt(store.task(id)!);
+  const coder = (scheduler as unknown as { workers: { cfg: { name: string } }[] }).workers.find((w) => w.cfg.name === 'coder')!;
+  const prompt = (id: number) => (scheduler as unknown as { taskPrompt(t: unknown, w: unknown): string }).taskPrompt(store.task(id)!, coder);
   for (let i = 1; i <= 25; i++) store.addNote(`agent${i % 5}`, `t${i}`, 'b');
   const id = store.createTask({ title: 'x', spec: 'x', role: 'coder', createdBy: 'human' });
   const p = prompt(id);
