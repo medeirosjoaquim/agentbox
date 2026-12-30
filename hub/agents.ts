@@ -51,7 +51,8 @@ export async function inAgent(a: AgentConfig, script: string, signal?: AbortSign
 
 export function launchSpec(a: AgentConfig, port: number, token: string): { argv: string[]; env: Record<string, string>; stdin?: string } {
   const command = a.command ?? KINDS[a.kind]!.acp;
-  if (a.runner === 'local') return { argv: command, env: { HUB_URL: hubUrl(a, port), HUB_TOKEN: token } };
+  // The hub's own variables come last, so an agent's `env` cannot replace them.
+  if (a.runner === 'local') return { argv: command, env: { ...a.env, HUB_URL: hubUrl(a, port), HUB_TOKEN: token } };
   // The token goes in as the first line of stdin, because `msb exec -e` would show it in the host's process list.
   const wrapper = 'IFS= read -r HUB_TOKEN; export HUB_TOKEN; exec "$@"';
   return {

@@ -4,8 +4,29 @@ import { createInterface } from 'node:readline';
 type Json = Record<string, any>;
 type Pending = { resolve: (v: any) => void; reject: (e: Error) => void };
 
+/**
+ * How the scheduler talks to one agent, whichever protocol it speaks: AcpAgent, or DurableAgent for a durable worker.
+ * A session ID is opaque to the hub: the agent opens it again, or says it no longer has it.
+ */
+export interface AgentChannel {
+  sessionId: string | null;
+  exited: boolean;
+  onText: (text: string) => void;
+  onBreak: () => void;
+  initialize(): Promise<void>;
+  newSession(): Promise<string>;
+  /** Reopen an earlier session. Returns false if the agent no longer has it. */
+  reopen(sessionId: string): Promise<boolean>;
+  /** `requestId` is for durable workers: the same ID always gets the same run. Returns the stop reason. */
+  prompt(text: string, timeoutMs: number, requestId?: string): Promise<string>;
+  kill(): void;
+  /** Durable workers only: after `initialize`, the runs the storage holds that no turn finished, and how to end them. */
+  unfinished?: number;
+  abort?(): Promise<number>;
+}
+
 /** Minimal Agent Client Protocol (v1) client: newline-delimited JSON-RPC over stdio. */
-export class AcpAgent {
+export class AcpAgent implements AgentChannel {
   private proc: ChildProcessWithoutNullStreams;
   private pending = new Map<number, Pending>();
   private nextId = 1;
