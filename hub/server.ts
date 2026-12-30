@@ -99,7 +99,13 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
     }));
 
   mcp.registerTool('room_leave', { description: 'Leave a room: you can neither read it nor post to it from then on.', inputSchema: { name: roomName } },
-    ({ name }) => { store.leaveRoom(name, me.name); return ok(`You left ${name}.`); });
+    ({ name }) => inRoom(() => {
+      store.leaveRoom(name, me.name);
+      return `You left ${name}.`;
+    }));
+
+  mcp.registerTool('room_list', { description: 'List the rooms you are a member of.', inputSchema: {} },
+    () => inRoom(() => ({ rooms: store.roomsOf(me.name) })));
 
   mcp.registerTool('finding_promote', {
     description: 'Promote a message or observation into a scoped finding tied to a task. ' +
@@ -145,13 +151,13 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
   });
 
   mcp.registerTool('inbox', {
-    description: 'Read your unread messages, oldest first. Each has an id, which reply_to of send_message names to answer it.',
+    description: 'Read your unread messages, oldest first. Each has an id, a delivery_id (the same whenever it is delivered again), and reply_to names a question to answer.',
   }, async () => {
     const task = store.currentTask(me.name);
-    // As in the scheduler: a reply to the question the task waits for resumes it, other mail does not.
-    const mail = store.takeUnread(me.name, (m) => { if (task && m.some((x) => store.isReply(task, x))) store.resume(me.name); });
+    const mail = store.takeUnread(me.name, scheduler.turnOf(me.name) ?? null);
+    if (task && mail.some((x) => store.isReply(task, x))) store.resume(me.name);
     scheduler.delivered(me.name, mail.map((m) => m.id));
-    return mail.length ? ok(mail.map(({ id, sender, task_id, body, reply_to }) => ({ id, from: sender, task_id, body, reply_to }))) : ok('No new messages.');
+    return mail.length ? ok(mail.map(({ id, sender, task_id, body, reply_to, delivery_id }) => ({ id, from: sender, task_id, body, reply_to, delivery_id }))) : ok('No new messages.');
   });
 
   mcp.registerTool('send_message', {

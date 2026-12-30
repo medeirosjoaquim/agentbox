@@ -12,6 +12,8 @@ import { dirname } from 'node:path';
 
 const cfg = loadConfig(CONFIG_PATH);
 const store = new Store(cfg.db);
+// No turn of an earlier run is live, so all mail it claimed is delivered again, under the same ids.
+store.recoverClaims();
 restoreSpawned(cfg, store);
 /** Ends the hub: `missing` is what `missingKeys` found. */
 const noKeys = (missing: string[]): never => {
