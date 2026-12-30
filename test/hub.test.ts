@@ -225,11 +225,16 @@ test('a committed finish_task survives an immediate hub exit without redelivery'
 });
 
 test('a failed turn restores only its own unsettled mail: the orchestrator with no task, and a late inbox reply', async () => {
-  const { store, scheduler } = await hub({ ...led, agents: [agent('coder')] });
+  const { cfg, store, scheduler } = await hub({ ...led, agents: [agent('coder')] });
   store.send({ from: 'human', to: 'orchestrator-fake', body: 'CRASH-ONCE', taskId: null });
   const first = { id: store.lastMessageId() };
   await until(() => scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.last_error !== null); // the turn failed
-  assert.deepEqual(store.takeUnread('orchestrator-fake').map((m) => m.id), [first.id]); // the same message, not a copy
+  // The failed turn put the message back, not a copy: the next turn takes the same row, under the same delivery id.
+  // It may have taken it already, so this is read from the database rather than from the inbox.
+  const claims = () => new DatabaseSync(cfg.db).prepare('SELECT message_id, delivery_id FROM claims').all() as { message_id: number; delivery_id: string }[];
+  assert.deepEqual(claims().map((c) => c.message_id), [first.id]);
+  assert.equal(store.recentMessages().filter((m) => m.recipient === 'orchestrator-fake').length, 1);
+  const delivery = claims()[0]!.delivery_id;
   assert.equal(store.hasUnread('coder'), false); // and nobody else's mail was touched
   // The redelivered turn goes well, with a second message read on the way: neither comes back.
   store.send({ from: 'human', to: 'orchestrator-fake', body: 'NO-TASK-REPLY', taskId: null });
@@ -238,13 +243,15 @@ test('a failed turn restores only its own unsettled mail: the orchestrator with 
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(store.hasUnread('orchestrator-fake'), false);
   assert.equal(store.turnsLastHour('orchestrator-fake'), 2);
+  assert.equal(claims().find((c) => c.message_id === first.id)?.delivery_id, delivery); // redelivered as the same delivery
 
-  // An inbox reply that arrives for a turn that is over belongs to no turn: it is unread again at once.
+  // Mail read outside any turn is read for good: a failed turn puts back only what its own turn claimed, not that.
   store.send({ from: 'human', to: 'coder', body: 'late', taskId: null });
-  const late = { id: store.lastMessageId() };
-  store.takeUnread('coder');
-  scheduler.delivered('coder', [late.id]);
-  assert.deepEqual(store.takeUnread('coder').map((m) => m.id), [late.id]);
+  const late = store.lastMessageId();
+  assert.deepEqual(store.takeUnread('coder').map((m) => m.id), [late]);
+  scheduler.delivered('coder', [late]);
+  store.markUnread([late]);
+  assert.equal(store.hasUnread('coder'), false);
 });
 
 for (const spec of ['HANG', 'HANG-THEN', 'HANG-THEN-HUB']) {
@@ -1276,13 +1283,14 @@ test('an idle agent can send only so many messages per hour; the human still can
   assert.ok(!(await send(lead, 'coder', 'a reply')).isError); // each sender is counted on its own
   // The human sends through the real path (the CLI), and is never counted against the taskless cap.
   const cfgFile = join(mkdtempSync(join(tmpdir(), 'hub-human-')), 'hub.config.json');
-  writeFileSync(cfgFile, JSON.stringify({ db: cfg.db, agents: [] }));
+  writeFileSync(cfgFile, JSON.stringify({ db: cfg.db, agents: [agent('coder')] }));
   const cliSend = spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'send', 'coder', 'human can still send'],
     { env: { ...process.env, HUB_CONFIG: cfgFile }, encoding: 'utf8' });
   assert.equal(cliSend.status, 0, cliSend.stderr);
   const humanMsg = store.recentMessages().find((m) => m.sender === 'human' && m.body === 'human can still send');
   assert.ok(humanMsg, 'the human message went through the real path');
-  await until(() => store.takeUnread('coder').some((m) => m.sender === 'human' && m.body === 'human can still send'));
+  // Delivered to the coder: read here, or already claimed by the turn the hub woke it for.
+  await until(() => store.message(humanMsg.id)!.read_at !== null || !store.hasUnread('coder'));
   await coder.close(); await lead.close();
 });
 

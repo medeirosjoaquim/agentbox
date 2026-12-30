@@ -895,7 +895,7 @@ export class Store {
 
   /** What `to` holds under `turn`, oldest message first. */
   claims(to: string, turn: number) {
-    return this.all<Claim>('SELECT * FROM claims WHERE recipient = ? AND turn = ? ORDER BY message_id', to, turn);
+    return this.all<Claim>("SELECT * FROM claims WHERE recipient = ? AND turn = ? AND state = 'claimed' ORDER BY message_id", to, turn);
   }
   /** The turn delivered its messages and the agent acted on them: its claims are settled and the messages read for good. The rows stay, as the record of each delivery. Urgent messages are acknowledged. */
   settle(to: string, turn: number) {
