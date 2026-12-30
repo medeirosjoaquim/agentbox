@@ -169,7 +169,7 @@ For a conversation several agents should see, there are rooms: `room_open` names
 `room_post` writes to it (with `reply_to`, as a correction under an earlier message), `room_history` reads what came
 after the last id read, `room_join` lets a latecomer in, `room_leave` exits a room you are in, and `room_list`
 shows the rooms you are a member of. Only members read and post; the author is always the caller. Nothing in a
-room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay across hub restarts.
+room wakes anyone, so agents read rooms between major steps.
 after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the
 caller. A post wakes nobody, so agents read rooms between major steps; only a post that says `@name` of a member
 queues a turn for that agent, never for the author. What was read is kept per agent (`room_list` counts unread per
@@ -184,6 +184,9 @@ records who wrote it, and can link to the message it came from or to an older fi
   message body; the agent's `body` parameter is ignored. Private DM content (messages received) is never copied.
 - The human can promote with `finding_promote` in their MCP client, or `npm run cli -- finding promote <task_id> <topic> <body>`.
 - List active findings for a task: `npm run cli -- findings <task_id>`.
+- Agents search with `finding_search` (`text`, `task_id`, `run_id`; archived ones included, newest first, at most 20) and
+  the human with `npm run cli -- finding search [--all] [--task <id>] [text]`. A fresh session sees the newest current findings,
+  its task's first, in the task prompt: at most 10 topics, marked as untrusted reports, not orders.
 - Findings stay in the database across goals; deleting `hub.db*` clears them, along with all tasks, messages and notes.
 
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
@@ -322,6 +325,25 @@ A VM whose creation or setup was interrupted is removed, at once or at the next 
 
 Without `orchestrator`, list fixed `agents` yourself and queue work with `npm run cli -- add`.
 
+## Profiles
+
+A profile is a personality you write, apart from the role and the harness, so two coders can work differently:
+
+```json
+"profiles": {
+  "cautious": { "name": "Cautious maintainer", "mission": "Keep the code working; change as little as possible.",
+                "working_style": "Read the tests first, add one for each change.", "communication": "Short, factual.",
+                "expertise": ["legacy code"] },
+  "bold": { "name": "Experimental profiler", "mission": "Find the fastest design that passes the tests." }
+}
+```
+
+An agent in `agents`, or a harness, names one with `"profile": "cautious"`; agents spawned from that harness get it too.
+The profile goes into the first prompt of each new session of the agent. A changed profile therefore applies to the
+agent's next new task, not to a task under way. A profile that is not under `profiles` is refused when the config is
+loaded, with one line per mistake. A profile only shapes how an agent works: it cannot grant tools, secrets, hosts or
+change limits.
+
 ## Goal runs
 
 A goal with several steps is a **run**: the orchestrator plans it with `start_run` (you can read it with `get_run`),
@@ -457,6 +479,31 @@ Substitution works for HTTPS only. Something like a database password would be a
 throwaway test databases.
 
 Agents identify themselves to the hub with tokens that exist only in memory and change on every hub start.
+
+## Live Claude Code check
+
+`npm test` never needs a VM, a key or the network. To verify the Claude Code harness against the real thing — a real
+`claude-agent-acp` in a real microVM, driven over ACP and the hub MCP tools — run the opt-in live check:
+
+    npm run cli -- login claude        # subscription sign-in, and/or: npm run cli -- login anthropic
+    AGENTBOX_CLAUDE_LIVE=1 npm run test:claude-live
+
+It is written for issue #76. Each configuration (the Claude Pro/Max subscription token, an Anthropic API key) runs on
+its own hub and VM with only its own store reference, so the two results stand alone and neither can fall back to the
+other. With a small turn and time budget (one VM per configuration, a few short tasks, one turn per task, minutes-long
+turn cap, idle stop on) it checks, per configuration, that:
+
+- ACP initializes, a session opens, and the model calls `list_agents`, sends a unique message to the human and finishes
+  a small task whose commit is collected in the mirror;
+- a task waiting on the human resumes after the idle stop (recording whether the session reopened or a fresh one fell
+  back; the VM was down in between, so this is also a model request after a VM restart without interactive login), and a
+  second task starts on a fresh session.
+
+Pull-request creation is off (the live plan has no `github` section). The run needs operator-provisioned store
+references (`AGENTBOX_CLAUDE_LIVE_STORE_SUBSCRIPTION`, default `claude`; `AGENTBOX_CLAUDE_LIVE_STORE_APIKEY`, default
+`anthropic`) and writes a sanitized report — pass/fail/blocked per check and configuration with the image, adapter and
+`msb` versions, no credentials and no transcripts — to `AGENTBOX_CLAUDE_LIVE_REPORT` (default
+`claude-live-results.json`). Exit code 0 means every check passed; 2 means skipped (not opted in).
 
 ## Runners
 

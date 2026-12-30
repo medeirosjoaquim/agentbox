@@ -9,6 +9,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 
 const send = (m: object) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
 let hub: { url: string; headers: { name: string; value: string }[] };
+let session = 'new'; // the session of the current turn: made new, or loaded
 
 async function call(name: string, args: Record<string, unknown> = {}) {
   const client = new Client({ name: 'fake', version: '0' });
@@ -71,7 +72,7 @@ async function act(prompt: string) {
     const file = part[1] ? `${part[1]}.txt` : 'login.txt';
     execSync(`date +%s%N > ${file} && git add ${file} && git -c user.name=a -c user.email=a@a commit -qm login || true`);
   }
-  const OPEN = /^ROOM-OPEN (\S+) (\S+) (.*)$/m.exec(prompt), OTHER = /^ROOM-(THREAD|READ) (\S+) ?(.*)$/m.exec(prompt);
+  const OPEN = /^ROOM-OPEN (\S+) (\S+) (.*)$/m.exec(prompt), OTHER = /^ROOM-(THREAD|READ|POST) (\S+) ?(.*)$/m.exec(prompt);
   const WAKE = /\(room "([^"]+)", post (\d+)\)/.exec(prompt); // a turn queued by a mention: read the room, thread a correction
   if (WAKE) {
     const [, room, post] = WAKE as unknown as [string, string, string];
@@ -97,6 +98,10 @@ async function act(prompt: string) {
         seen.push(...page.messages);
       }
       return void await call('finish_task', { status: 'done', summary: JSON.stringify(seen.map((m: any) => [m.author, m.thread, m.body])) });
+    }
+    if (what === 'POST') {
+      await call('room_post', { room, body: text });
+      return void await call('finish_task', { status: 'done', summary: 'posted' });
     }
     for (const line of text.split('|')) await call('room_post', { room, body: line });
     return void await call('finish_task', { status: 'done', summary: 'posted' });
@@ -135,6 +140,11 @@ async function act(prompt: string) {
     return void await call('finish_task', { status: 'done', summary: `ran ${readFileSync(log, 'utf8')}` });
   }
   if (prompt.includes('You are the orchestrator')) return lead(prompt);
+  if (/PROFILE (ask|check)/.test(prompt)) { // by title: a continuation prompt has no spec. Reports its session and the profile version in the prompt
+    const seen = `${session} ${/PROFILEV\d/.exec(prompt)?.[0] ?? 'none'}`;
+    if (!prompt.includes('New messages:') && prompt.includes('PROFILE ask') && prompt.includes('\n\nspec')) return void await call('send_message', { to: 'human', body: `asking: ${seen}`, wait_for_reply: true });
+    return void await call('finish_task', { status: 'done', summary: seen });
+  }
   // Steps of a goal run (hub/runs.ts). Keywords sit in the step's spec.
   if (prompt.includes('RUN-PEER')) { // talks to the other coder directly, and finishes only once it heard back
     // Both coders get the same spec, so each writes to the other: writing to itself is refused and ignored.
@@ -313,6 +323,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     case 'initialize':
       return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } } } });
     case 'session/new': case 'session/load':
+      session = method === 'session/load' ? 'load' : 'new';
       hub = params.mcpServers[0];
       return send({ id, result: { sessionId: params.sessionId ?? `s-${process.pid}-${Date.now()}` } });
     case 'session/prompt':

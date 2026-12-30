@@ -28,7 +28,8 @@ export type Budget = { id: number; turns_limit: number | null; time_limit_ms: nu
 /** A message as delivered: the same delivery_id each time it is delivered again to the same recipient. */
 export type Delivery = Message & { delivery_id: string };
 
-export type Claim = { recipient: string; turn: number; message_id: number; delivery_id: string; claimed_at: number };
+type ClaimState = 'claimed' | 'settled' | 'released';
+export type Claim = { recipient: string; turn: number; message_id: number; delivery_id: string; claimed_at: number; state: ClaimState };
 
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
 export type Room = { id: number; name: string; created_by: string; members: string[] };
@@ -40,6 +41,8 @@ export type Finding = {
   id: number; author: string; task_id: number | null; topic: string; body: string;
   evidence_ref: string | null; supersedes: number | null; created_at: number; archived_at: number | null;
 };
+/** promptFindings bounds how many findings a task prompt lists, so agents cannot grow every prompt by adding findings. search bounds one answer. */
+export const FINDING_LIMITS = { prompt: 10, search: 20 };
 export type RunStatus = 'active' | 'waiting' | 'blocked' | 'done' | 'cancelled';
 export type StepKind = 'work' | 'review' | 'decision' | 'timer';
 export type StepStatus = 'pending' | 'queued' | 'running' | 'waiting' | 'fixing' | 'done' | 'failed' | 'blocked' | 'cancelled';
@@ -157,10 +160,16 @@ export class Store {
   }
   /** Recorded before the request is sent; a crash in between is covered because the ID goes with the next attempt. */
   beginRequest(name: string, id: string, taskId: number | null, prompt: string) {
-    this.run('INSERT OR REPLACE INTO requests VALUES (?, ?, ?, ?)', name, id, taskId, prompt);
+    this.run('INSERT OR REPLACE INTO requests (agent, id, task_id, prompt) VALUES (?, ?, ?, ?)', name, id, taskId, prompt);
   }
   /** Answered, or no longer waited for: cancelled or given up. */
   endRequest(name: string) { this.run('DELETE FROM requests WHERE agent = ?', name); }
+
+  // --- heartbeats ---
+  heartbeatDue(name: string) { return this.get<{ due_at: number }>('SELECT due_at FROM heartbeats WHERE name = ?', name)?.due_at ?? null; }
+  setHeartbeatDue(name: string, at: number) { this.run('INSERT OR REPLACE INTO heartbeats (name, due_at) VALUES (?, ?)', name, at); }
+  /** The agent is gone for good: drop its due time, so a name is never held by a stale row. */
+  removeHeartbeatDue(name: string) { this.run('DELETE FROM heartbeats WHERE name = ?', name); }
 
   // --- VM creation ---
   creation(name: string) { return this.get<{ id: string; pid: number }>('SELECT id, pid FROM creating WHERE name = ?', name); }
@@ -620,13 +629,27 @@ export class Store {
   openFindingCount() { return this.get<{ n: number }>('SELECT count(*) n FROM findings WHERE archived_at IS NULL')!.n; }
   /** Current findings, the ones a prompt may show, oldest first. Archived ones never come from here. */
   openFindings() { return this.all<Finding>('SELECT * FROM findings WHERE archived_at IS NULL ORDER BY id'); }
-  /** All findings, archived or not, for searching, newest first: a match on topic, body, evidence or author, and/or the task. */
-  searchFindings(q: { text?: string; taskId?: number } = {}) {
+  /**
+   * Findings for searching, archived or not, newest first, at most `limit`: a match on topic, body, evidence or author,
+   * and/or the task, and/or the run (a finding on any task of the run's steps).
+   */
+  searchFindings(q: { text?: string; taskId?: number; runId?: number; limit?: number } = {}) {
     const where: string[] = [];
     const args: (string | number)[] = [];
     if (q.text !== undefined) { where.push('(topic LIKE ? OR body LIKE ? OR evidence_ref LIKE ? OR author LIKE ?)'); args.push(...[q.text, q.text, q.text, q.text].map((t) => `%${t}%`)); }
     if (q.taskId !== undefined) { where.push('task_id = ?'); args.push(q.taskId); }
-    return this.all<Finding>(`SELECT * FROM findings ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC`, ...args);
+    if (q.runId !== undefined) { where.push('task_id IN (SELECT task_id FROM run_steps WHERE run_id = ? AND task_id IS NOT NULL)'); args.push(q.runId); }
+    return this.all<Finding>(`SELECT * FROM findings ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`, ...args, q.limit ?? FINDING_LIMITS.search);
+  }
+  /**
+   * What a task prompt lists: the current findings of the task, newest first; without any, the newest current findings
+   * of other tasks, so a fresh session still sees the board. At most `limit`. Archived ones never come from here.
+   */
+  promptFindings(taskId: number | null, limit = FINDING_LIMITS.prompt): Finding[] {
+    const own = taskId === null ? [] : this.all<Finding>('SELECT * FROM findings WHERE task_id = ? AND archived_at IS NULL ORDER BY id DESC LIMIT ?', taskId, limit);
+    const rest = this.all<Finding>('SELECT * FROM findings WHERE archived_at IS NULL AND (? IS NULL OR task_id IS NOT ?) ORDER BY id DESC LIMIT ?',
+      taskId, taskId, Math.max(0, limit - own.length));
+    return [...own, ...rest];
   }
   /** Archives every current finding made before `before` (seconds). Returns how many. */
   archiveFindingsBefore(before: number) {
@@ -694,7 +717,7 @@ export class Store {
   /** Read and not claimed: what a next turn delivers. */
   hasUnread(to: string) {
     return !!this.get(`SELECT 1 FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
-      AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id) LIMIT 1`, to);
+      AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') LIMIT 1`, to);
   }
   /**
    * Delivers the unread messages of `to`, oldest first. Under a turn they are claimed, not read: the claim names the turn
@@ -713,7 +736,7 @@ export class Store {
     }
     return this.tx(() => {
       const mail = this.all<{ id: number }>(`SELECT m.id FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
-        AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id) ORDER BY m.id`, to)
+        AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') ORDER BY m.id`, to)
       .map(({ id }) => {
         const message = this.deliverMessage(id);
         this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, Date.now());
@@ -736,19 +759,20 @@ export class Store {
   claims(to: string, turn: number) {
     return this.all<Claim>('SELECT * FROM claims WHERE recipient = ? AND turn = ? ORDER BY message_id', to, turn);
   }
-  /** The turn delivered its messages and the agent acted on them: they are read for good. */
+  /** The turn delivered its messages and the agent acted on them: its claims are settled and the messages read for good. The rows stay, as the record of each delivery. */
   settle(to: string, turn: number) {
     this.tx(() => {
+      this.run("UPDATE claims SET state = 'settled' WHERE recipient = ? AND turn = ? AND state = 'claimed'", to, turn);
       this.run('UPDATE messages SET read_at = unixepoch() WHERE id IN (SELECT message_id FROM claims WHERE recipient = ? AND turn = ?)', to, turn);
-      this.run('DELETE FROM claims WHERE recipient = ? AND turn = ?', to, turn);
     });
   }
   /**
-   * Called when the hub starts, when no turn is live: every claim belongs to a turn that is over, whether it ended
-   * or the hub died in it. The messages go back to unread, to be delivered again under the same delivery ids.
-   * Returns how many. A turn that settled them (finish_task) has no claims left, so it is not delivered again.
+   * Called when the hub starts, when no turn is live: every claim still claimed belongs to a turn that is over, whether
+   * it ended or the hub died in it, and nothing will settle it now. Each is released, so its message goes back to unread
+   * and is delivered again under the same delivery id. Returns how many. A turn that settled its claims (finish_task)
+   * has none left to release, so it is not delivered again.
    */
-  recoverClaims() { return Number(this.run('DELETE FROM claims').changes); }
+  recoverClaims() { return Number(this.run("UPDATE claims SET state = 'released' WHERE state = 'claimed'").changes); }
 
   /**
    * A service bot reading one room (task): only that room's unread messages, other rooms stay unread. Claim-aware like a turn:
@@ -758,7 +782,7 @@ export class Store {
   takeUnreadForTask(to: string, taskId: number, then?: (mail: Message[]) => void) {
     return this.tx(() => {
       const mail = this.all<{ id: number }>(`SELECT m.id FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL AND m.task_id = ?
-        AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id) ORDER BY m.id`, to, taskId)
+        AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') ORDER BY m.id`, to, taskId)
         .map(({ id }) => {
           this.deliverMessage(id);
           this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id);
@@ -775,9 +799,8 @@ export class Store {
   // Only a claim goes back: a message that was read for good (settled, or steered into a turn) stays read, even if that turn fails late.
   markUnread(ids: number[]) {
     for (const id of ids) {
-      const claimed = this.get<{ n: number }>('SELECT COUNT(*) as n FROM claims WHERE message_id = ?', id);
-      if (!claimed || claimed.n === 0) continue;
-      this.run('DELETE FROM claims WHERE message_id = ?', id);
+      const released = Number(this.run("UPDATE claims SET state = 'released' WHERE message_id = ? AND state = 'claimed'", id).changes);
+      if (!released) continue;
       this.run('UPDATE messages SET read_at = NULL WHERE id = ?', id);
     }
   }
@@ -801,5 +824,20 @@ export class Store {
       }
       this.run('INSERT INTO operations (caller, operation_id, action, input, result) VALUES (?, ?, ?, ?, ?)', caller, operationId, action, input, result);
     });
+  }
+
+  // --- bot cursors ---
+  /** Returns the last message ID the bot has processed in this task, or 0 if none. */
+  botCursor(botName: string, taskId: number): number {
+    const row = this.get<{ last_message_id: number }>(
+      'SELECT last_message_id FROM bot_cursors WHERE bot_name = ? AND task_id = ?', botName, taskId);
+    return row?.last_message_id ?? 0;
+  }
+  /** Updates the bot's cursor to the given message ID. */
+  updateBotCursor(botName: string, taskId: number, messageId: number): void {
+    this.run(
+      'INSERT INTO bot_cursors (bot_name, task_id, last_message_id, updated_at) VALUES (?, ?, ?, unixepoch()) ' +
+      'ON CONFLICT(bot_name, task_id) DO UPDATE SET last_message_id = ?, updated_at = unixepoch()',
+      botName, taskId, messageId, messageId);
   }
 }
