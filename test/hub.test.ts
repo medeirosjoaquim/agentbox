@@ -185,6 +185,40 @@ test('mail claimed by a turn the hub died in is delivered again after a restart,
   assert.equal(second.stderr(), '');
 });
 
+test('a committed finish_task survives an immediate hub exit without redelivery', async () => {
+  const { store, scheduler } = await hub();
+  const a = store.createTask({ title: 'x', spec: 'FINISH-HANG', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.prepared === 1);
+  store.send({ from: 'human', to: 'coder', body: 'do it', taskId: null });
+  await until(() => store.task(a)!.status === 'done');
+  await scheduler.stop(); // right after the finish was committed, with the turn still hanging
+  assert.equal(store.task(a)!.summary, 'finished, still hanging');
+  assert.equal(store.hasUnread('coder'), false); // the mail it acted on is settled, even though its turn was cut off
+});
+
+test('a failed turn restores only its own unsettled mail: the orchestrator with no task, and a late inbox reply', async () => {
+  const { store, scheduler } = await hub({ ...led, agents: [agent('coder')] });
+  store.send({ from: 'human', to: 'orchestrator-fake', body: 'CRASH-ONCE', taskId: null });
+  const first = { id: store.lastMessageId() };
+  await until(() => scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.last_error !== null); // the turn failed
+  assert.deepEqual(store.takeUnread('orchestrator-fake').map((m) => m.id), [first.id]); // the same message, not a copy
+  assert.equal(store.hasUnread('coder'), false); // and nobody else's mail was touched
+  // The redelivered turn goes well, with a second message read on the way: neither comes back.
+  store.send({ from: 'human', to: 'orchestrator-fake', body: 'NO-TASK-REPLY', taskId: null });
+  await until(() => store.hasUnread('human'));
+  await until(() => !store.hasUnread('orchestrator-fake') && scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.state !== 'working');
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(store.hasUnread('orchestrator-fake'), false);
+  assert.equal(store.turnsLastHour('orchestrator-fake'), 2);
+
+  // An inbox reply that arrives for a turn that is over belongs to no turn: it is unread again at once.
+  store.send({ from: 'human', to: 'coder', body: 'late', taskId: null });
+  const late = { id: store.lastMessageId() };
+  store.takeUnread('coder');
+  scheduler.delivered('coder', [late.id]);
+  assert.deepEqual(store.takeUnread('coder').map((m) => m.id), [late.id]);
+});
+
 for (const spec of ['HANG', 'HANG-THEN', 'HANG-THEN-HUB']) {
   test(`${spec}: a silent agent is reported once per incident, recovered once, and the turn timeout is unchanged`, async () => {
     const { store } = await hub({ stallMs: 200, tickMs: 20, turnTimeoutMs: 1500, maxAttempts: 1, agents: [agent('coder')] });
