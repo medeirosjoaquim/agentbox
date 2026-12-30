@@ -275,7 +275,7 @@ async function oneConfiguration(spec: LiveSpec, config: LiveConfig, storeName: s
 /** What the entry file prints when not opted in. */
 export function skipped(spec: LiveSpec) {
   return `Live check skipped. It spends real model turns in a real VM; opt in explicitly:
-  ${spec.optIn}=1 node test/${spec.agentName}-live.ts
+  ${spec.optIn}=1 node test/${spec.resultsFile.replace(/-results\.json$/, '')}.ts
 Needs: the msb CLI, a built image (npm run cli -- build) and a stored key (npm run cli -- login ${spec.configs.map((c) => c.id).join(' | ')}).
 Variables: ${spec.configs.map((c) => `${spec.optIn}_STORE_${c.id.toUpperCase()} (default "${c.store}")`).join(', ')}, ${spec.optIn}_REPORT (results file, default ${spec.resultsFile}), ${spec.optIn}_BUDGET_MS (default 30 min).`;
 }
