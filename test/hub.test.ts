@@ -19,7 +19,7 @@ import { startServer } from '../hub/server.ts';
 import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, startVm, stopVm, sweepSecretDirs } from '../hub/agents.ts';
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import type { AgentConfig } from '../hub/config.ts';
-import { Repo } from '../hub/repo.ts';
+import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
@@ -224,6 +224,34 @@ function collecting() {
   };
   return { dir, sh, commit, start, collect, files, tip, code };
 }
+
+test('a refusal for uncommitted changes is remembered across a hub restart and cleared on retry', async () => {
+  const { sh, commit, start, collect, files, tip, dir } = collecting();
+  const id = await start();
+  commit('late');
+  sh('echo more > extra.txt');
+  await assert.rejects(collect(id), UncommittedChanges);
+  assert.equal(tip(id), ''); // nothing was collected
+
+  // A new store and Repo, as after a hub restart: the refusal is not repeated and the change is left out.
+  const store = new Store(join(dir, 'hub.db'));
+  const repo = new Repo({ path: join(dir, 'src'), mirror: join(dir, 'repo.git'), branch: 'main' }, store);
+  const a = agent('w', { cwd: join(dir, 'w'), runner: 'local' }) as AgentConfig;
+  const told: string[] = [];
+  assert.equal(await repo.collect(a, id, null, 'done', (c) => told.push(c)), sh('git rev-parse HEAD'));
+  assert.deepEqual(told, ['?? extra.txt']);
+  assert.deepEqual(files(id), ['init', 'late']);
+  store.finish(id, 'done', 's', null);
+  assert.equal(store.uncommittedRefused(id), false); // finished: nothing left to remember
+
+  // A retried task gets its refusal again.
+  const next = await start();
+  sh('echo x > x.txt');
+  await assert.rejects(repo.collect(a, next, null, 'done'), UncommittedChanges);
+  assert.ok(store.uncommittedRefused(next));
+  await repo.prepare(a, store.task(next)!); // the retry starts over
+  assert.equal(store.uncommittedRefused(next), false);
+});
 
 test('work is collected without a hash after an amend or a rebase', async () => {
   const { sh, commit, start, collect, files, code } = collecting();

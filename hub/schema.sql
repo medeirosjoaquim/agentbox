@@ -71,6 +71,11 @@ CREATE TABLE IF NOT EXISTS creating (
   pid INTEGER NOT NULL
 );
 
+-- Tasks whose `done` was refused for uncommitted changes. Kept in the database, so the refusal survives a hub restart.
+CREATE TABLE IF NOT EXISTS uncommitted_refused (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id)
+);
+
 -- Tasks whose turn a hub shutdown cut off. The next turn on them does not count as an attempt.
 CREATE TABLE IF NOT EXISTS interrupted (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id)
