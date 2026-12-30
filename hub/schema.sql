@@ -1,5 +1,5 @@
-PRAGMA journal_mode = WAL;
 PRAGMA busy_timeout = 5000;
+PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -35,7 +35,11 @@ CREATE TABLE IF NOT EXISTS messages (
   body TEXT NOT NULL,
   reply_to INTEGER REFERENCES messages(id), -- the message this answers, if any
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-  read_at INTEGER
+  read_at INTEGER,
+  delivery_id TEXT, -- set at the first delivery; the same whenever it is delivered again
+  urgent INTEGER NOT NULL DEFAULT 0, -- sent with urgent: delivered during a turn where the harness can be steered
+  sent_ms INTEGER, -- when it was sent, in ms: for the send-to-delivery time of urgent messages
+  delivered_ms INTEGER -- when an urgent message reached the agent
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
 CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to IS NOT NULL;
@@ -44,6 +48,43 @@ CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to 
 CREATE TABLE IF NOT EXISTS stored_secrets (
   name TEXT PRIMARY KEY
 );
+
+-- Mail a turn delivered and has not settled yet. One row per message; the same message under a new turn gets a new row.
+CREATE TABLE IF NOT EXISTS claims (
+  recipient TEXT NOT NULL,
+  turn INTEGER NOT NULL REFERENCES turns(id),
+  message_id INTEGER NOT NULL REFERENCES messages(id),
+  delivery_id TEXT NOT NULL,
+  claimed_at INTEGER NOT NULL, -- ms
+  PRIMARY KEY (recipient, message_id)
+);
+CREATE INDEX IF NOT EXISTS claims_turn ON claims (recipient, turn);
+
+
+-- Rooms: persistent conversation beside the DMs. Members read and post; messages keep their order by id, so a
+-- reader asks for what came after the last id it saw, across hub restarts. `thread` is the message answered.
+CREATE TABLE IF NOT EXISTS rooms (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS room_members (
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  agent TEXT NOT NULL,
+  PRIMARY KEY (room_id, agent)
+);
+
+CREATE TABLE IF NOT EXISTS room_messages (
+  id INTEGER PRIMARY KEY,
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  author TEXT NOT NULL,
+  thread INTEGER REFERENCES room_messages(id),
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX IF NOT EXISTS room_messages_room ON room_messages (room_id, id);
 
 CREATE TABLE IF NOT EXISTS notes (
   id INTEGER PRIMARY KEY,
@@ -91,6 +132,7 @@ CREATE TABLE IF NOT EXISTS interrupted (
 );
 
 CREATE TABLE IF NOT EXISTS turns (
+  id INTEGER PRIMARY KEY,
   agent TEXT NOT NULL,
   started_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
@@ -103,6 +145,53 @@ CREATE TABLE IF NOT EXISTS task_turns (
   harness TEXT NOT NULL, -- kept here because spawned agents are deleted
   started_at INTEGER NOT NULL, -- ms
   ended_at INTEGER NOT NULL -- ms, moved forward while the turn runs, so a hub crash keeps it
+);
+
+-- Why a ready task cannot start, as long as it cannot: one notice when it is recorded, one when the row goes.
+CREATE TABLE IF NOT EXISTS task_blockers (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+  reason TEXT NOT NULL,
+  since INTEGER NOT NULL -- ms
+);
+
+-- A plan for one goal. Steps map to tasks; the hub moves them on from the database alone, so a restart resumes them.
+CREATE TABLE IF NOT EXISTS runs (
+  id INTEGER PRIMARY KEY,
+  goal TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL, -- ms
+  version INTEGER NOT NULL DEFAULT 1, -- the plan version; each revision of its pending steps adds one
+  status TEXT NOT NULL DEFAULT 'active'
+    CHECK (status IN ('active', 'waiting', 'blocked', 'done', 'cancelled')),
+  result TEXT
+);
+
+CREATE TABLE IF NOT EXISTS run_steps (
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  n INTEGER NOT NULL, -- position in the plan, from 1
+  version INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  spec TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('work', 'review', 'decision', 'timer')),
+  role TEXT, -- null for decision and timer steps
+  depends_on TEXT NOT NULL, -- JSON array of step numbers
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'queued', 'running', 'waiting', 'fixing', 'done', 'failed', 'blocked', 'cancelled')),
+  task_id INTEGER REFERENCES tasks(id),
+  fix_task_id INTEGER REFERENCES tasks(id), -- set while a fix task runs after a failed review
+  attempts INTEGER NOT NULL DEFAULT 0, -- rounds the step ran: a review runs again after each fix
+  fixes INTEGER NOT NULL DEFAULT 0,
+  max_fixes INTEGER NOT NULL DEFAULT 0,
+  wait_seconds INTEGER, -- timer
+  wake_at INTEGER, -- ms; timer
+  question TEXT, -- decision
+  answer TEXT, -- decision
+  asked_at INTEGER, -- ms: the human was asked, once
+  told_at INTEGER, -- ms: the step's failure was reported, once
+  output TEXT,
+  commit_sha TEXT,
+  updated_at INTEGER NOT NULL, -- ms
+  PRIMARY KEY (run_id, n)
 );
 
 CREATE TABLE IF NOT EXISTS task_outcomes (
@@ -118,34 +207,15 @@ CREATE TABLE IF NOT EXISTS pr_attempts (
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
--- Bot tokens for service bots. Tokens are validated on each request; revoked tokens fail immediately.
-CREATE TABLE IF NOT EXISTS bot_tokens (
-  token TEXT PRIMARY KEY,
-  bot_name TEXT NOT NULL UNIQUE,
-  revoked INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
-  revoked_at INTEGER
-);
-
--- Durable cursor per bot: the last event ID this bot has seen. Used for resume and replay detection.
-CREATE TABLE IF NOT EXISTS bot_cursors (
-  bot_name TEXT PRIMARY KEY,
-  last_event_id INTEGER NOT NULL DEFAULT 0
-);
-
--- Events published by bots. Each event has a unique ID for cursor tracking and replay detection.
-CREATE TABLE IF NOT EXISTS bot_events (
+-- Findings promoted from messages or threads. Scoped to a task; supersedes links to an older finding it replaces.
+CREATE TABLE IF NOT EXISTS findings (
   id INTEGER PRIMARY KEY,
-  room TEXT NOT NULL,
-  event_type TEXT NOT NULL,
-  payload TEXT NOT NULL,
-  created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS bot_events_room ON bot_events (room, id);
-
--- Rate limiting per bot: tracks send count in a time window.
-CREATE TABLE IF NOT EXISTS bot_rate_limits (
-  bot_name TEXT PRIMARY KEY,
-  window_start INTEGER NOT NULL,
-  count INTEGER NOT NULL
+  author TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  topic TEXT NOT NULL,
+  body TEXT NOT NULL,
+  evidence_ref TEXT, -- free-text reference to the source (e.g. message id or commit)
+  supersedes INTEGER REFERENCES findings(id),
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  archived_at INTEGER -- set when archived; NULL while active
 );

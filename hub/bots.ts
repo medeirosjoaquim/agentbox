@@ -1,216 +1,145 @@
+// Local adapter for service bots: a script with a bot token can read its inbox over a loopback HTTP endpoint
+// and reply in-thread, without a model session and without a human credential. Bots are not agents: they get no
+// session, no task queue and no turn, but they can answer a message with reply_to, so a reply that names a
+// waiting task's question resumes it, exactly like an agent's reply does.
+// The hub registers the bots from `bots` in the config at startup; tokens are generated here and never stored.
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createServer, type Server } from 'node:http';
-import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
-import { timingSafeEqual, createHash } from 'node:crypto';
+import { z } from 'zod';
+import type { HubConfig } from './config.ts';
+import type { Store } from './store.ts';
 
-type BotEvent = {
-  id: number;
-  room: string;
-  event_type: string;
-  payload: string;
-  created_at: number;
-};
+/** What the hub knows about one bot: its name, its role and the token that authenticates it. */
+export type BotInfo = { name: string; role: string; token: string };
 
-type BotToken = {
-  token: string;
-  bot_name: string;
-  revoked: boolean;
-  created_at: number;
-  revoked_at: number | null;
-};
+const ok = (data: unknown) => ({
+  content: [{ type: 'text' as const, text: typeof data === 'string' ? data : JSON.stringify(data, null, 2) }],
+});
+const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
 
-type BotCursor = {
-  bot_name: string;
-  last_event_id: number;
-};
+const BOT_NAME = /^[a-z][a-z0-9-]{0,20}$/;
+const BOT_ROLE = /^[a-z][a-z0-9-]{0,20}$/;
+const digest = (s: string) => createHash('sha256').update(s).digest();
 
-type BotRateLimit = {
-  bot_name: string;
-  window_start: number;
-  count: number;
-};
+/**
+ * The hub's side of the bot adapter. Bots are registered from the config; each gets a fresh token here, like
+ * agent tokens, so a bot's identity comes from its token and never from tool input.
+ */
+export class Bots {
+  private bots = new Map<string, BotInfo>();
 
-export class BotsStore {
-  private db: DatabaseSync;
-
-  constructor(path: string) {
-    this.db = new DatabaseSync(path);
-    this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+  /** Creates a bot with a fresh token. `token` overrides it for a bot whose token you already hold. */
+  register(name: string, role: string, token?: string): BotInfo {
+    if (!BOT_NAME.test(name)) throw new Error(`Bot name "${name}" must match ${BOT_NAME}.`);
+    if (!BOT_ROLE.test(role)) throw new Error(`Bot role "${role}" must match ${BOT_ROLE}.`);
+    if (this.bots.has(name)) throw new Error(`Bot "${name}" is already registered.`);
+    const info: BotInfo = { name, role, token: token ?? randomBytes(32).toString('hex') };
+    this.bots.set(name, info);
+    return info;
   }
-
-  close() { this.db.close(); }
-
-  private get<T>(sql: string, ...args: (string | number | null)[]) {
-    return this.db.prepare(sql).get(...args) as T | undefined;
+  get(name: string) { return this.bots.get(name); }
+  list() { return [...this.bots.values()]; }
+  /** The bot a token belongs to, or undefined. Compared by hash, so a mismatch leaks nothing. */
+  forToken(token: string): BotInfo | undefined {
+    const given = digest(token);
+    for (const b of this.bots.values()) if (timingSafeEqual(digest(b.token), given)) return b;
+    return undefined;
   }
-  private run(sql: string, ...args: (string | number | null)[]) {
-    return this.db.prepare(sql).run(...args);
-  }
-
-  createBot(name: string, token: string): void {
-    this.run('INSERT INTO bot_tokens (token, bot_name, created_at) VALUES (?, ?, ?)',
-      token, name, Math.floor(Date.now() / 1000));
-  }
-
-  validateToken(token: string): { bot_name: string; revoked: boolean } | null {
-    const row = this.get<BotToken>(
-      'SELECT bot_name, revoked FROM bot_tokens WHERE token = ?',
-      token
-    );
-    if (!row) return null;
-    return { bot_name: row.bot_name, revoked: !!row.revoked };
-  }
-
-  revokeBot(name: string): void {
-    this.run('UPDATE bot_tokens SET revoked = 1, revoked_at = ? WHERE bot_name = ?',
-      Math.floor(Date.now() / 1000), name);
-  }
-
-  getCursor(botName: string): number {
-    const row = this.get<BotCursor>(
-      'SELECT last_event_id FROM bot_cursors WHERE bot_name = ?',
-      botName
-    );
-    return row?.last_event_id ?? 0;
-  }
-
-  setCursor(botName: string, eventId: number): void {
-    this.run(
-      'INSERT OR REPLACE INTO bot_cursors (bot_name, last_event_id) VALUES (?, ?)',
-      botName, eventId
-    );
-  }
-
-  addEvent(room: string, eventType: string, payload: string): number {
-    const result = this.run(
-      'INSERT INTO bot_events (room, event_type, payload, created_at) VALUES (?, ?, ?, ?)',
-      room, eventType, payload, Math.floor(Date.now() / 1000)
-    );
-    return Number(result.lastInsertRowid);
-  }
-
-  getEventsSince(room: string, sinceId: number, limit = 100): BotEvent[] {
-    return this.getEventsSinceForBot(room, sinceId, limit, 'public');
-  }
-
-  getEventsSinceForBot(room: string, sinceId: number, limit: number, _botName: string): BotEvent[] {
-    return this.db.prepare(
-      'SELECT id, room, event_type, payload, created_at FROM bot_events WHERE room = ? AND id > ? ORDER BY id ASC LIMIT ?'
-    ).all(room, sinceId, limit) as BotEvent[];
-  }
-
-  checkRateLimit(botName: string, maxPerWindow: number, windowSeconds: number): boolean {
-    const now = Math.floor(Date.now() / 1000);
-    const windowStart = now - windowSeconds;
-    
-    const existing = this.get<BotRateLimit>(
-      'SELECT window_start, count FROM bot_rate_limits WHERE bot_name = ?',
-      botName
-    );
-
-    if (!existing || existing.window_start < windowStart) {
-      this.run(
-        'INSERT OR REPLACE INTO bot_rate_limits (bot_name, window_start, count) VALUES (?, ?, 1)',
-        botName, now
-      );
-      return true;
+  /**
+   * Writes each bot's token to `dir/<name>.token` with mode 0600, so a script can pick it up without the hub
+   * printing secrets to a log. Returns the paths written. Bots are loopback-only, so these are local files.
+   */
+  writeTokens(dir: string): string[] {
+    mkdirSync(dir, { recursive: true });
+    const paths: string[] = [];
+    for (const b of this.bots.values()) {
+      const path = join(dir, `${b.name}.token`);
+      writeFileSync(path, `${b.token}\n`, { mode: 0o600 });
+      paths.push(path);
     }
-
-    if (existing.count >= maxPerWindow) {
-      return false;
-    }
-
-    this.run('UPDATE bot_rate_limits SET count = count + 1 WHERE bot_name = ?', botName);
-    return true;
+    return paths;
   }
 }
 
-export type BotServerDeps = {
-  store: BotsStore;
-  port: number;
-};
+type BotDeps = { cfg: HubConfig; store: Store; bots: Bots };
 
-export function startBotServer(deps: BotServerDeps): Promise<Server> {
-  const { store, port } = deps;
-  
+/**
+ * The tools one bot sees. `me` comes from its token, never from tool input. A bot may read its inbox and reply;
+ * it has no fleet control, no PR creation and no human access. `subscribe` scopes the inbox to one room (task).
+ */
+function toolsFor(me: BotInfo, { cfg, store, bots }: BotDeps) {
+  const mcp = new McpServer({ name: 'hub-bot', version: '0.1.0' });
+
+  mcp.registerTool('subscribe', {
+    description: 'Read your unread messages, oldest first. Set task_id to subscribe to one room (that task only); ' +
+      'omit it for everything addressed to you. Each message has an id, which reply_to of reply names.',
+    inputSchema: { task_id: z.number().int().optional() },
+  }, async ({ task_id }) => {
+    const mail = task_id !== undefined ? store.takeUnreadForTask(me.name, task_id) : store.takeUnread(me.name);
+    return mail.length ? ok(mail.map(({ id, sender, task_id, body, reply_to }) => ({ id, from: sender, task_id, body, reply_to }))) : ok('No new messages.');
+  });
+
+  mcp.registerTool('reply', {
+    description: 'Answer a message, or send a new one. Set reply_to to the message id you answer: only a reply that names '
+      + 'the question resumes whoever waits for it. A message without reply_to is plain mail. The reply is linked to the '
+      + 'task of the message you answer, or to task_id if you give one.',
+    inputSchema: {
+      to: z.string(),
+      body: z.string().min(1).max(8000),
+      reply_to: z.number().int().optional(),
+      task_id: z.number().int().optional(),
+    },
+  }, async ({ to, body, reply_to, task_id }) => {
+    if (to === me.name) return fail('You cannot message yourself.');
+    if (to !== 'human' && !cfg.agents.some((a) => a.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
+    let taskId: number | null = task_id ?? null;
+    if (reply_to !== undefined) {
+      const asked = store.message(reply_to);
+      if (!asked || asked.recipient !== me.name || asked.sender !== to) return fail(`Message ${reply_to} is not a message you got from "${to}".`);
+      taskId = asked.task_id; // the reply stays in the room of the message it answers
+    }
+    if (task_id !== undefined && !store.task(task_id)) return fail(`No task ${task_id}.`);
+    const id = store.send({ from: me.name, to, body, taskId, replyTo: reply_to ?? null });
+    return ok(`Sent as message ${id}.`);
+  });
+
+  mcp.registerTool('list_agents', { description: 'List the agents and bots you can message, with their roles.' }, async () =>
+    ok([...cfg.agents.map(({ name, role }) => ({ name, role })), ...bots.list().map(({ name, role }) => ({ name, role, bot: true })), { name: 'human', role: 'owner' }]));
+
+  return mcp;
+}
+
+/**
+ * Starts the bot endpoint on 127.0.0.1. Each request authenticates with `Authorization: Bearer <bot token>` and
+ * gets a stateless MCP server, like the agent endpoint. Bots listen on the same loopback, never beyond it.
+ */
+export function startBotServer(deps: BotDeps): Promise<Server> {
+  const { bots } = deps;
   const http = createServer(async (req, res) => {
-    const reject = (code: number, body = '') => { res.writeHead(code); res.end(body); };
-    
+    const reject = (code: number) => res.writeHead(code).end();
     try {
-      const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
-      
-      // All endpoints require POST for sends, but events can be fetched with GET
-      if (req.method !== 'GET' && req.method !== 'POST') {
-        return reject(405);
-      }
+      if (req.url !== '/bots') return reject(404);
+      const me = bots.forToken(/^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '');
+      if (!me) return reject(401);
+      if (req.method !== 'POST') return reject(405);
 
-      const authHeader = req.headers.authorization ?? '';
-      const tokenMatch = /^Bearer (\S+)$/.exec(authHeader);
-      if (!tokenMatch) return reject(401);
-      
-      const token = tokenMatch[1];
-      const botInfo = store.validateToken(token);
-      
-      if (!botInfo) return reject(401);
-      if (botInfo.revoked) return reject(403);
-      
-      const botName = botInfo.bot_name;
-      
-      if (url.pathname === '/api/events') {
-        const room = url.searchParams.get('room');
-        const cursor = url.searchParams.get('cursor');
-        
-        if (!room) return reject(400);
-        
-        const cursorNum = cursor ? parseInt(cursor, 10) : store.getCursor(botName);
-        const events = store.getEventsSinceForBot(room, cursorNum, 100, botName);
-        
-        if (events.length > 0) {
-          store.setCursor(botName, events[events.length - 1].id);
-        }
-        
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ events, cursor: store.getCursor(botName) }));
-        return;
-      }
-      
-      if (url.pathname === '/api/send') {
-        if (req.method !== 'POST') return reject(405);
-        
-        if (!store.checkRateLimit(botName, 10, 60)) {
-          res.writeHead(429, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Rate limit exceeded' }));
-          return;
-        }
-        
-        let body = '';
-        for await (const chunk of req) {
-          body += chunk;
-        }
-        
-        const data = JSON.parse(body);
-        const { room, event_type, payload } = data;
-        
-        if (!room || !event_type) {
-          return reject(400);
-        }
-        
-        const eventId = store.addEvent(room, event_type, JSON.stringify(payload));
-        
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ event_id: eventId }));
-        return;
-      }
-      
-      reject(404);
+      // Stateless: one server per request, so hub restarts never break a bot's connection.
+      const mcp = toolsFor(me, deps);
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+      res.on('close', () => { void transport.close(); void mcp.close(); });
+      await mcp.connect(transport);
+      await transport.handleRequest(req, res);
     } catch (e) {
-      console.error('[bot-server]', e);
+      console.error('[bot]', e);
       if (!res.headersSent) reject(500);
     }
   });
-
-  return new Promise((resolve, reject) => {
-    http.once('error', reject);
-    http.listen(port, '127.0.0.1', () => resolve(http));
+  return new Promise((resolve, rejectStart) => {
+    http.once('error', rejectStart);
+    http.listen(0, '127.0.0.1', () => resolve(http));
   });
 }
