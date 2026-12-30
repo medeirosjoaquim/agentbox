@@ -35,6 +35,9 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   mcp.registerTool('list_agents', { description: 'List the agents and bots you can message, with their roles.' }, async () =>
     ok([...cfg.agents.map(({ name, role }) => ({ name, role })), ...bots.list().map(({ name, role }) => ({ name, role, bot: true })), { name: 'human', role: 'owner' }]));
 
+  mcp.registerTool('list_profiles', { description: 'List the available personality profiles with their names and missions.' }, async () =>
+    ok(Object.entries(cfg.profiles).map(([id, p]) => ({ id, name: p.name, mission: p.mission }))));
+
   mcp.registerTool('get_task', {
     description: 'Read a task, including its result. Omit id for your current task.',
     inputSchema: { id: z.number().int().optional() },
