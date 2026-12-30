@@ -270,6 +270,8 @@ It can create, assign, cancel and retry tasks, and spawn or remove agents. It ca
 or VM size: those come from `harnesses` in your config. The hub also enforces `maxSpawned`, `maxTurnsPerHour`
 (per agent), `maxAttempts` and `turnTimeoutMs`, whatever the orchestrator decides.
 
+Its `status` shows each agent as active, suspect, waiting, paused, idle or sleeping VM. Suspect means a turn is open
+but the agent has said nothing and run no tool for `stallMs` (5 minutes): a sign to look, never a reason to stop it.
 An urgent message (`urgent: true` on `send_message`) is brought into the recipient's open turn when its harness can be
 steered (`steer: true` on the agent or harness in the config); the orchestrator's `status` lists urgent messages as queued
 or delivered, with the time from sending to arriving. No built-in harness is known to support steering yet, so this was

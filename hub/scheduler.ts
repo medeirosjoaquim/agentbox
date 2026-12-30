@@ -183,7 +183,10 @@ export class Scheduler {
       return {
         name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role, profile: w.cfg.profile ?? null,
         state: w.unmade ? 'waiting for its VM' : loop ? `stopped (reply loop with ${loop.with})` : w.runPaused ? 'paused (run limit)' : w.limited ? 'paused (hourly limit)'
-          : w.busy ? 'working' : w.acp ? 'idle' : 'asleep',
+          : w.prompting ? (this.quietFor(w) >= this.cfg.stallMs ? 'suspect' : 'active')
+          : this.store.currentTask(w.cfg.name)?.status === 'waiting' ? 'waiting' : w.acp ? 'idle' : 'sleeping VM',
+        quiet_ms: w.prompting ? this.quietFor(w) : null,
+        stall_ms: this.cfg.stallMs,
         task: this.store.currentTask(w.cfg.name)?.id ?? null,
         turns_last_hour: this.store.turnsLastHour(w.cfg.name),
         last_error: w.lastError,
@@ -357,6 +360,7 @@ export class Scheduler {
       if (!job) { if (reserved) this.store.unreserveTurn(reserved.id); if (!w.busy) this.maybeSleep(w); continue; } // busy: a give-up is reading its VM
       w.busy = true;
       w.cancelled = false;
+      w.lastActivity = Date.now();
       w.mail = job.mail ?? [];
       const endTiming = job.task && this.timeTurn(w, job.task.id);
       w.live = true;
@@ -382,6 +386,7 @@ export class Scheduler {
   }
 
   /** The agent called a hub tool: a sign of life. */
+  touch(name: string) { this.activity(name); }
   activity(name: string) {
     const w = this.workers.find((x) => x.cfg.name === name);
     if (w) this.seen(w);
@@ -394,11 +399,13 @@ export class Scheduler {
     this.store.send({ from: 'hub', to: 'human', taskId: this.store.currentTask(w.cfg.name)?.id ?? null,
       body: `${w.cfg.name} is active again after ${Math.round(this.cfg.stallMs / 60_000)} min without a sign of life.` });
   }
+  /** Milliseconds without a sign of life. A tool call that is still running is work, not silence. */
+  private quietFor(w: Worker) { return w.acp?.toolRunning ? 0 : Date.now() - w.lastActivity; }
   /** One alert per incident. Waiting, paused and sleeping agents have no open turn, so they are never suspect. */
   private checkStall(w: Worker) {
     if (w.stalled) return;
     if (!w.prompting) { w.lastActivity = Date.now(); return; } // nothing is expected from it
-    if (Date.now() - w.lastActivity < this.cfg.stallMs) return;
+    if (this.quietFor(w) < this.cfg.stallMs) return;
     w.stalled = true;
     const task = this.store.currentTask(w.cfg.name);
     const minutes = Math.round(this.cfg.stallMs / 60_000);
@@ -579,6 +586,7 @@ export class Scheduler {
     w.output = '';
     let gap = false;
     acp.onBreak = () => { gap = true; this.seen(w); this.observed(w, 'acp', 'tool call or thought'); };
+    acp.toolRunning = false; // counted per turn: a call of an earlier turn is not still running
     acp.onText = (t) => {
       this.seen(w);
       w.output = (w.output + (gap && w.output ? ' | ' : '') + t).slice(-4000);
