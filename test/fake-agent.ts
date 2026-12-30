@@ -65,6 +65,9 @@ async function steps() {
 }
 
 async function act(prompt: string) {
+  // Records how many unread messages each mail prompt says are still waiting, for the paging test (#95).
+  const more = /\((\d+) more unread messages?: call inbox/.exec(prompt);
+  if (more) appendFileSync(join(tmpdir(), `agentbox-pages-${new URL(hub.url).port}`), `${more[1]} `);
   if (prompt.includes('BURST')) { // a burst of peer mail in one delivery: every body kept, in order
     const bodies = [...prompt.matchAll(/^From planner \([^)]*\):\n(.+)$/gm)].map((m) => m[1]!.trim());
     const burst = JSON.stringify(bodies);

@@ -607,13 +607,15 @@ export class Scheduler {
       const turn = this.store.recordTurn(name); // before the claim, so the claim names this turn
       // Only the answer to what the task waits for resumes it; other mail leaves the wait and its deadline as they are.
       // A burst is one delivery, every body kept in order, within the per-turn cap; the rest wait for the next turn.
-      const mail = this.store.takeUnread(name, turn, (m) => { if (task && m.some((x) => this.store.isReply(task, x))) this.store.resume(name); }, this.cfg.maxMessagesPerTask);
+      const mail = this.store.takeUnread(name, turn, (m) => { if (task && m.some((x) => this.store.isReply(task, x))) this.store.resume(name); },
+        Math.min(this.cfg.maxMessagesPerTask, this.cfg.inboxPage.messages), this.cfg.inboxPage.bytes);
+      const more = this.store.unreadCount(name); // what the page left: said here, so nothing is lost (#95)
       const now = this.store.currentTask(name); // read after the reply may have resumed it
       return {
         turn,
         task: now,
         mail: mail.map((m) => m.id),
-        prompt: `New messages:\n\n${mailSections(mail)}\n\n` + (w.cfg.orchestrator ? LEAD_RULES :
+        prompt: `New messages:\n\n${mailSections(mail)}${more ? `\n\n(${more} more unread message${more === 1 ? '' : 's'}: call inbox for the next page.)` : ''}\n\n` + (w.cfg.orchestrator ? LEAD_RULES :
           now ? (now.status === 'waiting'
             ? this.profileText(w) + `Task ${now.id}: "${now.title}" still waits for ${now.waiting_on} to answer message ${now.waiting_for}. End your turn unless you no longer need that answer.`
             : now.prepared ? this.profileText(w) + `Continue task ${now.id}: ${now.title}` : this.taskPrompt(now, w))

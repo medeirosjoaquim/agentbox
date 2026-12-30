@@ -124,6 +124,8 @@ const Config = z.object({
     cost: z.number().positive().optional(),
   }).strict().optional(),
   maxMessagesPerTask: z.number().int().default(30),
+  /** At most this many messages, and this many bytes of their bodies, reach an agent in one turn or inbox call. The rest stay unread. */
+  inboxPage: z.object({ messages: z.number().int().min(1).default(20), bytes: z.number().int().min(1).default(16_000) }).strict().prefault({}),
   /** Taskless messages two agents send each other in a row, each a reply to the previous one, before the hub ends the loop. */
   maxReplyLoop: z.number().int().default(6),
   /** Kinds of agent the orchestrator may spawn. */

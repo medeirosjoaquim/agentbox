@@ -194,6 +194,8 @@ records who wrote it, and can link to the message it came from or to an older fi
 - Findings stay in the database across goals; deleting `hub.db*` clears them, along with all tasks, messages and notes.
 
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
+Mail comes in pages, oldest first: at most `inboxPage.messages` (20) messages and `inboxPage.bytes` (16000) of text per turn or
+`inbox` call. What does not fit stays unread for the next page, and the agent is told how many are waiting, so nothing is lost.
 An idle agent that has no task is limited to `maxMessagesPerTask` taskless sends per hour; the cap is per hub process
 and resets on restart. The human and hub events are never counted.
 Every message has an id, shown by `inbox` and in the mail a turn starts with. An agent that cannot continue without an answer

@@ -767,33 +767,42 @@ export class Store {
     return !!this.get(`SELECT 1 FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
       AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') LIMIT 1`, to);
   }
+  /** How many messages of `to` are not read yet. */
+  unreadCount(to: string) {
+    return this.get<{ n: number }>(`SELECT count(*) n FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released')`, to)!.n;
+  }
   /**
    * Delivers the unread messages of `to`, oldest first. Under a turn they are claimed, not read: the claim names the turn
    * that has them, until `settle` or `markUnread`. Without a turn (the human reading) they are read at once.
    * An urgent message records when it reached the reader. `then` runs in the same transaction, so a reply taken is also acted on, or neither.
-   * Under a turn, at most `limit` messages are taken, oldest first: a burst is one delivery with every body kept in order, and what
-   * does not fit waits for the next turn.
+   * At most `limit` messages and `bytes` of their bodies are taken, oldest first; a single message larger than `bytes` is still
+   * taken, alone, so it never blocks the rest. What does not fit stays unread for the next turn or inbox call (#95).
    */
-  takeUnread(to: string, turn: number | null = null, then?: (mail: Message[]) => void, limit = Infinity): Delivery[] {
+  takeUnread(to: string, turn: number | null = null, then?: (mail: Message[]) => void, limit = Infinity, bytes = Infinity): Delivery[] {
     const now = Date.now();
-    if (turn === null) {
-      return this.tx(() => {
-        const mail = this.all<Message>('UPDATE messages SET read_at = unixepoch() WHERE recipient = ? AND read_at IS NULL RETURNING *', to)
-          .sort((a, b) => a.id - b.id).map((m) => { if (m.urgent) this.delivered(m.id); return { ...m, delivery_id: '' }; });
-        then?.(mail.map(({ delivery_id: _, ...m }) => m as Message));
-        return mail;
-      });
-    }
     return this.tx(() => {
-      const mail = this.all<{ id: number }>(`SELECT m.id FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
-        AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') ORDER BY m.id LIMIT ?`, to, limit)
-      .map(({ id }) => {
+      const mail = this.pageUnread(to, limit, bytes).map(({ id, n }) => {
         const message = this.deliverMessage(id);
-        this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, Date.now());
+        if (turn === null) { this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id); return { ...message, delivery_id: '' }; }
+        this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, now);
         return message;
       });
+      then?.(mail.map(({ delivery_id: _, ...m }) => m as Message));
       return mail;
     });
+  }
+  /** The ids of the oldest unread messages of `to` that fit in a page, with each body's size in bytes. At least one, when any is unread. */
+  private pageUnread(to: string, limit: number, bytes: number) {
+    const rows = this.all<{ id: number; n: number }>(`SELECT m.id, length(CAST(m.body AS BLOB)) n FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') ORDER BY m.id`, to);
+    const page: { id: number; n: number }[] = [];
+    let used = 0;
+    for (const r of rows) {
+      if (page.length >= limit || (page.length > 0 && used + r.n > bytes)) break;
+      page.push(r); used += r.n;
+    }
+    return page;
   }
   /**
    * Prepares message `id` for delivery, inside the caller's transaction: it keeps the delivery id it was first delivered
@@ -805,7 +814,9 @@ export class Store {
     if (this.get('SELECT 1 FROM messages WHERE id = ? AND urgent = 1', id)) this.delivered(id);
     const { delivery_id, ...message } = this.get<Message & { delivery_id: string }>('SELECT * FROM messages WHERE id = ?', id)!;
     return { ...message, delivery_id };
-  }  /** What `to` holds under `turn`, oldest message first. */
+  }
+
+  /** What `to` holds under `turn`, oldest message first. */
   claims(to: string, turn: number) {
     return this.all<Claim>('SELECT * FROM claims WHERE recipient = ? AND turn = ? ORDER BY message_id', to, turn);
   }
