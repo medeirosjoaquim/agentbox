@@ -6,7 +6,7 @@ import { canSteer, hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsTo
 import type { AgentConfig, HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
 import { checkBlockers } from './blockers.ts';
-import { notify } from './notify.ts';
+import { deliverEvents, notify } from './notify.ts';
 import type { Repo } from './repo.ts';
 import { advanceRuns } from './runs.ts';
 import { NOTE_LIMITS, type Delivery, type Store, type Task } from './store.ts';
@@ -199,6 +199,7 @@ export class Scheduler {
 
   start() {
     if (this.stopped) return;
+    deliverEvents(this.cfg, this.store); // what the last run finished without telling
     for (const w of this.workers) w.idleSince = Date.now(); // not the time spent creating VMs
     this.timer = setInterval(() => this.tick(), this.cfg.tickMs);
   }
