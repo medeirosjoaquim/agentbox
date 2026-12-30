@@ -4808,6 +4808,25 @@ test('a hub restart resumes a task session from the persisted cursor and does no
   assert.equal(run.stderr(), '');
 });
 
+test('list_profiles shows available profiles', async () => {
+  const { cfg, store, tokens } = await hub({
+    profiles: {
+      'alpha': { id: 'alpha', name: 'Alpha', mission: 'Build fast', workingStyle: 'Iterate quickly' },
+      'beta': { id: 'beta', name: 'Beta', mission: 'Build correctly', workingStyle: 'Test first' },
+    },
+    agents: [agent('coder', { profile: 'alpha' })],
+  });
+
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const result = await coder.callTool({ name: 'list_profiles', arguments: {} });
+  assert.equal(result.isError, undefined);
+  const profiles = JSON.parse((result.content as { text: string }[])[0]!.text);
+  assert.equal(profiles.length, 2);
+  assert.ok(profiles.some((p: { id: string; name: string }) => p.id === 'alpha' && p.name === 'Alpha'));
+  assert.ok(profiles.some((p: { id: string; name: string }) => p.id === 'beta' && p.name === 'Beta'));
+  await coder.close();
+});
+
 test('a bot reconnects and resumes from its durable cursor', async () => {
   // Issue #64: a bot can reconnect after disconnecting and resume from where it left off.
   const { cfg, store, tokens, bots, botHttp } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
