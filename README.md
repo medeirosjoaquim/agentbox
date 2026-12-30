@@ -215,10 +215,16 @@ The build context is `repo.path`. Example for a pnpm project:
 Dependencies installed here live in the image. Keep them git-ignored so checkouts leave them alone.
 After changing it: `build`, then `rm` the VMs. The hub creates missing ones when it starts.
 
+Each step of `build` (Docker build, save, `msb load`) is ended after an hour. Creating a VM may take `vmCreateTimeoutMs`
+(30 minutes), which leaves room to pull a large image; raise it in the config if `msb create` is cut short.
+
 ## How commits travel
 
 The hub keeps a bare mirror (`repo.git`) and runs git through `msb exec`, so VMs need no git credentials.
 Each task gets a branch `task/<id>`, starting from the task it depends on, or from your main branch.
+A cancelled or given-up task keeps on it what its agent had committed, as long as the agent's VM could still be
+read. A VM that was already stopped adds nothing: a new branch is where the task started, and the branch of a retried
+task keeps what an earlier run left.
 Your own working copy is only read.
 
 An agent that finishes a task as `done` with uncommitted changes in its working tree is refused once and told to

@@ -110,25 +110,28 @@ export class Repo {
   /**
    * Bring a finished task's commit to the host as branch task/<id>. An agent may leave the hash out, so without
    * one we take its HEAD when that holds new work: forgetting it must not lose anything.
-   * A `done` result is refused if it cannot be collected, lacks the work of one of several dependencies, or leaves
-   * uncommitted changes in the agent's working tree. That last refusal comes once per attempt: a `done` that comes
-   * back with changes still uncommitted goes through, and `onUncommitted` gets them, to report.
-   * A failed task keeps what can be collected, and never an unchecked hash.
+ * A `done` result is refused if it cannot be collected, lacks the work of one of several dependencies, or leaves
+ * uncommitted changes in the agent's working tree. That last refusal comes once per attempt: a `done` that comes
+ * back with changes still uncommitted goes through, and `onUncommitted` gets them, to report.
+ * A failed task keeps what can be collected, and never an unchecked hash. With nothing new to collect, its branch
+ * stays as it is: a retried task keeps what its earlier run left.
    */
   collect(a: AgentConfig, taskId: number, commit: string | null, status: 'done' | 'failed', onUncommitted?: (changes: string) => void) {
     return this.serial(async () => {
       const seen = `refs/agents/${a.name}`;
       const save = (sha: string) => this.git('update-ref', `refs/heads/${branch(taskId)}`, sha);
       const base = await this.git('rev-parse', `refs/base/${taskId}`);
+      // With nothing new, a failed task's existing branch is kept rather than reset to its start.
+      const keep = status === 'failed' && await this.git('rev-parse', '-q', '--verify', `refs/heads/${branch(taskId)}`).then(() => true, () => false);
+      let sha: string | null = null;
       try {
         await this.git('fetch', '-q', '--no-tags', this.url(a), `+HEAD:${seen}`);
       } catch (e) {
         if (status === 'done') throw e;
-        await save(base);
+        if (!keep) await save(base);
         return null;
       }
       const deps = this.store.dependencies(taskId);
-      let sha: string | null = null;
       if (commit) {
         try {
           sha = await this.git('rev-parse', '-q', '--verify', `${commit}^{commit}`);
@@ -138,7 +141,7 @@ export class Repo {
           sha = null;
         }
       }
-      sha ??= await this.newWork(taskId, await this.git('rev-parse', seen), deps);
+      sha ??= await this.newWork(a, taskId, await this.git('rev-parse', seen), deps);
       // Nothing new, e.g. a review: later tasks still build on the code it looked at.
       const result = sha ?? base;
       // One dependency is where the task started, so a fix may rewrite it. Several have to be merged by the agent.
@@ -146,7 +149,7 @@ export class Repo {
         const missing: number[] = [];
         for (const d of deps) if (!await this.contains(result, `refs/heads/${branch(d.id)}`)) missing.push(d.id);
         if (missing.length) {
-          throw new Error(`Your result lacks the work of task ${missing.join(', ')}. Run ${missing.map((id) => `git merge hub/${branch(id)}`).join(', then ')}, `
+          throw new Error(`Your result lacks the work of ${missing.length > 1 ? 'tasks' : 'task'} ${missing.join(', ')}. Run ${missing.map((id) => `git merge hub/${branch(id)}`).join(', then ')}, `
             + 'commit, and finish again. If it must not be included, say why in your summary and use `git merge -s ours`, or finish as "failed".');
         }
       }
@@ -161,6 +164,7 @@ export class Repo {
           onUncommitted?.(listed(changes));
         }
       }
+      if (!sha && keep) return null;
       await save(result);
       return sha;
     });
@@ -173,11 +177,13 @@ export class Repo {
   /**
    * `head` if the task made it, otherwise null. New means it has commits that no mirror branch or task start has,
    * which keeps amended and rebased work and ignores an agent that only checked out older or others' commits.
-   * The task's own branch does not count: a retry may reuse what its earlier run left there.
+   * Commits removed on purpose are new too, as long as the task's own branch was moved back to them.
+   * The task's own branch does not count otherwise: a retry may reuse what its earlier run left there.
    */
-  private async newWork(taskId: number, head: string, deps: Task[]) {
+  private async newWork(a: AgentConfig, taskId: number, head: string, deps: Task[]) {
     const fresh = await this.git('rev-list', '-n1', head, '--not', '--glob=refs/base/*', `--exclude=${branch(taskId)}`, '--branches');
     if (fresh) return head;
+    if (await this.movedBack(a, taskId, head)) return head;
     // Merging several dependencies can be a mere fast-forward to one of them that already holds the rest.
     if (deps.length < 2) return null;
     let tip = false;
@@ -186,6 +192,17 @@ export class Repo {
       tip ||= head === await this.git('rev-parse', `refs/heads/${branch(d.id)}`);
     }
     return tip ? head : null;
+  }
+
+  /**
+   * Whether the agent left the task's branch at `head`, behind where the task started: work that only removes commits,
+   * as with `git reset`. A detached look at the same commit leaves the branch where it was.
+   */
+  private async movedBack(a: AgentConfig, taskId: number, head: string) {
+    const base = await this.git('rev-parse', `refs/base/${taskId}`);
+    if (head === base || !await this.contains(base, head)) return false; // not behind where the task started
+    const tip = await inAgent(a, `git rev-parse -q --verify refs/heads/${branch(taskId)}`).catch(() => null);
+    return tip === head;
   }
 
   /** Push task/<id> to the project's origin as agentbox/task-<subjectId>. Never forces, never touches other branches. */

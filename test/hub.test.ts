@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,9 +13,10 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { parseConfig } from '../hub/config.ts';
 import { Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
-import { duration } from '../hub/format.ts';
+import { duration, oneLine, tail } from '../hub/format.ts';
+import { buildImage } from '../hub/image.ts';
 import { startServer } from '../hub/server.ts';
-import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, startVm, stopVm } from '../hub/agents.ts';
+import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, startVm, stopVm, sweepSecretDirs } from '../hub/agents.ts';
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import type { AgentConfig } from '../hub/config.ts';
 import { Repo } from '../hub/repo.ts';
@@ -213,13 +214,15 @@ function collecting() {
   };
   const collect = (id: number, hash: string | null = null, status: 'done' | 'failed' = 'done') => repo.collect(a, id, hash, status);
   const files = (id: number) => sh(`git --git-dir repo.git ls-tree --name-only task/${id}`, '.').split('\n');
+  /** The commit `task/<id>` points at, or `''` before the task has a branch. */
+  const tip = (id: number) => sh(`git --git-dir repo.git for-each-ref '--format=%(objectname)' refs/heads/task/${id}`, '.');
   const code = async (file: string) => {
     const id = await start();
     const sha = commit(file);
     await collect(id);
     return { id, sha };
   };
-  return { sh, commit, start, collect, files, code };
+  return { dir, sh, commit, start, collect, files, tip, code };
 }
 
 test('work is collected without a hash after an amend or a rebase', async () => {
@@ -267,7 +270,7 @@ test('a task with several dependencies is not done until it has the work of all 
   const lacks = new RegExp(`lacks the work of task ${a.id}\\b`);
   await assert.rejects(collect(both), /lacks the work of task/);
   sh(`git checkout -q --detach hub/task/${b.id}`);
-  await assert.rejects(collect(both), lacks);
+  await assert.rejects(collect(both), new RegExp(`lacks the work of tasks ${a.id}, ${b.id}\\. `)); // looking at b is not credited, so both are missing
   await assert.rejects(collect(both, b.sha), lacks);
   sh(`git checkout -q task/${both} && git merge -q hub/task/${a.id}`); // a fast-forward, with b still missing
   await assert.rejects(collect(both), /lacks the work of task/);
@@ -294,6 +297,26 @@ test('a failed task with a wrong hash still gets its branch and stores no hash',
   const idle = await start();
   assert.equal(await collect(idle, 'deadbeef', 'failed'), null);
   assert.ok(files(idle).includes('init'));
+});
+
+test('a failed collect that reads nothing new never lowers task/<id>: a retried task keeps what its earlier run left', async () => {
+  const { dir, sh, commit, start, collect, files, tip } = collecting();
+  const id = await start();
+  commit('half');
+  const first = await collect(id, null, 'failed');
+  assert.equal(first, sh('git rev-parse HEAD'));
+  assert.deepEqual(files(id), ['half', 'init']);
+
+  // The retried task was cancelled after its clean checkout, before it committed anything new.
+  sh('git checkout -q --detach hub/main');
+  assert.equal(await collect(id, null, 'failed'), null);
+  assert.equal(tip(id), first);
+
+  // The retried task crashed and its VM was already stopped: nothing could be read.
+  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 });
+  assert.equal(await collect(id, null, 'failed'), null);
+  assert.equal(tip(id), first);
+  assert.deepEqual(files(id), ['half', 'init']);
 });
 
 test('a kimi agent gets a model name from login, and is refused without one', () => {
@@ -686,7 +709,7 @@ test('the human CLI lists, shows and deletes notes', () => {
   const config = join(dir, 'hub.config.json');
   writeFileSync(config, JSON.stringify({ db, agents: [agent('coder')] }));
   const store = new Store(db);
-  store.addNote('coder', 'build tip', 'run make first\x1b[2J');
+  store.addNote('coder', 'build tip', 'run make first\x1b[2J done\x07');
   store.addNote('reviewer', 'other', 'body two');
   store.close();
 
@@ -701,8 +724,8 @@ test('the human CLI lists, shows and deletes notes', () => {
   const show = cli('note', 'show', '1');
   assert.equal(show.status, 0, show.stderr);
   assert.match(show.stdout, /#1 by coder/);
-  assert.match(show.stdout, /run make first\\u\{1b\}\[2J/, 'control characters are shown as escapes');
-  assert.doesNotMatch(show.stdout, /\x1b/);
+  assert.match(show.stdout, /run make first done\\u\{7\}\n/, 'escape sequences are removed; other control characters are shown as escapes');
+  assert.doesNotMatch(show.stdout, /\x1b|2J/);
 
   assert.equal(cli('note', 'rm', '1').status, 0);
   assert.equal(cli('note', 'rm', '1').status, 1, 'deleting twice fails');
@@ -987,6 +1010,8 @@ case $cmd in
   stop) [ ! -e "$d/hang-stop" ] || [[ " $* " == *" -f "* ]] || exec sleep 60; rm -f "$d/vms/\${!#}/up";;
   start) [ ! -e "$d/broken" ] || { echo 'error: incomplete creation' >&2; exit 1; }; touch "$d/vms/\${!#}/up"; [ ! -e "$d/hang-start" ] || exec sleep 60;;
   exec) [ ! -e "$d/broken" ];;
+  inspect) n=\${!#}; [ -d "$d/vms/$n" ] || exit 1; l=$(sed -n 's/^\\(.*\\)=\\(.*\\)$/"\\1":"\\2"/p' "$d/vms/$n/labels" | paste -sd, -)
+    echo "{\\"config\\":{\\"labels\\":{$l}}}";;
 esac
 `;
 function fakeMsb() {
@@ -1234,10 +1259,10 @@ test('SIGTERM ends a hub whose `msb start` hangs, and stops the VM', async () =>
 
 test('msb calls that hang are ended, and a stop that hangs is forced', async () => {
   const msb = fakeMsb();
-  const cfg = parseConfig({ agents: [agent('coder', { runner: 'msb' })] });
+  const cfg = parseConfig({ vmCreateTimeoutMs: 500, agents: [agent('coder', { runner: 'msb' })] });
   const store = new Store(join(msb.dir, 'hub.db'));
   const before = { ...MSB_TIMEOUTS };
-  Object.assign(MSB_TIMEOUTS, { create: 500, start: 500, stop: 500 });
+  Object.assign(MSB_TIMEOUTS, { start: 500, stop: 500 });
   try {
     await withPath(msb.PATH, async () => {
       const began = Date.now();
@@ -1539,6 +1564,294 @@ test('`up` says each missing key once, however many agents run on the harness', 
   assert.equal(up.stderr, 'harness codex: key "openai" for OPENAI_API_KEY is not stored by this hub. Run: npm run cli -- login openai\n');
   assert.equal(msb.has('vms/orchestrator-codex'), false);
 });
+
+/**
+ * A hub with a project, a mirror and one agent repo in `<dir>/w`. `files` lists a task branch in the mirror.
+ * With `msb`, a stand-in notes every command and, like the real one, reads a VM only while it runs.
+ */
+async function gitHub(runner: 'local' | 'msb' = 'local') {
+  const dir = mkdtempSync(join(tmpdir(), 'keep-'));
+  const sh = (c: string, cwd = dir) => execSync(c, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+  sh('git init -q -b main src && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
+  mkdirSync(join(dir, 'w'));
+  const path = process.env.PATH;
+  if (runner === 'msb') {
+    writeFileSync(join(dir, 'msb'), `#!/bin/bash
+d=$(dirname "$0"); echo "$1" >> "$d/calls"
+case $1 in
+  start) rm -f "$d/stopped";;
+  stop) : > "$d/stopped";;
+  exec) [ ! -e "$d/stopped" ] || exit 1
+        while [ "$1" != -- ]; do case "$1" in -w) cd "$2"; shift 2;; *) shift;; esac; done
+        shift; exec "$@";;
+esac
+`);
+    chmodSync(join(dir, 'msb'), 0o755);
+    process.env.PATH = `${dir}:${path}`;
+  }
+  const { store, scheduler } = await hub({ repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') }, agents: [agent('coder', { cwd: join(dir, 'w'), runner })] });
+  if (runner === 'msb') after(async () => { await scheduler.stop(); process.env.PATH = path; }); // the shutdown still needs the stand-in
+  const task = (spec: string) => store.createTask({ title: 'w', spec, role: 'coder', createdBy: 'human' });
+  /** The message of the last commit the agent made, or `none` before its first. */
+  const last = () => sh('git log -1 --format=%s 2>/dev/null || echo none', join(dir, 'w'));
+  const head = () => sh('git rev-parse HEAD', join(dir, 'w'));
+  const branch = (id: number) => sh(`git --git-dir repo.git for-each-ref '--format=%(objectname)' refs/heads/task/${id}`);
+  const files = (id: number) => sh(`git --git-dir repo.git ls-tree --name-only task/${id}`).split('\n');
+  const main = () => sh('git --git-dir repo.git rev-parse main');
+  const calls = () => (existsSync(join(dir, 'calls')) ? readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n') : []);
+  return { store, scheduler, dir, task, last, head, branch, files, main, calls };
+}
+
+test('a cancelled task keeps what its agent committed on task/<id>; with its agent gone, the branch is where the task started', async () => {
+  const { store, scheduler, dir, task, last, head, branch, files, main } = await gitHub();
+  const a = task('GITPART HANG');
+  await until(() => last() === 'login');
+  await scheduler.cancel(a, 'too slow');
+  assert.equal(store.task(a)!.status, 'failed');
+  assert.equal(store.task(a)!.summary, 'Cancelled: too slow');
+  assert.equal(store.task(a)!.commit_sha, head());
+  assert.deepEqual(files(a), ['README', 'login.txt']);
+
+  const b = task('GITPART HANG'); // the cancelled agent takes new work
+  await until(() => store.task(b)!.prepared === 1);
+  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // the VM is gone, with what was committed in it
+  await scheduler.cancel(b, 'VM removed'); // resolves: it does not throw
+  assert.equal(branch(b), main());
+  assert.deepEqual(files(b), ['README']);
+  assert.equal(store.task(b)!.commit_sha, null);
+});
+
+test('a task that is given up on keeps what its agent committed on task/<id>; with its agent gone, the branch is where the task started', async () => {
+  const { store, dir, task, head, branch, files, main } = await gitHub();
+  const a = task('GITPART LAZY'); // every attempt ends without finish_task
+  await until(() => store.task(a)!.commit_sha !== null);
+  assert.equal(store.task(a)!.status, 'failed');
+  assert.deepEqual(store.taskMetrics().map((m) => [m.turns, m.outcome]), [[2, 'gave_up']]);
+  assert.equal(store.task(a)!.commit_sha, head());
+  assert.deepEqual(files(a), ['README', 'login.txt']);
+
+  const b = task('GITPART LAZY');
+  await until(() => store.task(b)!.prepared === 1);
+  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // the VM is gone, with what was committed in it
+  await until(() => branch(b) !== '');
+  assert.equal(store.task(b)!.status, 'failed');
+  assert.deepEqual(store.taskMetrics().map((m) => m.outcome), ['gave_up', 'gave_up']);
+  assert.equal(branch(b), main());
+  assert.deepEqual(files(b), ['README']);
+  assert.equal(store.task(b)!.commit_sha, null);
+});
+
+test('a task that is given up on because its turns keep failing keeps what its agent committed', async () => {
+  const { store, task, last, head, files } = await gitHub();
+  const a = task('GITPART POLL'); // commits, then waits for mail; every turn that reads the mail dies
+  await until(() => last() === 'login');
+  store.send({ from: 'human', to: 'coder', body: 'CRASH', taskId: a });
+  await until(() => store.task(a)!.commit_sha !== null);
+  assert.deepEqual(store.taskMetrics().map((m) => [m.turns, m.outcome]), [[2, 'gave_up']]);
+  assert.equal(store.task(a)!.commit_sha, head());
+  assert.deepEqual(files(a), ['README', 'login.txt']);
+});
+
+test('what a cancelled or given-up task committed is read from the VM before the hub stops the VM', async () => {
+  const { store, scheduler, task, last, files, calls } = await gitHub('msb');
+  const idle = () => scheduler.progress()[0]!.state !== 'working';
+  const a = task('GITPART HANG');
+  await until(() => last() === 'login');
+  await scheduler.cancel(a, 'too slow');
+  await until(() => calls().includes('stop') && idle());
+  assert.deepEqual(files(a), ['README', 'login.txt']);
+  assert.ok(calls().lastIndexOf('exec') < calls().lastIndexOf('stop'), calls().join(' ')); // the read came first
+
+  const b = task('GITPART POLL'); // commits, then waits for mail; every turn that reads the mail dies
+  await until(() => store.task(b)!.prepared === 1 && last() === 'login');
+  store.send({ from: 'human', to: 'coder', body: 'CRASH', taskId: b });
+  await until(() => calls().filter((c) => c === 'stop').length >= 3 && idle()); // the cancel, then one per crash
+  assert.equal(store.task(b)!.status, 'failed');
+  assert.deepEqual(files(b), ['README', 'login.txt']); // the stand-in refuses to read a stopped VM
+});
+
+test('a retried task that is cancelled with its VM gone keeps on task/<id> what its earlier run left', async () => {
+  const { store, scheduler, dir, task, last, head, branch, files } = await gitHub();
+  const a = task('GITPART HANG');
+  await until(() => last() === 'login');
+  await scheduler.cancel(a, 'too slow');
+  const first = head();
+  assert.equal(branch(a), first);
+
+  assert.ok(store.retry(a)); // a clean branch in the VM, so the mirror is the only copy of the first run's commit
+  await until(() => store.task(a)!.prepared === 1);
+  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // the VM is gone, with the second run
+  await scheduler.cancel(a, 'VM removed');
+});
+
+test('the refusal names several missing dependencies as tasks, and one as a task', async () => {
+  const { sh, start, collect, code } = collecting();
+  const a = await code('a');
+  const b = await code('b');
+  const both = await start([a.id, b.id]);
+  await assert.rejects(collect(both), new RegExp(`lacks the work of tasks ${a.id}, ${b.id}\\. `));
+  sh(`git merge -q --no-ff --no-edit hub/task/${a.id}`); // a merge commit of its own, with b still missing
+  await assert.rejects(collect(both), new RegExp(`lacks the work of task ${b.id}\\. `));
+});
+
+test('the sweep removes temp folders of the old naming too, and only those nobody uses', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'sweep-'));
+  const dead = spawnSync('true').pid!;
+  const folder = (name: string) => { mkdirSync(join(tmp, name)); return name; };
+  const gone = [folder('agentbox-3aFg7h'), folder(`agentbox-${dead}-Zx9yKb`)]; // before the pid was in the name, and of a dead process
+  const kept = [folder(`agentbox-${process.pid}-Qw8rTt`), folder('hub-abc123'), folder('agentbox')];
+  process.env.TMPDIR = tmp;
+  try { await sweepSecretDirs(); } finally { delete process.env.TMPDIR; }
+  assert.deepEqual(readdirSync(tmp).sort(), kept.sort());
+  for (const name of gone) assert.equal(existsSync(join(tmp, name)), false, name);
+});
+
+test('a task that only removes commits is collected without a hash; a look at the older commit is not work', async () => {
+  const { sh, commit, start, collect, files, code } = collecting();
+  const dep = await code('dep');
+  const more = await start([dep.id]);
+  commit('extra');
+  await collect(more); // task/more holds dep and extra
+  const look = await start([more]);
+  sh(`git checkout -q --detach hub/task/${dep.id}`); // just looking: its branch still holds `extra`
+  assert.equal(await collect(look), null);
+  assert.deepEqual(files(look), ['dep', 'extra', 'init']);
+  const cut = await start([more]);
+  sh(`git reset -q --hard hub/task/${dep.id}`); // moves the branch, so `extra` is removed on purpose
+  assert.equal(await collect(cut), dep.sha);
+  assert.deepEqual(files(cut), ['dep', 'init']);
+});
+
+test('one line drops default-ignorable characters, and a tail keeps its length after a long word', () => {
+  assert.equal(oneLine('a\u3164b\r\n\x1b[31mc'), 'a b [31mc');
+  const end = tail(`The build finished ${'x'.repeat(330)} ok`, 300); // a long word, then the last one
+  assert.ok(end.startsWith('…xxxx'), end);
+  assert.ok(end.endsWith(' ok'), end);
+  assert.ok(end.length >= 290 && end.length <= 300, end);
+  assert.ok(tail('word '.repeat(100) + 'end', 300).startsWith('…word ')); // still cut between words
+});
+
+test('a cancel while the agent is still starting does not hide why starting failed', async (t) => {
+  const log = t.mock.method(console, 'log', () => {});
+  const dir = mkdtempSync(join(tmpdir(), 'cancel-'));
+  // `msb start` takes a moment, so there is time to cancel; the check after it then fails, as for a VM that does not boot.
+  writeFileSync(join(dir, 'msb'), `#!/bin/bash
+[ "$1" != start ] || sleep 1
+[ "$1" != exec ] || { echo 'error: incomplete creation' >&2; exit 1; }
+`);
+  chmodSync(join(dir, 'msb'), 0o755);
+  await withPath(`${dir}:${process.env.PATH}`, async () => {
+    const { store, scheduler } = await hub({ agents: [agent('coder', { runner: 'msb' })] });
+    const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
+    await until(() => scheduler.progress()[0]!.state === 'working');
+    scheduler.cancel(a, 'stop');
+    const coder = () => scheduler.progress()[0]!;
+    await until(() => coder().last_error !== null);
+    assert.match(coder().last_error!, /^VM coder does not start: error: incomplete creation/);
+    assert.deepEqual(log.mock.calls.map((c) => c.arguments[0]).filter((l) => l.startsWith('[coder]')), [
+      `[coder] task ${a} cancelled`,
+      '[coder] error: VM coder does not start: error: incomplete creation To replace it, losing work the hub has not collected: npm run cli -- rm coder',
+    ]);
+    await scheduler.stop();
+  });
+});
+
+test('creating a VM is bounded by vmCreateTimeoutMs, 30 minutes unless set', async () => {
+  assert.equal(parseConfig({ agents: [agent('coder', { runner: 'msb' })] }).vmCreateTimeoutMs, 30 * 60_000);
+  assert.equal('create' in MSB_TIMEOUTS, false);
+});
+
+test('the image build saves and loads through one file, which goes afterwards; a step that hangs is ended', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'build-'));
+  writeFileSync(join(dir, 'docker'), `#!/bin/bash
+echo "docker $*" >> "${dir}/calls"
+[ "$1" != save ] || { [ ! -e "${dir}/hang" ] || exec sleep 60; : > "\${!#}"; }
+`);
+  writeFileSync(join(dir, 'msb'), `#!/bin/bash
+echo "msb $*" >> "${dir}/calls"
+`);
+  chmodSync(join(dir, 'docker'), 0o755);
+  chmodSync(join(dir, 'msb'), 0o755);
+  const cfg = parseConfig({ agents: [agent('coder')] });
+  const tmp = join(dir, 'tmp');
+  mkdirSync(tmp);
+  process.env.TMPDIR = tmp;
+  try {
+    await withPath(`${dir}:${process.env.PATH}`, async () => {
+      const calls = () => readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n');
+      await buildImage(cfg);
+      assert.deepEqual(calls().map((c) => c.split(' ').slice(0, 2).join(' ')), ['docker build', 'docker tag', 'docker save', 'msb load']);
+      const [, file] = /-o (\S+)$/.exec(calls()[2]!)!;
+      assert.match(file!, new RegExp(`^${tmp}/agentbox-\\d+-\\w+/image\\.tar$`));
+      assert.equal(calls()[3], `msb load -i ${file} -t agentbox:latest`);
+      assert.deepEqual(readdirSync(tmp), []);
+      writeFileSync(join(dir, 'hang'), '');
+      await assert.rejects(buildImage(cfg, 300), /docker save took longer than 0\.3s and was ended$/);
+      assert.deepEqual(readdirSync(tmp), []);
+    });
+  } finally { delete process.env.TMPDIR; }
+});
+
+test('shutdown stops a running VM made before hub labels, and still not one of another hub', async () => {
+  const msb = fakeMsb();
+  await withPath(msb.PATH, async () => {
+    const { scheduler, cfg, store } = await hub({ agents: ['coder', 'reviewer', 'planner'].map((n) => agent(n, { runner: 'msb' })) });
+    await createVm(cfg.agents[0]!, { ...cfg, db: '/elsewhere/hub.db' }, store); // another hub's, by its label
+    await createVm(cfg.agents[1]!, cfg, store); // this hub's
+    // Running, with no turn in this run, and labelled before hubs added their own: only app=agentbox.
+    mkdirSync(join(msb.dir, 'vms', 'planner'));
+    writeFileSync(join(msb.dir, 'vms', 'planner', 'labels'), 'app=agentbox\n');
+    writeFileSync(join(msb.dir, 'vms', 'planner', 'up'), '');
+    await scheduler.stop();
+    assert.equal(msb.has('vms/coder/up'), true);
+    assert.equal(msb.has('vms/reviewer/up'), false);
+    assert.equal(msb.has('vms/planner/up'), false);
+  });
+});
+test('log, inbox, chat and status print agent text without terminal commands', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cli-text-'));
+  const config = join(dir, 'hub.config.json');
+  writeFileSync(config, JSON.stringify({ ...led, db: 'hub.db' }));
+  const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args],
+    { env: { ...process.env, HUB_CONFIG: config }, encoding: 'utf8', input: '', timeout: 20_000 });
+  const store = new Store(join(dir, 'hub.db'));
+  // Colour, a window title and a hyperlink, then control characters outside any sequence.
+  const body = 'plain \x1b[31mred\x1b[0m\n\x1b]0;pwned\x07\x1b]8;;http://evil\x1b\\link\x1b]8;;\x1b\\ end \x07\r\u202e';
+  const shown = 'plain red\nlink end \\u{7}\\u{d}\\u{202e}';
+  const safe = (out: string, what: string) => {
+    assert.doesNotMatch(out, /\\u\{1b\}|\[31m|\[0m|pwned|evil/, `${what}: escape sequences are removed`);
+    assert.doesNotMatch(out.replaceAll('\n', ''), /\p{C}/u, `${what}: no control or invisible character reaches the terminal`);
+  };
+  const send = () => store.send({ from: 'orchestrator-fake', to: 'human', body, taskId: null });
+
+  send();
+  const log = cli('log');
+  assert.equal(log.status, 0, log.stderr);
+  assert.ok(log.stdout.includes(`orchestrator-fake -> human: ${shown}\n`), JSON.stringify(log.stdout));
+  safe(log.stdout, 'log');
+  store.takeUnread('human'); // `log` leaves mail unread, and `inbox` prints all that is
+
+  send(); // `inbox` marks what it prints as read, so each command gets its own message
+  const inbox = cli('inbox');
+  assert.equal(inbox.status, 0, inbox.stderr);
+  assert.equal(inbox.stdout, `orchestrator-fake: ${shown}\n`);
+  safe(inbox.stdout, 'inbox');
+
+  send();
+  const chat = cli('chat');
+  assert.equal(chat.status, 0, chat.stderr);
+  assert.ok(chat.stdout.includes('Talking to orchestrator-fake.'), chat.stdout);
+  assert.ok(chat.stdout.includes(`orchestrator-fake: ${shown}\n`), JSON.stringify(chat.stdout));
+  safe(chat.stdout, 'chat');
+
+  store.createTask({ title: 'Fix \x1b[2J\x1b[31mlogin\x1b[0m\x1b]0;pwned\x07 now', spec: 'x', role: 'coder', createdBy: 'orchestrator-fake' });
+  store.close();
+  const status = cli('status');
+  assert.equal(status.status, 0, status.stderr);
+  assert.ok(status.stdout.includes('Fix login now'), JSON.stringify(status.stdout));
+  safe(status.stdout, 'status');
+});
+
 
 /** A project repo with one commit, a folder for the coder's own repo and one for the orchestrator's. */
 function gitProject() {
