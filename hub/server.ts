@@ -194,13 +194,10 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
       'To answer a question, set reply_to to its id (inbox lists ids): only a reply that names the question resumes the one waiting for it. ' +
       'A message without reply_to is delivered like any other; it never resumes a waiting agent. ' +
       'Set urgent for a correction that must not wait for the end of the recipient\'s turn: it is brought into the turn at once ' +
-      'where that is possible, and otherwise read at its next turn or inbox call. Status shows when it arrived.',
-    inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false), operationId: OPERATION_ID.optional() },
-  }, ({ to, body, wait_for_reply, reply_to, urgent, operationId }) => once(operationId, 'send_message', { to, body, wait_for_reply, reply_to, urgent }, async () => {
       'where that is possible, and otherwise read at its next turn or inbox call. Status shows when it arrived. ' +
       'An urgent message is neither a question nor an answer: urgent cannot be combined with wait_for_reply or reply_to.',
-    inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false) },
-  }, async ({ to, body, wait_for_reply, reply_to, urgent }) => {
+    inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false), operationId: OPERATION_ID.optional() },
+  }, ({ to, body, wait_for_reply, reply_to, urgent, operationId }) => once(operationId, 'send_message', { to, body, wait_for_reply, reply_to, urgent }, async () => {
     if (to === me.name) return fail('You cannot message yourself.');
     if (urgent && to === 'human') return fail('The human reads every message; urgent is for agents.');
     if (urgent && wait_for_reply) return fail('urgent and wait_for_reply exclude each other: an urgent message goes into the current turn, a question ends yours.');
