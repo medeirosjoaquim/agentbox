@@ -10,10 +10,21 @@
     "cli": "node hub/cli.ts",
     "typecheck": "tsc --noEmit",
     "gate:isolation": "node scripts/gate-isolation.ts",
+<<<<<<< HEAD
+    "test": "node --test test/hub.test.ts test/vm-lifecycle.test.ts test/live-harness.test.ts test/compare-runs.test.ts",
+    "test:claude-live": "node test/claude-live.ts",
+    "test:kimi-live": "node test/kimi-live.ts",
+    "compare:runs": "node scripts/compare-runs.ts",
+    "compare": "node scripts/compare-runs.ts"
+=======
     "test": "node --test test/hub.test.ts test/vm-lifecycle.test.ts test/live-harness.test.ts test/codex-live.test.ts",
     "test:claude-live": "node test/claude-live.ts",
+    "test:kimi-live": "node test/kimi-live.ts",
+    "test:cross-provider-live": "node test/cross-provider-live.ts",
     "test:codex-live": "node test/codex-live.ts",
-    "test:kimi-live": "node test/kimi-live.ts"
+    "test:kimi-live": "node test/kimi-live.ts",
+    "test:pi-live": "node test/pi-live.ts"
+>>>>>>> origin/dev
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
