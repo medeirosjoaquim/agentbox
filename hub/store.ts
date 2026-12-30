@@ -116,15 +116,15 @@ export class Store {
   }
   setSession(name: string, id: string) { this.run('UPDATE agents SET session_id = ? WHERE name = ?', id, name); }
 
-  spawned() { return this.all<{ name: string; harness: string; role: string }>('SELECT * FROM spawned ORDER BY rowid'); }
+  spawned() { return this.all<{ name: string; harness: string; role: string; profile: string | null }>('SELECT * FROM spawned ORDER BY rowid'); }
   /** Picks <role>-<n>. Names are never reused, so a new agent cannot inherit old mail or sessions. */
-  addSpawned(harness: string, role: string, taken: string[]): string {
+  addSpawned(harness: string, role: string, taken: string[], profile?: string): string {
     return this.tx(() => {
       let n = 1;
       while (taken.includes(`${role}-${n}`) || this.get('SELECT 1 FROM agents WHERE name = ?', `${role}-${n}`)) n++;
       const name = `${role}-${n}`;
       this.registerAgent(name);
-      this.run('INSERT INTO spawned VALUES (?, ?, ?)', name, harness, role);
+      this.run('INSERT INTO spawned (name, harness, role, profile) VALUES (?, ?, ?, ?)', name, harness, role, profile ?? null);
       return name;
     });
   }

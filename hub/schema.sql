@@ -170,7 +170,8 @@ CREATE TABLE IF NOT EXISTS heartbeats (
 CREATE TABLE IF NOT EXISTS spawned (
   name TEXT PRIMARY KEY,
   harness TEXT NOT NULL,
-  role TEXT NOT NULL
+  role TEXT NOT NULL,
+  profile TEXT -- id in `profiles`, so a restart gives the agent its profile again
 );
 
 -- VMs whose creation has not finished. `id` is also a label on the VM, so only that very VM is ever replaced.
