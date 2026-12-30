@@ -3915,8 +3915,9 @@ test('finding supersedes links are stored and readable', async () => {
 });
 
 test('a note written by one task is visible to a worker on another task', async () => {
+  // Only the writer is configured; the reader is a worker spawned later, so the note must reach a new agent's prompt.
   const { store, fleet, scheduler } = await hub({
-    harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } },
+    harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } }, agents: [agent('coder')],
   });
   // One task writes a note.
   const writer = store.createTask({ title: 'write', spec: 'NOTE-WRITE', role: 'coder', createdBy: 'human' });
@@ -3925,10 +3926,16 @@ test('a note written by one task is visible to a worker on another task', async 
   // Spawn a worker on another agent; its task prompt should see the note.
   const worker = fleet.spawn('fake', 'reviewer');
   await until(() => scheduler.progress().some((p) => p.name === worker));
-  // The worker gets a task to read notes; the note from the first task should be in its prompt.
+  // The worker gets a task to read notes. NOTE-READ takes the note's id from the line its prompt's shared-notes
+  // section holds ("- <id> by coder: \"build tip\"") and finishes with the body it reads through note_list; without
+  // that line it finishes with 'not listed'. The body as the summary is therefore the note reaching this worker's prompt.
   const reader = store.createTask({ title: 'read', spec: 'NOTE-READ', role: 'reviewer', createdBy: 'human' });
   await until(() => store.task(reader)!.status === 'done');
+  assert.equal(store.task(reader)!.owner, worker, 'the spawned worker on the other task ran it');
+  assert.notEqual(store.task(reader)!.summary, 'not listed', 'the note was listed in the other worker\'s prompt');
   assert.equal(store.task(reader)!.summary, 'run make first');
+  assert.deepEqual(store.noteTitles().map((n) => n.title), ['build tip']);
+});
 
 test('a failed diamond dependency keeps the child waiting; once both parents are done it starts from main', async () => {
   const { sh, made, base, ref } = project();
