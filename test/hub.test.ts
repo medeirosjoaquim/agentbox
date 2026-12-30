@@ -4825,7 +4825,7 @@ for (const steer of [true, false]) {
     else await until(() => store.task(t)!.prepared === 1);
     const sent = Date.now();
     const reply = await call({ to: 'coder', body: 'the benchmark is invalid, skip it', urgent: true });
-    assert.match(reply, steer ? /brought into its current turn/ : /waits for its next turn or inbox call/);
+    assert.match(reply, steer ? /brought into its current turn/ : /Status: queued: its harness takes no steering/);
     // An urgent message is neither a question nor an answer: both are refused before anything is sent.
     assert.match(await call({ to: 'coder', body: 'and answer me', urgent: true, wait_for_reply: true }), /exclude each other/);
     assert.match(await call({ to: 'coder', body: 're', urgent: true, reply_to: 1 }), /not an answer/);
@@ -4852,7 +4852,7 @@ for (const steer of [true, false]) {
     assert.equal(m!.recipient, 'coder');
     assert.ok(m!.latency_ms! >= 0 && m!.latency_ms! < (steer ? 1200 : 4000), `latency ${m!.latency_ms}`);
     await until(() => store.task(t)!.status === 'done');
-    assert.equal(store.message(m!.id)!.read_at !== null, true);
+    assert.equal(store.message(m!.id)!.delivered_ms !== null, true); // claimed for the turn and delivered, as urgent mail is
     await reviewer.close();
   });
 }
@@ -5842,7 +5842,7 @@ test('inbox: the inbox tool pages too, and says how many are still unread', asyn
   assert.match((await read()).at(-1)!.body, /\(3 more unread messages/);
   assert.equal((await read()).at(-1)!.from, 'human'); // the last page leaves nothing, so it names nothing
   assert.equal(((await c.callTool({ name: 'inbox', arguments: {} })).content as { text: string }[])[0]!.text, 'No new messages.');
-  assert.deepEqual(store.recentMessages(100).filter((m) => sent.includes(m.id)).map((m) => m.read_at !== null), sent.map(() => true));
+  assert.deepEqual(store.recentMessages(100).filter((m) => sent.includes(m.id)).map((m) => m.delivery_id !== null), sent.map(() => true)); // each delivered once, under its own id
   await c.close();
 });
 
@@ -5852,7 +5852,7 @@ test('inbox: the scheduler delivers a full mailbox over several turns, in order,
   const pages = join(tmpdir(), `agentbox-pages-${cfg.port}`);
   await until(() => store.unreadCount('coder') === 0 && existsSync(pages) && readFileSync(pages, 'utf8').trim().split(' ').length === 2);
   assert.equal(readFileSync(pages, 'utf8').trim(), '7 3'); // the last page leaves nothing, so it names nothing
-  assert.deepEqual(store.recentMessages(100).filter((m) => sent.includes(m.id)).map((m) => m.read_at !== null), sent.map(() => true));
+  assert.deepEqual(store.recentMessages(100).filter((m) => sent.includes(m.id)).map((m) => m.delivery_id !== null), sent.map(() => true)); // each delivered once, under its own id
   assert.equal(store.turnsLastHour('coder'), 3); // four, four and three messages: no turn without a page
   unlinkSync(pages);
 });

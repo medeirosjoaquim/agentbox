@@ -51,6 +51,12 @@ async function lead(prompt: string) {
 
 let steered = ''; // the text of the last session/steer request, for STEPS below
 
+/** What inbox gives now: a page of messages, or nothing when there is none. */
+async function inboxPage(): Promise<{ from: string; body: string }[]> {
+  const text = (await call('inbox') as any).content[0].text as string;
+  return text.startsWith('[') ? JSON.parse(text) : [];
+}
+
 /** A long turn of costly steps with quiet gaps: a correction should arrive before the next step. */
 async function steps() {
   for (const step of [1, 2]) {
@@ -69,16 +75,36 @@ async function act(prompt: string) {
   // Records how many unread messages each mail prompt says are still waiting, for the paging test (#95).
   const more = /\((\d+) more unread messages?: call inbox/.exec(prompt);
   if (more) appendFileSync(join(tmpdir(), `agentbox-pages-${new URL(hub.url).port}`), `${more[1]} `);
+  if (prompt.includes('STEPS')) return void await steps();
+  // The pages after a capped burst: mail turns without a task, each a whole delivery of the burst test's bodies.
+  const pages = [...prompt.matchAll(/^From planner \([^)]*\):\n((?:first|second|third|fourth|fifth))$/gm)].map((m) => m[1]!);
+  if (pages.length && !/^Task \d+:/m.test(prompt)) {
+    await call('note_add', { title: `burst ${pages.length}`, body: JSON.stringify(pages) });
+    return;
+  }
   if (prompt.includes('BURST')) { // a burst of peer mail in one delivery: every body kept, in order
-    const bodies = [...prompt.matchAll(/^From planner \([^)]*\):\n(.+)$/gm)].map((m) => m[1]!.trim());
+    // On a mail turn the burst is in the prompt; in a task turn it is read with inbox, the next safe boundary, as a
+    // busy agent is told to. It may still be on its way, so inbox is asked again for a moment.
+    let bodies = [...prompt.matchAll(/^From planner \([^)]*\):\n(.+)$/gm)].map((m) => m[1]!.trim());
+    for (let i = 0; !bodies.length && i < 100; i++) {
+      bodies = (await inboxPage()).filter((m) => m.from !== 'human' && m.from !== 'hub').map((m) => m.body);
+      if (!bodies.length) await new Promise((r) => setTimeout(r, 30));
+    }
     const burst = JSON.stringify(bodies);
     await call('note_add', { title: `burst ${bodies.length}`, body: burst });
     return void await call('finish_task', { status: 'done', summary: `burst ${burst}` });
   }
   if (prompt.includes('PROMPT-SECTIONS')) { // peer content is a section apart from operator commands
-    const peer = /Messages from other agents[^:]*:\n\nFrom planner \([^)]*\):\na peer note/.test(prompt);
-    const operator = /Messages from the operator[^:]*:\n\nFrom human \([^)]*\):\nan operator order/.test(prompt);
-    const apart = prompt.indexOf('Messages from other agents') < prompt.indexOf('Messages from the operator');
+    // Read with inbox in this turn: peers come first, the operator after, as in a mail prompt's sections.
+    let page: { from: string; body: string }[] = [];
+    for (let i = 0; !(page.some((m) => m.body === 'a peer note') && page.some((m) => m.body === 'an operator order')) && i < 100; i++) {
+      page = (await inboxPage()).filter((m) => m.from !== 'hub'); // without the note about what is still unread
+      if (!(page.some((m) => m.body === 'a peer note') && page.some((m) => m.body === 'an operator order'))) await new Promise((r) => setTimeout(r, 30));
+    }
+    const at = (body: string) => page.findIndex((m) => m.body === body);
+    const peer = at('a peer note') !== -1 && page[at('a peer note')]!.from === 'planner';
+    const operator = at('an operator order') !== -1 && page[at('an operator order')]!.from === 'human';
+    const apart = at('a peer note') < at('an operator order');
     const ok = peer && operator && apart;
     return void await call('finish_task', { status: ok ? 'done' : 'failed', summary: ok ? 'sections ok' : 'sections broken' });
   }
