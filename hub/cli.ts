@@ -1,6 +1,6 @@
 import { ensureVm, listVms, removeVm } from './agents.ts';
 import { CONFIG_PATH, loadConfig } from './config.ts';
-import { duration } from './format.ts';
+import { duration, oneLine } from './format.ts';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -10,12 +10,14 @@ import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
-import { missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
+import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
+import { isKeyed, missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
 import { Store } from './store.ts';
 
 const USAGE = `usage:
   chat                                  talk to the orchestrator
   ask <text>                            send it one message; replies go to your inbox
+  ask --reply <id> <text>              answer its message <id>; only this resumes an agent waiting for you
 
   login [provider...]      sign in and store the token or key; shows a menu without a name
   login status                          which providers are recorded as stored, or signed in with Pi
@@ -33,9 +35,14 @@ const USAGE = `usage:
   notes                                 the notes board: id, author, title
   note show <id>                        print one note in full
   note rm <id>                          delete a note (only the human can)
-  send <agent> <text>                   message an agent
+  send <agent> [--reply <id>] <text>   message an agent; --reply answers its message <id>
   mcp                                   how to connect your own MCP client
   retry <id>                            requeue a failed task
+  runs                                  every goal run: current step, blockers, next action
+  run <id>                              one run in full
+  run decide <id> <answer>              answer the step that waits for you
+  run retry <id> [step]                 queue a failed step again; without a step, every failed one
+  run cancel <id>                       stop a run
   pr <id> [--allow-workflows]           push a finished task and open a PR`;
 
 const cfg = loadConfig(CONFIG_PATH);
@@ -61,11 +68,30 @@ const record = async (name: string, ok: boolean) => {
   await removeSecret(name);
 };
 const showInbox = () => {
-  for (const m of store.takeUnread('human')) console.log(`${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}: ${printable(m.body)}`);
+  for (const m of store.takeUnread('human')) {
+    console.log(`[${m.id}] ${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}${m.reply_to ? ` (re: ${m.reply_to})` : ''}: ${printable(m.body)}${howToReply(m)}`); // a question to the human says how to answer
+  }
+};
+/** Sends for the human, as an answer to message `replyTo` if given. Only an answer resumes an agent that waits for the human. */
+const say = (to: string, body: string, replyTo?: number) => {
+  if (replyTo !== undefined) {
+    const asked = store.message(replyTo);
+    if (!asked || asked.recipient !== 'human' || asked.sender !== to) die(`Message ${replyTo} is not a message you got from "${to}".`);
+  }
+  const id = store.send({ from: 'human', to, body, taskId: store.currentTask(to)?.id ?? null, replyTo: replyTo ?? null });
+  const open = store.waitingOn('human').filter((t) => t.owner === to);
+  if (open.length && !open.some((t) => t.waiting_for === id || t.waiting_for === replyTo)) {
+    console.log(`${to} is waiting for your answer to message ${open[0]!.waiting_for}. To give it: npm run cli -- ${cmd === 'send' ? `send ${to}` : 'ask'} --reply ${open[0]!.waiting_for} <text>`);
+  }
 };
 const askLead = (text: string) => {
   if (!lead) die('Set "orchestrator" in the config first');
-  store.send({ from: 'human', to: lead!, body: text, taskId: null });
+  say(lead!, text);
+};
+/** Where a message is an open question to the human, how to answer it. */
+const howToReply = (m: { id: number; sender: string }) => {
+  const t = store.waitingOn('human').find((x) => x.waiting_for === m.id);
+  return t ? `\n  (it waits for your answer: npm run cli -- send ${m.sender} --reply ${m.id} <text>)` : '';
 };
 
 switch (cmd) {
@@ -78,10 +104,13 @@ switch (cmd) {
     clearInterval(poll);
     break;
   }
-  case 'ask':
-    if (!args.length) die(USAGE);
-    askLead(args.join(' '));
+  case 'ask': {
+    const replyTo = args[0] === '--reply' ? Number(args[1]) : undefined;
+    if (args[0] === '--reply' && (!Number.isInteger(replyTo) || args.length < 3)) die(USAGE);
+    if (!(replyTo === undefined ? args : args.slice(2)).length) die(USAGE);
+    askLead((replyTo === undefined ? args : args.slice(2)).join(' '));
     break;
+  }
   case 'login': {
     if (args.length === 1 && args[0] === 'status') {
       const states = await providerStates(secretUses(cfg), store.storedSecrets());
@@ -112,12 +141,12 @@ switch (cmd) {
         await login(s, names, setSecret, record);
         results.push(`ok      ${s.label}`);
         if (!uses.length) {
-          // Harnesses of this kind without any key get this one, instead of a second of the kind beside them.
-          const keyless = Object.entries(cfg.harnesses).filter(([, h]) => h.kind === kind && !h.command && !Object.keys(h.secrets).length);
+          // Harnesses of this kind without the key they read get it, instead of a second of the kind beside them (same rule as the hub's start check).
+          const keyless = Object.entries(cfg.harnesses).filter(([, h]) => h.kind === kind && !h.command && !isKeyed(h));
           for (const [name, h] of keyless) {
             const more = { ...(model && !h.model ? { model } : {}),
               ...(Object.keys(env ?? {}).some((k) => !(k in h.env)) ? { env: { ...env, ...h.env } } : {}),
-              secrets: { [variable]: { store: names[0], hosts } } };
+              secrets: { ...h.secrets, [variable]: { store: names[0], hosts } } };
             into.push(`To use it, add to harness "${name}" in your config:\n\n  ${Object.entries(more).map(([k, v]) => `"${k}": ${JSON.stringify(v)}`).join(',\n  ')}`);
           }
           if (!keyless.length) {
@@ -237,10 +266,43 @@ switch (cmd) {
     break;
   }
   case 'send': {
-    const [to, ...text] = args;
+    let [to, ...text] = args;
+    let replyTo: number | undefined;
+    if (text[0] === '--reply') { replyTo = Number(text[1]); text = text.slice(2); }
+    if (!Number.isInteger(replyTo) && replyTo !== undefined) die(USAGE);
     if (!to || !text.length) die(USAGE);
     if (!cfg.agents.some((a) => a.name === to)) die(`Unknown agent "${to}"`);
-    store.send({ from: 'human', to: to!, body: text.join(' '), taskId: store.currentTask(to!)?.id ?? null });
+    say(to!, text.join(' '), replyTo);
+    break;
+  }
+  case 'runs': {
+    const runs = runsSummary(store);
+    if (!runs.length) { console.log('No runs.'); break; }
+    console.table(runs.map(({ id, goal, status, version, current, blockers, next_action }) => ({
+      id, goal: printable(oneLine(goal)), status, version,
+      current: current.map((c) => printable(c)).join(' | ') || '-',
+      blockers: blockers.map((b) => printable(b)).join(' | ') || '-',
+      next: printable(next_action.replaceAll('\n', ' | ')),
+    })));
+    break;
+  }
+  case 'run': {
+    const [action, raw, ...rest] = args;
+    const shown = Number(action);
+    if (Number.isInteger(shown) && store.getRun(shown)) { console.log(printable(showRun(runView(store, store.getRun(shown)!)))); break; }
+    const id = Number(raw);
+    const one = () => { if (!Number.isInteger(id) || !store.getRun(id)) die(`No run ${raw ?? ''}`); return store.getRun(id)!; };
+    if (action === 'retry' && Number.isInteger(Number(rest[0]))) { retryRun(store, cfg, one().id, Number(rest[0])); console.log(`step ${rest[0]} of run ${id} queued again.`); break; }
+    if (action === 'retry') { retryRun(store, cfg, one().id); console.log(`failed steps of run ${id} queued again.`); break; }
+    if (action === 'decide') {
+      if (!rest.length) die(USAGE);
+      decideRun(store, cfg, one().id, rest.join(' '));
+      console.log(`recorded for run ${id}.`);
+      break;
+    }
+    if (action === 'cancel') { await cancelRun(store, cfg, one().id); console.log(`run ${id} cancelled.`); break; }
+    if (!['retry', 'decide', 'cancel'].includes(action ?? '')) die(Number.isInteger(shown) ? `No run ${action}` : USAGE);
+    one(); // a command with a run that is not there
     break;
   }
   case 'pr': {
