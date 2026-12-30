@@ -3,17 +3,6 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 
-/** What a profile may say: who the agent is and how it works, as text for its prompt. Nothing about tools, secrets or VMs. */
-const Profile = z.object({
-  name: z.string().min(1).max(80),
-  /** What it is here to do, put into its first task prompt. */
-  mission: z.string().min(1).max(2000),
-  /** How it goes about its work, put into its first task prompt. */
-  style: z.string().max(2000).optional(),
-  communication: z.string().max(2000).optional(),
-  expertise: z.string().max(2000).optional(),
-}).strict();
-
 /** "HH:MM", 00:00 to 23:59. */
 const Clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
 const timezone = z.string().min(1).refine((tz) => { try { new Intl.DateTimeFormat('en-GB', { timeZone: tz }); return true; } catch { return false; } }, 'unknown time zone');
@@ -26,6 +15,13 @@ export const Heartbeat = z.object({
   quietHours: z.object({ from: Clock, to: Clock }).strict().optional(),
   /** An IANA zone such as "Europe/Paris" that quiet hours are read in. The host's zone when omitted. */
   timezone: timezone.optional(),
+}).strict();
+
+const Profile = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
+  name: z.string().min(1).max(100),
+  mission: z.string().min(1).max(500),
+  workingStyle: z.string().min(1).max(500),
 }).strict();
 
 const Agent = z.object({
@@ -42,8 +38,6 @@ const Agent = z.object({
   model: z.string().regex(/^[a-z0-9-]+\/[\w.:-]+$/).optional(),
   /** Set by the hub, from the top-level `orchestrator`. */
   orchestrator: z.literal(false).default(false),
-  /** An id from `profiles`: text for its prompt, nothing else. */
-  profile: z.string().optional(),
   /**
    * Durable worker protocol instead of ACP: the agent commits each step of a run to storage it keeps, and a turn cut
    * off by a crash continues from there. Needs `command`, as no built-in kind has a durable worker yet (AGENTS.md).
@@ -64,6 +58,8 @@ const Agent = z.object({
   ports: z.array(z.string()).default([]),
   cpus: z.number().int().optional(),
   memory: z.string().optional(),
+  /** The id of a profile in `profiles`. Its text is included in the agent's first task prompt. */
+  profile: z.string().optional(),
 });
 
 /** Everything about an agent except who it is. Host ports are left out, because copies would clash. */
@@ -112,16 +108,29 @@ const Config = z.object({
   replyTimeoutMs: z.number().default(15 * 60_000),
   maxAttempts: z.number().int().default(3),
   maxTurnsPerHour: z.number().int().default(30),
+  /** What one run may spend, counted over every agent, lead included. Omitted means no limit. `cost` is kept as a ceiling
+   * the hub cannot measure: it is reported as unknown, never as spent. */
+  limits: z.object({
+    turns: z.number().int().positive().optional(),
+    minutes: z.number().positive().optional(),
+    cost: z.number().positive().optional(),
+  }).strict().optional(),
   maxMessagesPerTask: z.number().int().default(30),
-  /** Operator-authored profiles an agent may be given, by id, besides its role and harness. */
-  profiles: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]{0,40}$/), Profile).default({}),
+  /** Taskless messages two agents send each other in a row, each a reply to the previous one, before the hub ends the loop. */
+  maxReplyLoop: z.number().int().default(6),
   /** Kinds of agent the orchestrator may spawn. */
   harnesses: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]*$/), Harness).default({}),
   /** Which harness leads. It plans, spawns agents, hands out tasks and reports to you. */
   orchestrator: z.string().optional(),
   maxSpawned: z.number().int().default(4),
+  /** How long a finding stays in the prompts. After that the hub archives it; it stays searchable. 0 keeps them all. */
+  findingsRetentionDays: z.number().int().min(0).default(30),
+  /** Current findings at most. Archived ones are not counted: they take no room in a prompt. */
+  maxFindings: z.number().int().min(1).default(200),
   /** Wake the orchestrator if work is open and nothing has happened for this long. */
   checkInMs: z.number().default(20 * 60_000),
+  /** Operators may define personality profiles here. Each agent may reference one by id. */
+  profiles: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]*$/), Profile).default({}),
   /** Agents that always exist, besides the orchestrator. */
   agents: z.array(Agent).default([]),
   /** Service bots: scripts that read their inbox and reply over the loopback bot endpoint (hub/bots.ts). */
@@ -134,21 +143,24 @@ const Config = z.object({
   .refine((c) => !c.orchestrator || c.harnesses[c.orchestrator], '`orchestrator` must name one of `harnesses`')
   .refine((c) => c.orchestrator || c.agents.length, 'set `orchestrator`, or list at least one agent')
   .refine((c) => c.agents.every((a) => a.kind !== 'custom' || a.command), 'custom agents need a command')
-  .refine((c) => c.agents.every((a) => !a.profile || c.profiles[a.profile]), '`profile` must name one of `profiles`')
   .refine((c) => c.agents.every((a) => !a.durable || a.command), 'durable agents need a command')
-  .refine((c) => [...Object.values(c.harnesses), ...c.agents].every(kimiHasModel), 'kimi with KIMI_MODEL_API_KEY also needs `env.KIMI_MODEL_NAME`');
+  .refine((c) => [...Object.values(c.harnesses), ...c.agents].every(kimiHasModel), 'kimi with KIMI_MODEL_API_KEY also needs `env.KIMI_MODEL_NAME`')
+  .refine((c) => c.agents.every((a) => !a.profile || c.profiles[a.profile]), 'agent `profile` must reference a profile in `profiles`');
 
 /** `harness` is set by the hub for agents made from a harness; agents listed in `agents` have none. */
 export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean; harness?: string };
 export type BotConfig = z.infer<typeof Config>['bots'][number];
+export type ProfileConfig = z.infer<typeof Profile>;
 export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: AgentConfig[] };
+export const budgetLimits = (cfg: HubConfig): import('./store.ts').RunLimits =>
+  ({ turns: cfg.limits?.turns ?? null, timeMs: cfg.limits?.minutes === undefined ? null : Math.round(cfg.limits.minutes * 60_000), cost: cfg.limits?.cost ?? null });
+
+/** All a profile is to a tool: its id, name and mission. The working style goes into the agent's prompt only. */
+export const profileSummaries = (cfg: HubConfig) =>
+  Object.entries(cfg.profiles).map(([id, p]) => ({ id, name: p.name, mission: p.mission }));
 
 export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string, profile?: string): AgentConfig =>
   ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness, ...(profile ? { profile } : {}) });
-
-/** All a profile is to a tool: its id, name and mission. The rest goes into the agent's prompt only. */
-export const profileSummaries = (cfg: HubConfig) =>
-  Object.entries(cfg.profiles).map(([id, p]) => ({ id, name: p.name, mission: p.mission }));
 
 export function parseConfig(raw: unknown): HubConfig {
   const cfg: HubConfig = Config.parse(raw);

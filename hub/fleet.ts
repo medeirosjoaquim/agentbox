@@ -7,7 +7,7 @@ import { missingKeys } from './secrets.ts';
 import type { Store } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
-/** Add agents spawned in earlier runs to the config. */
+/** Add agents spawned in earlier runs to the config. Reads only: the CLI and the human's MCP client call it beside a running hub. */
 export function restoreSpawned(cfg: HubConfig, store: Store) {
   for (const s of store.spawned()) {
     if (cfg.agents.some((a) => a.name === s.name)) continue;
@@ -16,8 +16,24 @@ export function restoreSpawned(cfg: HubConfig, store: Store) {
       const profile = s.profile && cfg.profiles[s.profile] ? s.profile : undefined;
       if (s.profile && !profile) console.warn(`[hub] ${s.name} has no profile "${s.profile}" any more; it continues without one`);
       cfg.agents.push(agentFromHarness(cfg, s.harness, s.name, s.role, profile));
+    } else {
+      // Without its harness it can never run again, so its work must not wait for it.
+      store.forget(s.name);
+      console.warn(`[hub] ignoring ${s.name}: harness "${s.harness}" is no longer in the config. Its tasks are free for any agent with their role.`);
     }
-    else console.warn(`[hub] ignoring ${s.name}: harness "${s.harness}" is no longer in the config`);
+  }
+}
+
+/**
+ * What the hub does at its start about spawned agents whose harness is gone, after restoreSpawned: they can never run
+ * again, so their work must not wait for it. Only at the start: while the hub runs, a status call must not touch a task
+ * an agent is still working on, even one the config no longer lists.
+ */
+export function forgetMissing(cfg: HubConfig, store: Store) {
+  for (const s of store.spawned()) {
+    if (cfg.agents.some((a) => a.name === s.name) || cfg.harnesses[s.harness]) continue;
+    store.forget(s.name);
+    console.warn(`[hub] forgetting ${s.name}: harness "${s.harness}" is no longer in the config. Its tasks are free for any agent with their role.`);
   }
 }
 
