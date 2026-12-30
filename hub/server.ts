@@ -22,6 +22,10 @@ export type HubDeps = { cfg: HubConfig; store: Store; tokens: Tokens; scheduler:
 /** The tools one agent sees. `me` comes from its token, never from tool input. */
 function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDeps) {
   const mcp = new McpServer({ name: 'hub', version: '0.1.0' });
+  // Every call is a sign of life, so the agent is not shown as suspect while it works through the hub's tools.
+  const register = (mcp.registerTool as (...args: unknown[]) => unknown).bind(mcp);
+  (mcp as { registerTool: unknown }).registerTool = (name: string, spec: unknown, run: (...args: any[]) => unknown, ...rest: unknown[]) =>
+    register(name, spec, (...args: any[]) => { scheduler.touch(me.name); return run(...args); }, ...rest);
 
   mcp.registerTool('list_agents', { description: 'List the agents you can message, with their roles.' }, async () =>
     ok([...cfg.agents.map(({ name, role }) => ({ name, role })), { name: 'human', role: 'owner' }]));

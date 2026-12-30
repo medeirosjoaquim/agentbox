@@ -65,6 +65,8 @@ const Config = z.object({
   }).prefault({}),
   tickMs: z.number().default(500),
   turnTimeoutMs: z.number().default(30 * 60_000),
+  /** A working agent that said nothing this long, with no tool call running, is shown as suspect. It is never stopped for it. */
+  stallMs: z.number().default(5 * 60_000),
   /** How long `msb create` may take for one VM. Pulling a large image is slow: raise it if a creation is cut short. */
   vmCreateTimeoutMs: z.number().default(30 * 60_000),
   /** On Ctrl-C, how long to wait for turns and VM creations before ending them and stopping the VMs. */

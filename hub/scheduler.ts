@@ -9,7 +9,7 @@ import { NOTE_LIMITS, type Message, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[] };
-type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void> };
+type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; lastActivity: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void> };
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -76,7 +76,7 @@ export class Scheduler {
   add(a: AgentConfig) {
     this.store.registerAgent(a.name);
     this.workers.push({
-      cfg: a, token: this.tokens.of(a.name), acp: null, busy: false, idleSince: Date.now(), retryAt: 0, limited: false, output: '', lastError: null, mail: [],
+      cfg: a, token: this.tokens.of(a.name), acp: null, busy: false, idleSince: Date.now(), retryAt: 0, limited: false, output: '', lastError: null, mail: [], lastActivity: 0,
       up: a.runner === 'msb', // just created, or left running by an earlier run
     });
   }
@@ -104,13 +104,28 @@ export class Scheduler {
 
   /** What each agent is doing, for the orchestrator. */
   progress() {
-    return this.workers.map((w) => ({
+    const tasks = new Map(this.workers.map((w) => [w.cfg.name, this.store.currentTask(w.cfg.name)]));
+    return this.workers.map((w) => {
+      const task = tasks.get(w.cfg.name);
+      return {
       name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role,
-      state: w.unmade ? 'waiting for its VM' : w.limited ? 'paused (hourly limit)' : w.busy ? 'working' : w.acp ? 'idle' : 'asleep',
-      task: this.store.currentTask(w.cfg.name)?.id ?? null,
+      // A turn with no word, hub tool call or running tool for stallMs is suspect; elapsed time keeps counting either way.
+      state: w.unmade ? 'waiting for its VM' : w.limited ? 'paused' : w.busy ? (this.stalled(w) ? 'suspect' : 'active')
+        : task?.status === 'waiting' ? 'waiting' : w.acp ? 'idle' : 'sleeping VM',
+      quiet_ms: w.busy ? Date.now() - (w.acp?.lastActivity ?? w.lastActivity) : null,
+      stall_ms: this.cfg.stallMs,
+      task: task?.id ?? null,
       turns_last_hour: this.store.turnsLastHour(w.cfg.name),
       last_error: w.lastError,
-    }));
+      };
+    });
+  }
+  private stalled(w: Worker) { return !w.acp?.toolRunning && Date.now() - (w.acp?.lastActivity ?? w.lastActivity) >= this.cfg.stallMs; }
+  /** The agent called a hub tool, so it is at work. */
+  touch(name: string) {
+    const w = this.workers.find((x) => x.cfg.name === name);
+    if (!w) return;
+    if (w.acp) w.acp.lastActivity = Date.now(); else w.lastActivity = Date.now();
   }
   /** Mail an agent read during its turn goes back to unread if that turn fails. */
   delivered(name: string, ids: number[]) { this.workers.find((w) => w.cfg.name === name)?.mail.push(...ids); }
@@ -185,6 +200,7 @@ export class Scheduler {
       if (!job) { if (!w.busy) this.maybeSleep(w); continue; } // busy: a give-up is reading its VM
       w.busy = true;
       w.cancelled = false;
+      w.lastActivity = Date.now();
       w.mail = job.mail ?? [];
       const endTiming = job.task && this.timeTurn(w, job.task.id);
       w.live = true;
@@ -305,6 +321,7 @@ export class Scheduler {
       gap = false;
     };
     const before = this.store.lastMessageId();
+    acp.lastActivity = Date.now(); // quiet time is counted from the prompt, not from starting the VM
     const reason = await acp.prompt(job.prompt, this.cfg.turnTimeoutMs);
     this.log(w, `turn ended (${reason}) ${tail(oneLine(w.output), 300)}`);
     w.lastError = null;
