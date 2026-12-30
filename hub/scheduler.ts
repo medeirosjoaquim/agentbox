@@ -64,7 +64,8 @@ const zoneTime = (ms: number, tz?: string) => {
 
 /**
  * When the next heartbeat turn of `a` would be due, counting from `now`; null without a `heartbeat`.
- * A due time inside the quiet hours moves to their end. In memory only: nothing is scheduled yet (1/3 of #67).
+ * A due time inside the quiet hours moves to their end. If the end falls in a DST skipped hour,
+ * it moves to the first valid local time after the jump. In memory only: nothing is scheduled yet (1/3 of #67).
  */
 export function nextHeartbeat(a: AgentConfig, now = Date.now()): number | null {
   const h = a.heartbeat;
@@ -76,7 +77,23 @@ export function nextHeartbeat(a: AgentConfig, now = Date.now()): number | null {
     const local = zoneTime(due, h.timezone).minutes;
     // Quiet from `from` up to, not including, `to`; a window that passes midnight wraps.
     const inside = from < to ? local >= from && local < to : local >= from || local < to;
-    if (inside) due += ((to - local + 1440) % 1440) * 60_000;
+    if (inside) {
+      // Compute the end of the quiet window as a local wall-clock time.
+      const endLocal = new Date(due);
+      endLocal.setHours(Math.floor(to / 60), to % 60, 0, 0);
+      // If the end time is invalid (DST skipped), step forward by 1 minute until valid.
+      const endUtc = endLocal.getTime();
+      if (zoneTime(endUtc, h.timezone).minutes !== to) {
+        // The time is invalid; find the first valid time after the jump.
+        let check = endUtc + 60_000;
+        while (zoneTime(check, h.timezone).minutes !== to) {
+          check += 60_000;
+        }
+        due = check;
+      } else {
+        due = endUtc;
+      }
+    }
   }
   return due;
 }
