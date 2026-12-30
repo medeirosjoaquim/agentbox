@@ -60,6 +60,32 @@ CREATE TABLE IF NOT EXISTS claims (
 );
 CREATE INDEX IF NOT EXISTS claims_turn ON claims (recipient, turn);
 
+
+-- Rooms: persistent conversation beside the DMs. Members read and post; messages keep their order by id, so a
+-- reader asks for what came after the last id it saw, across hub restarts. `thread` is the message answered.
+CREATE TABLE IF NOT EXISTS rooms (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS room_members (
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  agent TEXT NOT NULL,
+  PRIMARY KEY (room_id, agent)
+);
+
+CREATE TABLE IF NOT EXISTS room_messages (
+  id INTEGER PRIMARY KEY,
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  author TEXT NOT NULL,
+  thread INTEGER REFERENCES room_messages(id),
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX IF NOT EXISTS room_messages_room ON room_messages (room_id, id);
+
 CREATE TABLE IF NOT EXISTS notes (
   id INTEGER PRIMARY KEY,
   author TEXT NOT NULL,

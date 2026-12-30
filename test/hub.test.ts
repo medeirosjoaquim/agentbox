@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +16,7 @@ import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
 import { buildImage } from '../hub/image.ts';
 import { startServer } from '../hub/server.ts';
+import { Bots, startBotServer } from '../hub/bots.ts';
 import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, removeVm, startVm, stopVm, sweepSecretDirs } from '../hub/agents.ts';
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import type { AgentConfig } from '../hub/config.ts';
@@ -50,12 +51,15 @@ async function hub(overrides = {}) {
   const store = new Store(cfg.db);
   const repo = cfg.repo && new Repo(cfg.repo, store);
   const tokens = new Tokens(cfg.agents.map((a) => a.name));
+  const bots = new Bots();
+  for (const b of cfg.bots) bots.register(b.name, b.role);
   const orch = new Scheduler(cfg, store, tokens, repo);
   const fleet = new Fleet(cfg, store, tokens, orch);
-  const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet, repo });
+  const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet, repo, bots });
+  const botHttp = await startBotServer({ cfg, store, bots });
   orch.start();
-  after(() => { orch.stop(); http.closeAllConnections(); http.close(); });
-  return { cfg, store, tokens, repo, scheduler: orch, fleet };
+  after(() => { orch.stop(); http.closeAllConnections(); http.close(); botHttp.closeAllConnections(); botHttp.close(); });
+  return { cfg, store, tokens, repo, scheduler: orch, fleet, bots, botHttp };
 }
 async function until(cond: () => boolean) {
   const end = Date.now() + 20_000;
@@ -67,6 +71,12 @@ async function until(cond: () => boolean) {
 async function client(p: number, token: string) {
   const c = new Client({ name: 't', version: '0' });
   await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${p}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+  return c;
+}
+/** A bot connects to the loopback bot endpoint with its token. */
+async function botClient(p: number, token: string) {
+  const c = new Client({ name: 'bot', version: '0' });
+  await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${p}/bots`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
   return c;
 }
 
@@ -809,6 +819,82 @@ test('auth, per-agent tools and message limits', async () => {
   store.claim('coder', 'coder');
   await refused(coder, 'send_message', { to: 'reviewer', body: 'hi' });
   await coder.close(); await lead.close();
+});
+
+test('a service bot subscribes over the loopback endpoint, receives a request and replies in-thread linked to the task', async () => {
+  const { cfg, store, tokens, bots, botHttp } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const task = store.createTask({ title: 'build', spec: 's', role: 'coder', createdBy: 'human' });
+  store.claim('coder', 'coder');
+
+  // The request: coder messages the bot on its task. Bots are a valid recipient.
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const asked = await coder.callTool({ name: 'send_message', arguments: { to: 'reporter', body: 'please report' } });
+  assert.equal(asked.isError, undefined);
+  const askId = Number((asked.content as { text: string }[])[0]!.text.match(/message (\d+)/)![1]);
+
+  // A bot connects with its token and reads its inbox.
+  const token = bots.get('reporter')!.token;
+  const bot = await botClient((botHttp.address() as AddressInfo).port, token);
+  const inbox = await bot.callTool({ name: 'subscribe', arguments: {} });
+  assert.equal(inbox.isError, undefined);
+  const mail = JSON.parse((inbox.content as { text: string }[])[0]!.text);
+  assert.equal(mail.length, 1);
+  assert.equal(mail[0].id, askId);
+  assert.equal(mail[0].from, 'coder');
+  assert.equal(mail[0].task_id, task);
+
+  // The bot replies in-thread: reply_to names the request, so the reply is linked to the task.
+  const reply = await bot.callTool({ name: 'reply', arguments: { to: 'coder', body: 'RESULT', reply_to: mail[0].id } });
+  assert.equal(reply.isError, undefined);
+  const sent = Number((reply.content as { text: string }[])[0]!.text.match(/message (\d+)/)![1]);
+  const stored = store.message(sent)!;
+  assert.equal(stored.sender, 'reporter');
+  assert.equal(stored.recipient, 'coder');
+  assert.equal(stored.task_id, task);
+  assert.equal(stored.reply_to, mail[0].id);
+
+  // Agents can list the bot as a bot.
+  const listed = JSON.parse(((await coder.callTool({ name: 'list_agents', arguments: {} })).content as { text: string }[])[0]!.text);
+  assert.ok(listed.some((a: { name: string; bot?: boolean }) => a.name === 'reporter' && a.bot === true));
+  await bot.close(); await coder.close();
+});
+
+test('a bot subscribing to one room leaves mail in another room unread', async () => {
+  const { cfg, store, bots, botHttp } = await hub({ bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const roomA = store.createTask({ title: 'a', spec: 's', role: 'coder', createdBy: 'human' });
+  const roomB = store.createTask({ title: 'b', spec: 's', role: 'coder', createdBy: 'human' });
+  // One request in each room, addressed to the bot.
+  store.send({ from: 'human', to: 'reporter', body: 'A', taskId: roomA });
+  store.send({ from: 'human', to: 'reporter', body: 'B', taskId: roomB });
+
+  const token = bots.get('reporter')!.token;
+  const bot = await botClient((botHttp.address() as AddressInfo).port, token);
+  // Subscribe to room A only.
+  const inbox = await bot.callTool({ name: 'subscribe', arguments: { task_id: roomA } });
+  const mail = JSON.parse((inbox.content as { text: string }[])[0]!.text);
+  assert.equal(mail.length, 1);
+  assert.equal(mail[0].body, 'A');
+  assert.equal(mail[0].task_id, roomA);
+
+  // Room B is still unread: a second subscribe without task_id returns it.
+  const rest = await bot.callTool({ name: 'subscribe', arguments: {} });
+  const restMail = JSON.parse((rest.content as { text: string }[])[0]!.text);
+  assert.equal(restMail.length, 1);
+  assert.equal(restMail[0].body, 'B');
+  assert.equal(restMail[0].task_id, roomB);
+  await bot.close();
+});
+
+test('bot tokens are written next to the database with mode 0600', async () => {
+  const { cfg, store, bots } = await hub({ bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const dir = join(cfg.db, '..', 'bot-tokens');
+  const paths = bots.writeTokens(dir);
+  assert.equal(paths.length, 1);
+  const token = readFileSync(paths[0]!, 'utf8').trim();
+  assert.equal(token, bots.get('reporter')!.token);
+  // Mode 0600: owner read/write only.
+  assert.equal(statSync(paths[0]!).mode & 0o777, 0o600);
+  store.close();
 });
 
 test('an idle agent can send only so many messages per hour; the human still can', async () => {
@@ -2735,6 +2821,66 @@ test('the human answers by message id from the CLI and the MCP client; without i
   await until(() => store.task(a)!.status === 'done');
   assert.equal(store.task(a)!.summary, 'answered');
 });
+
+// --- Rooms: findings and corrections shared without the lead, kept across restarts ---
+
+test('three workers share a finding in a room and thread a correction without the lead; a late joiner reads it all after a restart', async () => {
+  const { store, cfg, tokens, scheduler } = await hub(); // there is no lead here at all, so nobody relays
+  const work = (spec: string, role: string) => store.createTask({ title: 'room', spec, role, createdBy: 'human' });
+  // The maker names a first member; both are in from the start.
+  const finding = work('ROOM-OPEN findings coder,reviewer login breaks on an empty email|it only fails on the second try', 'coder');
+  await until(() => store.task(finding)!.status === 'done');
+  assert.equal(store.task(finding)!.summary, 'posted');
+  assert.deepEqual(store.room('findings')!.members, ['coder', 'reviewer']);
+  // A correction goes under the finding it is about, by the other member, with nobody relaying it.
+  const fix = work('ROOM-THREAD findings only when the field is missing altogether', 'reviewer');
+  await until(() => store.task(fix)!.status === 'done');
+  const [first, detail, correction] = store.history('findings', 'coder');
+  assert.deepEqual([first, detail, correction].map((m) => [m.author, m.thread, m.body]), [
+    ['coder', null, 'login breaks on an empty email'], ['coder', null, 'it only fails on the second try'],
+    ['reviewer', first.id, 'only when the field is missing altogether'],
+  ]);
+  assert.deepEqual(store.roomsOf('planner'), []);
+
+  // Who is not in the room neither reads nor posts, and a thread must be a message of that room.
+  const outsider = await client(cfg.port, tokens.of('planner'));
+  const text = async (name: string, args: Record<string, unknown>) => ((await outsider.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
+  assert.equal(await text('room_history', { room: 'findings' }), 'You are not a member of room "findings".');
+  assert.equal(await text('room_post', { room: 'findings', body: 'me too' }), 'You are not a member of room "findings".');
+  assert.equal(await text('room_post', { room: 'nope', body: 'x' }), 'You are not a member of room "nope".');
+  await outsider.close();
+  assert.throws(() => store.post('findings', 'planner', 'me too'), /not a member/);
+  assert.throws(() => store.post('findings', 'coder', 'x', 9999), /Message 9999 is not in room/);
+  assert.throws(() => store.post('findings', 'coder', '  '), /empty message/);
+  assert.throws(() => store.createRoom('findings', ['coder'], 'coder'), /Room "findings" exists/);
+  assert.equal(store.history('findings', 'coder').length, 3); // reading took nothing away
+
+  // The hub restarts. A late joiner comes in, and reads the whole room from the start, page by page.
+  await scheduler.stop();
+  const again = await hub({ db: cfg.db });
+  const late = again.store.createTask({ title: 'catch up', spec: 'ROOM-READ findings', role: 'planner', createdBy: 'human' });
+  await until(() => again.store.task(late)!.status === 'done');
+  assert.deepEqual(JSON.parse(again.store.task(late)!.summary!), [
+    ['coder', null, 'login breaks on an empty email'], ['coder', null, 'it only fails on the second try'],
+    ['reviewer', first.id, 'only when the field is missing altogether'],
+  ]);
+  assert.deepEqual(again.store.room('findings')!.members, ['coder', 'reviewer', 'planner']);
+  const late_ = again.store.post('findings', 'coder', 'late thought', first.id); // an id from before the restart still threads
+  assert.equal(again.store.room('findings')!.members.includes('planner'), true);
+
+  // Leaving is at once, and for good: no reading, no posting, and no way back except joining again.
+  again.store.leaveRoom('findings', 'reviewer');
+  assert.throws(() => again.store.history('findings', 'reviewer'), /not a member/);
+  assert.throws(() => again.store.post('findings', 'reviewer', 'still here?'), /not a member/);
+  again.store.joinRoom('findings', 'reviewer');
+  assert.equal(again.store.history('findings', 'reviewer').length, 4);
+
+  // Pages: nothing after the last id read, and a reader that asks again from the start sees the same, once each.
+  const page = again.store.history('findings', 'coder', 0, 2);
+  assert.deepEqual(page.map((m) => m.id), [first.id, detail.id]);
+  assert.deepEqual(again.store.history('findings', 'coder', detail.id).map((m) => m.id), [correction.id, late_]);
+  assert.deepEqual(again.store.history('findings', 'coder', late_), []); // up to date: nothing is repeated
+  assert.equal(again.store.history('findings', 'coder').filter((m) => m.id === first.id).length, 1);
 
 // --- Urgent updates: steered into a long turn where the harness supports it (issue #109) ---
 
