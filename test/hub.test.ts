@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { parseConfig } from '../hub/config.ts';
+import { agentFromHarness, parseConfig } from '../hub/config.ts';
 import { Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
@@ -2119,4 +2119,68 @@ test('the human answers by message id from the CLI and the MCP client; without i
   assert.equal(answer.stdout, '');
   await until(() => store.task(a)!.status === 'done');
   assert.equal(store.task(a)!.summary, 'answered');
+});
+
+// --- profiles (hub/config.ts, hub/scheduler.ts): named at config load, in the first prompt of a new session only ---
+const PROFILE_HELP = (where: string, id: string) => `${where} names profile "${id}", which is not under "profiles". Remove "profile" there or add it to "profiles".`;
+
+test('an agent or harness that names a profile that does not exist is refused at config load, one line per problem', async () => {
+  assert.throws(() => parseConfig({ ...led, agents: [agent('coder', { profile: 'ghost' })] }),
+    (e: Error) => e.message === `Invalid config:\n  : ${PROFILE_HELP('agent "coder"', 'ghost')}`);
+  const two = parseConfig.bind(null, { ...led, agents: [agent('coder', { profile: 'ghost' })],
+    harnesses: { ...led.harnesses, bold: { ...led.harnesses.fake, profile: 'ghost' }, quick: { ...led.harnesses.fake, profile: 'vivid' } } });
+  assert.throws(two, (e: Error) => e.message === `Invalid config:\n  : ${PROFILE_HELP('agent "coder"', 'ghost')}\n  : ${PROFILE_HELP('harness "bold"', 'ghost')}\n  : ${PROFILE_HELP('harness "quick"', 'vivid')}`);
+  // The hub and the CLI say the same and do nothing else.
+  const dir = mkdtempSync(join(tmpdir(), 'profiles-'));
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ ...led, db: 'hub.db', agents: [agent('coder', { profile: 'ghost' })] }));
+  const run = hubProcess(dir, process.env.PATH!);
+  await exitsSoon(run);
+  await until(() => run.stderr().endsWith('\n'));
+  assert.equal(run.code(), 1);
+  assert.ok(run.stderr().includes(PROFILE_HELP('agent "coder"', 'ghost')), run.stderr());
+  assert.equal(existsSync(join(dir, 'hub.db')), false); // nothing was opened
+  const cli = spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'status'],
+    { env: { ...process.env as Record<string, string>, HUB_CONFIG: join(dir, 'hub.config.json') }, encoding: 'utf8' });
+  assert.equal(cli.status, 1);
+  assert.ok(cli.stderr.includes(PROFILE_HELP('agent "coder"', 'ghost')), cli.stderr);
+  // Existing configurations work unchanged, and a harness's profile is what a spawned agent gets.
+  const cfg = parseConfig({ ...led, profiles: { cautious: { name: 'Cautious maintainer', mission: 'change little' } },
+    harnesses: { ...led.harnesses, slow: { ...led.harnesses.fake, profile: 'cautious' } } });
+  assert.deepEqual(cfg.profiles.cautious, { name: 'Cautious maintainer', mission: 'change little', working_style: '', communication: '', expertise: [] });
+  assert.equal(cfg.agents.find((a) => a.name === 'coder')?.profile, undefined);
+  assert.equal(agentFromHarness(cfg, 'slow', 'coder-9', 'coder').profile, 'cautious');
+});
+
+test('a profile is in the first prompt of a new session only: a changed one applies to the next new task, which never continues an earlier session', async () => {
+  const db = join(mkdtempSync(join(tmpdir(), 'profiles-')), 'hub.db');
+  const conf = (v: number) => ({ ...led, port: port++, db, tickMs: 20, agents: [agent('coder', { profile: 'cautious' })],
+    profiles: { cautious: { name: 'Cautious maintainer', mission: `PROFILEV${v}: change as little as possible`, working_style: 'tests first' } } });
+  const start = async (raw: object) => {
+    const cfg = parseConfig(raw);
+    const store = new Store(cfg.db);
+    const tokens = new Tokens(cfg.agents.map((a) => a.name));
+    const orch = new Scheduler(cfg, store, tokens);
+    const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet: new Fleet(cfg, store, tokens, orch) });
+    orch.start();
+    after(() => { void orch.stop(); http.closeAllConnections(); http.close(); });
+    return { store, stop: async () => { await orch.stop(); http.closeAllConnections(); http.close(); store.close(); } };
+  };
+  const first = await start(conf(1));
+  const a = first.store.createTask({ title: 'PROFILE ask', spec: 'spec', role: 'coder', createdBy: 'human' });
+  await until(() => toHuman(first.store).some(([, b]) => b === 'asking: new PROFILEV1'))
+  assert.equal(first.store.task(a)!.status, 'waiting');
+  await first.stop();
+  // The profile changed. The waiting task goes on in the session it started: nothing of the new profile reaches it.
+  const second = await start(conf(2));
+  second.store.send({ from: 'human', to: 'coder', body: 'go on', taskId: a, replyTo: 1 }); // the answer to what the task waits for
+  await until(() => second.store.task(a)!.status === 'done')
+  assert.equal(second.store.task(a)!.summary, 'load none');
+  // The next tasks start new sessions, with the profile as it is now.
+  const b = second.store.createTask({ title: 'PROFILE check', spec: 'check', role: 'coder', createdBy: 'human' });
+  await until(() => second.store.task(b)!.status === 'done');
+  assert.equal(second.store.task(b)!.summary, 'new PROFILEV2');
+  const c = second.store.createTask({ title: 'PROFILE check again', spec: 'check', role: 'coder', createdBy: 'human' });
+  await until(() => second.store.task(c)!.status === 'done');
+  assert.equal(second.store.task(c)!.summary, 'new PROFILEV2'); // a new session again, not the one of task b
+  await second.stop();
 });
