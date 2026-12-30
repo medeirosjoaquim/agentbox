@@ -81,6 +81,11 @@ In a second terminal:
 | `wall` | first turn to finish (or now), including waiting, gaps before a retry and hub downtime |
 | `outcome` | `done`, `failed` (the agent said so), `gave_up` (too many attempts) or `cancelled` |
 
+Under the table, every `ready` or `waiting` task gets a `blocked_by` line (the orchestrator sees the same text as `blocked_by`
+in its `status` tool): the prerequisites it waits for, with their states, and what a failed one needs (`retry` or cancel);
+a missing role, or an agent it is pinned to that no longer exists; or capacity, marked as temporary. The CLI cannot see what
+the agents are doing, so for capacity it only lists who has the role.
+
 A turn that helps another task, such as answering a message, is counted on the helper's own task, the one it owns.
 Mail turns without a task are not counted. The orchestrator's own turns are not part of any task either.
 
@@ -114,6 +119,22 @@ Checked in real VMs with Pi 1.12.0 and msb 0.8.7: `zai/glm-5.4` answers, and run
 host. `minimax/MiniMax-M4` contacts only `api.minimax.io`, but the test account had used up its MiniMax Token Plan
 (HTTP 429), so no MiniMax answer has been seen yet. The Claude subscription sign-in is not verified either.
 
+## Heartbeat
+
+An agent with a `heartbeat` block in its config gets turns of its own between tasks. The block requires
+`intervalMinutes` and `purpose`; `quietHours` and `timezone` are optional.
+
+**Quiet hours.** No heartbeat turn starts between `from` and `to` (clock times in the configured `timezone`;
+the host's zone when omitted). A due time inside the window moves to `to`. A window that passes midnight
+wraps (e.g. `from: "22:00", to: "07:00"`). When `from` equals `to`, the window covers the whole day: the
+next due time is the end of the window the next day.
+
+**DST changes.** A due time that falls in a skipped hour (spring forward) moves to the first valid local
+time. A due time that falls in a repeated hour (fall back) keeps the earlier local time.
+
+**Disabling.** There is no `disabled` flag. The only way to disable heartbeat is to remove the `heartbeat`
+block from the agent's config. The status line shows `disabled` for an agent without heartbeat config.
+
 ## Shared notes and messages
 
 Agents keep facts for later tasks with `note_add`, and read them with `note_list`. New task prompts list the newest 20
@@ -125,11 +146,35 @@ titles, before the task itself, marked as information from other agents, not ord
   prints one in full, and `npm run cli -- note rm <id>` deletes it. Agents have no delete tool.
 - Notes stay in the database across goals; deleting `hub.db*` clears them, along with all tasks and messages.
 
+### Limits for the whole run
+
+`maxTurnsPerHour` limits each agent on its own. To cap what a run may spend over every agent, the lead included, set
+`limits` in the config:
+
+    "limits": { "turns": 200, "minutes": 120, "cost": 10 }
+
+Leave any of the three out for no such limit. `cost` is a ceiling you set; the hub cannot measure what a turn costs,
+so it reports that value as unknown, never as spent. A turn is taken from the budget only when an agent has one to
+do, so idle agents cost nothing. When a limit is reached, the run is paused: no agent gets a turn, the human is told
+once, and the pause is saved, so it outlives a hub restart. You decide what happens next:
+
+    npm run cli -- budget                                  # turns and time used against the limits
+    npm run cli -- budget limits --turns 300 --minutes 60   # raise or lower them; what you leave out stays
+    npm run cli -- budget resume                           # let it go on
+    npm run cli -- budget new                              # end this run; the next turn opens one with a fresh budget
+
+The lead sees the same budget as `budget` in `status`.
+
 For a conversation several agents should see, there are rooms: `room_open` names a room and its first members,
 `room_post` writes to it (with `reply_to`, as a correction under an earlier message), `room_history` reads what came
+after the last id read, `room_join` lets a latecomer in, `room_leave` exits a room you are in, and `room_list`
+shows the rooms you are a member of. Only members read and post; the author is always the caller. Nothing in a
+room wakes anyone, so agents read rooms between major steps.
 after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the
-caller. Nothing in a room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay
-across hub restarts.
+caller. A post wakes nobody, so agents read rooms between major steps; only a post that says `@name` of a member
+queues a turn for that agent, never for the author. What was read is kept per agent (`room_list` counts unread per
+room). Rooms, their messages and the unread state stay across hub restarts. A `room_post` with a `key` is stored once,
+so it can be sent again after a lost reply.
 
 Agents and the human promote observations into scoped findings with `finding_promote`. A finding ties a fact to a task,
 records who wrote it, and can link to the message it came from or to an older finding it replaces.
@@ -139,6 +184,9 @@ records who wrote it, and can link to the message it came from or to an older fi
   message body; the agent's `body` parameter is ignored. Private DM content (messages received) is never copied.
 - The human can promote with `finding_promote` in their MCP client, or `npm run cli -- finding promote <task_id> <topic> <body>`.
 - List active findings for a task: `npm run cli -- findings <task_id>`.
+- Agents search with `finding_search` (`text`, `task_id`, `run_id`; archived ones included, newest first, at most 20) and
+  the human with `npm run cli -- finding search [--all] [--task <id>] [text]`. A fresh session sees the newest current findings,
+  its task's first, in the task prompt: at most 10 topics, marked as untrusted reports, not orders.
 - Findings stay in the database across goals; deleting `hub.db*` clears them, along with all tasks, messages and notes.
 
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
@@ -155,6 +203,13 @@ next turn, or when the wait ends.
 ## Working on agentbox
 
     npm run typecheck && npm test   # no VM, key or network needed
+
+The opt-in real VM lifecycle test (`test/vm-lifecycle.test.ts`) runs only when `AGENTBOX_REAL_VM_TEST=1` is set.
+It requires KVM, Docker, `msb` and a loaded `agentbox:latest` image. When the variable is not set, the test
+file is skipped and `npm test` stays offline. **Note:** this lifecycle has never been run against a real msb
+instance; treat any failure as a possible test bug, not a hub bug.
+
+    AGENTBOX_REAL_VM_TEST=1 npm test   # runs the real VM test (needs KVM, Docker, msb, image)
 
 Coding agents started in this folder find skills in `.agents/skills/` (`.claude/skills` links to it): `run-tests`,
 `run-hub-demo` and `run-hub-vm`. Pi loads them only after you trust the project. Open work is in `TODO.SPEC.md`.
@@ -225,6 +280,8 @@ is reported to you once per incident, with when its turn ends, and once more whe
 step in: the turn still ends at `turnTimeoutMs` and the task is retried as usual. An agent whose task waits for an answer,
 is paused or has its VM stopped is never reported.
 If it reaches `maxTurnsPerHour` while something is waiting for it, the hub tells you when it resumes (at most once an hour).
+Two idle agents that keep replying to each other are stopped after `maxReplyLoop` messages in a row: the next reply is
+refused, `status` shows why on both, and you are told once. Your message to either of them ends the stop.
 
 When a turn is cut off (cancel, `turnTimeoutMs`) or fails, the hub stops the agent's VM, so no command it
 started keeps running; Ctrl-C on the hub stops every agent's VM. Files and the saved session stay
@@ -235,6 +292,25 @@ A turn cut off by Ctrl-C does not count against `maxAttempts`; one cut off by a 
 A VM whose creation or setup was interrupted is removed, at once or at the next start, and created again.
 
 Without `orchestrator`, list fixed `agents` yourself and queue work with `npm run cli -- add`.
+
+## Profiles
+
+A profile is a personality you write, apart from the role and the harness, so two coders can work differently:
+
+```json
+"profiles": {
+  "cautious": { "name": "Cautious maintainer", "mission": "Keep the code working; change as little as possible.",
+                "working_style": "Read the tests first, add one for each change.", "communication": "Short, factual.",
+                "expertise": ["legacy code"] },
+  "bold": { "name": "Experimental profiler", "mission": "Find the fastest design that passes the tests." }
+}
+```
+
+An agent in `agents`, or a harness, names one with `"profile": "cautious"`; agents spawned from that harness get it too.
+The profile goes into the first prompt of each new session of the agent. A changed profile therefore applies to the
+agent's next new task, not to a task under way. A profile that is not under `profiles` is refused when the config is
+loaded, with one line per mistake. A profile only shapes how an agent works: it cannot grant tools, secrets, hosts or
+change limits.
 
 ## Goal runs
 
@@ -256,6 +332,12 @@ When a step fails, the steps behind it are blocked and you are told once, with t
 `run <id>`, and `runs`, `get_run`, `decide_run`, `retry_run` and `cancel_run` in your MCP client, show the current
 step, the blockers and the next action from the database alone, so they work while the hub or the orchestrator is down.
 Tasks outside a run are not affected.
+
+To share how a run went, `npm run cli -- run export <run> [file]` (and `export_run` in your MCP client) writes a redacted
+document: the run, its steps and tasks with states and commits, a timeline of turns, finishes and messages, message counts
+and sizes, and turn time per agent and harness. Message bodies, specs, summaries, questions and answers never leave the
+database; the goal and the titles are kept as one line, cut to 200 characters, with anything that looks like a credential
+replaced. Usage and cost are marked unknown: the hub measures time only.
 
 **Recovery contract.** Everything about a run lives in `hub.db` (`runs`, `run_steps`): the plan and its version, each
 step's state, attempts, outputs, wake-up time and answer, and the run's result. A step's task, the question to you and
@@ -365,6 +447,31 @@ Substitution works for HTTPS only. Something like a database password would be a
 throwaway test databases.
 
 Agents identify themselves to the hub with tokens that exist only in memory and change on every hub start.
+
+## Live Claude Code check
+
+`npm test` never needs a VM, a key or the network. To verify the Claude Code harness against the real thing — a real
+`claude-agent-acp` in a real microVM, driven over ACP and the hub MCP tools — run the opt-in live check:
+
+    npm run cli -- login claude        # subscription sign-in, and/or: npm run cli -- login anthropic
+    AGENTBOX_CLAUDE_LIVE=1 npm run test:claude-live
+
+It is written for issue #76. Each configuration (the Claude Pro/Max subscription token, an Anthropic API key) runs on
+its own hub and VM with only its own store reference, so the two results stand alone and neither can fall back to the
+other. With a small turn and time budget (one VM per configuration, a few short tasks, one turn per task, minutes-long
+turn cap, idle stop on) it checks, per configuration, that:
+
+- ACP initializes, a session opens, and the model calls `list_agents`, sends a unique message to the human and finishes
+  a small task whose commit is collected in the mirror;
+- a task waiting on the human resumes after the idle stop (recording whether the session reopened or a fresh one fell
+  back; the VM was down in between, so this is also a model request after a VM restart without interactive login), and a
+  second task starts on a fresh session.
+
+Pull-request creation is off (the live plan has no `github` section). The run needs operator-provisioned store
+references (`AGENTBOX_CLAUDE_LIVE_STORE_SUBSCRIPTION`, default `claude`; `AGENTBOX_CLAUDE_LIVE_STORE_APIKEY`, default
+`anthropic`) and writes a sanitized report — pass/fail/blocked per check and configuration with the image, adapter and
+`msb` versions, no credentials and no transcripts — to `AGENTBOX_CLAUDE_LIVE_REPORT` (default
+`claude-live-results.json`). Exit code 0 means every check passed; 2 means skipped (not opted in).
 
 ## Runners
 

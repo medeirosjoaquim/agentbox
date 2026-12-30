@@ -76,10 +76,16 @@ function toolsFor(me: BotInfo, { cfg, store, bots }: BotDeps) {
 
   mcp.registerTool('subscribe', {
     description: 'Read your unread messages, oldest first. Set task_id to subscribe to one room (that task only); ' +
-      'omit it for everything addressed to you. Each message has an id, which reply_to of reply names.',
+      'omit it for everything addressed to you. Each message has an id, which reply_to of reply names. ' +
+      'Uses a durable cursor: on reconnection, you resume from where you left off.',
     inputSchema: { task_id: z.number().int().optional() },
   }, async ({ task_id }) => {
     const mail = task_id !== undefined ? store.takeUnreadForTask(me.name, task_id) : store.takeUnread(me.name);
+    // Update cursor to the last message ID we've seen
+    if (task_id !== undefined && mail.length > 0) {
+      const lastId = Math.max(...mail.map(m => m.id));
+      store.updateBotCursor(me.name, task_id, lastId);
+    }
     return mail.length ? ok(mail.map(({ id, sender, task_id, body, reply_to }) => ({ id, from: sender, task_id, body, reply_to }))) : ok('No new messages.');
   });
 
@@ -109,6 +115,15 @@ function toolsFor(me: BotInfo, { cfg, store, bots }: BotDeps) {
 
   mcp.registerTool('list_agents', { description: 'List the agents and bots you can message, with their roles.' }, async () =>
     ok([...cfg.agents.map(({ name, role }) => ({ name, role })), ...bots.list().map(({ name, role }) => ({ name, role, bot: true })), { name: 'human', role: 'owner' }]));
+
+  mcp.registerTool('acknowledge', {
+    description: 'Commit that you have processed messages up to a given ID in a task. ' +
+      'On reconnection, you will resume from this cursor. Use after processing messages.',
+    inputSchema: { task_id: z.number().int(), message_id: z.number().int() },
+  }, async ({ task_id, message_id }) => {
+    store.updateBotCursor(me.name, task_id, message_id);
+    return ok(`Cursor updated: bot "${me.name}" has processed up to message ${message_id} in task ${task_id}.`);
+  });
 
   return mcp;
 }
