@@ -20,6 +20,11 @@ export type Message = {
 export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms'>;
 
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
+export type Room = { id: number; name: string; created_by: string; members: string[] };
+export type RoomMessage = { id: number; room_id: number; author: string; thread: number | null; body: string; created_at: number };
+/** page bounds one read of a room: the rest comes with `since` set to the last id read. body bounds one message. */
+export const ROOM_LIMITS = { page: 50, body: 4000 };
+
 export type Finding = {
   id: number; author: string; task_id: number | null; topic: string; body: string;
   evidence_ref: string | null; supersedes: number | null; created_at: number; archived_at: number | null;
@@ -340,6 +345,48 @@ export class Store {
   /** Human only: the CLI calls this; no agent tool does. */
   deleteNote(id: number) { return Number(this.run('DELETE FROM notes WHERE id = ?', id).changes) > 0; }
 
+  // --- rooms ---
+  /** A named room with its first members. The maker is a member too. Names are unique, members are not empty. */
+  createRoom(name: string, members: string[], by: string): number {
+    return this.tx(() => {
+      if (this.get('SELECT 1 FROM rooms WHERE name = ?', name)) throw new Error(`Room "${name}" exists.`);
+      const id = Number(this.run('INSERT INTO rooms (name, created_by) VALUES (?, ?)', name, by).lastInsertRowid);
+      for (const m of new Set([by, ...members])) this.run('INSERT OR IGNORE INTO room_members VALUES (?, ?)', id, m);
+      return id;
+    });
+  }
+  room(name: string): Room | undefined {
+    const r = this.get<Omit<Room, 'members'>>('SELECT * FROM rooms WHERE name = ?', name);
+    return r && { ...r, members: this.all<{ agent: string }>('SELECT agent FROM room_members WHERE room_id = ? ORDER BY rowid', r.id).map((m) => m.agent) };
+  }
+  /** The rooms an agent is a member of. */
+  roomsOf(agent: string) { return this.all<{ name: string }>('SELECT r.name FROM rooms r JOIN room_members m ON m.room_id = r.id WHERE m.agent = ? ORDER BY r.id', agent).map((r) => r.name); }
+  isMember(name: string, agent: string) {
+    return !!this.get('SELECT 1 FROM room_members m JOIN rooms r ON r.id = m.room_id WHERE r.name = ? AND m.agent = ?', name, agent);
+  }
+  /** Membership changes take effect at once: a member who left reads nothing more and can post nothing. */
+  joinRoom(name: string, agent: string) { this.run('INSERT OR IGNORE INTO room_members SELECT id, ? FROM rooms WHERE name = ?', agent, name); }
+  leaveRoom(name: string, agent: string) { this.run('DELETE FROM room_members WHERE agent = ? AND room_id = (SELECT id FROM rooms WHERE name = ?)', agent, name); }
+  /** Post to a room as one of its members. `thread` names the message in the room this answers. Returns the message id. */
+  post(name: string, author: string, body: string, thread: number | null = null): number {
+    if (!body.trim()) throw new Error('An empty message.');
+    if (body.length > ROOM_LIMITS.body) throw new Error(`A message is at most ${ROOM_LIMITS.body} characters.`);
+    return this.tx(() => {
+      if (!this.isMember(name, author)) throw new Error(`You are not a member of room "${name}".`);
+      if (thread !== null && !this.get('SELECT 1 FROM room_messages WHERE id = ? AND room_id = (SELECT id FROM rooms WHERE name = ?)', thread, name)) throw new Error(`Message ${thread} is not in room "${name}".`);
+      return Number(this.run('INSERT INTO room_messages (room_id, author, thread, body) VALUES ((SELECT id FROM rooms WHERE name = ?), ?, ?, ?)', name, author, thread, body).lastInsertRowid);
+    });
+  }
+  /**
+   * What was posted after message `since`, oldest first, at most one page: read again with the last id to go on.
+   * Reading takes nothing away, so the same `since` gives the same messages, and none is delivered twice.
+   */
+  history(name: string, reader: string, since = 0, limit = ROOM_LIMITS.page): RoomMessage[] {
+    if (!this.isMember(name, reader)) throw new Error(`You are not a member of room "${name}".`);
+    return this.all<RoomMessage>('SELECT * FROM room_messages WHERE room_id = (SELECT id FROM rooms WHERE name = ?) AND id > ? ORDER BY id LIMIT ?', name, since, limit);
+  }
+
+
   // --- findings ---
   /**
    * Promote a finding. `author` is always the token owner (never from tool input).
@@ -406,6 +453,16 @@ export class Store {
       const now = Date.now();
       const mail = this.all<Message>(`UPDATE messages SET read_at = unixepoch(), delivered_ms = CASE WHEN urgent = 1 THEN ? ELSE delivered_ms END
         WHERE recipient = ? AND read_at IS NULL RETURNING *`, now, to)
+        .sort((a, b) => a.id - b.id);
+      then?.(mail);
+      return mail;
+    });
+  }
+  /** Take only the unread messages of one room (task). Other rooms stay unread. */
+  takeUnreadForTask(to: string, taskId: number, then?: (mail: Message[]) => void) {
+    return this.tx(() => {
+      const mail = this.all<Message>(
+        'UPDATE messages SET read_at = unixepoch() WHERE recipient = ? AND read_at IS NULL AND task_id = ? RETURNING *', to, taskId)
         .sort((a, b) => a.id - b.id);
       then?.(mail);
       return mail;

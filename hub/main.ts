@@ -1,4 +1,5 @@
 import { ensureVm, sweepSecretDirs } from './agents.ts';
+import { Bots, startBotServer } from './bots.ts';
 import { CONFIG_PATH, loadConfig } from './config.ts';
 import { Fleet, restoreSpawned } from './fleet.ts';
 import { Repo } from './repo.ts';
@@ -7,6 +8,7 @@ import { keyUsers, missingKeys } from './secrets.ts';
 import { startServer } from './server.ts';
 import { Store } from './store.ts';
 import { Tokens } from './tokens.ts';
+import { dirname } from 'node:path';
 
 const cfg = loadConfig(CONFIG_PATH);
 const store = new Store(cfg.db);
@@ -20,17 +22,24 @@ const noKeys = (missing: string[]): never => {
 const missing = missingKeys(keyUsers(cfg), store.storedSecrets());
 if (missing.length) noKeys(missing);
 const tokens = new Tokens(cfg.agents.map((a) => a.name));
+const bots = new Bots();
+for (const b of cfg.bots) bots.register(b.name, b.role);
+// Bot tokens are loopback-only credentials; write them next to the database with mode 0600 so a script can
+// authenticate, instead of printing secrets to a log.
+bots.writeTokens(dirname(cfg.db));
 const repo = cfg.repo && new Repo(cfg.repo, store);
 const scheduler = new Scheduler(cfg, store, tokens, repo);
 const fleet = new Fleet(cfg, store, tokens, scheduler);
 
 // Listens before any VM work, so a port in use ends the hub with nothing to clean up. No agent has a turn yet.
-const http = await startServer({ cfg, store, tokens, scheduler, fleet, repo }).catch((e: NodeJS.ErrnoException) => {
+const http = await startServer({ cfg, store, tokens, scheduler, fleet, repo, bots }).catch((e: NodeJS.ErrnoException) => {
   console.error(e.code === 'EADDRINUSE'
     ? `Port ${cfg.port} is in use. Is a hub already running? If not, set another "port" in the config.`
     : `Could not listen on port ${cfg.port}: ${e.message}`);
   process.exit(1);
 });
+// The bot endpoint is loopback-only and shares the hub's process; it never takes a port from the config.
+const botHttp = await startBotServer({ cfg, store, bots });
 await sweepSecretDirs();
 
 let stopping = false;
@@ -44,6 +53,8 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     stopping = true;
     http.closeAllConnections();
     http.close();
+    botHttp.closeAllConnections();
+    botHttp.close();
     // Ends turns at once, lets VM creation finish or clean up (for a limited time), then stops the VMs.
     // A second signal ends the hub at once.
     void scheduler.stop(Promise.allSettled([created, fleet.settled()])).finally(() => process.exit(0));

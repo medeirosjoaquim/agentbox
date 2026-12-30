@@ -63,7 +63,30 @@ async function steps() {
 }
 
 async function act(prompt: string) {
-  if (prompt.includes('STEPS')) return void await steps();
+  const OPEN = /^ROOM-OPEN (\S+) (\S+) (.*)$/m.exec(prompt), OTHER = /^ROOM-(THREAD|READ) (\S+) ?(.*)$/m.exec(prompt);
+  if (OPEN || OTHER) {
+    // OPEN names the first members in its second word; the others have only the room and the text.
+    const [what, room, text] = OPEN ? ['OPEN', OPEN[1]!, OPEN[3]!] : [OTHER![1]!, OTHER![2]!, OTHER![3]!];
+    if (OPEN) await call('room_open', { name: room, members: OPEN[2]!.split(',') });
+    if (what === 'READ') await call('room_join', { name: room }); // a late joiner; a member already is told nothing changes
+    if (what === 'THREAD') {
+      const { messages } = data(await call('room_history', { room, since: 0 }));
+      await call('room_post', { room, body: text, reply_to: messages[0].id });
+      return void await call('finish_task', { status: 'done', summary: `threaded under ${messages[0].id}` });
+    }
+    if (what === 'READ') {
+      const seen: any[] = [];
+      for (let since = 0; ; since = seen.at(-1)!.id) { // page by page, as a reader that was not there does
+        const page = data(await call('room_history', { room, since }));
+        if (!page.messages.length) break;
+        seen.push(...page.messages);
+      }
+      return void await call('finish_task', { status: 'done', summary: JSON.stringify(seen.map((m: any) => [m.author, m.thread, m.body])) });
+    }
+    for (const line of text.split('|')) await call('room_post', { room, body: line });
+    return void await call('finish_task', { status: 'done', summary: 'posted' });
+  }
+    if (prompt.includes('STEPS')) return void await steps();
   if (prompt.includes('GITPART')) // commits, then the rest of the spec decides; nothing to commit is fine
     execSync('date +%s%N > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login || true');
   if (prompt.includes('CRASH')) process.exit(3);
