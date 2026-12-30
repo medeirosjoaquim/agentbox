@@ -286,15 +286,6 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind, steer: canSteer(h) })),
     // Urgent messages of the last hour: queued, or delivered with the time from sending to arriving.
     urgent: store.urgent(Date.now() - 3_600_000),
-    tasks: (() => {
-      const all = store.tasks().slice(-50);
-      const ctx = all.some((t) => t.status === 'ready' || t.status === 'waiting') ? store.blockerContext(scheduler.progress(), Object.keys(cfg.harnesses)) : undefined;
-      return all.map((t) => ({
-        id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
-        depends_on: store.dependencies(t.id).map((d) => d.id),
-        blocked_by: ctx && (t.status === 'ready' || t.status === 'waiting') ? store.blockers(t, ctx) : null,
-      }));
-    })(),
     findings: {
       current: store.openFindingCount(), archived: store.searchFindings().length - store.openFindingCount(),
       max_current: cfg.maxFindings, retention_days: cfg.findingsRetentionDays || null,
@@ -302,6 +293,15 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
         ? `Findings older than ${cfg.findingsRetentionDays} days are archived: kept and searchable, no longer shown in prompts. At most ${cfg.maxFindings} current findings.`
         : `Findings are never archived. At most ${cfg.maxFindings} current findings.`,
     },
+    tasks: (() => {
+      const all = store.tasks().slice(-50);
+      const ctx = all.some((t) => t.status === 'ready' || t.status === 'waiting') ? store.blockerContext(scheduler.progress(), Object.keys(cfg.harnesses)) : undefined;
+      return all.map((t) => ({
+      id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
+      depends_on: store.dependencies(t.id).map((d) => d.id),
+      blocked_by: ctx && (t.status === 'ready' || t.status === 'waiting') ? store.blockers(t, ctx) : null,
+      }));
+    })(),
     runs: runsSummary(store).filter((r) => r.status !== 'done' && r.status !== 'cancelled').map(({ id, goal, status, current, blockers, next_action }) =>
       ({ id, goal, status, current, blockers, next_action })),
   }));
