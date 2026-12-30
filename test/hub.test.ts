@@ -25,6 +25,7 @@ import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
+import { livePlan, redact } from './kimi-live.ts';
 
 const fake = [process.execPath, fileURLToPath(new URL('./fake-agent.ts', import.meta.url))];
 const agent = (name: string, extra = {}) =>
@@ -3626,4 +3627,32 @@ test('two agents with different profiles get their own profile text in the task 
   // Verify mission text is correct
   assert.ok(alphaResult!.includes('mission=Build fast'), 'Alpha mission should be in prompt');
   assert.ok(betaResult!.includes('mission=Build correctly'), 'Beta mission should be in prompt');
+});
+
+test('kimi-live plan: one kimi VM, tight budgets, disposable repo, PR creation off', () => {
+  const plan = livePlan({ dir: '/tmp/kimi-live-x', port: 7791, store: 'kimi', model: 'kimi-k3' });
+  const cfg = parseConfig(plan);
+  const a = cfg.agents.find((x) => x.name === 'kimi-live')!;
+  assert.equal(a.kind, 'kimi');
+  assert.equal(a.runner, 'msb');
+  assert.equal(a.env.KIMI_MODEL_NAME, 'kimi-k3');
+  assert.deepEqual(a.secrets.KIMI_MODEL_API_KEY, { store: 'kimi', hosts: ['api.moonshot.ai'] });
+  assert.equal(cfg.maxAttempts, 1);
+  assert.ok(cfg.turnTimeoutMs <= 10 * 60_000);
+  assert.ok(cfg.idleStopMs > 0 && cfg.idleStopMs <= 60_000);
+  assert.equal(cfg.repo!.path, '/tmp/kimi-live-x/repo');
+  assert.equal(cfg.github.autoPrAfter, undefined); // PR creation stays disabled
+  const probe = cfg.harnesses['kimi-nomodel']!;
+  assert.equal(probe.kind, 'custom'); // past the kimi-needs-a-model config check, to exercise #39
+  assert.equal(probe.command![0], 'kimi');
+  assert.equal(probe.env.KIMI_MODEL_NAME, undefined);
+  assert.deepEqual(probe.secrets.KIMI_MODEL_API_KEY, a.secrets.KIMI_MODEL_API_KEY);
+});
+
+test('kimi-live redact keeps diagnostics readable and drops credential-shaped strings', () => {
+  assert.equal(redact('session/new rejected: Authentication required'), 'session/new rejected: Authentication required');
+  assert.equal(redact('Authorization: Bearer abcdef1234567890XYZW'), 'Authorization: Bearer <redacted>');
+  assert.equal(redact('key sk-abcdefghijklmnop leaked'), 'key sk-<redacted> leaked');
+  assert.equal(redact('token 9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c'), 'token <redacted>');
+  assert.equal(redact('commit 2d605ce, branch task/3'), 'commit 2d605ce, branch task/3');
 });
