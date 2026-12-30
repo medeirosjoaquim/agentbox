@@ -182,7 +182,7 @@ export class Scheduler {
       if (unmade) continue;
       if (w.cfg.orchestrator) this.checkIn(w);
       const job = this.nextJob(w);
-      if (!job) { this.maybeSleep(w); continue; }
+      if (!job) { if (!w.busy) this.maybeSleep(w); continue; } // busy: a give-up is reading its VM
       w.busy = true;
       w.cancelled = false;
       w.mail = job.mail ?? [];
@@ -360,16 +360,29 @@ export class Scheduler {
 
   /**
    * Bring what the agent of a failed task committed to branch task/<id>, as `finish_task` does for a task the agent
-   * ended itself. Only a running VM can be read: one that is gone or stopped leaves the branch as it is, at the task's
-   * start if there was none.
+   * ended itself. Only a running VM can be read. The VM of an agent that is not in a turn may be down, after a failed
+   * turn or an idle stop: it is started for the read and stopped again. Until then the agent gets no new turn.
+   * A VM that is gone, or does not start, leaves the branch as it is, at the task's start if there was none.
    * Nothing is thrown, so the hub and the task go on; a task whose branch was never set up is logged as not collected.
    */
-  private async collect(w: Worker, taskId: number) {
-    if (!this.repo) return;
-    try {
-      const sha = await this.repo.collect(w.cfg, taskId, null, 'failed');
-      if (sha) this.store.setCommit(taskId, sha);
-    } catch (e) { this.log(w, `task ${taskId}: work not collected: ${(e as Error).message}`); }
+  private collect(w: Worker, taskId: number) {
+    const idle = !w.busy && !!this.repo; // without a mirror there is nothing to read. In a turn, the VM is up and stays so: the turn's failure stops it, once this is done
+    const reading = (async () => {
+      let down = false;
+      try {
+        if (idle) {
+          // `up` is only what this run knows, so a VM it has not touched yet is asked for.
+          down = w.cfg.runner === 'msb' && !w.acp && !(w.up && (await listVms('--running')).includes(w.cfg.name));
+          if (down) await startVm(w.cfg, this.abort.signal).catch((e: Error) => { throw new Error(`VM not started to read it: ${e.message}`); });
+        }
+        const sha = await this.repo?.collect(w.cfg, taskId, null, 'failed');
+        if (sha) this.store.setCommit(taskId, sha);
+      } catch (e) { this.log(w, `task ${taskId}: work not collected: ${(e as Error).message}`); }
+      // Whatever went wrong, a VM started only to be read does not stay up.
+      if (down) await this.halt(w);
+    })().finally(() => { if (idle) { w.busy = false; w.idleSince = Date.now(); w.collecting = undefined; } });
+    if (idle) { w.busy = true; w.turn = reading; } // shutdown waits for the read, then stops the VM
+    return reading;
   }
 
   private maybeSleep(w: Worker) {

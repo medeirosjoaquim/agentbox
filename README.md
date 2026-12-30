@@ -229,9 +229,10 @@ Each step of `build` (Docker build, save, `msb load`) is ended after an hour. Cr
 
 The hub keeps a bare mirror (`repo.git`) and runs git through `msb exec`, so VMs need no git credentials.
 Each task gets a branch `task/<id>`, starting from the task it depends on, or from your main branch.
-A cancelled or given-up task keeps on it what its agent had committed, as long as the agent's VM could still be
-read. A VM that was already stopped adds nothing: a new branch is where the task started, and the branch of a retried
-task keeps what an earlier run left.
+A cancelled or given-up task keeps on it what its agent had committed. To read it, the hub starts the agent's VM if it
+was stopped, by a failed turn or an idle stop, and stops it again; a VM that is gone, or does not start, adds nothing:
+a new branch is where the task started, and the branch of a retried task keeps what an earlier run left.
+Starting a stopped VM to read it is tested against a stand-in `msb` only.
 Your own working copy is only read.
 
 An agent that finishes a task as `done` with uncommitted changes in its working tree is refused once and told to
