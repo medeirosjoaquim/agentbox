@@ -100,7 +100,7 @@ export function heartbeatStatus(a: AgentConfig, now = Date.now()): string {
 
 const formatMail = (mail: Delivery[]) =>
   mail.map((m) => {
-    const details = [`message ${m.id}`, m.task_id ? `task ${m.task_id}` : '', m.reply_to ? `re: ${m.reply_to}` : '', m.delivery_id ? `delivery ${m.delivery_id}` : ''].filter(Boolean).join(', ');
+    const details = [`message ${m.id}`, m.task_id ? `task ${m.task_id}` : '', m.delivery_id ? `delivery ${m.delivery_id}` : '', m.reply_to ? `re: ${m.reply_to}` : ''].filter(Boolean).join(', ');
     return `From ${m.sender}${details ? ` (${details})` : ''}:\n${m.body}`;
   }).join('\n\n');
 

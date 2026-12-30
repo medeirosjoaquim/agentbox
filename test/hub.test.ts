@@ -1425,6 +1425,78 @@ test('status shows what each task cost, across a hub restart', () => {
   for (const text of ['agents', 'harness', 'turns', 'time', 'wall', 'outcome', 'claude,codex', '0.0s']) assert.ok(out.includes(text), text);
 });
 
+test('status says why a ready task cannot run: a failed diamond, a missing role, capacity', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blocked-'));
+  const file = join(dir, 'c.json');
+  writeFileSync(file, JSON.stringify({ db: 'hub.db', agents: [agent('coder'), agent('other')] }));
+  const { store, cfg } = await hub({ port: port++, db: join(dir, 'hub.db'), agents: [agent('coder'), agent('other')] });
+  const human = 'human';
+  const a = store.createTask({ title: 'base', spec: 'x', role: 'coder', createdBy: human });
+  const b = store.createTask({ title: 'left', spec: 'x', role: 'ghost', createdBy: human, dependsOn: [a] });
+  const c = store.createTask({ title: 'right', spec: 'x', role: 'ghost', createdBy: human, dependsOn: [a] });
+  const d = store.createTask({ title: 'join', spec: 'x', role: 'ghost', createdBy: human, dependsOn: [b, c] });
+  const lone = store.createTask({ title: 'lone', spec: 'x', role: 'ghost', createdBy: human, dependsOn: [b] });
+  const busy = store.createTask({ title: 'busy', spec: 'x', role: 'coder', createdBy: human });
+  const queued = store.createTask({ title: 'queued', spec: 'x', role: 'coder', createdBy: human, dependsOn: [busy] });
+  const pinned = store.createTask({ title: 'pinned', spec: 'x', role: 'coder', assignee: 'gone', createdBy: human });
+  store.finish(a, 'done', 'ok', null);
+  store.finish(b, 'failed', 'no', null, 'cancelled'); // cancelled after it was retried once
+  store.finish(c, 'failed', 'no', null, 'gave_up');
+  // As the hub would record it: coder took it and asked someone.
+  store.claim('coder', 'coder');
+  store.ask(busy, 'coder', 'tabs or spaces?');
+  const workers = [{ name: 'coder', role: 'coder', state: 'working' }, { name: 'other', role: 'other', state: 'idle' }];
+  const ctx = store.blockerContext(workers, Object.keys(cfg.harnesses));
+  assert.deepEqual(store.blockers(store.task(d)!, ctx), [
+    `Failed prerequisite: #${b} "left" (failed, cancelled); #${c} "right" (failed, gave_up). This does not clear by itself: retry the failed task, or cancel task ${d}.`,
+    `No agent has the role "ghost". Spawn one.`,
+  ]);
+  assert.deepEqual(store.blockers(store.task(lone)!, ctx), [
+    `Failed prerequisite: #${b} "left" (failed, cancelled). This does not clear by itself: retry the failed task, or cancel task ${lone}.`,
+    `No agent has the role "ghost". Spawn one.`,
+  ]);
+  assert.deepEqual(store.blockers(store.task(queued)!, ctx), [
+    `Waiting for prerequisites: #${busy} "busy" (waiting, coder).`,
+    `Capacity, temporary: every agent with the role is busy. coder is working.`,
+  ]);
+  assert.match(store.blockers(store.task(pinned)!, ctx)[0]!, /Pinned to agent "gone", which does not exist any more/);
+  assert.deepEqual(store.blockers(store.task(busy)!, ctx), ['Waiting for a reply from coder.']);
+  store.close();
+
+  const out = execFileSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'status'],
+    { env: { ...process.env, HUB_CONFIG: file }, encoding: 'utf8' });
+  const line = (id: number) => out.split('\n').filter((l) => l.startsWith(`#${id} blocked_by:`));
+  assert.equal(line(d).length, 2, out);
+  assert.match(line(d)[0]!, new RegExp(`^#${d} blocked_by: Failed prerequisite: #${b} "left" \\(failed, cancelled\\); #${c} "right" \\(failed, gave_up\\)`));
+  assert.match(line(busy)[0]!, /Waiting for a reply from coder/);
+  assert.equal(line(a).length, 0); // done: nothing to show
+});
+
+test('the lead status tool shows blocked_by for each ready or waiting task', async () => {
+  const { store, cfg, tokens } = await hub({ ...led, orchestrator: 'fake', agents: [agent('reviewer')] });
+  const a = store.createTask({ title: 'base', spec: 'x', role: 'ghost', createdBy: 'orchestrator-fake' });
+  const b = store.createTask({ title: 'after', spec: 'x', role: 'coder', createdBy: 'orchestrator-fake', dependsOn: [a] });
+  const c = store.createTask({ title: 'later', spec: 'x', role: 'reviewer', createdBy: 'orchestrator-fake', dependsOn: [b] });
+  store.finish(a, 'failed', 'no', null);
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const status = async () => JSON.parse(((await lead.callTool({ name: 'status', arguments: {} })).content as { text: string }[])[0]!.text);
+  // Agents are read per call, not once when the tool was registered.
+  const reviewerTurns = async () => (await status()).agents.find((a: { name: string }) => a.name === 'reviewer').turns_last_hour as number;
+  assert.equal(await reviewerTurns(), 0);
+  const live = store.createTask({ title: 'now', spec: 'LEAD-ok', role: 'reviewer', createdBy: 'orchestrator-fake' });
+  await until(() => store.task(live)!.status === 'done');
+  assert.equal(await reviewerTurns(), 1);
+  const tasks: { id: number; blocked_by: string[] | null }[] = (await status()).tasks;
+  const by = (id: number) => tasks.find((t) => t.id === id)!.blocked_by;
+  assert.equal(by(a), null);
+  assert.deepEqual(by(b), [
+    `Failed prerequisite: #${a} "base" (failed). This does not clear by itself: retry the failed task, or cancel task ${b}.`,
+    'No agent has the role "coder". Spawn one.',
+  ]);
+  assert.deepEqual(by(c), [`Failed prerequisite: #${b} "after" (ready) <- #${a} "base" (failed). This does not clear by itself: retry the failed task, or cancel task ${c}.`]);
+  await lead.close();
+});
+
 test('metrics name the agents, so two setups of the same harness can be told apart', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agents-'));
   const file = join(dir, 'c.json');
@@ -3413,6 +3485,11 @@ test('a time limit counts what turns took, its pause outlives a restart, and the
 });
 
 // --- blockers (hub/blockers.ts): one notice when a ready task cannot start, one when it can again ---
+const FAIL_ONCE = join(process.cwd(), '.fail-once');
+const notices = (store: Store, prefix: string) => toHuman(store).filter(([, b]) => b.startsWith(prefix));
+
+test('a task behind a failed prerequisite is announced once, not on every pass, and again once when a retry clears it', async () => {
+  rmSync(FAIL_ONCE, { force: true });
 const BLOCKER_MARKER = join(tmpdir(), 'agentbox-fail-once');
 const notices = (store: Store, prefix: string) => toHuman(store).filter(([, b]) => b.startsWith(prefix));
 
@@ -3434,6 +3511,7 @@ test('a task behind a failed prerequisite is announced once, not on every pass, 
   assert.deepEqual(notices(store, `Task ${ui} "ui" can start again`), [['hub', `Task ${ui} "ui" can start again: task ${api} "api" failed is no longer in the way.`]]);
   assert.equal(store.blocker(ui), undefined);
   assert.equal(store.task(api)!.status, 'done');
+  rmSync(FAIL_ONCE, { force: true });
   rmSync(BLOCKER_MARKER, { force: true });
 });
 
@@ -3466,6 +3544,7 @@ test('a cancelled prerequisite blocks its dependents; a role nobody has blocks a
   await pause(200);
   assert.equal(notices(store, `Task ${ghostTask} "ghost work"`).length, 2);
   await lead.close();
+  rmSync(FAIL_ONCE, { force: true });
   rmSync(BLOCKER_MARKER, { force: true });
 });
 
@@ -3705,6 +3784,115 @@ test('finding supersedes links are stored and readable', async () => {
   assert.equal(store.finding(old)!.supersedes, null);
 });
 
+// --- Blockers: a dependent never runs early or on a moved base (issue #98) ---
+
+/** A project, a mirror and a worker folder per role, for tests whose agents commit. */
+function project() {
+  const dir = mkdtempSync(join(tmpdir(), 'block-'));
+  mkdirSync(join(dir, 'w-coder'));
+  const sh = (c: string, cwd = dir) => execSync(c, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+  sh('git init -q -b main src && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
+  const agents = ['coder', 'reviewer', 'planner'].map((role) => {
+    const cwd = join(dir, `w-${role}`);
+    mkdirSync(cwd, { recursive: true });
+    sh('git init -q && git config user.name t && git config user.email t@t', cwd); // so its agents can commit
+    return agent(role, { cwd: join(dir, `w-${role}`) });
+  });
+  const made = () => hub({ repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') }, agents });
+  /** The task's branch base as the mirror recorded it at `prepare`; `''` before there is one. */
+  const base = (id: number) => sh(`git --git-dir repo.git rev-parse -q --verify refs/base/${id}`);
+  const ref = (r: string) => { try { return sh(`git --git-dir repo.git rev-parse -q --verify ${r}`); } catch { return ''; } };
+  return { dir, sh, made, base, ref };
+}
+
+test('a failed diamond dependency keeps the child waiting; once both parents are done it starts from main', async () => {
+  const { sh, made, base, ref } = project();
+  const { store, scheduler } = await made();
+  const planner = () => scheduler.progress().find((p) => p.name === 'planner')!;
+  const b = store.createTask({ title: 'b', spec: 'GITFAIL GITPART LEAD-', role: 'coder', createdBy: 'human' }); // fails once
+  const c = store.createTask({ title: 'c', spec: 'GITPART:c LEAD-', role: 'reviewer', createdBy: 'human' });
+  const d = store.createTask({ title: 'd', spec: 'MERGE-DEPS LEAD-', role: 'planner', createdBy: 'human', dependsOn: [b, c] });
+  await until(() => store.task(b)!.status === 'failed' && store.task(c)!.status === 'done');
+  await new Promise((r) => setTimeout(r, 200)); // several ticks with the planner free
+  assert.notEqual(planner().state, 'working'); // it was free the whole time, and had nothing to do
+  assert.deepEqual((({ status, owner, prepared }) => ({ status, owner, prepared }))(store.task(d)!), { status: 'ready', owner: null, prepared: 0 });
+  assert.equal(ref(`refs/base/${d}`), ''); // no base was chosen behind the blocker's back
+  assert.equal(ref(`refs/heads/task/${d}`), '');
+  assert.match(sh(`git --git-dir repo.git ls-tree --name-only task/${b}`), /failed/); // what b committed is kept, as for any failed task
+
+  assert.ok(store.retry(b));
+  await until(() => store.task(d)!.status === 'done');
+  assert.equal(store.task(b)!.status, 'done');
+  assert.equal(base(d), ref('refs/heads/main')); // two parents: main, not the first parent's failed branch
+  assert.equal(sh(`git --git-dir repo.git merge-base --is-ancestor task/${b} task/${d} && git --git-dir repo.git merge-base --is-ancestor task/${c} task/${d} && echo both`), 'both');
+  assert.match(sh(`git --git-dir repo.git show task/${d}:login.txt`), /^\d+$/); // it ran: both parents' files are in its result
+  assert.equal(sh(`git --git-dir repo.git ls-tree --name-only task/${d}`).split('\n').sort().join(), 'README,c.txt,login.txt'); // b's retry started clean, so failed.txt is gone
+  assert.match(sh(`git --git-dir repo.git show task/${d}:c.txt`), /^\d+$/);
+});
+
+test('a cancelled parent keeps its child waiting; the retried parent done, the child starts from its branch', async () => {
+  const { dir, sh, made, base, ref } = project();
+  const { store, scheduler } = await made();
+  const b = store.createTask({ title: 'b', spec: 'HANGONCE GITPART LEAD-', role: 'coder', createdBy: 'human' });
+  const d = store.createTask({ title: 'd', spec: 'GITPART LEAD-', role: 'reviewer', createdBy: 'human', dependsOn: [b] });
+  await until(() => store.task(b)!.prepared === 1 && existsSync(join(dir, 'hung.txt'))); // its turn is in flight
+  await scheduler.cancel(b, 'too slow');
+  assert.equal(store.task(b)!.status, 'failed');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal((({ status, owner, prepared }) => `${status} ${owner} ${prepared}`)(store.task(d)!), 'ready null 0');
+  assert.equal(ref(`refs/base/${d}`), '');
+  assert.equal(ref(`refs/heads/task/${d}`), '');
+
+  assert.ok(store.retry(b));
+  await until(() => store.task(d)!.status === 'done');
+  assert.equal(store.task(b)!.status, 'done');
+  assert.equal(base(d), ref(`refs/heads/task/${b}`)); // one parent: its branch, after the retry
+  assert.equal(sh(`git --git-dir repo.git merge-base task/${b} task/${d}`), ref(`refs/heads/task/${b}`)); // b's work is where d started
+});
+
+test('a task for a role nobody has waits, and runs once a worker with that role is spawned', async () => {
+  const { store, fleet } = await hub({ harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } } });
+  const t = store.createTask({ title: 'x', spec: 'LEAD-', role: 'nobody', createdBy: 'human' });
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal((({ status, owner }) => `${status} ${owner}`)(store.task(t)!), 'ready null');
+  const name = fleet.spawn('fake', 'nobody');
+  await until(() => store.task(t)!.status === 'done');
+  assert.equal(store.task(t)!.owner, name);
+});
+
+test('a spawned agent whose harness is gone after a restart blocks nothing: a worker with its role takes its tasks', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'harness-'));
+  const work = join(dir, 'work');
+  mkdirSync(work);
+  execFileSync('git', ['init', '-q'], { cwd: work });
+  const fakeHarness = { kind: 'custom', command: fake, runner: 'local', cwd: work };
+  const write = (cfg: object) => writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ db: 'hub.db', tickMs: 20, maxAttempts: 3, ...cfg }));
+  const db = join(dir, 'hub.db');
+  const store = new Store(db);
+  write({ port: port++, orchestrator: 'fake', harnesses: { fake: fakeHarness }, agents: [] });
+  const first = hubProcess(dir, process.env.PATH!);
+  store.send({ from: 'human', to: 'orchestrator-fake', body: 'LOGIN GOAL', taskId: null });
+  // Coder-1 is not ready until its VM is; the lead then reacts to the ready message with tasks 2 and 3 (not ours).
+  await until(() => store.recentMessages().some((m) => m.sender === 'hub' && m.body.startsWith('Agent coder-1 (fake, role coder) is ready')));
+  await until(() => store.tasks().length === 2);
+  const open = store.createTask({ title: 'open', spec: 'HANGONCE GITPART LEAD-', role: 'coder', assignee: 'coder-1', createdBy: 'human' });
+  await until(() => existsSync(join(dir, 'hung.txt'))); // coder-1's turn on it is in flight
+  const queued = store.createTask({ title: 'queued', spec: 'GITPART LEAD-', role: 'coder', createdBy: 'human' });
+  const pinned = store.createTask({ title: 'pinned', spec: 'GITPART LEAD-', role: 'coder', assignee: 'coder-1', createdBy: 'human' });
+  await first.signal('SIGINT');
+  assert.equal(store.task(open)!.status, 'running');
+
+  // Restarted without the harness: nothing can be coder-1 any more, and nothing waits for it.
+  write({ port: port++, agents: [agent('other', { role: 'coder', cwd: work })] });
+  const second = hubProcess(dir, process.env.PATH!);
+  const mine = () => [open, queued, pinned].map((id) => store.task(id)!);
+  try { await until(() => mine().every((t) => t.status === 'done')); }
+  catch (e) { throw new Error(`${(e as Error).message}: ${second.stderr()}\n${JSON.stringify(store.tasks())}`); }
+  assert.match(second.stderr(), /ignoring coder-1: harness "fake" is no longer in the config\. Its tasks are free/);
+  assert.deepEqual([open, queued, pinned].map((id) => store.task(id)!.owner), ['other', 'other', 'other']);
+  assert.deepEqual([open, queued, pinned].map((id) => store.task(id)!.attempts), [0, 0, 0]); // the interrupted turn was not an attempt
+  assert.equal(store.spawned().some((s) => s.name === 'coder-1'), false);
+  await second.signal('SIGINT');
 test('a database made before urgent messages existed keeps working: the new columns are added on open', () => {
   const dir = mkdtempSync(join(tmpdir(), 'olddb-'));
   const db = join(dir, 'hub.db');

@@ -12,7 +12,7 @@ import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
 import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
 import { isKeyed, missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
-import { Store } from './store.ts';
+import { Store, type WorkerState } from './store.ts';
 
 const USAGE = `usage:
   chat                                  talk to the orchestrator
@@ -29,7 +29,7 @@ const USAGE = `usage:
   rm <agent...>                         delete VMs and any work not collected by the hub
 
   add <role> <title> <spec> [dep,dep]   queue a task
-  status                                list tasks, with what each one cost
+  status                                list tasks, with what each one cost and why one is not running
   log                                   recent messages
   inbox                                 messages addressed to you
   notes                                 the notes board: id, author, title
@@ -244,6 +244,17 @@ switch (cmd) {
       return { id, status, role, owner, title: printable(title), commit: commit_sha, agents: m.agents,
         harness: m.harness, turns: m.turns, time: duration(m.active_ms), wall: duration(m.wall_ms), outcome: m.outcome };
     }));
+    // What each agent is doing lives in the running hub, which the CLI does not ask; the VM record is all it can see.
+    // Spawned agents whose harness left the config are not restored into it, but may still be named by a task.
+    const workers: WorkerState[] = [
+      ...cfg.agents.map((a) => ({ name: a.name, role: a.role, harness: a.harness ?? null })),
+      ...store.spawned().filter((s) => !cfg.agents.some((a) => a.name === s.name)).map((s) => ({ ...s })),
+    ].map((a) => ({ name: a.name, role: a.role, state: store.creation(a.name) ? 'waiting for its VM' : 'unknown' }));
+    const open = store.tasks().filter((t) => t.status === 'ready' || t.status === 'waiting');
+    const ctx = open.length ? store.blockerContext(workers, Object.keys(cfg.harnesses)) : undefined;
+    for (const t of open) {
+      for (const line of store.blockers(t, ctx!)) console.log(`#${t.id} blocked_by: ${printable(line)}`);
+    }
     break;
   }
   case 'log':
