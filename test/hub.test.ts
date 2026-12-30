@@ -903,14 +903,24 @@ test('an idle agent can send only so many messages per hour; the human still can
   const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
   const send = (c: Client, to: string, body: string) => c.callTool({ name: 'send_message', arguments: { to, body } });
   const before = store.lastMessageId();
-  for (let i = 0; i < 2; i++) assert.ok(!(await send(coder, 'human', `note ${i}`)).isError);
+  assert.ok(!(await send(coder, 'human', 'note 0')).isError);
+  const second = await send(coder, 'human', 'note 1');
+  assert.ok(second.isError);
+  assert.match((second.content as { text: string }[])[0]!.text, /limit reached.*2 messages without a task in the last hour/);
   const third = await send(coder, 'orchestrator-fake', 'one too many');
   assert.ok(third.isError);
   assert.match((third.content as { text: string }[])[0]!.text, /limit reached.*2 messages without a task in the last hour/);
-  assert.equal(store.lastMessageId(), before + 2); // the third was refused, nothing was sent
+  assert.equal(store.lastMessageId(), before + 1); // the second and third were refused, nothing was sent
   assert.ok(!(await send(lead, 'coder', 'a reply')).isError); // each sender is counted on its own
-  // Human is never counted against the taskless cap
-  store.send({ from: 'human', to: 'coder', body: 'human can still send', taskId: null });
+  // The human sends through the real path (the CLI), and is never counted against the taskless cap.
+  const cfgFile = join(mkdtempSync(join(tmpdir(), 'hub-human-')), 'hub.config.json');
+  writeFileSync(cfgFile, JSON.stringify({ db: cfg.db, agents: [] }));
+  const cliSend = spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'send', 'coder', 'human can still send'],
+    { env: { ...process.env, HUB_CONFIG: cfgFile }, encoding: 'utf8' });
+  assert.equal(cliSend.status, 0, cliSend.stderr);
+  const humanMsg = store.recentMessages().find((m) => m.sender === 'human' && m.body === 'human can still send');
+  assert.ok(humanMsg, 'the human message went through the real path');
+  await until(() => store.takeUnread('coder').some((m) => m.sender === 'human' && m.body === 'human can still send'));
   await coder.close(); await lead.close();
 });
 
