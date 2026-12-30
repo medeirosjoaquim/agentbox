@@ -72,7 +72,7 @@ async function act(prompt: string) {
     const file = part[1] ? `${part[1]}.txt` : 'login.txt';
     execSync(`date +%s%N > ${file} && git add ${file} && git -c user.name=a -c user.email=a@a commit -qm login || true`);
   }
-  const OPEN = /^ROOM-OPEN (\S+) (\S+) (.*)$/m.exec(prompt), OTHER = /^ROOM-(THREAD|READ) (\S+) ?(.*)$/m.exec(prompt);
+  const OPEN = /^ROOM-OPEN (\S+) (\S+) (.*)$/m.exec(prompt), OTHER = /^ROOM-(THREAD|READ|POST) (\S+) ?(.*)$/m.exec(prompt);
   const WAKE = /\(room "([^"]+)", post (\d+)\)/.exec(prompt); // a turn queued by a mention: read the room, thread a correction
   if (WAKE) {
     const [, room, post] = WAKE as unknown as [string, string, string];
@@ -98,6 +98,10 @@ async function act(prompt: string) {
         seen.push(...page.messages);
       }
       return void await call('finish_task', { status: 'done', summary: JSON.stringify(seen.map((m: any) => [m.author, m.thread, m.body])) });
+    }
+    if (what === 'POST') {
+      await call('room_post', { room, body: text });
+      return void await call('finish_task', { status: 'done', summary: 'posted' });
     }
     for (const line of text.split('|')) await call('room_post', { room, body: line });
     return void await call('finish_task', { status: 'done', summary: 'posted' });

@@ -1237,6 +1237,75 @@ test('rooms: only members read and post, as the token owner; DMs stay private; m
   await coder.close(); await reviewer.close(); await planner.close();
 });
 
+test('rooms: a mention wakes the one named; the author and other members are not woken', async () => {
+  const { store } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const turns = () => ['coder', 'reviewer', 'planner'].map((a) => store.turnsLastHour(a));
+  const run = async (spec: string) => {
+    const id = store.createTask({ title: spec.split(' ')[0]!, spec, role: 'coder', createdBy: 'human' });
+    await until(() => store.task(id)!.status === 'done');
+  };
+  await run('ROOM-OPEN dev reviewer,planner');
+  const base = turns();
+  await run('ROOM-POST dev @reviewer tabs are wrong');
+  await until(() => store.history('dev', 'coder').length === 2); // reviewer read the room and threaded a correction
+  const end = Date.now() + 400;
+  while (Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  const after = turns();
+  assert.equal(after[0], base[0], 'the author is not woken by its own post');
+  assert.equal(after[1], base[1]! + 1, 'reviewer got exactly one turn for the mention');
+  assert.equal(after[2], base[2], 'planner, a member who was not mentioned, is not woken');
+  const [first, reply] = store.history('dev', 'coder');
+  assert.equal(reply!.author, 'reviewer');
+  assert.equal(reply!.thread, first!.id);
+  // A post that mentions only its author wakes nobody either, and a plain post wakes nobody.
+  await run('ROOM-POST dev note to self @coder');
+  await run('ROOM-POST dev plain post');
+  const before = turns();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(turns(), before);
+});
+
+test('rooms: unread is kept per agent and per room, survives a restart, and is cleared by reading', async () => {
+  const { store, cfg, tokens } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const call = async (who: string, name: string, args: Record<string, unknown>) => {
+    const c = await client(cfg.port, tokens.of(who));
+    const r = await c.callTool({ name, arguments: args });
+    await c.close();
+    const text = (r.content as { text: string }[])[0]!.text;
+    return { error: !!r.isError, text, data: text.startsWith('[') || text.startsWith('{') ? JSON.parse(text) : null };
+  };
+  const unread = (room: string, who: string) => store.unread(room, who);
+  assert.equal((await call('coder', 'room_open', { name: 'dev', members: ['reviewer', 'planner'] })).error, false);
+  assert.equal((await call('coder', 'room_open', { name: 'solo', members: ['reviewer'] })).error, false);
+  assert.match((await call('planner', 'room_post', { room: 'solo', body: 'not a member' })).text, /not a member/); // the sender comes from its token
+  const run = async (spec: string) => {
+    const id = store.createTask({ title: 'post', spec, role: 'coder', createdBy: 'human' });
+    await until(() => store.task(id)!.status === 'done');
+  };
+  await run('ROOM-POST dev plain post, no mention'); // pull delivery: nobody is woken
+  await run('ROOM-POST dev @reviewer second');
+  await until(() => unread('dev', 'reviewer') === 0); // reviewer's mention turn read the room
+  assert.ok(unread('dev', 'planner') >= 2); // planner was not woken and has not read
+  assert.equal(unread('solo', 'reviewer'), 0);
+  assert.ok(unread('dev', 'coder') >= 2); // the author's own posts are unread until it reads
+  const all = store.history('dev', 'coder').length; // coder itself reads through history(): nothing is unread for it, others keep theirs
+  assert.equal(unread('dev', 'coder'), 0);
+  assert.equal(unread('dev', 'planner'), all);
+  assert.deepEqual((await call('planner', 'room_list', {})).data, { rooms: [{ name: 'dev', unread: all }] });
+  // Pagination with `since` delivers nothing twice, and reading a room one is not in is refused.
+  const [first, second] = store.history('dev', 'planner');
+  assert.deepEqual(store.history('dev', 'planner', first!.id).map((q) => q.id).slice(0, 1), [second!.id]);
+  assert.equal(store.history('dev', 'planner', 0, 1).length, 1);
+  assert.equal(store.history('dev', 'planner', store.history('dev', 'planner').at(-1)!.id).length, 0);
+  assert.equal(unread('dev', 'planner'), 0); // it read to the end, page by page or not
+  assert.match((await call('planner', 'room_history', { room: 'solo', since: 0 })).text, /not a member/);
+  // A late joiner fetches the history after a restart, and the cursors are still there.
+  const later = new Store(cfg.db);
+  assert.equal(later.unread('dev', 'reviewer'), 0);
+  assert.equal(later.history('dev', 'reviewer').length, all);
+  later.close();
+});
+
 test('a note from one agent is listed in the next task prompt of another, which can read it', async () => {
   const { store } = await hub();
   const a = store.createTask({ title: 'write', spec: 'NOTE-WRITE', role: 'coder', createdBy: 'human' });
@@ -3976,6 +4045,28 @@ test('finding supersedes links are stored and readable', async () => {
   assert.equal(store.finding(old)!.supersedes, null);
 });
 
+test('a note written by one task is visible to a worker on another task', async () => {
+  // Only the writer is configured; the reader is a worker spawned later, so the note must reach a new agent's prompt.
+  const { store, fleet, scheduler } = await hub({
+    harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } }, agents: [agent('coder')],
+  });
+  // One task writes a note.
+  const writer = store.createTask({ title: 'write', spec: 'NOTE-WRITE', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(writer)!.status === 'done');
+  assert.equal(store.noteTitles().length, 1);
+  // Spawn a worker on another agent; its task prompt should see the note.
+  const worker = fleet.spawn('fake', 'reviewer');
+  await until(() => scheduler.progress().some((p) => p.name === worker));
+  // The worker gets a task to read notes. NOTE-READ takes the note's id from the line its prompt's shared-notes
+  // section holds ("- <id> by coder: \"build tip\"") and finishes with the body it reads through note_list; without
+  // that line it finishes with 'not listed'. The body as the summary is therefore the note reaching this worker's prompt.
+  const reader = store.createTask({ title: 'read', spec: 'NOTE-READ', role: 'reviewer', createdBy: 'human' });
+  await until(() => store.task(reader)!.status === 'done');
+  assert.equal(store.task(reader)!.owner, worker, 'the spawned worker on the other task ran it');
+  assert.notEqual(store.task(reader)!.summary, 'not listed', 'the note was listed in the other worker\'s prompt');
+  assert.equal(store.task(reader)!.summary, 'run make first');
+  assert.deepEqual(store.noteTitles().map((n) => n.title), ['build tip']);
+});
 
 test('a failed diamond dependency keeps the child waiting; once both parents are done it starts from main', async () => {
   const { sh, made, base, ref } = project();
