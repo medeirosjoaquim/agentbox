@@ -603,6 +603,35 @@ check with the image, adapter and `msb` versions, no credentials and no transcri
 (default `codex-live-results.json`). Exit code 0 means every check passed; 2 means skipped (not opted in). The ChatGPT
 subscription sign-in is not covered here (tracked in #11).
 
+## Live Pi check
+
+`npm test` never needs a VM, a key or the network. To verify the Pi harness against the real thing — a real
+`pi-acp` in a real microVM, driven over ACP and the hub MCP tools — run the opt-in live check:
+
+    npm run cli -- login zai           # store the Z.ai key
+    npm run cli -- login minimax       # store the MiniMax key
+    AGENTBOX_PI_LIVE=1 npm run test:pi-live
+
+It is written for issue #79. Pi reads the hub from its own `~/.pi/agent/mcp.json`, written when the VM is created, and
+picks its starting model from `AGENT_MODEL`, so the check covers model selection as the plan sets it. Each
+configuration (the Z.ai coding plan, MiniMax) runs on its own hub and VM with only its own store reference, so the two
+results stand alone and neither can fall back to the other. With a small turn and time budget (one VM per
+configuration, a few short tasks, one turn per task, minutes-long turn cap, idle stop on) it checks, per
+configuration, that:
+
+- the model the plan sets is what the Pi agent starts with, and its key works with the allowed host;
+- a session opens over ACP and the model calls `list_agents`, sends a unique message to the human and finishes a
+  small task whose commit is collected in the mirror;
+- a task waiting on the human resumes after the idle stop (recording whether the session reopened or a fresh one
+  fell back; the VM was down in between, so this is also a model request after a VM restart without interactive
+  login), and a second task starts on a fresh session.
+
+Pull-request creation is off (the live plan has no `github` section). The run needs operator-provisioned store
+references (`AGENTBOX_PI_LIVE_STORE_ZAI`, default `zai`; `AGENTBOX_PI_LIVE_STORE_MINIMAX`, default `minimax`) and
+writes a sanitized report — pass/fail/blocked per check and configuration with the image, adapter and `msb` versions, no
+credentials and no transcripts — to `AGENTBOX_PI_LIVE_REPORT` (default `pi-live-results.json`). Exit code 0 means every
+check passed; 2 means skipped (not opted in).
+
 ## Runners
 
 `"runner": "local"` runs an agent on this machine with your permissions and **no isolation**.
