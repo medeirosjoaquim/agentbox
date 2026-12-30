@@ -680,7 +680,7 @@ export class Scheduler {
   private profileText(w: Worker) {
     const profile = w.cfg.profile ? this.cfg.profiles[w.cfg.profile] : undefined;
     return profile
-      ? `\n\n## Your profile\nName: ${profile.name}\nMission: ${profile.mission}\nWorking style: ${profile.workingStyle}`
+      ? `\n\n## Your profile\nName: ${profile.name}\nMission: ${profile.mission}\nWorking style: ${profile.working_style}`
       : '';
   }
 
@@ -713,7 +713,7 @@ export class Scheduler {
   private async turn(w: Worker, job: Job) {
     w.turnId = job.turn ?? this.store.recordTurn(w.cfg.name);
     this.store.event('turn', w.cfg.name, `turn started: ${job.task ? `task ${job.task.id}` : job.mail ? 'new messages' : 'no task'}`);
-    const acp = await this.connect(w, job.task);
+    const { acp, started } = await this.connect(w, job.task);
     w.output = '';
     let gap = false;
     acp.onBreak = () => { gap = true; this.seen(w); this.observed(w, 'acp', 'tool call or thought'); };
@@ -784,8 +784,7 @@ export class Scheduler {
     if (!fresh && w.acp.sessionId) return { acp: w.acp, started: false };
     const previous = fresh ? null : this.store.sessionOf(w.cfg.name);
     const started = !previous || !(await w.acp.reopen(previous));
-    if (started) this.store.setSession(w.cfg.name, await w.acp.newSession(),
-      w.cfg.profile ? profileVersion(this.cfg.profiles[w.cfg.profile]!) : null);
+    if (started) this.store.setSession(w.cfg.name, await w.acp.newSession());
     if (fresh) this.store.markPrepared(task.id);
     return { acp: w.acp, started };
   }

@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
 import { z } from 'zod';
 
 /** "HH:MM", 00:00 to 23:59. */
@@ -28,19 +27,6 @@ const Profile = z.object({
   communication: z.string().max(1000).default(''),
   expertise: z.array(z.string().min(1).max(100)).max(20).default([]),
 }).strict();
-const profileId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/);
-
-const Profile = z.object({
-  id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
-  name: z.string().min(1).max(100),
-  mission: z.string().min(1).max(500),
-  workingStyle: z.string().min(1).max(500),
-  /** How the agent writes: to the human and to other agents. */
-  communication: z.string().max(1000).default(''),
-  /** What it knows well, as short labels. */
-  expertise: z.array(z.string().min(1).max(100)).max(20).default([]),
-}).strict();
-
 const profileId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/);
 
 const Agent = z.object({
@@ -157,7 +143,6 @@ const Config = z.object({
   /** Service bots: scripts that read their inbox and reply over the loopback bot endpoint (hub/bots.ts). */
   bots: z.array(z.object({ name: z.string().regex(/^[a-z][a-z0-9-]{0,20}$/), role: z.string().regex(/^[a-z][a-z0-9-]{0,20}$/) })).default([]),
   /** Personalities agents and harnesses may name in `profile`. */
-  profiles: z.record(profileId, Profile).default({}),
 }).refine((c) => new Set(c.agents.map((a) => a.name)).size === c.agents.length, 'agent names must be unique')
   .refine((c) => !c.agents.some((a) => a.name === 'human' || a.name === 'hub'), '"human" and "hub" are reserved names')
   .refine((c) => new Set(c.bots.map((b) => b.name)).size === c.bots.length, 'bot names must be unique')
