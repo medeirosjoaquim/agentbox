@@ -22,6 +22,20 @@ export type Finding = {
   id: number; author: string; task_id: number | null; topic: string; body: string;
   evidence_ref: string | null; supersedes: number | null; created_at: number; archived_at: number | null;
 };
+export type RunStatus = 'active' | 'waiting' | 'blocked' | 'done' | 'cancelled';
+export type StepKind = 'work' | 'review' | 'decision' | 'timer';
+export type StepStatus = 'pending' | 'queued' | 'running' | 'waiting' | 'fixing' | 'done' | 'failed' | 'blocked' | 'cancelled';
+export type Run = { id: number; goal: string; created_by: string; created_at: number; version: number; status: RunStatus; result: string | null };
+export type Step = {
+  run_id: number; n: number; version: number; title: string; spec: string; kind: StepKind; role: string | null; depends_on: string;
+  status: StepStatus; task_id: number | null; fix_task_id: number | null; attempts: number; fixes: number; max_fixes: number;
+  wait_seconds: number | null; wake_at: number | null; question: string | null; answer: string | null; asked_at: number | null; told_at: number | null;
+  output: string | null; commit_sha: string | null; updated_at: number;
+};
+export type StepRow = Pick<Step, 'n' | 'title' | 'spec' | 'kind' | 'role' | 'max_fixes' | 'wait_seconds' | 'question'> & { depends_on: number[] };
+/** Columns of run_steps that runs.ts may set. */
+const STEP_FIELDS = new Set(['version', 'title', 'spec', 'kind', 'role', 'depends_on', 'status', 'task_id', 'fix_task_id', 'attempts', 'fixes',
+  'max_fixes', 'wait_seconds', 'wake_at', 'question', 'answer', 'asked_at', 'told_at', 'output', 'commit_sha']);
 /**
  * count and perAuthor bound the board. promptTitles bounds how many titles go into each task prompt,
  * so an agent cannot grow every prompt by adding notes.
@@ -30,10 +44,17 @@ export const NOTE_LIMITS = { title: 100, body: 4000, count: 100, perAuthor: 20, 
 
 export class Store {
   private db: DatabaseSync;
+  /** Transactions nest: an inner one is saved by the outer commit, or undone with its rollback. */
+  private depth = 0;
 
   constructor(path: string) {
     this.db = new DatabaseSync(path);
-    this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+    this.db.exec('PRAGMA busy_timeout = 5000');
+    // Only a database without the newest table gets the schema, which takes a write lock: the CLI, the human's MCP client
+    // and tests open a database the hub is writing to all the time.
+    if (!this.get('SELECT 1 FROM sqlite_master WHERE name = ?', 'run_steps')) {
+      this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+    }
   }
 
   close() { this.db.close(); }
@@ -48,10 +69,14 @@ export class Store {
     return this.db.prepare(sql).run(...args);
   }
   private tx<T>(fn: () => T): T {
+    if (this.depth++) return fn();
     this.db.exec('BEGIN IMMEDIATE');
     try { const r = fn(); this.db.exec('COMMIT'); return r; }
     catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    finally { this.depth--; }
   }
+  /** Runs a function as one transaction, so a step and the effect it records are saved together or not at all. */
+  transaction<T>(fn: () => T): T { return this.tx(fn); }
 
   // --- agents ---
   registerAgent(name: string) { this.run('INSERT OR IGNORE INTO agents (name) VALUES (?)', name); }
@@ -81,6 +106,17 @@ export class Store {
       return unpinned.filter((t) => t.status === 'ready').map((t) => t.id);
     });
   }
+
+  // --- durable requests ---
+  pendingRequest(name: string) {
+    return this.get<{ id: string; task_id: number | null; prompt: string }>('SELECT id, task_id, prompt FROM requests WHERE agent = ?', name) ?? null;
+  }
+  /** Recorded before the request is sent; a crash in between is covered because the ID goes with the next attempt. */
+  beginRequest(name: string, id: string, taskId: number | null, prompt: string) {
+    this.run('INSERT OR REPLACE INTO requests VALUES (?, ?, ?, ?)', name, id, taskId, prompt);
+  }
+  /** Answered, or no longer waited for: cancelled or given up. */
+  endRequest(name: string) { this.run('DELETE FROM requests WHERE agent = ?', name); }
 
   // --- VM creation ---
   creation(name: string) { return this.get<{ id: string; pid: number }>('SELECT id, pid FROM creating WHERE name = ?', name); }
@@ -218,6 +254,56 @@ export class Store {
       }
       return retried;
     });
+  }
+
+  // --- runs ---
+  openRuns() { return this.all<Run>("SELECT * FROM runs WHERE status NOT IN ('done', 'cancelled') ORDER BY id"); }
+  getRun(id: number) { return this.get<Run>('SELECT * FROM runs WHERE id = ?', id); }
+  runs() { return this.all<Run>('SELECT * FROM runs ORDER BY id'); }
+  /** The run and its first plan version, in one transaction. */
+  createRun(goal: string, createdBy: string, steps: StepRow[]): number {
+    return this.tx(() => {
+      const id = Number(this.run('INSERT INTO runs (goal, created_by, created_at) VALUES (?, ?, ?)', goal, createdBy, Date.now()).lastInsertRowid);
+      this.insertSteps(id, 1, steps);
+      return id;
+    });
+  }
+  insertSteps(runId: number, version: number, steps: StepRow[]) {
+    const at = Date.now();
+    for (const s of steps) {
+      this.run(`INSERT INTO run_steps (run_id, n, version, title, spec, kind, role, depends_on, max_fixes, wait_seconds, question, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        runId, s.n, version, s.title, s.spec, s.kind, s.role, JSON.stringify(s.depends_on), s.max_fixes, s.wait_seconds, s.question, at);
+    }
+  }
+  /** With `onlyIfStatus`, changes nothing once the run moved on from that status, as it can from the CLI while the hub ticks. */
+  setRun(id: number, fields: Record<string, string | number | null>, onlyIfStatus?: RunStatus) {
+    const keys = Object.keys(fields);
+    if (!keys.length) return true;
+    return Number(this.run(`UPDATE runs SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?${onlyIfStatus ? ' AND status = ?' : ''}`,
+      ...keys.map((k) => fields[k]), id, ...(onlyIfStatus ? [onlyIfStatus] : [])).changes) > 0;
+  }
+  runSteps(runId: number) { return this.all<Step>('SELECT * FROM run_steps WHERE run_id = ? ORDER BY n', runId); }
+  step(runId: number, n: number) { return this.get<Step>('SELECT * FROM run_steps WHERE run_id = ? AND n = ?', runId, n); }
+  /** Sets some columns of a step. `updated_at` always moves, so a view can tell a step that just changed. */
+  setStep(runId: number, n: number, fields: Record<string, string | number | null>) {
+    const keys = Object.keys(fields);
+    if (keys.some((k) => !STEP_FIELDS.has(k))) throw new Error('Not a step column.');
+    this.run(`UPDATE run_steps SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE run_id = ? AND n = ?`,
+      ...keys.map((k) => fields[k]), Date.now(), runId, n);
+  }
+  /** Replaces the plan's pending steps with a new version. Steps that are underway or finished stay as they are. */
+  reviseRun(runId: number, version: number, steps: StepRow[]) {
+    this.tx(() => {
+      this.run("DELETE FROM run_steps WHERE run_id = ? AND status IN ('pending', 'blocked')", runId);
+      this.insertSteps(runId, version, steps);
+      this.run('UPDATE runs SET version = ? WHERE id = ?', version, runId);
+    });
+  }
+  /** Steps of a run that still have an open task, directly or as a fix. */
+  openRunTasks(runId: number) {
+    return this.all<{ task_id: number; fix_task_id: number | null }>(
+      "SELECT task_id, fix_task_id FROM run_steps WHERE run_id = ? AND task_id IS NOT NULL AND status IN ('queued', 'running', 'waiting', 'fixing')", runId);
   }
 
   // --- notes ---
