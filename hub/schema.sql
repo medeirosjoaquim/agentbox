@@ -157,3 +157,16 @@ CREATE TABLE IF NOT EXISTS pr_attempts (
   branch TEXT NOT NULL,
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
+
+-- Findings promoted from messages or threads. Scoped to a task; supersedes links to an older finding it replaces.
+CREATE TABLE IF NOT EXISTS findings (
+  id INTEGER PRIMARY KEY,
+  author TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  topic TEXT NOT NULL,
+  body TEXT NOT NULL,
+  evidence_ref TEXT, -- free-text reference to the source (e.g. message id or commit)
+  supersedes INTEGER REFERENCES findings(id),
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  archived_at INTEGER -- set when archived; NULL while active
+);
