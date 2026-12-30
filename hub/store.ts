@@ -265,6 +265,16 @@ export class Store {
       return mail;
     });
   }
+  /** Take only the unread messages of one room (task). Other rooms stay unread. */
+  takeUnreadForTask(to: string, taskId: number, then?: (mail: Message[]) => void) {
+    return this.tx(() => {
+      const mail = this.all<Message>(
+        'UPDATE messages SET read_at = unixepoch() WHERE recipient = ? AND read_at IS NULL AND task_id = ? RETURNING *', to, taskId)
+        .sort((a, b) => a.id - b.id);
+      then?.(mail);
+      return mail;
+    });
+  }
   /** Put messages back when the turn that should have delivered them failed. */
   markUnread(ids: number[]) { for (const id of ids) this.run('UPDATE messages SET read_at = NULL WHERE id = ?', id); }
   recentMessages(limit = 50) {

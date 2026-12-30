@@ -6,6 +6,8 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createServer, type Server } from 'node:http';
 import { z } from 'zod';
 import type { HubConfig } from './config.ts';
@@ -47,6 +49,20 @@ export class Bots {
     for (const b of this.bots.values()) if (timingSafeEqual(digest(b.token), given)) return b;
     return undefined;
   }
+  /**
+   * Writes each bot's token to `dir/<name>.token` with mode 0600, so a script can pick it up without the hub
+   * printing secrets to a log. Returns the paths written. Bots are loopback-only, so these are local files.
+   */
+  writeTokens(dir: string): string[] {
+    mkdirSync(dir, { recursive: true });
+    const paths: string[] = [];
+    for (const b of this.bots.values()) {
+      const path = join(dir, `${b.name}.token`);
+      writeFileSync(path, `${b.token}\n`, { mode: 0o600 });
+      paths.push(path);
+    }
+    return paths;
+  }
 }
 
 type BotDeps = { cfg: HubConfig; store: Store; bots: Bots };
@@ -63,8 +79,7 @@ function toolsFor(me: BotInfo, { cfg, store, bots }: BotDeps) {
       'omit it for everything addressed to you. Each message has an id, which reply_to of reply names.',
     inputSchema: { task_id: z.number().int().optional() },
   }, async ({ task_id }) => {
-    let mail = store.takeUnread(me.name);
-    if (task_id !== undefined) mail = mail.filter((m) => m.task_id === task_id);
+    const mail = task_id !== undefined ? store.takeUnreadForTask(me.name, task_id) : store.takeUnread(me.name);
     return mail.length ? ok(mail.map(({ id, sender, task_id, body, reply_to }) => ({ id, from: sender, task_id, body, reply_to }))) : ok('No new messages.');
   });
 

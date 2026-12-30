@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -735,6 +735,44 @@ test('a service bot subscribes over the loopback endpoint, receives a request an
   const listed = JSON.parse(((await coder.callTool({ name: 'list_agents', arguments: {} })).content as { text: string }[])[0]!.text);
   assert.ok(listed.some((a: { name: string; bot?: boolean }) => a.name === 'reporter' && a.bot === true));
   await bot.close(); await coder.close();
+});
+
+test('a bot subscribing to one room leaves mail in another room unread', async () => {
+  const { cfg, store, bots, botHttp } = await hub({ bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const roomA = store.createTask({ title: 'a', spec: 's', role: 'coder', createdBy: 'human' });
+  const roomB = store.createTask({ title: 'b', spec: 's', role: 'coder', createdBy: 'human' });
+  // One request in each room, addressed to the bot.
+  store.send({ from: 'human', to: 'reporter', body: 'A', taskId: roomA });
+  store.send({ from: 'human', to: 'reporter', body: 'B', taskId: roomB });
+
+  const token = bots.get('reporter')!.token;
+  const bot = await botClient((botHttp.address() as AddressInfo).port, token);
+  // Subscribe to room A only.
+  const inbox = await bot.callTool({ name: 'subscribe', arguments: { task_id: roomA } });
+  const mail = JSON.parse((inbox.content as { text: string }[])[0]!.text);
+  assert.equal(mail.length, 1);
+  assert.equal(mail[0].body, 'A');
+  assert.equal(mail[0].task_id, roomA);
+
+  // Room B is still unread: a second subscribe without task_id returns it.
+  const rest = await bot.callTool({ name: 'subscribe', arguments: {} });
+  const restMail = JSON.parse((rest.content as { text: string }[])[0]!.text);
+  assert.equal(restMail.length, 1);
+  assert.equal(restMail[0].body, 'B');
+  assert.equal(restMail[0].task_id, roomB);
+  await bot.close();
+});
+
+test('bot tokens are written next to the database with mode 0600', async () => {
+  const { cfg, store, bots } = await hub({ bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const dir = join(cfg.db, '..', 'bot-tokens');
+  const paths = bots.writeTokens(dir);
+  assert.equal(paths.length, 1);
+  const token = readFileSync(paths[0]!, 'utf8').trim();
+  assert.equal(token, bots.get('reporter')!.token);
+  // Mode 0600: owner read/write only.
+  assert.equal(statSync(paths[0]!).mode & 0o777, 0o600);
+  store.close();
 });
 
 test('a note from one agent is listed in the next task prompt of another, which can read it', async () => {

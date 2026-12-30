@@ -8,6 +8,7 @@ import { keyUsers, missingKeys } from './secrets.ts';
 import { startServer } from './server.ts';
 import { Store } from './store.ts';
 import { Tokens } from './tokens.ts';
+import { dirname } from 'node:path';
 
 const cfg = loadConfig(CONFIG_PATH);
 const store = new Store(cfg.db);
@@ -23,6 +24,9 @@ if (missing.length) noKeys(missing);
 const tokens = new Tokens(cfg.agents.map((a) => a.name));
 const bots = new Bots();
 for (const b of cfg.bots) bots.register(b.name, b.role);
+// Bot tokens are loopback-only credentials; write them next to the database with mode 0600 so a script can
+// authenticate, instead of printing secrets to a log.
+bots.writeTokens(dirname(cfg.db));
 const repo = cfg.repo && new Repo(cfg.repo, store);
 const scheduler = new Scheduler(cfg, store, tokens, repo);
 const fleet = new Fleet(cfg, store, tokens, scheduler);
