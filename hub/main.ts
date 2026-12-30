@@ -1,7 +1,7 @@
 import { ensureVm, sweepSecretDirs } from './agents.ts';
 import { Bots, startBotServer } from './bots.ts';
 import { CONFIG_PATH, loadConfig } from './config.ts';
-import { Fleet, restoreSpawned } from './fleet.ts';
+import { Fleet, forgetMissing, restoreSpawned } from './fleet.ts';
 import { Repo } from './repo.ts';
 import { Scheduler } from './scheduler.ts';
 import { keyUsers, missingKeys } from './secrets.ts';
@@ -12,7 +12,10 @@ import { dirname } from 'node:path';
 
 const cfg = loadConfig(CONFIG_PATH);
 const store = new Store(cfg.db);
+// No turn of an earlier run is live, so all mail it claimed is delivered again, under the same ids.
+store.recoverClaims();
 restoreSpawned(cfg, store);
+forgetMissing(cfg, store);
 /** Ends the hub: `missing` is what `missingKeys` found. */
 const noKeys = (missing: string[]): never => {
   console.error(`${missing.join('\n')}\nThe hub did not start.`);
