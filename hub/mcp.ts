@@ -9,8 +9,10 @@ import { z } from 'zod';
 import { CONFIG_PATH, loadConfig } from './config.ts';
 import { restoreSpawned } from './fleet.ts';
 import { openPr } from './github.ts';
+import { NOT_RUNNING, operator, operatorTools, type OperatorStatus } from './operator.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
+import { exportRun } from './export.ts';
 import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
 import { Store } from './store.ts';
 
@@ -23,7 +25,6 @@ const hubRunning = (port: number) => new Promise<boolean>((resolve) => {
   const end = (up: boolean) => { s.destroy(); resolve(up); };
   s.once('connect', () => end(true)).once('error', () => end(false)).once('timeout', () => end(false));
 });
-const NOT_RUNNING = 'The hub is not running, so nothing will happen until the user starts it with `npm start` in the agentbox folder.';
 
 const attempt = async (fn: () => unknown) => {
   try {
@@ -75,11 +76,12 @@ mcp.registerTool('inbox', {
 
 mcp.registerTool('status', { description: 'Is the hub running, which agents exist, and the state of recent tasks.' }, () => attempt(async () => {
   const cfg = config();
-  const running = await hubRunning(cfg.port);
+  // What the running hub knows is the truth about agents; without it, the config and the database are all there is.
+  const live = await operator(cfg, 'status', {}).catch((e: Error) => { if (e.message === NOT_RUNNING) return null; throw e; }) as OperatorStatus | null;
   return {
-    hub: running ? 'running' : NOT_RUNNING,
-    agents: cfg.agents.map((a) => ({ name: a.name, kind: a.kind, role: a.role, task: store.currentTask(a.name)?.id ?? null })),
-    tasks: store.tasks().slice(-50).map((t) => ({ id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on })),
+    hub: live ? 'running' : NOT_RUNNING,
+    agents: live ? live.agents : cfg.agents.map((a) => ({ name: a.name, kind: a.kind, role: a.role, task: store.currentTask(a.name)?.id ?? null })),
+    tasks: live ? live.tasks : store.tasks().slice(-50).map((t) => ({ id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on })),
   };
 }));
 
@@ -87,16 +89,19 @@ mcp.registerTool('get_task', { description: 'Read one task in full, including it
   ({ id }) => attempt(() => store.task(id) ?? (() => { throw new Error(`No task ${id}`); })()));
 
 mcp.registerTool('add_task', {
-  description: 'Queue a task yourself, for a role that already has an agent. Prefer ask: the orchestrator also spawns agents and arranges reviews.',
+  description: 'Queue a task yourself, for a role that already has an agent. Set agent to pin it to one, even one still being created. Prefer ask: the orchestrator also spawns agents and arranges reviews.',
   inputSchema: {
     title: z.string().min(1).max(200), spec: z.string().min(1).max(20_000),
-    role: z.string(), depends_on: z.array(z.number().int()).default([]),
+    role: z.string(), agent: z.string().optional(), depends_on: z.array(z.number().int()).default([]),
   },
-}, ({ title, spec, role, depends_on }) => attempt(() => {
+}, ({ title, spec, role, agent, depends_on }) => attempt(() => {
   const cfg = config();
-  if (role === 'orchestrator' || !cfg.agents.some((a) => a.role === role)) throw new Error(`No agent has the role "${role}".`);
-  const id = store.createTask({ title, spec, role, createdBy: 'human', dependsOn: depends_on });
-  tellLead(cfg, store, `The human queued task ${id} "${title}" for role ${role}.`, id);
+  const known = (n: string) => cfg.agents.some((a) => a.name === n && a.role === role);
+  if (role === 'orchestrator' || !(agent ? known(agent) : cfg.agents.some((a) => a.role === role))) {
+    throw new Error(agent ? `No agent "${agent}" with role "${role}".` : `No agent has the role "${role}".`);
+  }
+  const id = store.createTask({ title, spec, role, assignee: agent, createdBy: 'human', dependsOn: depends_on });
+  tellLead(cfg, store, `The human queued task ${id} "${title}" for role ${role}${agent ? `, pinned to ${agent}` : ''}.`, id);
   return { id };
 }));
 
@@ -154,6 +159,10 @@ mcp.registerTool('runs', { description: 'Every run of a goal: its current step, 
     return all.length ? all : 'No runs.';
   }));
 
+mcp.registerTool('export_run', { description: 'A run as a redacted document to share: steps, tasks, a timeline, message counts and sizes, and turn time per agent and harness. '
+    + 'No message bodies, specs, summaries or answers; the goal and titles are kept as one scrubbed line; usage and cost are marked unknown.',
+  inputSchema: { id: runId } }, ({ id }) => attempt(() => exportRun(store, id)));
+
 mcp.registerTool('get_run', { description: 'One run in full: every step with its task and result, what is current, what blocks it and the next action.', inputSchema: { id: runId } },
   ({ id }) => attempt(() => {
     const run = store.getRun(id);
@@ -174,5 +183,8 @@ mcp.registerTool('retry_run', { description: 'Queue a failed step\'s task again 
 
 mcp.registerTool('cancel_run', { description: 'Stop a run for good: its open tasks are cancelled. A running task stops when the hub next sees it.', inputSchema: { id: runId } },
   ({ id }) => attempt(async () => { await cancelRun(store, config(), id); return runView(store, store.getRun(id)!); }));
+
+// Run the team yourself: spawn, look, steer, pause, retire. Each tool says when the hub is down.
+operatorTools(mcp, config);
 
 await mcp.connect(new StdioServerTransport());
