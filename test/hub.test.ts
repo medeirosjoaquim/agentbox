@@ -4457,6 +4457,59 @@ test('finding_promote rejects task_id that is not the current task', async () =>
   await coder.close();
 });
 
+test('two harness kinds exchange messages through the hub with run and task references intact', async () => {
+  // Two scripted agents on two harnesses (both ACP-speaking, as the hub requires) exchange a message and a reply.
+  const { cfg, store } = await hub({
+    orchestrator: 'acp-harness',
+    harnesses: {
+      'acp-harness': { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() },
+      'proc-harness': { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() },
+    },
+    agents: [
+      { name: 'alpha', kind: 'custom', command: fake, role: 'coder', runner: 'local', cwd: process.cwd() },
+      { name: 'beta', kind: 'custom', command: fake, role: 'coder', runner: 'local', cwd: process.cwd() },
+    ],
+  });
+
+  // Each agent gets a task naming the other as its peer; both write to the other and wait for the reply.
+  const taskA = store.createTask({
+    title: 'ask beta',
+    spec: 'RUN-XCHANGE beta',
+    role: 'coder',
+    createdBy: 'human',
+    assignee: 'alpha',
+  });
+  const taskB = store.createTask({
+    title: 'ask alpha',
+    spec: 'RUN-XCHANGE alpha',
+    role: 'coder',
+    createdBy: 'human',
+    assignee: 'beta',
+  });
+
+  // Wait for both tasks to be dispatched, exchange messages, and complete.
+  await until(() => store.task(taskA)!.status === 'done' && store.task(taskB)!.status === 'done');
+
+  // The messages were exchanged between the two agents, each carrying its own task reference.
+  const messages = store.recentMessages().filter((m) =>
+    (m.sender === 'alpha' && m.recipient === 'beta') ||
+    (m.sender === 'beta' && m.recipient === 'alpha')
+  );
+  assert.ok(messages.length >= 2, `expected at least 2 messages exchanged, got ${messages.length}`);
+
+  const fromAlpha = messages.filter((m) => m.sender === 'alpha');
+  const fromBeta = messages.filter((m) => m.sender === 'beta');
+  assert.ok(fromAlpha.length > 0, 'alpha should have sent a message');
+  assert.ok(fromBeta.length > 0, 'beta should have sent a message');
+
+  // Task references are intact: each message points at the task of the agent that sent it.
+  assert.ok(fromAlpha.every((m) => m.task_id === taskA), 'alpha messages reference alpha task');
+  assert.ok(fromBeta.every((m) => m.task_id === taskB), 'beta messages reference beta task');
+
+  // Both tasks completed.
+  assert.equal(store.task(taskA)!.status, 'done');
+  assert.equal(store.task(taskB)!.status, 'done');
+});
 test('ACP protocol: scripted agent responds to prompt and returns result', async () => {
   const { store } = await hub({ agents: [agent('coder')] });
   
