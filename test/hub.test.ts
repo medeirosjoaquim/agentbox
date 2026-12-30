@@ -13,9 +13,10 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { parseConfig } from '../hub/config.ts';
 import { Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
-import { duration } from '../hub/format.ts';
+import { duration, oneLine, tail } from '../hub/format.ts';
+import { buildImage } from '../hub/image.ts';
 import { startServer } from '../hub/server.ts';
-import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, startVm, stopVm } from '../hub/agents.ts';
+import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, startVm, stopVm, sweepSecretDirs } from '../hub/agents.ts';
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import type { AgentConfig } from '../hub/config.ts';
 import { Repo } from '../hub/repo.ts';
@@ -267,7 +268,7 @@ test('a task with several dependencies is not done until it has the work of all 
   const lacks = new RegExp(`lacks the work of task ${a.id}\\b`);
   await assert.rejects(collect(both), /lacks the work of task/);
   sh(`git checkout -q --detach hub/task/${b.id}`);
-  await assert.rejects(collect(both), lacks);
+  await assert.rejects(collect(both), new RegExp(`lacks the work of tasks ${a.id}, ${b.id}\\. `)); // looking at b is not credited, so both are missing
   await assert.rejects(collect(both, b.sha), lacks);
   sh(`git checkout -q task/${both} && git merge -q hub/task/${a.id}`); // a fast-forward, with b still missing
   await assert.rejects(collect(both), /lacks the work of task/);
@@ -961,6 +962,8 @@ case $cmd in
   stop) [ ! -e "$d/hang-stop" ] || [[ " $* " == *" -f "* ]] || exec sleep 60; rm -f "$d/vms/\${!#}/up";;
   start) [ ! -e "$d/broken" ] || { echo 'error: incomplete creation' >&2; exit 1; }; touch "$d/vms/\${!#}/up"; [ ! -e "$d/hang-start" ] || exec sleep 60;;
   exec) [ ! -e "$d/broken" ];;
+  inspect) n=\${!#}; [ -d "$d/vms/$n" ] || exit 1; l=$(sed -n 's/^\\(.*\\)=\\(.*\\)$/"\\1":"\\2"/p' "$d/vms/$n/labels" | paste -sd, -)
+    echo "{\\"config\\":{\\"labels\\":{$l}}}";;
 esac
 `;
 function fakeMsb() {
@@ -1208,10 +1211,10 @@ test('SIGTERM ends a hub whose `msb start` hangs, and stops the VM', async () =>
 
 test('msb calls that hang are ended, and a stop that hangs is forced', async () => {
   const msb = fakeMsb();
-  const cfg = parseConfig({ agents: [agent('coder', { runner: 'msb' })] });
+  const cfg = parseConfig({ vmCreateTimeoutMs: 500, agents: [agent('coder', { runner: 'msb' })] });
   const store = new Store(join(msb.dir, 'hub.db'));
   const before = { ...MSB_TIMEOUTS };
-  Object.assign(MSB_TIMEOUTS, { create: 500, start: 500, stop: 500 });
+  Object.assign(MSB_TIMEOUTS, { start: 500, stop: 500 });
   try {
     await withPath(msb.PATH, async () => {
       const began = Date.now();
@@ -1400,6 +1403,130 @@ test('the human is told once when the orchestrator is paused and something waits
   assert.match(body!, /^orchestrator-fake reached its limit of 1 turns per hour and is paused\. It resumes about \d\d:\d\d /);
 });
 
+test('the refusal names several missing dependencies as tasks, and one as a task', async () => {
+  const { sh, start, collect, code } = collecting();
+  const a = await code('a');
+  const b = await code('b');
+  const both = await start([a.id, b.id]);
+  await assert.rejects(collect(both), new RegExp(`lacks the work of tasks ${a.id}, ${b.id}\\. `));
+  sh(`git merge -q --no-ff --no-edit hub/task/${a.id}`); // a merge commit of its own, with b still missing
+  await assert.rejects(collect(both), new RegExp(`lacks the work of task ${b.id}\\. `));
+});
+
+test('the sweep removes temp folders of the old naming too, and only those nobody uses', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'sweep-'));
+  const dead = spawnSync('true').pid!;
+  const folder = (name: string) => { mkdirSync(join(tmp, name)); return name; };
+  const gone = [folder('agentbox-3aFg7h'), folder(`agentbox-${dead}-Zx9yKb`)]; // before the pid was in the name, and of a dead process
+  const kept = [folder(`agentbox-${process.pid}-Qw8rTt`), folder('hub-abc123'), folder('agentbox')];
+  process.env.TMPDIR = tmp;
+  try { await sweepSecretDirs(); } finally { delete process.env.TMPDIR; }
+  assert.deepEqual(readdirSync(tmp).sort(), kept.sort());
+  for (const name of gone) assert.equal(existsSync(join(tmp, name)), false, name);
+});
+
+test('a task that only removes commits is collected without a hash; a look at the older commit is not work', async () => {
+  const { sh, commit, start, collect, files, code } = collecting();
+  const dep = await code('dep');
+  const more = await start([dep.id]);
+  commit('extra');
+  await collect(more); // task/more holds dep and extra
+  const look = await start([more]);
+  sh(`git checkout -q --detach hub/task/${dep.id}`); // just looking: its branch still holds `extra`
+  assert.equal(await collect(look), null);
+  assert.deepEqual(files(look), ['dep', 'extra', 'init']);
+  const cut = await start([more]);
+  sh(`git reset -q --hard hub/task/${dep.id}`); // moves the branch, so `extra` is removed on purpose
+  assert.equal(await collect(cut), dep.sha);
+  assert.deepEqual(files(cut), ['dep', 'init']);
+});
+
+test('one line drops default-ignorable characters, and a tail keeps its length after a long word', () => {
+  assert.equal(oneLine('a\u3164b\r\n\x1b[31mc'), 'a b [31mc');
+  const end = tail(`The build finished ${'x'.repeat(330)} ok`, 300); // a long word, then the last one
+  assert.ok(end.startsWith('…xxxx'), end);
+  assert.ok(end.endsWith(' ok'), end);
+  assert.ok(end.length >= 290 && end.length <= 300, end);
+  assert.ok(tail('word '.repeat(100) + 'end', 300).startsWith('…word ')); // still cut between words
+});
+
+test('a cancel while the agent is still starting does not hide why starting failed', async (t) => {
+  const log = t.mock.method(console, 'log', () => {});
+  const dir = mkdtempSync(join(tmpdir(), 'cancel-'));
+  // `msb start` takes a moment, so there is time to cancel; the check after it then fails, as for a VM that does not boot.
+  writeFileSync(join(dir, 'msb'), `#!/bin/bash
+[ "$1" != start ] || sleep 1
+[ "$1" != exec ] || { echo 'error: incomplete creation' >&2; exit 1; }
+`);
+  chmodSync(join(dir, 'msb'), 0o755);
+  await withPath(`${dir}:${process.env.PATH}`, async () => {
+    const { store, scheduler } = await hub({ agents: [agent('coder', { runner: 'msb' })] });
+    const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
+    await until(() => scheduler.progress()[0]!.state === 'working');
+    scheduler.cancel(a, 'stop');
+    const coder = () => scheduler.progress()[0]!;
+    await until(() => coder().last_error !== null);
+    assert.match(coder().last_error!, /^VM coder does not start: error: incomplete creation/);
+    assert.deepEqual(log.mock.calls.map((c) => c.arguments[0]).filter((l) => l.startsWith('[coder]')), [
+      `[coder] task ${a} cancelled`,
+      '[coder] error: VM coder does not start: error: incomplete creation To replace it, losing work the hub has not collected: npm run cli -- rm coder',
+    ]);
+    await scheduler.stop();
+  });
+});
+
+test('creating a VM is bounded by vmCreateTimeoutMs, 30 minutes unless set', async () => {
+  assert.equal(parseConfig({ agents: [agent('coder', { runner: 'msb' })] }).vmCreateTimeoutMs, 30 * 60_000);
+  assert.equal('create' in MSB_TIMEOUTS, false);
+});
+
+test('the image build saves and loads through one file, which goes afterwards; a step that hangs is ended', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'build-'));
+  writeFileSync(join(dir, 'docker'), `#!/bin/bash
+echo "docker $*" >> "${dir}/calls"
+[ "$1" != save ] || { [ ! -e "${dir}/hang" ] || exec sleep 60; : > "\${!#}"; }
+`);
+  writeFileSync(join(dir, 'msb'), `#!/bin/bash
+echo "msb $*" >> "${dir}/calls"
+`);
+  chmodSync(join(dir, 'docker'), 0o755);
+  chmodSync(join(dir, 'msb'), 0o755);
+  const cfg = parseConfig({ agents: [agent('coder')] });
+  const tmp = join(dir, 'tmp');
+  mkdirSync(tmp);
+  process.env.TMPDIR = tmp;
+  try {
+    await withPath(`${dir}:${process.env.PATH}`, async () => {
+      const calls = () => readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n');
+      await buildImage(cfg);
+      assert.deepEqual(calls().map((c) => c.split(' ').slice(0, 2).join(' ')), ['docker build', 'docker tag', 'docker save', 'msb load']);
+      const [, file] = /-o (\S+)$/.exec(calls()[2]!)!;
+      assert.match(file!, new RegExp(`^${tmp}/agentbox-\\d+-\\w+/image\\.tar$`));
+      assert.equal(calls()[3], `msb load -i ${file} -t agentbox:latest`);
+      assert.deepEqual(readdirSync(tmp), []);
+      writeFileSync(join(dir, 'hang'), '');
+      await assert.rejects(buildImage(cfg, 300), /docker save took longer than 0\.3s and was ended$/);
+      assert.deepEqual(readdirSync(tmp), []);
+    });
+  } finally { delete process.env.TMPDIR; }
+});
+
+test('shutdown stops a running VM made before hub labels, and still not one of another hub', async () => {
+  const msb = fakeMsb();
+  await withPath(msb.PATH, async () => {
+    const { scheduler, cfg, store } = await hub({ agents: ['coder', 'reviewer', 'planner'].map((n) => agent(n, { runner: 'msb' })) });
+    await createVm(cfg.agents[0]!, { ...cfg, db: '/elsewhere/hub.db' }, store); // another hub's, by its label
+    await createVm(cfg.agents[1]!, cfg, store); // this hub's
+    // Running, with no turn in this run, and labelled before hubs added their own: only app=agentbox.
+    mkdirSync(join(msb.dir, 'vms', 'planner'));
+    writeFileSync(join(msb.dir, 'vms', 'planner', 'labels'), 'app=agentbox\n');
+    writeFileSync(join(msb.dir, 'vms', 'planner', 'up'), '');
+    await scheduler.stop();
+    assert.equal(msb.has('vms/coder/up'), true);
+    assert.equal(msb.has('vms/reviewer/up'), false);
+    assert.equal(msb.has('vms/planner/up'), false);
+  });
+});
 test('log, inbox, chat and status print agent text without terminal commands', () => {
   const dir = mkdtempSync(join(tmpdir(), 'cli-text-'));
   const config = join(dir, 'hub.config.json');
