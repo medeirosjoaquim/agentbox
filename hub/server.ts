@@ -6,6 +6,7 @@ import type { AgentConfig, HubConfig } from './config.ts';
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
 import { notify } from './notify.ts';
+import { UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
 import type { Scheduler } from './scheduler.ts';
 import { NOTE_LIMITS, type Store } from './store.ts';
@@ -84,7 +85,7 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
   });
 
   mcp.registerTool('finish_task', {
-    description: 'Finish your current task. Commit your work first and pass the commit hash. Uncommitted changes are not collected.',
+    description: 'Finish your current task. Commit your work first and pass the commit hash. A "done" with uncommitted changes is refused once; they are never collected.',
     inputSchema: {
       status: z.enum(['done', 'failed']),
       summary: z.string().min(1).max(4000),
@@ -93,15 +94,20 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
   }, async ({ status, summary, commit }) => {
     const task = store.currentTask(me.name);
     if (!task) return fail('You have no current task.');
+    const tell = (body: string) => notify(cfg, store, body, task.id, { alsoHuman: true });
     let sha = repo ? null : commit ?? null; // with a repo, only a hash the hub has checked is stored
-    try { if (repo) sha = await repo.collect(me, task.id, commit ?? null, status); }
-    catch (e) { if (status === 'done') return fail(`Could not collect your work: ${(e as Error).message}`); }
+    try {
+      // Already refused once and still uncommitted: the task ends without these changes, and whoever is in charge is told.
+      if (repo) sha = await repo.collect(me, task.id, commit ?? null, status, (changes) =>
+        tell(`Task ${task.id} "${task.title}" is done by ${me.name}, but it left uncommitted changes, which are not collected:\n${changes}\nThey stay in ${me.name}'s working tree.`));
+    } catch (e) {
+      if (status === 'done') return fail(e instanceof UncommittedChanges ? e.message : `Could not collect your work: ${(e as Error).message}`);
+    }
     if (store.currentTask(me.name)?.id !== task.id) return fail('This task was cancelled.');
     store.finish(task.id, status, summary, sha);
     scheduler.settle(me.name);
     if (cfg.orchestrator) notify(cfg, store, `Task ${task.id} "${task.title}" ${status} by ${me.name}: ${summary}`, task.id);
     if (repo && status === 'done' && task.role === cfg.github.autoPrAfter) {
-      const tell = (body: string) => notify(cfg, store, body, task.id, { alsoHuman: true });
       void openPr(cfg, store, repo, task.id).then(
         (url) => { console.log(`[hub] PR for task ${task.id}: ${url}`); tell(`PR ready: ${url}`); },
         (e: Error) => { console.error(`[hub] no PR for task ${task.id}: ${e.message}`); tell(`No PR for task ${task.id}: ${e.message}`); });

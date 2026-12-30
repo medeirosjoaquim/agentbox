@@ -9,6 +9,25 @@ import type { Store, Task } from './store.ts';
 const run = promisify(execFile);
 const branch = (taskId: number) => `task/${taskId}`;
 
+/** How many uncommitted paths a refusal or a warning lists; the rest are counted. */
+const LISTED = 20;
+
+/** The first lines of `git status`, none longer than a prompt needs, so an agent cannot flood one with them. */
+const listed = (lines: string[]) => {
+  const shown = lines.slice(0, LISTED).map((l) => (l.length > 200 ? `${l.slice(0, 199)}…` : l));
+  return shown.join('\n') + (lines.length > LISTED ? `\n... and ${lines.length - LISTED} more` : '');
+};
+
+/** A `done` result refused because the agent's working tree has changes it did not commit. */
+export class UncommittedChanges extends Error {
+  constructor(taskId: number, changes: string) {
+    super(`Your working tree has uncommitted changes, which would not be collected:\n${changes}\n`
+      + `Commit them and call finish_task again with the hash, or stash them: git stash push -u -m "task ${taskId}". `
+      + 'To finish without them, call finish_task as "done" again. The task then ends without them, '
+      + 'and the hub warns the human and the orchestrator.');
+  }
+}
+
 /**
  * A bare repo on the host that relays commits between agents.
  * Git talks to each VM through its exec channel (git's ext:: transport),
@@ -20,6 +39,8 @@ export class Repo {
   private main: string;
   private store: Store;
   private queue: Promise<unknown> = Promise.resolve();
+  /** Tasks whose `done` was refused for uncommitted changes in this run. Their next `done` goes through, with a warning. */
+  private uncommittedRefused = new Set<number>();
 
   constructor(cfg: NonNullable<HubConfig['repo']>, store: Store) {
     this.dir = resolve(cfg.mirror);
@@ -76,16 +97,25 @@ export class Repo {
       await inAgent(a, `if git rev-parse -q --verify HEAD >/dev/null; then git stash push -q -u -m "before ${branch(task.id)}"; fi
         git checkout -q -f --no-track -B ${branch(task.id)} refs/remotes/hub/${base}`);
       await this.git('update-ref', `refs/base/${task.id}`, `refs/heads/${base}`);
+      this.uncommittedRefused.delete(task.id); // a retry starts over
     });
+  }
+
+  /** `git status` in the agent's work directory: one line per uncommitted change, none when it is clean. */
+  private async uncommitted(a: AgentConfig) {
+    // --branch puts the branch first: inAgent trims its output, which would cut the status off the first change.
+    return (await inAgent(a, 'git status --porcelain --branch')).split('\n').slice(1);
   }
 
   /**
    * Bring a finished task's commit to the host as branch task/<id>. An agent may leave the hash out, so without
    * one we take its HEAD when that holds new work: forgetting it must not lose anything.
-   * A `done` result is refused if it cannot be collected, or lacks the work of one of several dependencies.
+   * A `done` result is refused if it cannot be collected, lacks the work of one of several dependencies, or leaves
+   * uncommitted changes in the agent's working tree. That last refusal comes once per attempt: a `done` that comes
+   * back with changes still uncommitted goes through, and `onUncommitted` gets them, to report.
    * A failed task keeps what can be collected, and never an unchecked hash.
    */
-  collect(a: AgentConfig, taskId: number, commit: string | null, status: 'done' | 'failed') {
+  collect(a: AgentConfig, taskId: number, commit: string | null, status: 'done' | 'failed', onUncommitted?: (changes: string) => void) {
     return this.serial(async () => {
       const seen = `refs/agents/${a.name}`;
       const save = (sha: string) => this.git('update-ref', `refs/heads/${branch(taskId)}`, sha);
@@ -118,6 +148,17 @@ export class Repo {
         if (missing.length) {
           throw new Error(`Your result lacks the work of ${missing.length > 1 ? 'tasks' : 'task'} ${missing.join(', ')}. Run ${missing.map((id) => `git merge hub/${branch(id)}`).join(', then ')}, `
             + 'commit, and finish again. If it must not be included, say why in your summary and use `git merge -s ours`, or finish as "failed".');
+        }
+      }
+      // Checked last: the result itself is fine, only the agent's working tree is not.
+      if (status === 'done') {
+        const changes = await this.uncommitted(a);
+        if (changes.length) {
+          if (!this.uncommittedRefused.has(taskId)) {
+            this.uncommittedRefused.add(taskId);
+            throw new UncommittedChanges(taskId, listed(changes));
+          }
+          onUncommitted?.(listed(changes));
         }
       }
       await save(result);

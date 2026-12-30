@@ -10,7 +10,8 @@ An orchestrator agent leads them through hub tools. The hub queues tasks, relays
     npm test                  # no VM, API key or network needed
     npm run cli -- status     # CLI; run without arguments for usage
 
-Run `npm run typecheck` and `npm test` before every commit.
+Run `npm run typecheck` and `npm test` before every commit. CI (`.github/workflows/ci.yml`) runs both on every
+pull request and on every push to `main`.
 
 ## Layout
 
@@ -67,6 +68,7 @@ Run `npm run typecheck` and `npm test` before every commit.
 - If a turn fails, its messages go back to unread and its task is retried up to `maxAttempts`.
 - A new task gets a new session and branch. Later turns on that task reuse both.
 - Every finished task has a `task/<id>` branch in the mirror, even when it made no commit.
+- A `done` with uncommitted changes in the working tree is refused once. The next `done` goes through and tells the human and the orchestrator.
 
 ## Common changes
 
