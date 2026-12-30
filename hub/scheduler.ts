@@ -111,7 +111,11 @@ export class Scheduler {
   /** Mail an agent read during its turn goes back to unread if that turn fails. */
   delivered(name: string, ids: number[]) { this.workers.find((w) => w.cfg.name === name)?.mail.push(...ids); }
   /** The agent finished its task, so the mail it read was acted on: a later failure of that turn must not redeliver it. */
-  settle(name: string) { const w = this.workers.find((x) => x.cfg.name === name); if (w) w.mail = []; }
+  settle(name: string) {
+    const w = this.workers.find((x) => x.cfg.name === name);
+    if (w) w.mail = [];
+    this.store.settleClaims(name);
+  }
   output(name: string) { return this.workers.find((w) => w.cfg.name === name)?.output; }
 
   start() {

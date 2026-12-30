@@ -32,10 +32,28 @@ CREATE TABLE IF NOT EXISTS messages (
   recipient TEXT NOT NULL,
   task_id INTEGER REFERENCES tasks(id),
   body TEXT NOT NULL,
-  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-  read_at INTEGER
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
-CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
+
+-- The turn of the inbox of each recipient. A claim names the turn that took its message.
+CREATE TABLE IF NOT EXISTS inbox_turns (
+  recipient TEXT PRIMARY KEY,
+  turn INTEGER NOT NULL
+);
+
+-- Who took which unread message, in which turn of its inbox, and under which delivery id.
+-- A claim is "claimed" while its turn runs, "settled" once that turn finished its task, and "released" when the turn
+-- failed: a released message is unread again and is delivered under the same delivery id.
+CREATE TABLE IF NOT EXISTS claims (
+  recipient TEXT NOT NULL,
+  turn INTEGER NOT NULL,
+  message_id INTEGER NOT NULL REFERENCES messages(id),
+  delivery_id TEXT NOT NULL,
+  claimed_at INTEGER NOT NULL, -- ms
+  state TEXT NOT NULL DEFAULT 'claimed' CHECK (state IN ('claimed', 'settled', 'released')),
+  PRIMARY KEY (recipient, turn, message_id)
+);
+CREATE INDEX IF NOT EXISTS claims_message ON claims (message_id);
 
 -- Names of keys stored through this hub's CLI, never values. msb cannot list its store, so this is all we know.
 CREATE TABLE IF NOT EXISTS stored_secrets (

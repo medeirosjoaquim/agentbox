@@ -1859,6 +1859,54 @@ test('log, inbox, chat and status print agent text without terminal commands', (
 });
 
 
+/** A store with mail for two recipients. */
+function inboxes() {
+  const dir = mkdtempSync(join(tmpdir(), 'claims-'));
+  const path = join(dir, 'hub.db');
+  const store = new Store(path);
+  const send = (to: string, body: string) => { store.send({ from: 'human', to, body, taskId: null }); return store.lastMessageId(); };
+  return { path, store, send };
+}
+
+test('taking unread mail claims it for the inbox turn instead of marking it read', () => {
+  const { store, send } = inboxes();
+  const one = send('coder', 'one');
+  send('coder', 'two');
+  send('lead', 'for the lead');
+  const [first, second] = store.takeUnread('coder');
+  assert.deepEqual([first!.id, second!.id], [one, one + 1]);
+  assert.deepEqual([first!.turn, second!.turn], [1, 1]);
+  assert.ok(first!.delivery_id && second!.delivery_id && first!.delivery_id !== second!.delivery_id);
+  assert.equal(store.hasUnread('coder'), false); // claimed: not delivered again in this turn
+  assert.deepEqual(store.takeUnread('coder'), []);
+  assert.equal(store.hasUnread('lead'), true); // another recipient's inbox is its own
+});
+
+test('a failed turn releases its claims, and the mail comes back under the same delivery id', () => {
+  const { store, send } = inboxes();
+  const id = send('coder', 'again');
+  const [claim] = store.takeUnread('coder');
+  store.markUnread([id]);
+  assert.equal(store.hasUnread('coder'), true);
+  const [again] = store.takeUnread('coder'); // the released mail is taken again, in a new turn
+  assert.equal(again!.id, id);
+  assert.equal(again!.delivery_id, claim!.delivery_id); // at-least-once: the same delivery
+  assert.equal(again!.turn, claim!.turn + 1);
+  assert.equal(store.hasUnread('coder'), false);
+});
+
+test('settlement keeps what a finished turn claimed, also across a restart, and a failure restores only unsettled mail', () => {
+  const { path, store, send } = inboxes();
+  const settled = send('coder', 'acted on');
+  store.takeUnread('coder');
+  store.settleClaims('coder'); // what finish_task does
+  const later = send('coder', 'arrived after');
+  store.takeUnread('coder');
+  store.markUnread([settled, later]); // the turn that read both fails
+  const reopened = new Store(path); // as after a hub restart
+  assert.deepEqual(reopened.takeUnread('coder').map((m) => m.id), [later]); // settled mail is not redelivered
+});
+
 /** A project repo with one commit, a folder for the coder's own repo and one for the orchestrator's. */
 function gitProject() {
   const dir = mkdtempSync(join(tmpdir(), 'uncommitted-'));

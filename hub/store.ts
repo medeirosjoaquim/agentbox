@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 export type Task = {
@@ -14,9 +15,11 @@ export type TaskMetrics = {
 };
 export type Message = {
   id: number; sender: string; recipient: string; task_id: number | null;
-  body: string; created_at: number; read_at: number | null;
+  body: string; created_at: number;
 };
 
+/** An unread message, as its recipient takes it: the delivery id stays the same across repeated deliveries. */
+export type Claimed = Message & { delivery_id: string; turn: number };
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
 /**
  * count and perAuthor bound the board. promptTitles bounds how many titles go into each task prompt,
@@ -233,15 +236,41 @@ export class Store {
   messagesOnTask(taskId: number) {
     return this.get<{ n: number }>("SELECT count(*) n FROM messages WHERE task_id = ? AND sender NOT IN ('human', 'hub')", taskId)!.n;
   }
+  /** The turn of `to`'s inbox that claims now: a new number each time a turn of `to` starts. */
+  startTurn(to: string) {
+    this.run('INSERT INTO inbox_turns (recipient, turn) VALUES (?, 1) ON CONFLICT(recipient) DO UPDATE SET turn = turn + 1', to);
+    return this.get<{ turn: number }>('SELECT turn FROM inbox_turns WHERE recipient = ?', to)!.turn;
+  }
+  /** A message is unread while no claim of it is claimed or settled: never taken, or released by a failed turn. */
   hasUnread(to: string) {
-    return !!this.get('SELECT 1 FROM messages WHERE recipient = ? AND read_at IS NULL LIMIT 1', to);
+    return !!this.get(`SELECT 1 FROM messages m WHERE m.recipient = ? AND NOT EXISTS
+      (SELECT 1 FROM claims c WHERE c.message_id = m.id AND c.state != 'released') LIMIT 1`, to);
   }
+  /** Claim the unread messages of `to` in a new turn of its inbox, oldest first. They are read until released. */
   takeUnread(to: string) {
-    return this.all<Message>('UPDATE messages SET read_at = unixepoch() WHERE recipient = ? AND read_at IS NULL RETURNING *', to)
-      .sort((a, b) => a.id - b.id);
+    return this.tx(() => {
+      const turn = this.startTurn(to);
+      return this.claimUnread(to, turn);
+    });
   }
-  /** Put messages back when the turn that should have delivered them failed. */
-  markUnread(ids: number[]) { for (const id of ids) this.run('UPDATE messages SET read_at = NULL WHERE id = ?', id); }
+  private claimUnread(to: string, turn: number) {
+    const unread = this.all<Message>(`SELECT m.* FROM messages m WHERE m.recipient = ? AND NOT EXISTS
+      (SELECT 1 FROM claims c WHERE c.message_id = m.id AND c.state != 'released') ORDER BY m.id`, to);
+    return unread.map((m) => {
+      // A released message keeps the delivery id of its first claim, so a repeated delivery is recognisable.
+      const delivery_id = this.get<{ delivery_id: string }>('SELECT delivery_id FROM claims WHERE message_id = ? ORDER BY turn LIMIT 1', m.id)?.delivery_id
+        ?? randomUUID();
+      this.run("INSERT INTO claims (recipient, turn, message_id, delivery_id, claimed_at, state) VALUES (?, ?, ?, ?, ?, 'claimed')",
+        to, turn, m.id, delivery_id, Date.now());
+      return { ...m, delivery_id, turn };
+    });
+  }
+  /** Put messages back when the turn that should have delivered them failed: their claims are released, not forgotten. */
+  markUnread(ids: number[]) {
+    for (const id of ids) this.run("UPDATE claims SET state = 'released' WHERE state = 'claimed' AND message_id = ?", id);
+  }
+  /** The turn of `to` finished its task, so what it claimed is settled: a later failure of that turn must not redeliver it. */
+  settleClaims(to: string) { this.run("UPDATE claims SET state = 'settled' WHERE recipient = ? AND state = 'claimed'", to); }
   recentMessages(limit = 50) {
     return this.all<Message>('SELECT * FROM messages ORDER BY id DESC LIMIT ?', limit).reverse();
   }
