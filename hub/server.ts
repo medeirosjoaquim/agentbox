@@ -99,7 +99,13 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
     }));
 
   mcp.registerTool('room_leave', { description: 'Leave a room: you can neither read it nor post to it from then on.', inputSchema: { name: roomName } },
-    ({ name }) => { store.leaveRoom(name, me.name); return ok(`You left ${name}.`); });
+    ({ name }) => inRoom(() => {
+      store.leaveRoom(name, me.name);
+      return `You left ${name}.`;
+    }));
+
+  mcp.registerTool('room_list', { description: 'List the rooms you are a member of.', inputSchema: {} },
+    () => inRoom(() => ({ rooms: store.roomsOf(me.name) })));
 
   mcp.registerTool('finding_promote', {
     description: 'Promote a message or observation into a scoped finding tied to a task. ' +
