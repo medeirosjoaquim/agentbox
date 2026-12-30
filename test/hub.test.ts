@@ -3594,11 +3594,6 @@ const notices = (store: Store, prefix: string) => toHuman(store).filter(([, b]) 
 
 test('a task behind a failed prerequisite is announced once, not on every pass, and again once when a retry clears it', async () => {
   rmSync(FAIL_ONCE, { force: true });
-const BLOCKER_MARKER = join(tmpdir(), 'agentbox-fail-once');
-const notices = (store: Store, prefix: string) => toHuman(store).filter(([, b]) => b.startsWith(prefix));
-
-test('a task behind a failed prerequisite is announced once, not on every pass, and again once when a retry clears it', async () => {
-  rmSync(BLOCKER_MARKER, { force: true });
   const { cfg, store } = await hub({ ...led, agents: [agent('coder')] });
   const api = store.createTask({ title: 'api', spec: 'FAIL-ONCE', role: 'coder', createdBy: 'human' });
   const ui = store.createTask({ title: 'ui', spec: 'LEAD-OK', role: 'coder', dependsOn: [api], createdBy: 'human' });
@@ -3616,7 +3611,7 @@ test('a task behind a failed prerequisite is announced once, not on every pass, 
   assert.equal(store.blocker(ui), undefined);
   assert.equal(store.task(api)!.status, 'done');
   rmSync(FAIL_ONCE, { force: true });
-  rmSync(BLOCKER_MARKER, { force: true });
+  rmSync(FAIL_ONCE, { force: true });
 });
 
 test('a cancelled prerequisite blocks its dependents; a role nobody has blocks a task until an agent with it exists', async () => {
@@ -3649,7 +3644,7 @@ test('a cancelled prerequisite blocks its dependents; a role nobody has blocks a
   assert.equal(notices(store, `Task ${ghostTask} "ghost work"`).length, 2);
   await lead.close();
   rmSync(FAIL_ONCE, { force: true });
-  rmSync(BLOCKER_MARKER, { force: true });
+  rmSync(FAIL_ONCE, { force: true });
 });
 
 test('cancelling a blocked task drops its blocker without a can-start-again notice', async () => {
@@ -3888,26 +3883,6 @@ test('finding supersedes links are stored and readable', async () => {
   assert.equal(store.finding(old)!.supersedes, null);
 });
 
-// --- Blockers: a dependent never runs early or on a moved base (issue #98) ---
-
-/** A project, a mirror and a worker folder per role, for tests whose agents commit. */
-function project() {
-  const dir = mkdtempSync(join(tmpdir(), 'block-'));
-  mkdirSync(join(dir, 'w-coder'));
-  const sh = (c: string, cwd = dir) => execSync(c, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
-  sh('git init -q -b main src && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
-  const agents = ['coder', 'reviewer', 'planner'].map((role) => {
-    const cwd = join(dir, `w-${role}`);
-    mkdirSync(cwd, { recursive: true });
-    sh('git init -q && git config user.name t && git config user.email t@t', cwd); // so its agents can commit
-    return agent(role, { cwd: join(dir, `w-${role}`) });
-  });
-  const made = () => hub({ repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') }, agents });
-  /** The task's branch base as the mirror recorded it at `prepare`; `''` before there is one. */
-  const base = (id: number) => sh(`git --git-dir repo.git rev-parse -q --verify refs/base/${id}`);
-  const ref = (r: string) => { try { return sh(`git --git-dir repo.git rev-parse -q --verify ${r}`); } catch { return ''; } };
-  return { dir, sh, made, base, ref };
-}
 
 test('a failed diamond dependency keeps the child waiting; once both parents are done it starts from main', async () => {
   const { sh, made, base, ref } = project();
@@ -3997,6 +3972,7 @@ test('a spawned agent whose harness is gone after a restart blocks nothing: a wo
   assert.deepEqual([open, queued, pinned].map((id) => store.task(id)!.attempts), [0, 0, 0]); // the interrupted turn was not an attempt
   assert.equal(store.spawned().some((s) => s.name === 'coder-1'), false);
   await second.signal('SIGINT');
+});
 test('a database made before urgent messages existed keeps working: the new columns are added on open', () => {
   const dir = mkdtempSync(join(tmpdir(), 'olddb-'));
   const db = join(dir, 'hub.db');
@@ -4110,6 +4086,7 @@ test('a service bot reading a room leaves claimed messages to the live turn, rea
   store.markUnread([claimed]);
   assert.deepEqual(store.takeUnread('reporter', store.recordTurn('reporter')).map((m) => m.id), [claimed]);
   assert.equal(store.hasUnread('reporter'), false);
+});
 test('two agents with different profiles get their own profile text in the task prompt', async () => {
   const h = await hub({
     profiles: {

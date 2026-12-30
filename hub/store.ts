@@ -157,18 +157,6 @@ export class Store {
   }
   /** Answered, or no longer waited for: cancelled or given up. */
   endRequest(name: string) { this.run('DELETE FROM requests WHERE agent = ?', name); }
-  /**
-   * An agent that cannot come back, such as a spawned one whose harness is no longer configured: its queued tasks lose
-   * their pin and an open one is queued again. Attempts stay counted, so it cannot loop forever.
-   */
-  forget(name: string) {
-    return this.tx(() => {
-      this.run('DELETE FROM spawned WHERE name = ?', name);
-      this.run('UPDATE tasks SET assignee = NULL WHERE assignee = ?', name);
-      this.run(`UPDATE tasks SET status = 'ready', owner = NULL, prepared = 0, waiting_on = NULL, waiting_since = NULL
-        WHERE owner = ? AND status IN ('running', 'waiting')`, name);
-    });
-  }
 
   // --- VM creation ---
   creation(name: string) { return this.get<{ id: string; pid: number }>('SELECT id, pid FROM creating WHERE name = ?', name); }
@@ -672,16 +660,7 @@ export class Store {
         const message = this.deliverMessage(id);
         this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, Date.now());
         return message;
-      }));
-        // A message put back keeps the id it was delivered under, so a repeated delivery can be told apart from a new one.
-        this.run('UPDATE messages SET delivery_id = coalesce(delivery_id, ?) WHERE id = ?', randomUUID(), id);
-        if (this.get('SELECT 1 FROM messages WHERE id = ? AND urgent = 1', id)) this.delivered(id);
-        const row = this.get<Message & { delivery_id: string }>('SELECT * FROM messages WHERE id = ?', id)!;
-        const { delivery_id, ...message } = row;
-        this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?)', to, turn, id, delivery_id, Date.now());
-        return { ...message, delivery_id };
       });
-      if (mail.length) then?.(mail.map(({ delivery_id: _, ...m }) => m as Message));
       return mail;
     });
   }
@@ -734,10 +713,9 @@ export class Store {
   /** A steered message is not mail for the next turn. */
   markRead(id: number) { this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id); }
   /** Put messages back when the turn that should have delivered them failed, under their earlier delivery id. */
+  /** Put messages back when the turn that should have delivered them failed, under their earlier delivery id. */
   // Only a claim goes back: a message that was read for good (settled, or steered into a turn) stays read, even if that turn fails late.
-  markUnread(ids: number[]) { for (const id of ids) this.run('DELETE FROM claims WHERE message_id = ?', id); }
   markUnread(ids: number[]) {
-    // Only put back messages that are still claimed; a settled message (no claims) stays read.
     for (const id of ids) {
       const claimed = this.get<{ n: number }>('SELECT COUNT(*) as n FROM claims WHERE message_id = ?', id);
       if (!claimed || claimed.n === 0) continue;

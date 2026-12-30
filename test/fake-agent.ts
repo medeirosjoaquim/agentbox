@@ -101,14 +101,6 @@ async function act(prompt: string) {
     for (const line of text.split('|')) await call('room_post', { room, body: line });
     return void await call('finish_task', { status: 'done', summary: 'posted' });
   }
-    if (prompt.includes('STEPS')) return void await steps();
-  if (prompt.includes('GITPART')) // commits, then the rest of the spec decides; nothing to commit is fine
-    execSync('date +%s%N > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login || true');
-  const part = /GITPART(?::(\w+))?/.exec(prompt); // commits, then the rest of the spec decides; nothing to commit is fine
-  if (part) {
-    const file = part[1] ? `${part[1]}.txt` : 'login.txt';
-    execSync(`date +%s%N > ${file} && git add ${file} && git -c user.name=a -c user.email=a@a commit -qm login || true`);
-  }
   if (prompt.includes('CRASH')) process.exit(3);
   if (prompt.includes('CRASH-ONCE')) { // dies the first time this hub gives it this prompt
     const marker = `/tmp/agentbox-crashed-${new URL(hub.url).port}`;
