@@ -36,7 +36,11 @@ pull request and on every push to `main`.
 | `hub/repo.ts` | Bare git mirror that relays commits |
 | `hub/github.ts` | Opens PRs with the user's own `gh` login |
 | `hub/image.ts` | Builds the VM image and loads it into microsandbox |
-| `hub/cli.ts` | Human CLI; opens the database directly |
+| `hub/operator.ts` | The human's commands to the running hub (spawn, inspect, steer, pause, retire) and their key check |
+| `hub/cli.ts` | Human CLI; reads the database directly, sends commands to the hub through `operator.ts` |
+| `scripts/gate-isolation.ts` | Isolation gate for #75: two real VMs, a controlled endpoint and a synthetic credential; `npm run gate:isolation` |
+| `scripts/gate-worker.mjs` | Scripted ACP agent the gate injects into the VMs; runs the checks and reports through `finish_task` |
+| `hub/export.ts` | Redacted export of one run for sharing: structure, times and counts; never a body, spec or answer |
 | `template/Dockerfile` | Base VM image with pinned agent CLIs |
 | `test/fake-agent.ts` | Scripted ACP agent; keywords in a task's spec select its behaviour |
 | `test/fake-durable.ts` | Scripted durable worker for the protocol in `hub/durable.ts`, with a JSONL journal as its storage |
@@ -54,6 +58,7 @@ pull request and on every push to `main`.
 
 - An agent's identity comes from its bearer token, never from tool input.
 - `hub/mcp.ts` acts with the human's authority. Never expose it to agents in VMs or over the network.
+- The same goes for `POST /operator`: its key is in `<db>.operator`, readable by your user only. No agent gets it.
 - Everything from an agent is untrusted: messages, summaries, commit hashes, git objects.
 - Secret values never go into VM arguments, files, logs or the database. The hub handles
   store references only; `msb` reads the values itself.
@@ -66,6 +71,10 @@ pull request and on every push to `main`.
 - Approve agent permission requests once, never "always".
 
 ## Behaviour to preserve
+
+- A burst of messages to one agent is a single delivery, every body kept in order and within `maxMessagesPerTask`; the rest wait for
+  the next turn. Peer messages and operator commands (human, hub) are separate sections of the prompt. Verified with the fake agent only:
+  no real harness has been shown to handle a long coalesced prompt or `session/steer` with it (see `canSteer` for which claim to).
 
 - `cfg.agents` changes at runtime. Look agents up when needed; do not cache the list.
 - Spawned agent names are never reused.
