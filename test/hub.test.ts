@@ -4086,6 +4086,30 @@ test('finding_promote rejects task_id that is not the current task', async () =>
   await coder.close();
 });
 
+test('ACP protocol: scripted agent responds to prompt and returns result', async () => {
+  const { store } = await hub({ agents: [agent('coder')] });
+  
+  // Create a task with RUN-OK spec that the fake-agent recognizes
+  const taskId = store.createTask({
+    title: 'ACP protocol test',
+    spec: 'RUN-OK',
+    role: 'coder',
+    createdBy: 'human'
+  });
+  
+  // Wait for the task to complete
+  await until(() => store.task(taskId)!.status === 'done');
+  
+  // Verify the task completed with expected summary from scripted agent
+  const task = store.task(taskId)!;
+  assert.equal(task.status, 'done');
+  assert.equal(task.summary, 'ok');
+  
+  // Verify the agent communicated via MCP (which happens during ACP session/prompt)
+  const messages = store.recentMessages();
+  assert.ok(messages.length > 0, 'Agent should have made tool calls via MCP');
+});
+
 // --- Heartbeat due times (#67): kept in the store, one turn however many intervals were missed ---
 /** A clock the test sets by hand. */
 function fakeClock(start = 1_000_000) {
