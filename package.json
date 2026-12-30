@@ -13,7 +13,8 @@
     "test": "node --test test/hub.test.ts test/vm-lifecycle.test.ts test/live-harness.test.ts test/compare-runs.test.ts",
     "test:claude-live": "node test/claude-live.ts",
     "test:kimi-live": "node test/kimi-live.ts",
-    "compare:runs": "node scripts/compare-runs.ts"
+    "compare:runs": "node scripts/compare-runs.ts",
+    "compare": "node scripts/compare-runs.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

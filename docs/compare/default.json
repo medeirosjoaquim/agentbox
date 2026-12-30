@@ -1,0 +1,102 @@
+[
+  {
+    "setup": "solo",
+    "run": 1,
+    "quality": 1,
+    "wallMs": 997,
+    "turns": 2,
+    "retries": 0,
+    "tasks": [
+      {
+        "id": 1,
+        "title": "implement",
+        "status": "done",
+        "turns": 1,
+        "wallMs": 753
+      },
+      {
+        "id": 2,
+        "title": "verify",
+        "status": "done",
+        "turns": 1,
+        "wallMs": 132
+      }
+    ],
+    "messages": 0
+  },
+  {
+    "setup": "solo",
+    "run": 2,
+    "quality": 1,
+    "wallMs": 936,
+    "turns": 2,
+    "retries": 0,
+    "tasks": [
+      {
+        "id": 1,
+        "title": "implement",
+        "status": "done",
+        "turns": 1,
+        "wallMs": 710
+      },
+      {
+        "id": 2,
+        "title": "verify",
+        "status": "done",
+        "turns": 1,
+        "wallMs": 155
+      }
+    ],
+    "messages": 0
+  },
+  {
+    "setup": "team",
+    "run": 1,
+    "quality": 1,
+    "wallMs": 1596,
+    "turns": 2,
+    "retries": 0,
+    "tasks": [
+      {
+        "id": 1,
+        "title": "build",
+        "status": "done",
+        "turns": 1,
+        "wallMs": 418
+      },
+      {
+        "id": 2,
+        "title": "check",
+        "status": "done",
+        "turns": 1,
+        "wallMs": 523
+      }
+    ],
+    "messages": 29
+  },
+  {
+    "setup": "team",
+    "run": 2,
+    "quality": 1,
+    "wallMs": 1595,
+    "turns": 2,
+    "retries": 0,
+    "tasks": [
+      {
+        "id": 1,
+        "title": "build",
+        "status": "done",
+        "turns": 1,
+        "wallMs": 447
+      },
+      {
+        "id": 2,
+        "title": "check",
+        "status": "done",
+        "turns": 1,
+        "wallMs": 473
+      }
+    ],
+    "messages": 28
+  }
+]
