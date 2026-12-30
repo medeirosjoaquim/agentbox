@@ -143,15 +143,17 @@ export class Store {
   }
   activity() { return this.all<Activity>('SELECT name, last_activity_at, last_progress FROM agents'); }
 
-  spawned() { return this.all<{ name: string; harness: string; role: string; profile: string | null }>('SELECT * FROM spawned ORDER BY rowid'); }
+  spawned() {
+    return this.all<{ name: string; harness: string; role: string; profile: string | null; profile_hash: string | null }>('SELECT * FROM spawned ORDER BY rowid');
+  }
   /** Picks <role>-<n>. Names are never reused, so a new agent cannot inherit old mail or sessions. */
-  addSpawned(harness: string, role: string, taken: string[], profile?: string): string {
+  addSpawned(harness: string, role: string, taken: string[], profile?: string, profileHash?: string | null): string {
     return this.tx(() => {
       let n = 1;
       while (taken.includes(`${role}-${n}`) || this.get('SELECT 1 FROM agents WHERE name = ?', `${role}-${n}`)) n++;
       const name = `${role}-${n}`;
       this.registerAgent(name);
-      this.run('INSERT INTO spawned (name, harness, role, profile) VALUES (?, ?, ?, ?)', name, harness, role, profile ?? null);
+      this.run('INSERT INTO spawned (name, harness, role, profile, profile_hash) VALUES (?, ?, ?, ?, ?)', name, harness, role, profile ?? null, profileHash ?? null);
       return name;
     });
   }
