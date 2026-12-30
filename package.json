@@ -8,8 +8,11 @@
   "scripts": {
     "start": "node hub/main.ts",
     "cli": "node hub/cli.ts",
-    "test": "node --test test/hub.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "gate:isolation": "node scripts/gate-isolation.ts",
+    "test": "node --test test/hub.test.ts test/vm-lifecycle.test.ts test/live-harness.test.ts",
+    "test:claude-live": "node test/claude-live.ts",
+    "test:kimi-live": "node test/kimi-live.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

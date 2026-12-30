@@ -1,17 +1,21 @@
 import { ensureVm, listVms, removeVm } from './agents.ts';
-import { CONFIG_PATH, loadConfig } from './config.ts';
-import { duration } from './format.ts';
+import { CONFIG_PATH, budgetLimits, loadConfig, profileSummaries } from './config.ts';
+import { duration, oneLine } from './format.ts';
 import { fileURLToPath } from 'node:url';
+import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { restoreSpawned } from './fleet.ts';
 import { freeName, login, pickStrategies, providerStates, RECORD_NOTE, secretNames, STRATEGIES } from './login.ts';
 import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
+import { NOT_RUNNING, operator, type OperatorCommand } from './operator.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
-import { missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
-import { Store } from './store.ts';
+import { exportRunJson } from './export.ts';
+import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
+import { isKeyed, missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
+import { Store, type WorkerState } from './store.ts';
 
 const USAGE = `usage:
   chat                                  talk to the orchestrator
@@ -27,18 +31,44 @@ const USAGE = `usage:
   up [agent...]                         create missing VMs
   rm <agent...>                         delete VMs and any work not collected by the hub
 
-  add <role> <title> <spec> [dep,dep]   queue a task
-  status                                list tasks, with what each one cost
+  spawn <harness> <role> [--wait]       create an agent from a harness; --wait until it is ready
+  agents                                the agents of the running hub: state, task, unread mail
+  pause <agent> [--now]                 no new turns; --now cuts off a running turn. Mail waits
+  resume <agent>                        let a paused agent work again; its mail is delivered
+  drain <agent>                         let it finish its turn, then pause it
+  remove <agent>                        delete a spawned agent and its VM, when it is idle
+  send <agent> <text>                   message an agent; it reads this before its next step
+  cancel <id> <reason>                  stop an open task; what was committed is kept
+
+  add <role> <title> <spec> [dep,dep] [--agent name]   queue a task, for one agent only with --agent
+  status                                list tasks, with what each one cost and why one is not running
+  profiles                              the profiles an agent can be given: id, name, mission
+
   timeline [run]                        what happened, in order: the newest run, or one by its id
   log                                   recent messages
   inbox                                 messages addressed to you
   notes                                 the notes board: id, author, title
   note show <id>                        print one note in full
   note rm <id>                          delete a note (only the human can)
+  findings <task_id>                    active findings for a task
+  finding promote <task_id> <topic> <body>  promote an observation into a finding
+  finding search [--all] [--task <id>] [text]  findings, archived ones only with --all; the retention policy is shown
   send <agent> [--reply <id>] <text>   message an agent; --reply answers its message <id>
   mcp                                   how to connect your own MCP client
+  budget                                the budget of the run: turns and time used against the limits, cost, and whether it is paused
+  budget resume                            let a run paused at a limit go on
+  budget limits [--turns N] [--minutes N] [--cost X]   raise or lower the limits; what you leave out stays
+  budget new                               end this run; the next turn opens one with a fresh budget
   retry <id>                            requeue a failed task
-  pr <id> [--allow-workflows]           push a finished task and open a PR`;
+  runs                                  every goal run: current step, blockers, next action
+  run <id>                              one run in full
+  run decide <id> <answer>              answer the step that waits for you
+  run retry <id> [step]                 queue a failed step again; without a step, every failed one
+  run cancel <id>                       stop a run
+  run export <id> [file]               a redacted export of the run, as JSON: no message bodies or secrets
+  pr <id> [--allow-workflows]           push a finished task and open a PR
+  pr <id> [--allow-workflows]           push a finished task and open a PR
+spawn, agents, pause, resume, drain, remove, cancel and send go through the running hub: start it first (npm start).`;
 
 const cfg = loadConfig(CONFIG_PATH);
 const store = new Store(cfg.db);
@@ -73,9 +103,12 @@ const say = (to: string, body: string, replyTo?: number) => {
     const asked = store.message(replyTo);
     if (!asked || asked.recipient !== 'human' || asked.sender !== to) die(`Message ${replyTo} is not a message you got from "${to}".`);
   }
-  const id = store.send({ from: 'human', to, body, taskId: store.currentTask(to)?.id ?? null, replyTo: replyTo ?? null });
+  waitingForAnswer(to, store.send({ from: 'human', to, body, taskId: store.currentTask(to)?.id ?? null, replyTo: replyTo ?? null }), replyTo);
+};
+/** Where the agent is waiting for the human, say how to answer. `sent` is the message just sent to it. */
+const waitingForAnswer = (to: string, sent: number, replyTo?: number) => {
   const open = store.waitingOn('human').filter((t) => t.owner === to);
-  if (open.length && !open.some((t) => t.waiting_for === id || t.waiting_for === replyTo)) {
+  if (open.length && !open.some((t) => t.waiting_for === sent || t.waiting_for === replyTo)) {
     console.log(`${to} is waiting for your answer to message ${open[0]!.waiting_for}. To give it: npm run cli -- ${cmd === 'send' ? `send ${to}` : 'ask'} --reply ${open[0]!.waiting_for} <text>`);
   }
 };
@@ -88,6 +121,12 @@ const howToReply = (m: { id: number; sender: string }) => {
   const t = store.waitingOn('human').find((x) => x.waiting_for === m.id);
   return t ? `\n  (it waits for your answer: npm run cli -- send ${m.sender} --reply ${m.id} <text>)` : '';
 };
+/** One command for the running hub. It says so when that hub is down. */
+const through = async (cmd: OperatorCommand, args: unknown) => {
+  try { return await operator(cfg, cmd, args); }
+  catch (e) { die((e as Error).message); }
+};
+const stateOf = (s: { name: string; state: string }) => `${s.name}: ${s.state}`;
 
 switch (cmd) {
   case 'chat': {
@@ -136,12 +175,12 @@ switch (cmd) {
         await login(s, names, setSecret, record);
         results.push(`ok      ${s.label}`);
         if (!uses.length) {
-          // Harnesses of this kind without any key get this one, instead of a second of the kind beside them.
-          const keyless = Object.entries(cfg.harnesses).filter(([, h]) => h.kind === kind && !h.command && !Object.keys(h.secrets).length);
+          // Harnesses of this kind without the key they read get it, instead of a second of the kind beside them (same rule as the hub's start check).
+          const keyless = Object.entries(cfg.harnesses).filter(([, h]) => h.kind === kind && !h.command && !isKeyed(h));
           for (const [name, h] of keyless) {
             const more = { ...(model && !h.model ? { model } : {}),
               ...(Object.keys(env ?? {}).some((k) => !(k in h.env)) ? { env: { ...env, ...h.env } } : {}),
-              secrets: { [variable]: { store: names[0], hosts } } };
+              secrets: { ...h.secrets, [variable]: { store: names[0], hosts } } };
             into.push(`To use it, add to harness "${name}" in your config:\n\n  ${Object.entries(more).map(([k, v]) => `"${k}": ${JSON.stringify(v)}`).join(',\n  ')}`);
           }
           if (!keyless.length) {
@@ -215,13 +254,56 @@ switch (cmd) {
     }
     break;
   case 'add': {
-    const [role, title, spec, deps] = args;
-    if (!role || !title || !spec) die(USAGE);
-    if (!cfg.agents.some((a) => a.role === role)) die(`No agent has the role "${role}"`);
+    const pinned = args.indexOf('--agent');
+    const rest = pinned < 0 ? args : args.filter((_, i) => i !== pinned && i !== pinned + 1);
+    const [role, title, spec, deps] = rest;
+    if (!role || !title || !spec || (pinned >= 0 && !args[pinned + 1])) die(USAGE);
     const dependsOn = deps ? deps.split(',').map(Number) : [];
-    const id = store.createTask({ role: role!, title: title!, spec: spec!, createdBy: 'human', dependsOn });
-    tellLead(cfg, store, `The human queued task ${id} "${title}" for role ${role}.`, id);
+    const agent = pinned < 0 ? undefined : args[pinned + 1];
+    if (agent ? !cfg.agents.some((a) => a.name === agent && a.role === role) : !cfg.agents.some((a) => a.role === role)) {
+      die(agent ? `No agent "${agent}" with role "${role}"` : `No agent has the role "${role}"`);
+    }
+    const id = store.createTask({ role: role!, title: title!, spec: spec!, assignee: agent, createdBy: 'human', dependsOn });
+    tellLead(cfg, store, `The human queued task ${id} "${title}" for role ${role}${agent ? `, pinned to ${agent}` : ''}.`, id);
     console.log(`task ${id}`);
+    break;
+  }
+  case 'spawn': {
+    const [harness, role] = args;
+    if (!harness || !role) die(USAGE);
+    const made = await through('spawn', { harness, role, wait: args.includes('--wait') }) as { name: string; state: string };
+    console.log(made.state === 'waiting for its VM' ? `${made.name}: being created. Run \`agents\` to see when it is ready.` : stateOf(made));
+    break;
+  }
+  case 'agents': {
+    const { agents, creating, capacity } = await through('status', {}) as { agents: { name: string; harness: string | null; role: string; state: string; task: number | null; unread: boolean; last_error: string | null }[]; creating: string[]; capacity: { used: number; max: number } };
+    console.table(agents.map(({ name, ...a }) => ({ name, ...a, error: a.last_error })));
+    if (creating.length) console.log(`Still being created: ${creating.join(', ')}`);
+    console.log(`Spawned agents: ${capacity.used} of ${capacity.max}.`);
+    break;
+  }
+  case 'pause':
+    if (!args[0]) die(USAGE);
+    console.log(stateOf(await through('pause', { name: args[0], now: args.includes('--now') }) as { name: string; state: string }));
+    break;
+  case 'resume': {
+    if (!args[0]) die(USAGE);
+    const back = await through('resume', { name: args[0] }) as { name: string; state: string; unread: boolean };
+    console.log(stateOf(back) + (back.unread ? ', reading the mail that waited' : ''));
+    break;
+  }
+  case 'drain':
+    if (!args[0]) die(USAGE);
+    console.log(stateOf(await through('drain', { name: args[0] }) as { name: string; state: string }));
+    break;
+  case 'remove':
+    if (!args[0]) die(USAGE);
+    console.log(await through('remove', { name: args[0] }));
+    break;
+  case 'cancel': {
+    const [raw, ...why] = args;
+    if (!raw || !why.length) die(USAGE);
+    console.log(await through('cancel', { id: Number(raw), reason: why.join(' ') }));
     break;
   }
   case 'status': {
@@ -232,16 +314,33 @@ switch (cmd) {
       return { id, status, role, owner, title: printable(title), commit: commit_sha, agents: m.agents,
         harness: m.harness, turns: m.turns, time: duration(m.active_ms), wall: duration(m.wall_ms), outcome: m.outcome };
     }));
+    // What each agent is doing lives in the running hub, which the CLI does not ask; the VM record is all it can see.
+    // Spawned agents whose harness left the config are not restored into it, but may still be named by a task.
+    const workers: WorkerState[] = [
+      ...cfg.agents.map((a) => ({ name: a.name, role: a.role, harness: a.harness ?? null })),
+      ...store.spawned().filter((s) => !cfg.agents.some((a) => a.name === s.name)).map((s) => ({ ...s })),
+    ].map((a) => ({ name: a.name, role: a.role, state: store.creation(a.name) ? 'waiting for its VM' : 'unknown' }));
+    const open = store.tasks().filter((t) => t.status === 'ready' || t.status === 'waiting');
+    const ctx = open.length ? store.blockerContext(workers, Object.keys(cfg.harnesses)) : undefined;
+    for (const t of open) {
+      for (const line of store.blockers(t, ctx!)) console.log(`#${t.id} blocked_by: ${printable(line)}`);
+    }
+    const activity = new Map(store.activity().map((a) => [a.name, a]));
+    console.table(cfg.agents.map(({ name }) => {
+      const a = activity.get(name);
+      const at = a?.last_activity_at == null ? 'unknown' : new Date(a.last_activity_at).toLocaleString();
+      return { agent: name, last_activity: at, last_progress: printable(a?.last_progress ?? 'unknown') };
+    }));
     break;
   }
   case 'timeline': {
-    const runs = store.runs();
+    const runs = store.hubRuns();
     const run = args[0] ? runs.find((r) => r.id === args[0] || r.id.startsWith(args[0]!)) : runs.at(-1);
     if (!run) die(args[0] ? `No run "${args[0]}".${runs.length ? ` Runs: ${runs.map((r) => r.id).join(', ')}` : ''}` : 'No run yet.');
     const clock = (ms: number) => new Date(ms).toLocaleTimeString('en-GB', { hour12: false });
     const shown = run!;
     console.log(`run ${shown.id}: ${clock(shown.started_at)}${shown.stopped_at ? ` to ${clock(shown.stopped_at)}` : ' (still open, or the hub crashed)'}`);
-    for (const { at, agent, kind, summary } of store.events(shown.id)) console.log(`${clock(at)}  ${(agent ?? 'hub').padEnd(20)} ${kind.padEnd(9)} ${printable(summary)}`);
+    for (const { at, agent, kind, summary } of store.timeline(shown.id)) console.log(`${clock(at)}  ${(agent ?? 'hub').padEnd(20)} ${kind.padEnd(9)} ${printable(summary)}`);
     break;
   }
   case 'log':
@@ -249,6 +348,10 @@ switch (cmd) {
     break;
   case 'inbox':
     showInbox();
+    break;
+  case 'profiles':
+    if (!Object.keys(cfg.profiles).length) console.log('No profiles in the config. Add them under "profiles" to give agents a mission besides their role.');
+    console.table(profileSummaries(cfg));
     break;
   case 'notes': {
     const notes = store.noteTitles();
@@ -270,6 +373,41 @@ switch (cmd) {
     }
     break;
   }
+  case 'findings': {
+    const taskId = Number(args[0]);
+    if (!Number.isInteger(taskId)) die(USAGE);
+    const findings = store.findingsFor(taskId);
+    if (!findings.length) console.log('No findings.');
+    else console.table(findings.map(({ id, author, topic, created_at }) => ({ id, author, topic, created_at })));
+    break;
+  }
+  case 'finding': {
+    const [action, ...rest] = args;
+    if (action === 'search') {
+      const all = rest.includes('--all');
+      const task = rest.indexOf('--task');
+      const text = rest.filter((a, i) => !a.startsWith('--') && i !== task + 1).join(' ');
+      const found = store.searchFindings({ text: text || undefined, taskId: task >= 0 ? Number(rest[task + 1]) : undefined })
+        .filter((f) => all || f.archived_at === null);
+      console.log(`Findings retention: ${cfg.findingsRetentionDays ? `${cfg.findingsRetentionDays} days, then archived` : 'never archived'}. ${store.openFindingCount()} current of at most ${cfg.maxFindings}.`);
+      if (!found.length) console.log(all ? 'No findings.' : 'No current findings. --all includes archived ones.');
+      else console.table(found.map(({ id, author, task_id, topic, archived_at }) =>
+        ({ id, author, task: task_id, topic: printable(topic), archived: archived_at ? new Date(archived_at * 1000).toISOString().slice(0, 10) : '' })));
+      break;
+    }
+    if (action !== 'promote') die(USAGE);
+    const [taskIdRaw, topic, ...bodyParts] = rest;
+    const taskId = Number(taskIdRaw);
+    if (!Number.isInteger(taskId) || !topic || !bodyParts.length) die(USAGE);
+    const id = store.addFinding({
+      author: 'human',
+      taskId,
+      topic,
+      body: bodyParts.join(' '),
+    }, cfg.maxFindings);
+    console.log(`Finding ${id} created.`);
+    break;
+  }
   case 'send': {
     let [to, ...text] = args;
     let replyTo: number | undefined;
@@ -277,7 +415,55 @@ switch (cmd) {
     if (!Number.isInteger(replyTo) && replyTo !== undefined) die(USAGE);
     if (!to || !text.length) die(USAGE);
     if (!cfg.agents.some((a) => a.name === to)) die(`Unknown agent "${to}"`);
-    say(to!, text.join(' '), replyTo);
+    // An answer goes as before: it may resume an agent that waits for the human.
+    if (replyTo !== undefined) { say(to!, text.join(' '), replyTo); break; }
+    // Any other message goes through the hub while it runs, so an agent it is still creating is found and a paused one is named.
+    try {
+      console.log(await operator(cfg, 'send', { to, body: text.join(' ') }));
+      waitingForAnswer(to!, store.lastMessageId());
+    } catch (e) {
+      if ((e as Error).message !== NOT_RUNNING) die((e as Error).message);
+      say(to!, text.join(' '));
+      console.log(`Sent to ${to}. ${NOT_RUNNING}`);
+    }
+    break;
+  }
+  case 'runs': {
+    const runs = runsSummary(store);
+    if (!runs.length) { console.log('No runs.'); break; }
+    console.table(runs.map(({ id, goal, status, version, current, blockers, next_action }) => ({
+      id, goal: printable(oneLine(goal)), status, version,
+      current: current.map((c) => printable(c)).join(' | ') || '-',
+      blockers: blockers.map((b) => printable(b)).join(' | ') || '-',
+      next: printable(next_action.replaceAll('\n', ' | ')),
+    })));
+    break;
+  }
+  case 'run': {
+    const [action, raw, ...rest] = args;
+    const shown = Number(action);
+    if (Number.isInteger(shown) && store.getRun(shown)) { console.log(printable(showRun(runView(store, store.getRun(shown)!)))); break; }
+    const id = Number(raw);
+    const one = () => { if (!Number.isInteger(id) || !store.getRun(id)) die(`No run ${raw ?? ''}`); return store.getRun(id)!; };
+    if (action === 'retry' && Number.isInteger(Number(rest[0]))) { retryRun(store, cfg, one().id, Number(rest[0])); console.log(`step ${rest[0]} of run ${id} queued again.`); break; }
+    if (action === 'retry') { retryRun(store, cfg, one().id); console.log(`failed steps of run ${id} queued again.`); break; }
+    if (action === 'decide') {
+      if (!rest.length) die(USAGE);
+      decideRun(store, cfg, one().id, rest.join(' '));
+      console.log(`recorded for run ${id}.`);
+      break;
+    }
+    if (action === 'cancel') { await cancelRun(store, cfg, one().id); console.log(`run ${id} cancelled.`); break; }
+    if (action === 'export') {
+      const text = exportRunJson(store, one().id);
+      const file = rest[0];
+      if (!file) { process.stdout.write(text); break; }
+      writeFileSync(file, text, { mode: 0o600 });
+      console.log(`Run ${id} exported to ${file}: structure, times and counts only.`);
+      break;
+    }
+    if (!['retry', 'decide', 'cancel', 'export'].includes(action ?? '')) die(Number.isInteger(shown) ? `No run ${action}` : USAGE);
+    one(); // a command with a run that is not there
     break;
   }
   case 'pr': {
@@ -297,6 +483,31 @@ Pi            pi mcp add agentbox -- ${run}
 
 Kimi (~/.kimi-code/mcp.json), Cursor, Claude Desktop and others:
 ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [server] } } }, null, 2)}`);
+    break;
+  }
+  case 'budget': {
+    const shown = store.openBudget(budgetLimits(cfg));
+    const human = (ms: number | null) => (ms === null ? '-' : duration(ms));
+    const row = (r: typeof shown) => ({
+      run: r.id,
+      turns: r.turns_limit === null ? `${r.turns_used}` : `${r.turns_used} of ${r.turns_limit}`,
+      time: r.time_limit_ms === null ? human(r.active_ms) : `${human(r.active_ms)} of ${human(r.time_limit_ms)}`,
+      cost: r.cost_limit === null ? '-' : `unknown of ${r.cost_limit}`, // the hub cannot measure what was spent
+      paused: r.paused_reason ?? 'no',
+    });
+    const [action, ...rest] = args;
+    if (!action) { console.table([row(shown)]); break; }
+    if (action === 'resume') { store.resumeBudget(); console.log('Resumed.'); break; }
+    if (action === 'new') { store.endBudget(); console.log('This run is ended. The next turn opens a new one.'); break; }
+    if (action !== 'limits') die(USAGE);
+    const of = (flag: string) => { const i = rest.indexOf(flag); return i < 0 ? undefined : Number(rest[i + 1]); };
+    const turns = of('--turns'), minutes = of('--minutes'), cost = of('--cost');
+    for (const [flag, v] of [['--turns', turns], ['--minutes', minutes], ['--cost', cost]] as const) {
+      if (v !== undefined && !(v > 0)) die(`${flag} needs a positive number`);
+    }
+    store.setBudgetLimits({ turns: turns ?? shown.turns_limit, timeMs: minutes === undefined ? shown.time_limit_ms : Math.round(minutes * 60_000), cost: cost ?? shown.cost_limit });
+    const now = store.currentBudget()!;
+    console.log('Limits set. ' + (now.paused_reason ? 'The run is still paused: npm run cli -- budget resume' : ''));
     break;
   }
   case 'retry': {
