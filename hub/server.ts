@@ -101,6 +101,7 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
 
   mcp.registerTool('room_leave', { description: 'Leave a room: you can neither read it nor post to it from then on.', inputSchema: { name: roomName } },
     ({ name }) => inRoom(() => {
+      if (!store.isMember(name, me.name)) throw new Error(`You are not a member of room "${name}".`);
       store.leaveRoom(name, me.name);
       return `You left ${name}.`;
     }));
@@ -192,7 +193,7 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
       const asked = store.message(reply_to);
       if (!asked || asked.recipient !== me.name || asked.sender !== to) return fail(`Message ${reply_to} is not a message you got from "${to}".`);
     }
-    if (!task && store.countSend(me.name) > cfg.maxMessagesPerTask)
+    if (!task && store.countSend(me.name) >= cfg.maxMessagesPerTask)
       return fail(`Message limit reached: you sent ${cfg.maxMessagesPerTask} messages without a task in the last hour. Wait, or ask "human".`);
     if (urgent) {
       const id = store.send({ from: me.name, to, body, taskId: task?.id ?? null, replyTo: reply_to ?? null, urgent: true });
