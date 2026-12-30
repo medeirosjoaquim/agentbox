@@ -356,7 +356,8 @@ async function act(prompt: string) {
     return void await call('finish_task', { status: sawCommit ? 'done' : 'failed', summary: verdict });
   }
   if (prompt.includes('REVIEW')) {
-    const sawCommit = prompt.includes('abc1234');
+    // The dependency's recorded commit renders as "commit <sha>"; 'abc1234' is the fixed sha the scripted ask/reply flow records.
+    const sawCommit = prompt.includes('abc1234') || /commit [0-9a-f]{40}/.test(prompt);
     return void await call('finish_task', { status: sawCommit ? 'done' : 'failed', summary: `saw commit: ${sawCommit}` });
   }
   if (prompt.includes('PROFILE-TEST')) {

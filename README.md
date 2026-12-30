@@ -239,6 +239,20 @@ run under rotated tokens; and the synthetic value appears in no artifact, log or
 printed). The in-VM worker is `scripts/gate-worker.mjs`; both VMs, the probe and the secret are removed again
 (`--keep` leaves them for debugging). A pass covers this gate's checks only — provider sign-ins are untouched.
 
+## Comparing one agent with the team
+
+`scripts/compare-runs.ts` (for [#46](https://github.com/medeirosjoaquim/agentbox/issues/46)) runs one goal twice —
+with a single agent and with the mixed team — and records the metrics TODO.SPEC.md asks for, so the two setups
+can be compared on result quality, wall time and turns:
+
+    npm run compare:runs -- [--runs 3] [--json out.json]
+
+Both setups drive the real hub in-process with the scripted agent from `test/fake-agent.ts` (no VM, key or
+network): solo is one agent implementing then verifying; team is the scripted orchestrator spawning a coder and
+a reviewer. Each run records quality (1 when every step finished as scripted), wall time, turns, per-task status
+and messages; with real harnesses the quality check is where a held-out evaluation plugs in. The run ends
+nonzero unless every run of both setups had quality 1.
+
 ## Use it from your own agent (MCP)
 
 You can run agentbox from Claude Code, Codex, Kimi, Pi, Cursor or any other MCP client on this machine,
