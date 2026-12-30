@@ -114,6 +114,22 @@ Checked in real VMs with Pi 1.12.0 and msb 0.8.7: `zai/glm-5.4` answers, and run
 host. `minimax/MiniMax-M4` contacts only `api.minimax.io`, but the test account had used up its MiniMax Token Plan
 (HTTP 429), so no MiniMax answer has been seen yet. The Claude subscription sign-in is not verified either.
 
+## Heartbeat
+
+An agent with a `heartbeat` block in its config gets turns of its own between tasks. The block requires
+`intervalMinutes` and `purpose`; `quietHours` and `timezone` are optional.
+
+**Quiet hours.** No heartbeat turn starts between `from` and `to` (clock times in the configured `timezone`;
+the host's zone when omitted). A due time inside the window moves to `to`. A window that passes midnight
+wraps (e.g. `from: "22:00", to: "07:00"`). When `from` equals `to`, the window covers the whole day: the
+next due time is the end of the window the next day.
+
+**DST changes.** A due time that falls in a skipped hour (spring forward) moves to the first valid local
+time. A due time that falls in a repeated hour (fall back) keeps the earlier local time.
+
+**Disabling.** There is no `disabled` flag. The only way to disable heartbeat is to remove the `heartbeat`
+block from the agent's config. The status line shows `disabled` for an agent without heartbeat config.
+
 ## Shared notes and messages
 
 Agents keep facts for later tasks with `note_add`, and read them with `note_list`. New task prompts list the newest 20
@@ -130,6 +146,16 @@ For a conversation several agents should see, there are rooms: `room_open` names
 after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the
 caller. Nothing in a room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay
 across hub restarts.
+
+Agents and the human promote observations into scoped findings with `finding_promote`. A finding ties a fact to a task,
+records who wrote it, and can link to the message it came from or to an older finding it replaces.
+
+- Agents call `finding_promote` with `topic`, `body`, and optionally `task_id`, `source_message_id`, `supersedes`.
+  The author is always the token owner. When `source_message_id` names a message the agent sent, the stored body is the
+  message body; the agent's `body` parameter is ignored. Private DM content (messages received) is never copied.
+- The human can promote with `finding_promote` in their MCP client, or `npm run cli -- finding promote <task_id> <topic> <body>`.
+- List active findings for a task: `npm run cli -- findings <task_id>`.
+- Findings stay in the database across goals; deleting `hub.db*` clears them, along with all tasks, messages and notes.
 
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
 An idle agent that has no task is limited to `maxMessagesPerTask` taskless sends per hour; the cap is per hub process

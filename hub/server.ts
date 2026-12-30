@@ -110,7 +110,8 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
   mcp.registerTool('finding_promote', {
     description: 'Promote a message or observation into a scoped finding tied to a task. ' +
       'The author is always you (the token owner). Private DM content (messages you received but did not send) ' +
-      'is not copied unless you are the sender. Provide a topic and body; optionally reference the source message id.',
+      'is not copied unless you are the sender. Provide a topic and body; optionally reference the source message id. ' +
+      'When source_message_id names a message you sent, the stored body is the message body and your body parameter is ignored.',
     inputSchema: {
       topic: z.string().min(1).max(200),
       body: z.string().min(1).max(4000),
@@ -137,10 +138,18 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
         storedBody = msg.body;
       }
     }
+    // task_id must be the caller's current task, or omitted
+    const currentTask = store.currentTask(me.name);
+    const resolvedTaskId = task_id !== undefined
+      ? (currentTask?.id === task_id ? task_id : null)
+      : currentTask?.id ?? null;
+    if (task_id !== undefined && currentTask?.id !== task_id) {
+      return fail('task_id must be your current task or omitted.');
+    }
     try {
       const id = store.addFinding({
         author: me.name,
-        taskId: task_id ?? store.currentTask(me.name)?.id ?? null,
+        taskId: resolvedTaskId,
         topic,
         body: storedBody,
         evidenceRef,
@@ -166,11 +175,14 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
       'To answer a question, set reply_to to its id (inbox lists ids): only a reply that names the question resumes the one waiting for it. ' +
       'A message without reply_to is delivered like any other; it never resumes a waiting agent. ' +
       'Set urgent for a correction that must not wait for the end of the recipient\'s turn: it is brought into the turn at once ' +
-      'where that is possible, and otherwise read at its next turn or inbox call. Status shows when it arrived.',
+      'where that is possible, and otherwise read at its next turn or inbox call. Status shows when it arrived. ' +
+      'An urgent message is neither a question nor an answer: urgent cannot be combined with wait_for_reply or reply_to.',
     inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false) },
   }, async ({ to, body, wait_for_reply, reply_to, urgent }) => {
     if (to === me.name) return fail('You cannot message yourself.');
     if (urgent && to === 'human') return fail('The human reads every message; urgent is for agents.');
+    if (urgent && wait_for_reply) return fail('urgent and wait_for_reply exclude each other: an urgent message goes into the current turn, a question ends yours.');
+    if (urgent && reply_to !== undefined) return fail('An urgent message is a correction for the current turn, not an answer: leave reply_to out.');
     if (to !== 'human' && !cfg.agents.some((a) => a.name === to) && !bots.list().some((b) => b.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
     const task = store.currentTask(me.name);
     if (task && store.messagesOnTask(task.id) >= cfg.maxMessagesPerTask)
