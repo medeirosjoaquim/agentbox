@@ -169,8 +169,12 @@ export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: Agent
 export const budgetLimits = (cfg: HubConfig): import('./store.ts').RunLimits =>
   ({ turns: cfg.limits?.turns ?? null, timeMs: cfg.limits?.minutes === undefined ? null : Math.round(cfg.limits.minutes * 60_000), cost: cfg.limits?.cost ?? null });
 
-export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string): AgentConfig =>
-  ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness });
+/** All a profile is to a tool: its id, name and mission. The working style goes into the agent's prompt only. */
+export const profileSummaries = (cfg: HubConfig) =>
+  Object.entries(cfg.profiles).map(([id, p]) => ({ id, name: p.name, mission: p.mission }));
+
+export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string, profile?: string): AgentConfig =>
+  ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness, ...(profile ? { profile } : {}) });
 
 export function parseConfig(raw: unknown): HubConfig {
   let cfg: HubConfig;
