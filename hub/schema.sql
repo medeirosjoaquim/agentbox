@@ -178,7 +178,8 @@ CREATE TABLE IF NOT EXISTS spawned (
   name TEXT PRIMARY KEY,
   harness TEXT NOT NULL,
   role TEXT NOT NULL,
-  profile TEXT -- id in `profiles`, so a restart gives the agent its profile again
+  profile TEXT, -- id in `profiles`, so a restart gives the agent its profile again
+  profile_hash TEXT -- profileHash of the profile as it was when the agent was spawned: a later edit is told apart
 );
 
 -- VMs whose creation has not finished. `id` is also a label on the VM, so only that very VM is ever replaced.

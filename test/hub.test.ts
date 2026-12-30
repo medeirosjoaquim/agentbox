@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { agentFromHarness, parseConfig, budgetLimits } from '../hub/config.ts';
+import { agentFromHarness, parseConfig, budgetLimits, profileHash } from '../hub/config.ts';
 import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
@@ -1046,10 +1046,20 @@ test('a profile chosen with spawn_agent is prompt text only, shown as id, name a
 
   // The profile is part of what is remembered about a spawned agent, so a restart gives the agent its mission again.
   assert.deepEqual(store.spawned().map((s) => [s.name, s.profile]), [['coder-1', 'cautious-maintainer'], ['coder-2', null]]);
+  // The profile's content is recorded with the agent, so a later edit of the profile is told apart from what it was given.
+  assert.deepEqual(store.spawned().map((s) => s.profile_hash), [profileHash(profiles['cautious-maintainer']!), null]);
   const restarted = parseConfig({ db: cfg.db, ...led, profiles, agents: [agent('coder'), agent('reviewer')] });
   restoreSpawned(restarted, store);
   assert.equal(restarted.agents.find((a) => a.name === 'coder-1')!.profile, 'cautious-maintainer');
   assert.equal('profile' in restarted.agents.find((a) => a.name === 'coder-2')!, false);
+  // A profile edited since the spawn: the agent keeps it, gets the new text in its next new session, and that is said once.
+  const edited = parseConfig({ db: cfg.db, ...led, profiles: { ...profiles, 'cautious-maintainer': { ...profiles['cautious-maintainer']!, mission: 'Keep it working, above all' } }, agents: [agent('coder'), agent('reviewer')] });
+  const noted: string[] = [];
+  const note = console.warn;
+  console.warn = (m: string) => { noted.push(m); };
+  try { restoreSpawned(edited, store); } finally { console.warn = note; }
+  assert.equal(edited.agents.find((a) => a.name === 'coder-1')!.profile, 'cautious-maintainer');
+  assert.deepEqual(noted, ['[hub] coder-1: profile "cautious-maintainer" changed since it was spawned; its next new task gets the new text']);
   // A profile that left the config is not invented: the agent comes back without one, and says so.
   const gone = parseConfig({ db: cfg.db, ...led, profiles: { 'experimental-profiler': profiles['experimental-profiler'] }, agents: [agent('coder'), agent('reviewer')] });
   const warned: string[] = [];
