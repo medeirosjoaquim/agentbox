@@ -18,6 +18,7 @@ export const PI_LIVE: LiveSpec = {
   issue: 79,
   optIn: 'AGENTBOX_PI_LIVE',
   resultsFile: 'pi-live-results.json',
+  entryFile: 'pi-live.ts',
   agentName: 'pi-live',
   configs: [
     { id: 'zai', label: 'Z.ai coding plan (Pi)', store: zai.store, kind: 'pi', model: zai.model,
