@@ -264,7 +264,7 @@ export class Scheduler {
       w.unmade = unmade;
       if (unmade) continue;
       if (w.cfg.orchestrator) this.checkIn(w);
-      const job = this.nextJob(w);
+      const job = this.nextJob(w) ?? this.heartbeatJob(w);
       if (!job) { if (!w.busy) this.maybeSleep(w); continue; } // busy: a give-up is reading its VM
       w.busy = true;
       w.cancelled = false;
@@ -334,6 +334,32 @@ export class Scheduler {
     w.idleSince = Date.now();
     if (this.store.tasks().some((t) => t.status !== 'done' && t.status !== 'failed'))
       notify(this.cfg, this.store, 'Check-in: tasks are still open. Look at status and unblock anything that is stuck.');
+  }
+
+  /**
+   * An opt-in heartbeat turn: no task, just the agent's `purpose`, when its interval is due. Returns the job to run,
+   * or null when the heartbeat is not due or the turn must wait. The due time is persisted, so a restart resumes the
+   * schedule and a hub that was down for several intervals runs one turn, not one per missed interval.
+   */
+  private heartbeatJob(w: Worker): Job | null {
+    const h = w.cfg.heartbeat;
+    if (!h || w.cfg.orchestrator) return null; // the lead is woken by messages, not a heartbeat
+    const now = Date.now();
+    const stored = this.store.heartbeatOf(w.cfg.name);
+    const scheduled = stored?.next_due ?? null;
+    // Not yet scheduled: compute the first due time and persist it, without running.
+    if (scheduled === null) {
+      this.store.setHeartbeatDue(w.cfg.name, nextHeartbeat(w.cfg, now)!);
+      return null;
+    }
+    if (now < scheduled) return null; // not due yet
+    // Due. Respect the same gates a task turn does: hourly budget, unread mail (a human waits), and the pause.
+    if (this.store.turnsLastHour(w.cfg.name) >= this.cfg.maxTurnsPerHour) return null;
+    if (this.store.hasUnread(w.cfg.name)) return null;
+    const due = nextHeartbeat(w.cfg, now)!; // the next interval from now: coalesces missed ticks into this one turn
+    const turn = this.store.recordTurn(w.cfg.name);
+    this.store.recordHeartbeatRun(w.cfg.name, now, due);
+    return { turn, prompt: `${RULES}\n\nHeartbeat turn: ${h.purpose}. Do what the purpose asks, then end your turn.` };
   }
 
   private nextJob(w: Worker): Job | null {

@@ -2426,6 +2426,31 @@ test('heartbeat: a window end inside a DST repeated hour (fall back) keeps the e
   assert.equal(h({ quietHours: { from: '01:00', to: '02:30' }, timezone: 'Europe/Paris' }, '2025-10-25T23:20:00Z'), at('2025-10-26T00:30:00Z'));
 });
 
+test('heartbeat: a due agent runs one opt-in turn with its purpose, persists the next due time, and coalesces missed ticks', async () => {
+  // Issue #67: the scheduler runs a heartbeat turn when an agent's interval is due, not just shows it.
+  const dir = mkdtempSync(join(tmpdir(), 'hb-run-'));
+  const file = join(dir, 'hub.config.json');
+  writeFileSync(file, JSON.stringify({ port: port++, db: 'hub.db', tickMs: 20, maxAttempts: 5,
+    agents: [agent('triage', { heartbeat: { intervalMinutes: 1, purpose: 'triage new issues' } })] }));
+  const peek = <T>(fn: (s: Store) => T): T => { const s = new Store(join(dir, 'hub.db')); try { return fn(s); } finally { s.close(); } };
+
+  let run = hubProcess(dir, process.env.PATH!);
+  // The first tick schedules the heartbeat without running it: a due time is persisted, no turn yet.
+  await until(() => peek((s) => s.heartbeatOf('triage')?.next_due != null));
+  assert.equal(peek((s) => s.turnsLastHour('triage')), 0, 'no turn ran before the heartbeat was due');
+  assert.equal(peek((s) => s.heartbeatOf('triage')!.occurrences), 0);
+
+  // Make it due now, as if the interval had passed (or the hub was down for several intervals).
+  peek((s) => s.setHeartbeatDue('triage', Date.now() - 5 * 60_000));
+  await until(() => peek((s) => s.heartbeatOf('triage')!.occurrences) >= 1);
+  // One turn ran even though it was overdue by several intervals: missed ticks coalesce into one.
+  assert.equal(peek((s) => s.heartbeatOf('triage')!.occurrences), 1, 'overdue ticks coalesce into one turn');
+  assert.equal(peek((s) => s.turnsLastHour('triage')), 1, 'the heartbeat turn counted against the hourly budget');
+  assert.ok(peek((s) => s.heartbeatOf('triage')!.next_due!) > Date.now(), 'the next due time moved into the future');
+  await run.signal('SIGINT');
+  assert.equal(run.stderr(), '');
+});
+
 // --- goal runs (hub/runs.ts) ---
 const runners = { ...led, agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('reviewer')] };
 const leadClient = async (cfg: { port: number }, tokens: Tokens) => {

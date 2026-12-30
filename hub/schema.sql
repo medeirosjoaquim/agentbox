@@ -137,6 +137,15 @@ CREATE TABLE IF NOT EXISTS turns (
   started_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
+-- When an agent's next opt-in heartbeat turn is due, and how many ran. `next_due` is ms; NULL until first computed.
+-- Persisted so a hub restart resumes the schedule and coalesces missed ticks into one turn.
+CREATE TABLE IF NOT EXISTS heartbeats (
+  agent TEXT PRIMARY KEY,
+  next_due INTEGER,
+  last_run INTEGER,
+  occurrences INTEGER NOT NULL DEFAULT 0
+);
+
 -- What each task cost, for comparing team setups. One row per agent turn spent on a task.
 CREATE TABLE IF NOT EXISTS task_turns (
   id INTEGER PRIMARY KEY,

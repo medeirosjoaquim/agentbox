@@ -167,6 +167,23 @@ export class Store {
       ORDER BY started_at DESC LIMIT 1 OFFSET ?`, name, max - 1)?.t;
   }
 
+  // --- heartbeats ---
+  /** The persisted heartbeat state of `name`, or null before its first turn. `next_due` is ms. */
+  heartbeatOf(name: string) {
+    return this.get<{ next_due: number | null; last_run: number | null; occurrences: number }>(
+      'SELECT next_due, last_run, occurrences FROM heartbeats WHERE agent = ?', name);
+  }
+  /** Record that `name`'s heartbeat is due at `nextDue` (ms), keeping the run count. */
+  setHeartbeatDue(name: string, nextDue: number) {
+    this.run(`INSERT INTO heartbeats (agent, next_due) VALUES (?, ?) ON CONFLICT(agent) DO UPDATE SET next_due = excluded.next_due`, name, nextDue);
+  }
+  /** Record that `name`'s heartbeat ran at `now` (ms): advance the schedule and count one occurrence. */
+  recordHeartbeatRun(name: string, now: number, nextDue: number) {
+    this.run(`INSERT INTO heartbeats (agent, next_due, last_run, occurrences)
+      VALUES (?, ?, ?, 1) ON CONFLICT(agent) DO UPDATE SET next_due = excluded.next_due, last_run = excluded.last_run, occurrences = occurrences + 1`,
+      name, nextDue, now);
+  }
+
   // --- secrets ---
   /** Names only. This records what this hub stored, not what msb's store holds now. */
   recordSecret(name: string) { this.run('INSERT OR IGNORE INTO stored_secrets (name) VALUES (?)', name); }
