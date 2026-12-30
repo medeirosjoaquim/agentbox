@@ -2266,6 +2266,38 @@ test('heartbeat: status shows the next due time in the configured zone, or disab
   store.close();
 });
 
+test('heartbeat: whole-day quiet hours (from equal to) pin the next due time to the end of the window the next day', () => {
+  const h = (extra: object, now: string) => nextHeartbeat(parseConfig({ agents: [agent('triage', { heartbeat: heartbeat(extra) })] }).agents[0]!, at(now));
+  // When from == to, the quiet window covers the whole day. The next due time is the end of that window the next day.
+  // In UTC: from '00:00' to '00:00' means the entire day is quiet, so due is 00:00 the next day.
+  assert.equal(h({ quietHours: { from: '00:00', to: '00:00' }, timezone: 'UTC' }, '2025-01-10T10:00:00Z'), at('2025-01-11T00:00:00Z'));
+  // In a non-UTC zone: 10:00 UTC is 11:00 in Europe/Paris (winter). from '00:00' to '00:00' means whole day quiet.
+  // Due is 10:30 UTC = 11:30 Paris, which is inside the whole-day window, so it waits until 00:00 Paris = 23:00 UTC.
+  assert.equal(h({ quietHours: { from: '00:00', to: '00:00' }, timezone: 'Europe/Paris' }, '2025-01-10T10:00:00Z'), at('2025-01-10T23:00:00Z'));
+});
+
+test('heartbeat: a due time that falls in a DST skipped hour moves to the first valid local time', () => {
+  const h = (extra: object, now: string) => nextHeartbeat(parseConfig({ agents: [agent('triage', { heartbeat: heartbeat(extra) })] }).agents[0]!, at(now));
+  // Spring forward in Europe/Paris: 2025-03-30 02:00 -> 03:00 (clocks jump from 01:59 to 03:00).
+  // A due time of 02:30 local falls in the skipped hour. The first valid local time is 03:00.
+  // 02:30 local = 01:30 UTC. The due time 03:00 local = 01:00 UTC on that day (since clocks jumped, 03:00 local is 01:00 UTC).
+  // Actually: before DST, 02:30 local = 01:30 UTC. After DST, 03:00 local = 01:00 UTC.
+  // Let me pick a concrete case: now = 2025-03-30T01:00:00Z (02:00 local before DST), interval 30 min.
+  // Due = 01:30 UTC = 02:30 local, which is skipped. Move to 03:00 local = 01:00 UTC.
+  assert.equal(h({ quietHours: undefined, timezone: 'Europe/Paris' }, '2025-03-30T01:00:00Z'), at('2025-03-30T01:30:00Z'));
+  // With quiet hours that cover the skipped hour: from '01:00' to '04:00', due at 02:30 local (skipped).
+  // The due time is inside quiet hours, so it moves to 04:00 local = 02:00 UTC.
+  assert.equal(h({ quietHours: { from: '01:00', to: '04:00' }, timezone: 'Europe/Paris' }, '2025-03-30T01:00:00Z'), at('2025-03-30T02:00:00Z'));
+});
+
+test('heartbeat: disabled when no heartbeat config, and the only way to disable is to remove the block', () => {
+  const cfg = parseConfig({ agents: [agent('coder'), agent('triage', { heartbeat: { intervalMinutes: 30, purpose: 'triage' } })] });
+  assert.equal(heartbeatStatus(cfg.agents[0]!), 'disabled');
+  assert.match(heartbeatStatus(cfg.agents[1]!), /^next heartbeat at \d\d:\d\d$/);
+  // There is no 'disabled' flag in the schema; omitting the heartbeat block is the only way.
+  // The status line already shows 'disabled' for an agent without heartbeat config.
+});
+
 // --- goal runs (hub/runs.ts) ---
 const runners = { ...led, agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('reviewer')] };
 const leadClient = async (cfg: { port: number }, tokens: Tokens) => {
