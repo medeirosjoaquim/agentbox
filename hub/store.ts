@@ -71,12 +71,12 @@ export class Store {
     // and tests open a database the hub is writing to all the time.
     if (!this.get('SELECT 1 FROM sqlite_master WHERE name = ?', 'run_steps')) {
       this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
-      // A database from before `messages` grew these columns gets them here, under the same write lock.
-      for (const [column, type] of ADDED) {
-        if (!this.all<{ name: string }>('PRAGMA table_info(messages)').some((c) => c.name === column)) {
-          this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
-        }
-      }
+    }
+    // A database from before `messages` grew these columns gets them here. Reading them takes no lock; the write
+    // happens only for such a database, whatever else it already has.
+    const have = new Set(this.all<{ name: string }>('PRAGMA table_info(messages)').map((c) => c.name));
+    for (const [column, type] of ADDED) {
+      if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
     }
   }
 

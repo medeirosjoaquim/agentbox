@@ -3124,4 +3124,32 @@ test('a database made before urgent messages existed keeps working: the new colu
   assert.equal(again.message(id)!.delivered_ms !== null, true);
   again.close();
   store.close();
+
+  // A database that already has run_steps (made after #129) but not the three columns: it gets them too.
+  const newer = join(mkdtempSync(join(tmpdir(), 'middb-')), 'hub.db');
+  const mid = new DatabaseSync(newer);
+  mid.exec(`CREATE TABLE run_steps (id INTEGER PRIMARY KEY);
+    CREATE TABLE messages (id INTEGER PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, task_id INTEGER, body TEXT NOT NULL,
+    reply_to INTEGER, created_at INTEGER NOT NULL DEFAULT (unixepoch()), read_at INTEGER);`);
+  mid.close();
+  const s = new Store(newer);
+  const late = s.send({ from: 'planner', to: 'coder', body: 'late', taskId: null, urgent: true });
+  s.delivered(late);
+  assert.equal(s.urgent(0)[0]!.latency_ms !== null, true);
+  s.close();
+});
+
+test('an urgent message is steered only into a prompt in flight: a worker that is busy without a turn leaves it queued', async () => {
+  const { store, scheduler } = await hub({ ...led, agents: [agent('coder', { steer: true }), agent('reviewer')] });
+  const warm = store.createTask({ title: 'warm', spec: 'LEAD-OK', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(warm)!.status === 'done'); // its agent process is up and idle
+  const coder = (scheduler as unknown as { workers: { cfg: { name: string }; busy: boolean; prompting: boolean }[] }).workers.find((w) => w.cfg.name === 'coder')!;
+  await until(() => !coder.busy); // its turn on the task has ended
+  assert.equal(coder.prompting, false);
+  coder.busy = true; // as while collecting a failed task or stopping the VM: busy, but nobody is listening
+  const id = store.send({ from: 'reviewer', to: 'coder', body: 'stop, the benchmark is invalid', taskId: null, urgent: true });
+  assert.equal(await scheduler.steer(id, 'coder', 'stop'), false);
+  assert.equal(store.urgent(0)[0]!.state, 'queued');
+  assert.equal(store.hasUnread('coder'), true); // it waits for the next turn
+  coder.busy = false;
 });
