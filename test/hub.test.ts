@@ -5637,3 +5637,64 @@ test('peer content is passed apart from operator commands: agents first as infor
   await until(() => store.task(b)!.status === 'done');
   assert.equal(store.noteTitles().filter((n) => n.title === 'burst 1').length, 1);
 });
+
+// --- Inbox: pages by count and bytes, in order, with the overflow named (#95) ---
+test('inbox: a mailbox of 50 messages is taken in pages by count, in order, and nothing is lost', () => {
+  const store = new Store(join(mkdtempSync(join(tmpdir(), 'pages-')), 'hub.db'));
+  for (let i = 1; i <= 50; i++) store.send({ from: 'human', to: 'coder', body: `m${i}`, taskId: null });
+  assert.equal(store.unreadCount('coder'), 50);
+  const page = { messages: 20, bytes: 16_000 };
+  const got = [1, 2, 3].map(() => store.takeUnread('coder', null, undefined, page.messages, page.bytes).map((m) => m.body));
+  assert.deepEqual(got.map((p) => p.length), [20, 20, 10]);
+  assert.deepEqual(got.flat(), Array.from({ length: 50 }, (_, i) => `m${i + 1}`)); // oldest first, every one once
+  assert.deepEqual(store.takeUnread('coder', null, undefined, page.messages, page.bytes), []);
+  assert.equal(store.unreadCount('coder'), 0);
+  assert.equal(store.hasUnread('coder'), false);
+  store.close();
+});
+
+test('inbox: pages are bounded by bytes too; a message too big for a page is taken alone', () => {
+  const store = new Store(join(mkdtempSync(join(tmpdir(), 'pages-')), 'hub.db'));
+  const big = 'x'.repeat(1000);
+  for (const body of [big, big, big, big, 'small', big]) store.send({ from: 'human', to: 'coder', body, taskId: null });
+  const page = { messages: 20, bytes: 2500 };
+  const sizes = () => store.takeUnread('coder', null, undefined, page.messages, page.bytes).map((m) => m.body.length);
+  assert.deepEqual(sizes(), [1000, 1000]); // a third would exceed 2500 bytes
+  assert.deepEqual(sizes(), [1000, 1000, 5]); // "small" fits after two big ones
+  assert.deepEqual(sizes(), [1000]); // alone although larger than the page: it must not block
+  assert.deepEqual(sizes(), []);
+  // Multi-byte characters count as bytes: 600 é are 1200 bytes, so 400 more do not fit in a page of 1500.
+  store.send({ from: 'human', to: 'coder', body: 'é'.repeat(600), taskId: null });
+  store.send({ from: 'human', to: 'coder', body: 'y'.repeat(400), taskId: null });
+  assert.deepEqual(store.takeUnread('coder', null, undefined, 20, 1500).map((m) => m.body.length), [600]);
+  assert.deepEqual(store.takeUnread('coder', null, undefined, 20, 1500).map((m) => m.body.length), [400]);
+  store.close();
+});
+
+test('inbox: the inbox tool pages too, and says how many are still unread', async () => {
+  const { store, cfg, tokens } = await hub({ tickMs: 10_000, agents: [agent('coder')], inboxPage: { messages: 4, bytes: 100 } });
+  const sent = Array.from({ length: 11 }, (_, i) => store.send({ from: 'human', to: 'coder', body: `m${i + 1}`, taskId: null }));
+  const c = await client(cfg.port, tokens.of('coder'));
+  const read = async () => JSON.parse(((await c.callTool({ name: 'inbox', arguments: {} })).content as { text: string }[])[0]!.text);
+  const ids = (page: { id: number }[]) => page.map((m) => m.id);
+  const first = await read();
+  assert.deepEqual(ids(first).slice(0, 4), sent.slice(0, 4)); // oldest first, a page of four
+  assert.equal(first.at(-1)!.from, 'hub'); // the last entry says what is still waiting
+  assert.match(first.at(-1)!.body, /\(7 more unread messages: call inbox for the next page\.\)/);
+  assert.match((await read()).at(-1)!.body, /\(3 more unread messages/);
+  assert.equal((await read()).at(-1)!.from, 'human'); // the last page leaves nothing, so it names nothing
+  assert.equal(((await c.callTool({ name: 'inbox', arguments: {} })).content as { text: string }[])[0]!.text, 'No new messages.');
+  assert.deepEqual(store.recentMessages(100).filter((m) => sent.includes(m.id)).map((m) => m.read_at !== null), sent.map(() => true));
+  await c.close();
+});
+
+test('inbox: the scheduler delivers a full mailbox over several turns, in order, naming what is still unread', async () => {
+  const { store, cfg } = await hub({ agents: [agent('coder')], inboxPage: { messages: 4, bytes: 100 } });
+  const sent = Array.from({ length: 11 }, (_, i) => { store.send({ from: 'human', to: 'coder', body: `m${i + 1}`, taskId: null }); return store.lastMessageId(); });
+  const pages = join(tmpdir(), `agentbox-pages-${cfg.port}`);
+  await until(() => store.unreadCount('coder') === 0 && existsSync(pages) && readFileSync(pages, 'utf8').trim().split(' ').length === 2);
+  assert.equal(readFileSync(pages, 'utf8').trim(), '7 3'); // the last page leaves nothing, so it names nothing
+  assert.deepEqual(store.recentMessages(100).filter((m) => sent.includes(m.id)).map((m) => m.read_at !== null), sent.map(() => true));
+  assert.equal(store.turnsLastHour('coder'), 3); // four, four and three messages: no turn without a page
+  unlinkSync(pages);
+});

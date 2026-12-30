@@ -204,13 +204,20 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   });
 
   mcp.registerTool('inbox', {
-    description: 'Read your unread messages, oldest first. Each has an id, a delivery_id (the same whenever it is delivered again), and reply_to names a question to answer.',
+    description: `Read your unread messages, oldest first: one page of at most ${cfg.inboxPage.messages} messages and ${cfg.inboxPage.bytes} bytes. `
+      + 'Each has an id, a delivery_id (the same whenever it is delivered again), and reply_to names a question to answer. '
+      + 'A last entry from "hub" says how many are still unread: call inbox again for the next page.',
   }, async () => {
     const task = store.currentTask(me.name);
-    const mail = store.takeUnread(me.name, scheduler.turnOf(me.name) ?? null);
+    const mail = store.takeUnread(me.name, scheduler.turnOf(me.name) ?? null, undefined, cfg.inboxPage.messages, cfg.inboxPage.bytes);
     if (task && mail.some((x) => store.isReply(task, x))) store.resume(me.name);
     scheduler.delivered(me.name, mail.map((m) => m.id));
-    return mail.length ? ok(mail.map(({ id, sender, task_id, body, reply_to, delivery_id }) => ({ id, from: sender, task_id, body, reply_to, delivery_id }))) : ok('No new messages.');
+    if (!mail.length) return ok('No new messages.');
+    const more = store.unreadCount(me.name);
+    const page: { id: number | null; from: string; task_id: number | null; body: string; reply_to: number | null; delivery_id: string | null }[] =
+      mail.map(({ id, sender, task_id, body, reply_to, delivery_id }) => ({ id, from: sender, task_id, body, reply_to, delivery_id }));
+    if (more) page.push({ id: null, from: 'hub', task_id: null, body: `(${more} more unread message${more === 1 ? '' : 's'}: call inbox for the next page.)`, reply_to: null, delivery_id: null });
+    return ok(page);
   });
 
   mcp.registerTool('send_message', {
