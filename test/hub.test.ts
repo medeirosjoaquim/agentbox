@@ -3143,3 +3143,44 @@ test('finding_promote rejects task_id that is not the current task', async () =>
 
   await coder.close();
 });
+
+test('two agents with different profiles get their own profile text in the task prompt', async () => {
+  const h = await hub({
+    profiles: {
+      'alpha': { id: 'alpha', name: 'Alpha', mission: 'Build fast', workingStyle: 'Iterate quickly' },
+      'beta': { id: 'beta', name: 'Beta', mission: 'Build correctly', workingStyle: 'Test first' },
+    },
+    agents: [
+      agent('coder-alpha', { profile: 'alpha', role: 'coder' }),
+      agent('coder-beta', { profile: 'beta', role: 'coder' }),
+    ],
+  });
+  const { store } = h;
+
+  store.createTask({ title: 'build alpha', spec: 'PROFILE-TEST alpha', role: 'coder', createdBy: 'hub' });
+  store.createTask({ title: 'build beta', spec: 'PROFILE-TEST beta', role: 'coder', createdBy: 'hub' });
+
+  // Wait for both agents to finish their tasks
+  const deadline = Date.now() + 15000;
+  const results: Record<string, string> = {};
+  while (Date.now() < deadline) {
+    const tasks = store.tasks();
+    const done = tasks.filter((t) => t.status === 'done');
+    for (const t of done) {
+      if (!results[t.id]) results[t.id] = t.summary ?? '';
+    }
+    if (Object.keys(results).length >= 2) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+
+  assert.equal(Object.keys(results).length, 2, 'both tasks should be done');
+  const summaries = Object.values(results);
+  // Each agent should have its own profile text
+  const alphaResult = summaries.find((s) => s.includes('profile name=Alpha'));
+  const betaResult = summaries.find((s) => s.includes('profile name=Beta'));
+  assert.ok(alphaResult, `expected one task with Alpha profile, got: ${summaries.join('; ')}`);
+  assert.ok(betaResult, `expected one task with Beta profile, got: ${summaries.join('; ')}`);
+  // Verify mission text is correct
+  assert.ok(alphaResult!.includes('mission=Build fast'), 'Alpha mission should be in prompt');
+  assert.ok(betaResult!.includes('mission=Build correctly'), 'Beta mission should be in prompt');
+});

@@ -229,6 +229,11 @@ async function act(prompt: string) {
     const sawCommit = prompt.includes('abc1234');
     return void await call('finish_task', { status: sawCommit ? 'done' : 'failed', summary: `saw commit: ${sawCommit}` });
   }
+  if (prompt.includes('PROFILE-TEST')) {
+    const name = /^Name: (.+)$/m.exec(prompt)?.[1] ?? 'none';
+    const mission = /^Mission: (.+)$/m.exec(prompt)?.[1] ?? 'none';
+    return void await call('finish_task', { status: 'done', summary: `profile name=${name} mission=${mission}` });
+  }
 }
 
 createInterface({ input: process.stdin }).on('line', async (line) => {
