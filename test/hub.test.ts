@@ -229,7 +229,7 @@ test('a failed turn restores only its own unsettled mail: the orchestrator with 
   // The redelivered turn goes well, with a second message read on the way: neither comes back.
   store.send({ from: 'human', to: 'orchestrator-fake', body: 'NO-TASK-REPLY', taskId: null });
   await until(() => store.hasUnread('human'));
-  await until(() => !store.hasUnread('orchestrator-fake') && scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.state !== 'working');
+  await until(() => !store.hasUnread('orchestrator-fake') && !['active', 'suspect'].includes(scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.state));
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(store.hasUnread('orchestrator-fake'), false);
   assert.equal(store.turnsLastHour('orchestrator-fake'), 2);
@@ -385,7 +385,7 @@ test('mail acted on before a cancelled turn is not redelivered', async () => {
   store.send({ from: 'human', to: 'coder', body: 'do it', taskId: null });
   await until(() => !store.hasUnread('coder')); // read with inbox
   scheduler.cancel(a, 'stop');
-  await until(() => scheduler.progress().find((p) => p.name === 'coder')!.state !== 'working'); // the killed turn failed
+  await until(() => !['active', 'suspect'].includes(scheduler.progress().find((p) => p.name === 'coder')!.state)); // the killed turn failed
   assert.equal(store.hasUnread('coder'), false);
 });
 
@@ -1564,7 +1564,7 @@ test('a cancel is logged as a cancel, not as an agent error', async (t) => {
   await until(() => store.taskMetrics()[0]!.active_ms! >= 100); // the prompt is in flight
   scheduler.cancel(a, 'stop');
   const coder = () => scheduler.progress().find((p) => p.name === 'coder')!;
-  await until(() => coder().state !== 'working');
+  await until(() => !['active', 'suspect'].includes(coder().state));
   assert.deepEqual(log.mock.calls.map((c) => c.arguments[0]), [`[coder] task ${a} cancelled`]);
   assert.equal(coder().last_error, null);
 });
@@ -1796,7 +1796,7 @@ esac
     cfg.turnTimeoutMs = 300;
     const c = task('HANG');
     await until(() => store.task(c)!.status === 'failed'); // every attempt times out
-    await until(() => scheduler.progress()[0]!.state === 'asleep' && running().length === 0);
+    await until(() => scheduler.progress()[0]!.state === 'sleeping VM' && running().length === 0);
     assert.equal(calls().filter((x) => x === 'stop').length, 3); // the cancel, then one per attempt
 
     cfg.turnTimeoutMs = 60_000;
@@ -2524,7 +2524,7 @@ test('a task that is given up on because its turns keep failing keeps what its a
 
 test('what a cancelled or given-up task committed is read from the VM before the hub stops the VM', async () => {
   const { store, scheduler, task, last, files, calls } = await gitHub('msb');
-  const idle = () => scheduler.progress()[0]!.state !== 'working';
+  const idle = () => !['active', 'suspect'].includes(scheduler.progress()[0]!.state);
   const a = task('GITPART HANG');
   await until(() => last() === 'login');
   await scheduler.cancel(a, 'too slow');
@@ -2549,7 +2549,7 @@ test('a task given up on after its turns crashed keeps what its agent committed:
   assert.deepEqual(store.taskMetrics().map((m) => [m.turns, m.outcome]), [[2, 'gave_up']]);
   assert.equal(store.task(a)!.commit_sha, head());
   assert.deepEqual(files(a), ['README', 'login.txt']);
-  await until(() => scheduler.progress()[0]!.state !== 'working' && existsSync(join(dir, 'stopped')));
+  await until(() => !['active', 'suspect'].includes(scheduler.progress()[0]!.state) && existsSync(join(dir, 'stopped')));
   const c = calls();
   const last = (x: string) => c.lastIndexOf(x);
   assert.ok(last('start') < last('exec') && c.slice(last('exec') + 1).length > 0 && c.slice(last('exec') + 1).every((x) => x === 'stop'), c.join(' '));
@@ -2660,7 +2660,7 @@ test('a cancel while the agent is still starting does not hide why starting fail
   await withPath(`${dir}:${process.env.PATH}`, async () => {
     const { store, scheduler } = await hub({ agents: [agent('coder', { runner: 'msb' })] });
     const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
-    await until(() => scheduler.progress()[0]!.state === 'working');
+    await until(() => scheduler.progress()[0]!.state === 'active');
     scheduler.cancel(a, 'stop');
     const coder = () => scheduler.progress()[0]!;
     await until(() => coder().last_error !== null);
@@ -2958,7 +2958,7 @@ test('a failed diamond dependency keeps the child waiting; once both parents are
   const d = store.createTask({ title: 'd', spec: 'MERGE-DEPS LEAD-', role: 'planner', createdBy: 'human', dependsOn: [b, c] });
   await until(() => store.task(b)!.status === 'failed' && store.task(c)!.status === 'done');
   await new Promise((r) => setTimeout(r, 200)); // several ticks with the planner free
-  assert.notEqual(planner().state, 'working'); // it was free the whole time, and had nothing to do
+  assert.notEqual(planner().state, 'active'); // it was free the whole time, and had nothing to do
   assert.deepEqual((({ status, owner, prepared }) => ({ status, owner, prepared }))(store.task(d)!), { status: 'ready', owner: null, prepared: 0 });
   assert.equal(ref(`refs/base/${d}`), ''); // no base was chosen behind the blocker's back
   assert.equal(ref(`refs/heads/task/${d}`), '');
@@ -3482,7 +3482,7 @@ test('a turn cut off in its tool step: ACP redoes all of it, a durable worker co
   const mine = store.createTask({ title: 'steps', spec: 'DURABLE: a text, a tool step that dies the first time, a text', role: 'coder', createdBy: 'human' });
   const theirs = a.createTask({ title: 'steps', spec: 'DURABLE: the same steps over ACP', role: 'coder', createdBy: 'human' });
   await until(() => store.task(mine)!.status === 'done' && a.task(theirs)!.status === 'done');
-  await until(() => scheduler.progress().find((p) => p.name === 'coder')!.state !== 'working'); // its turn goes on with the re-prompt
+  await until(() => !['active', 'suspect'].includes(scheduler.progress().find((p) => p.name === 'coder')!.state)); // its turn goes on with the re-prompt
   assert.equal(a.task(theirs)!.summary, 'ran ABABC'); // the text before the crash was made again
   assert.equal(store.task(mine)!.summary, 'ran ABBC'); // only the step that was not committed
   const steps = d.journal().filter((e: { e: string }) => e.e === 'step');
@@ -3586,7 +3586,7 @@ shift; exec "$@"
     // The token comes in on stdin, as for every agent; the URL is set by `msb create -e` in a real VM.
     const script = readFileSync(join(d.dir, 'msb'), 'utf8').replace('shift\nwhile', `export HUB_URL="http://127.0.0.1:${cfg.port}/mcp"\nshift\nwhile`);
     writeFileSync(join(d.dir, 'msb'), script);
-    const asleep = () => scheduler.progress().find((p) => p.name === 'coder')!.state === 'asleep';
+    const asleep = () => scheduler.progress().find((p) => p.name === 'coder')!.state === 'sleeping VM';
     const run = async (spec: string) => {
       const id = store.createTask({ title: spec, spec, role: 'coder', createdBy: 'human' });
       await until(() => store.task(id)!.status === 'done');
@@ -3635,7 +3635,7 @@ test('unrelated mail, hub traffic and a stale reply from the same agent leave th
   await until(() => store.task(a)!.status === 'waiting');
   const w = waitingFor(store, a);
   assert.equal(w.on, 'planner');
-  const idle = () => scheduler.progress().find((p) => p.name === 'coder')!.state !== 'working';
+  const idle = () => !['active', 'suspect'].includes(scheduler.progress().find((p) => p.name === 'coder')!.state);
 
   // Delivered by the scheduler, then more read with inbox during that turn.
   const fyi = store.send({ from: 'reviewer', to: 'coder', body: 'fyi', taskId: null });
@@ -3685,7 +3685,7 @@ test('reading unrelated messages cannot make the scheduler retry or give up the 
   const a = store.createTask({ title: 'x', spec: 'WAIT-INBOX', role: 'coder', createdBy: 'human' });
   await until(() => store.task(a)!.status === 'waiting');
   const w = waitingFor(store, a);
-  const idle = () => scheduler.progress().find((p) => p.name === 'coder')!.state !== 'working';
+  const idle = () => !['active', 'suspect'].includes(scheduler.progress().find((p) => p.name === 'coder')!.state);
   for (const from of ['reviewer', 'planner', 'human']) { // more than maxAttempts turns that only read mail
     const m = store.send({ from, to: 'coder', body: 'unrelated', taskId: null });
     await until(() => !store.hasUnread('coder'));
@@ -3828,6 +3828,54 @@ test('heartbeat turn: skipped and rescheduled when paused by the hourly limit, w
   }
 });
 
+// --- Stalls: a HANG script is suspect while a quiet operation is not (issue #99) ---
+
+test('status shows a hung agent as suspect while its time keeps counting; a slow tool call and a waiting task are not', async () => {
+  const { store, scheduler, cfg } = await hub({ stallMs: 400, tickMs: 20 });
+  const coder = () => scheduler.progress().find((p) => p.name === 'coder')!;
+  assert.equal(coder().state, 'sleeping VM'); // no turn yet in this run: no VM was started for it
+  const hung = store.createTask({ title: 'hang', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  await until(() => coder().state === 'active');
+  assert.equal(coder().task, hung);
+  await until(() => coder().state === 'suspect'); // not one word since its prompt arrived
+  const first = store.taskMetrics()[0]!.active_ms!;
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(coder().state, 'suspect');
+  assert.ok(coder().quiet_ms! >= 400);
+  assert.ok(store.taskMetrics()[0]!.active_ms! > first); // elapsed time keeps counting
+  assert.equal(store.task(hung)!.status, 'running'); // suspect is shown, never acted on
+  await scheduler.cancel(hung, 'done watching');
+  await until(() => coder().state === 'sleeping VM'); // its VM was stopped with the cancelled turn
+
+  const quiet = store.createTask({ title: 'slow', spec: 'QUIETTOOL', role: 'coder', createdBy: 'human' });
+  const seen: string[] = [];
+  await until(() => coder().task === quiet);
+  while (store.task(quiet)!.status !== 'done') { seen.push(coder().state); await new Promise((r) => setTimeout(r, 25)); }
+  assert.ok(seen.includes('active'));
+  assert.ok(seen.every((s) => s !== 'suspect'), seen.join(',')); // one slow tool call: quiet, but at work
+  assert.equal(store.task(quiet)!.summary, 'slow but fine');
+
+  // A task waiting for a reply, with its agent otherwise idle, is waiting; an agent over its hourly limit is paused.
+  const asker = store.createTask({ title: 'ask', spec: 'ASKHUMAN', role: 'coder', createdBy: 'human' }); // the human never answers, so it waits
+  await until(() => coder().state === 'waiting'); // set when its question is stored and its turn has ended
+  assert.notEqual(coder().state, 'suspect');
+  await new Promise((r) => setTimeout(r, 600));
+  assert.equal(coder().state, 'waiting');
+  assert.equal(coder().quiet_ms, null); // only a turn can be quiet
+  await scheduler.cancel(asker, 'no answer');
+  void cfg;
+});
+
+test('an agent over its hourly limit is paused, not suspect', async () => {
+  const { store, scheduler } = await hub({ stallMs: 400, tickMs: 20, maxTurnsPerHour: 1, ...led, agents: [] });
+  store.send({ from: 'human', to: 'orchestrator-fake', body: 'TEXT-GOAL', taskId: null });
+  const lead = () => scheduler.progress().find((p) => p.name === 'orchestrator-fake')!;
+  store.send({ from: 'human', to: 'orchestrator-fake', body: 'and now?', taskId: null });
+  await until(() => lead().state === 'paused');
+  await new Promise((r) => setTimeout(r, 600));
+  assert.equal(lead().state, 'paused (hourly limit)');
+
+});
 // --- profiles (hub/config.ts, hub/scheduler.ts): named at config load, in the first prompt of a new session only ---
 const PROFILE_HELP = (where: string, id: string) => `${where} names profile "${id}", which is not under "profiles". Remove "profile" there or add it to "profiles".`;
 
@@ -4542,7 +4590,7 @@ test('a heartbeat is due at a stored time: a restart across several intervals fi
   after(() => next.stop());
   clock.set(clock.now() + 5 * interval);
   await until(() => checkIns(h.store) === 2);
-  await until(() => next.progress().find((p) => p.name === 'orchestrator-fake')!.state !== 'working');
+  await until(() => !['active', 'suspect'].includes(next.progress().find((p) => p.name === 'orchestrator-fake')!.state));
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(checkIns(h.store), 2);
   clock.set(clock.now() + interval - 1);
@@ -4560,7 +4608,7 @@ test('a clock that jumps forward fires one heartbeat, and one that jumps back do
   store.createTask({ title: 'open', spec: 'x', role: 'nobody', createdBy: 'human' });
   clock.set(clock.now() + 10 * interval); // forward: the intervals in between are not five turns
   await until(() => checkIns(store) === 1);
-  await until(() => scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.state !== 'working');
+  await until(() => !['active', 'suspect'].includes(scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.state));
   assert.equal(store.heartbeatDue('orchestrator-fake'), clock.now() + interval);
 
   await scheduler.stop();
@@ -4839,6 +4887,25 @@ test('a hub restart resumes a task session from the persisted cursor and does no
   assert.equal(peek((s) => s.task(a)!.prepared), 1);
   await run.signal('SIGINT');
   assert.equal(run.stderr(), '');
+});
+
+test('list_profiles shows available profiles', async () => {
+  const { cfg, store, tokens } = await hub({
+    profiles: {
+      'alpha': { id: 'alpha', name: 'Alpha', mission: 'Build fast', workingStyle: 'Iterate quickly' },
+      'beta': { id: 'beta', name: 'Beta', mission: 'Build correctly', workingStyle: 'Test first' },
+    },
+    agents: [agent('coder', { profile: 'alpha' })],
+  });
+
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const result = await coder.callTool({ name: 'list_profiles', arguments: {} });
+  assert.equal(result.isError, undefined);
+  const profiles = JSON.parse((result.content as { text: string }[])[0]!.text);
+  assert.equal(profiles.length, 2);
+  assert.ok(profiles.some((p: { id: string; name: string }) => p.id === 'alpha' && p.name === 'Alpha'));
+  assert.ok(profiles.some((p: { id: string; name: string }) => p.id === 'beta' && p.name === 'Beta'));
+  await coder.close();
 });
 
 test('a bot reconnects and resumes from its durable cursor', async () => {

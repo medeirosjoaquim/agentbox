@@ -263,6 +263,11 @@ async function act(prompt: string) {
   }
   if (prompt.includes('RULESCHECK'))
     return void await call('finish_task', { status: prompt.includes('Call inbox between major steps and before finish_task') ? 'done' : 'failed', summary: 'rules' });
+  if (prompt.includes('QUIETTOOL')) { // one tool call that takes long: quiet, but at work
+    send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call', toolCallId: 'slow', title: 'slow' } } });
+    await new Promise((r) => setTimeout(r, 1500));
+    send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'slow', status: 'completed' } } });
+  }
   if (prompt.includes('HANG-THEN')) { // silent for a while, then finishes; HANG-THEN-HUB does one hub tool call first
     if (prompt.includes('HANG-THEN-HUB')) await call('get_task');
     await new Promise((r) => setTimeout(r, 700));
@@ -308,6 +313,7 @@ async function act(prompt: string) {
     if (answered) await call('finish_task', { status: 'done', summary: 'answered' }); // only the answer does
     return;
   }
+  if (prompt.includes('ASKHUMAN')) return void await call('send_message', { to: 'human', body: 'which?', wait_for_reply: true });
   if (prompt.includes('ASK')) return void await call('send_message', { to: 'reviewer', body: 'tabs or spaces?', wait_for_reply: true });
   if (prompt.includes('REVIEW-TO-LEAD')) {
     const sawCommit = prompt.includes('abc1234');
