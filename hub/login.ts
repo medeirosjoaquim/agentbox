@@ -42,6 +42,12 @@ export const STRATEGIES: LoginStrategy[] = [
     variable: 'MINIMAX_API_KEY', hosts: ['api.minimax.io'] },
 ];
 
+/**
+ * The sign-ins for kinds that cannot run without a key, so the hub checks for one before it makes a VM.
+ * Pi is left out: it reads the key of whichever provider it is set to, and a local provider needs none.
+ */
+export const REQUIRED_KEYS = STRATEGIES.filter((s) => s.kind !== 'pi');
+
 const run = (cmd: string, args: string[]) => new Promise<void>((resolve, reject) => {
   spawn(cmd, args, { stdio: 'inherit' })
     .on('error', () => reject(new Error(`\`${cmd}\` was not found on this machine.`)))

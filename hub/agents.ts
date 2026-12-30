@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { AgentConfig, HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
-import { secretConf } from './secrets.ts';
+import { notFound, secretConf } from './secrets.ts';
 import type { Store } from './store.ts';
 
 const run = promisify(execFile);
@@ -121,6 +121,9 @@ export async function createVm(a: AgentConfig, cfg: HubConfig, store: Store, sig
     // A failed boot can leave a stopped VM behind. The label check keeps us off VMs we did not just make.
     if ((await listVms(`${CREATION}=${id}`)).includes(a.name)) await removeVm(a.name);
     store.endCreation(a.name, id);
+    // msb itself says the key is gone, which beats our record: every caller then finds it among the missing keys.
+    const gone = notFound(e as { stderr?: string; message: string });
+    if (gone) store.forgetSecret(gone);
     throw e;
   } finally {
     await rm(dir, { recursive: true, force: true });

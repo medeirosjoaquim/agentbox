@@ -10,7 +10,7 @@ import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
-import { removeSecret, secretUses, setSecret } from './secrets.ts';
+import { missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
 import { Store } from './store.ts';
 
 const USAGE = `usage:
@@ -45,12 +45,7 @@ const lead = cfg.agents.find((a) => a.orchestrator)?.name;
 const [cmd, ...args] = process.argv.slice(2);
 const die = (msg: string): never => { console.error(msg); process.exit(1); };
 
-process.on('uncaughtException', (e: Error & { stderr?: string }) => {
-  const text = e.stderr?.trim() || e.message;
-  const missing = /`agentbox\/([a-z0-9-]+)` was not found/.exec(text)?.[1];
-  if (missing) store.forgetSecret(missing); // msb itself says so, which beats our record
-  die(missing ? `Key "${missing}" is not stored yet. Run: npm run cli -- secret set ${missing}` : text);
-});
+process.on('uncaughtException', (e: Error & { stderr?: string }) => die(e.stderr?.trim() || e.message));
 
 /** Terminal escape sequences, 7- or 8-bit: CSI (`ESC [` … a letter) and OSC (`ESC ]` … BEL or `ESC \`). */
 const ESCAPE_SEQUENCE = /(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)/gu;
@@ -100,6 +95,7 @@ switch (cmd) {
     if (!chosen.length) die('Nothing selected.');
     const results: string[] = [];
     const add: string[] = [];
+    const into: string[] = [];
     const stale = new Set<string>();
     const harnesses = Object.keys(cfg.harnesses);
     const vms = new Set(await listVms().catch(() => []));
@@ -116,9 +112,19 @@ switch (cmd) {
         await login(s, names, setSecret, record);
         results.push(`ok      ${s.label}`);
         if (!uses.length) {
-          const harness = freeName(s.id, harnesses); // pasting it must not replace a harness you have
-          harnesses.push(harness);
-          add.push(`"${harness}": ${JSON.stringify({ kind, model, env, secrets: { [variable]: { store: names[0], hosts } } })}`);
+          // Harnesses of this kind without any key get this one, instead of a second of the kind beside them.
+          const keyless = Object.entries(cfg.harnesses).filter(([, h]) => h.kind === kind && !h.command && !Object.keys(h.secrets).length);
+          for (const [name, h] of keyless) {
+            const more = { ...(model && !h.model ? { model } : {}),
+              ...(Object.keys(env ?? {}).some((k) => !(k in h.env)) ? { env: { ...env, ...h.env } } : {}),
+              secrets: { [variable]: { store: names[0], hosts } } };
+            into.push(`To use it, add to harness "${name}" in your config:\n\n  ${Object.entries(more).map(([k, v]) => `"${k}": ${JSON.stringify(v)}`).join(',\n  ')}`);
+          }
+          if (!keyless.length) {
+            const harness = freeName(s.id, harnesses); // pasting it must not replace a harness you have
+            harnesses.push(harness);
+            add.push(`"${harness}": ${JSON.stringify({ kind, model, env, secrets: { [variable]: { store: names[0], hosts } } })}`);
+          }
         }
         for (const u of uses) if (vms.has(u.agent)) stale.add(u.agent);
       } catch (e) {
@@ -128,6 +134,7 @@ switch (cmd) {
     }
     console.log(`\n${results.join('\n')}`);
     if (add.length) console.log(`\nTo use them, add under "harnesses" in your config:\n\n${add.join(',\n')}`);
+    if (into.length) console.log(`\n${into.join('\n')}`);
     if (stale.size) console.log(`\nThese VMs keep the old value until restarted: msb restart ${[...stale].join(' ')}`);
     break;
   }
@@ -151,14 +158,23 @@ switch (cmd) {
   case 'up': {
     const vms = cfg.agents.filter((a) => a.runner === 'msb');
     for (const n of args) if (!vms.some((a) => a.name === n)) die(`Unknown VM agent "${n}"`);
+    const wanted = vms.filter((a) => (!args.length || args.includes(a.name)));
+    // Each problem once, however many agents have it.
+    const problems = () => [...new Set(missingKeys(wanted, store.storedSecrets()))];
+    // Names only, and before any VM is made: a missing key would otherwise fail inside the VM.
+    const missing = problems();
+    if (missing.length) die(missing.join('\n'));
     // A signal ends the creation, which then removes its half-made VM and temporary files.
     const abort = new AbortController();
     for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => abort.abort());
-    for (const a of vms.filter((a) => (!args.length || args.includes(a.name)))) {
+    for (const a of wanted) {
       if (abort.signal.aborted) die('Interrupted.');
       const made = await ensureVm(a, cfg, store, abort.signal).catch(async (e: Error) => {
         await sleep(100); // Ctrl-C also reaches `msb`, whose exit can be seen before our own signal
         if (abort.signal.aborted) die('Interrupted.');
+        // A creation that found a key gone forgot its record, so the same lines as above name the fix.
+        const missing = problems();
+        if (missing.length) die(missing.join('\n'));
         throw e;
       });
       console.log(`${a.name}: ${made ? 'created' : 'already exists'}`);

@@ -51,10 +51,11 @@ You need Node 22.18+, git and Docker (only to build the image).
 
     npm install && npm test
 
-The shipped `hub.config.json` runs on a **Claude Pro or Max subscription**, with no API key.
+The shipped `hub.config.json` runs Claude on a **Pro or Max subscription**, with no API key, plus Pi on Z.ai and
+MiniMax. The hub needs a key for every harness in the config: sign in to each, or remove the ones you do not use.
 Set `repo.path` in it to your project (the default, `../my-project`, is a placeholder). Then:
 
-    npm run cli -- login                 # checklist: tick what you use; Pi keys are copied for you
+    npm run cli -- login                 # checklist; Pi keys are copied for you
     npm run cli -- login status          # which providers are recorded as stored, or signed in with Pi
 
 This needs Claude Code installed on this machine. To use an API key instead, replace `CLAUDE_CODE_OAUTH_TOKEN` with
@@ -89,14 +90,16 @@ Mail turns without a task are not counted. The orchestrator's own turns are not 
 |---|---|
 | `microsandbox: runtime not installed` | npm left the platform package out. On Linux x64: `npm install -g @superradcompany/microsandbox-linux-x64-gnu@<version of microsandbox>` |
 | `catalog ancestor ~/.microsandbox permits path substitution` | The folder is group-writable: `chmod -R go-w ~/.microsandbox`, then `build` again |
-| `Key "x" is not stored yet` | `npm run cli -- secret set x` |
+| `harness codex: key "openai" for OPENAI_API_KEY is not stored by this hub` | `npm run cli -- login openai` |
+| `harness kimi: no key configured` | `npm run cli -- login kimi`, then add to harness `kimi` the `"secrets"` it prints |
 
 The image uses Node 22, and the build warns that Kimi Code wants 24.15 or newer. `kimi --version` runs in the VM,
 but no task has been run with it.
 
 ## More than one model
 
-The shipped config has three harnesses: `claude`, and Pi on `zai` and on `minimax`. Sign in to the ones you use:
+The shipped config has three harnesses: `claude`, and Pi on `zai` and on `minimax`. The hub needs a key for every
+harness in the config: sign in to each, or remove the ones you do not use. For the Pi ones:
 
     npm run cli -- login zai         # copies the key from Pi on this machine if it is signed in
     npm run cli -- login minimax
@@ -279,6 +282,10 @@ not a check of msb's store:
   in a shell without it, where VM creation does not find it.
 - It does not say which variable the key was for. If you change the variable a name is used for, store it again.
 - Deleting `hub.db*` clears the records, not the keys.
+
+The hub and `up` go by these records. Before they make a VM, they name each harness that has no key and each key
+without a record, with the variable and the `login` command to run, and stop until it is stored. A key that msb holds
+without a record, after a `msb secret set` or a deleted database, must be stored again with `login` or `secret set`.
 
 To rotate a key, run `secret set` again, then `msb restart <agent>`. Revoke the old one at the provider.
 
