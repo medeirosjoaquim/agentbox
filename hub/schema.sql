@@ -251,4 +251,16 @@ CREATE TABLE IF NOT EXISTS findings (
   archived_at INTEGER, -- set when archived; NULL while active. A sweep archives what is older than findingsRetentionDays.
   -- Current findings only, for the prompt and the capacity count.
 );
+
+-- Calls with an operation id, by the token that made them: a repeated call (a lost response, a retried turn) returns
+-- the stored result instead of acting twice. Tokens change at every hub start, so ids are scoped to one run.
+CREATE TABLE IF NOT EXISTS operations (
+  caller TEXT NOT NULL, -- hash of the caller's token, never the token
+  operation_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  input TEXT NOT NULL, -- the call's other arguments, JSON
+  result TEXT NOT NULL, -- what was returned, JSON
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  PRIMARY KEY (caller, operation_id)
+);
 CREATE INDEX IF NOT EXISTS findings_current ON findings (archived_at) WHERE archived_at IS NULL;

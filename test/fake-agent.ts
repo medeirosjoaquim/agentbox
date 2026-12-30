@@ -97,6 +97,11 @@ async function act(prompt: string) {
     if (prompt.includes('STEPS')) return void await steps();
   if (prompt.includes('GITPART')) // commits, then the rest of the spec decides; nothing to commit is fine
     execSync('date +%s%N > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login || true');
+  const part = /GITPART(?::(\w+))?/.exec(prompt); // commits, then the rest of the spec decides; nothing to commit is fine
+  if (part) {
+    const file = part[1] ? `${part[1]}.txt` : 'login.txt';
+    execSync(`date +%s%N > ${file} && git add ${file} && git -c user.name=a -c user.email=a@a commit -qm login || true`);
+  }
   if (prompt.includes('CRASH')) process.exit(3);
   if (prompt.includes('CRASH-ONCE')) { // dies the first time this hub gives it this prompt
     const marker = `/tmp/agentbox-crashed-${new URL(hub.url).port}`;
@@ -140,6 +145,21 @@ async function act(prompt: string) {
     return void await call('finish_task', { status: 'done', summary: `peer: ${Date.now() < end ? 'yes' : 'no'}` });
   }
   if (prompt.includes('RUN-DEPS')) return void await call('finish_task', { status: 'done', summary: `deps: ${(prompt.match(/^- Task \d+ "/gm) ?? []).length}` });
+  if (prompt.includes('RUN-HANDOFF-RECV')) { // verifies the commit from the dependency info in the prompt
+    const depSha = prompt.match(/commit ([0-9a-f]{7,40})/)?.[1];
+    const received = !!depSha;
+    return void await call('finish_task', { status: received ? 'done' : 'failed', summary: received ? 'handoff received' : 'no handoff' });
+  }
+  if (prompt.includes('RUN-HANDOFF')) { // commits work, sends the SHA to a named peer, then finishes
+    const target = /RUN-HANDOFF (\w+)/.exec(prompt)![1]!;
+    let sha = 'abc1234';
+    try {
+      execSync('echo handoff > handoff.txt && git add handoff.txt && git -c user.name=a -c user.email=a@a commit -qm handoff');
+      sha = execSync('git rev-parse HEAD').toString().trim();
+    } catch { /* no git repo in cwd; use the fake SHA */ }
+    await call('send_message', { to: target, body: `handoff commit ${sha}` });
+    return void await call('finish_task', { status: 'done', summary: 'handed off', commit: sha });
+  }
   if (prompt.includes('Fix what the review of')) return void await call('finish_task', { status: 'done', summary: 'FIXED-NOW' }); // a fix task the hub made
   if (prompt.includes('RUN-REVIEW')) // fails until the fixed work is among its dependencies
     return void await call('finish_task', { status: prompt.includes('FIXED-NOW') ? 'done' : 'failed', summary: prompt.includes('FIXED-NOW') ? 'approved' : 'needs fix' });

@@ -81,6 +81,11 @@ In a second terminal:
 | `wall` | first turn to finish (or now), including waiting, gaps before a retry and hub downtime |
 | `outcome` | `done`, `failed` (the agent said so), `gave_up` (too many attempts) or `cancelled` |
 
+Under the table, every `ready` or `waiting` task gets a `blocked_by` line (the orchestrator sees the same text as `blocked_by`
+in its `status` tool): the prerequisites it waits for, with their states, and what a failed one needs (`retry` or cancel);
+a missing role, or an agent it is pinned to that no longer exists; or capacity, marked as temporary. The CLI cannot see what
+the agents are doing, so for capacity it only lists who has the role.
+
 A turn that helps another task, such as answering a message, is counted on the helper's own task, the one it owns.
 Mail turns without a task are not counted. The orchestrator's own turns are not part of any task either.
 
@@ -162,6 +167,9 @@ The lead sees the same budget as `budget` in `status`.
 
 For a conversation several agents should see, there are rooms: `room_open` names a room and its first members,
 `room_post` writes to it (with `reply_to`, as a correction under an earlier message), `room_history` reads what came
+after the last id read, `room_join` lets a latecomer in, `room_leave` exits a room you are in, and `room_list`
+shows the rooms you are a member of. Only members read and post; the author is always the caller. Nothing in a
+room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay across hub restarts.
 after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the
 caller. Nothing in a room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay
 across hub restarts. A `room_post` with a `key` is stored once, so it can be sent again after a lost reply.
