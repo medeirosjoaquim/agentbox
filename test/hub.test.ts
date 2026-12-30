@@ -1461,6 +1461,12 @@ test('missing keys are named with the harness, the variable and the login, from 
     'harness c: no key configured. claude reads CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY. Run: npm run cli -- login claude, or npm run cli -- login anthropic, then add the "secrets" it prints to harness c']);
   assert.deepEqual(problems({ orchestrator: 'k', harnesses: { k: { kind: 'kimi', env: { KIMI_MODEL_NAME: 'kimi-k3' } } } }),
     ['harness k: no key configured. kimi reads KIMI_MODEL_API_KEY. Run: npm run cli -- login kimi, then add the "secrets" it prints to harness k']);
+  // A secret its kind does not read as a key is no key: the key is asked for, and the record of the other secret too.
+  assert.deepEqual(problems({ orchestrator: 'k', harnesses: { k: { kind: 'kimi', secrets: { TOKEN: key('tok', ['x.com']) } } } }), [
+    'harness k: no key configured. kimi reads KIMI_MODEL_API_KEY. Run: npm run cli -- login kimi, then add the "secrets" it prints to harness k',
+    'harness k: key "tok" for TOKEN is not stored by this hub. Run: npm run cli -- secret set tok']);
+  assert.deepEqual(problems({ orchestrator: 'k', harnesses: { k: { kind: 'kimi', secrets: { TOKEN: key('tok', ['x.com']) } } } }, ['tok']),
+    ['harness k: no key configured. kimi reads KIMI_MODEL_API_KEY. Run: npm run cli -- login kimi, then add the "secrets" it prints to harness k']);
   // An agent listed without a harness is told the same, for the agent itself.
   assert.deepEqual(problems({ orchestrator: 'k', harnesses: { k: openai }, agents: [agent('t', { kind: 'codex', runner: 'msb', command: undefined })] }, ['openai']),
     ['agent t: no key configured. codex reads OPENAI_API_KEY. Run: npm run cli -- login openai, then add the "secrets" it prints to agent t']);
