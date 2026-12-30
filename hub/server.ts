@@ -5,7 +5,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import type { Bots } from './bots.ts';
-import type { AgentConfig, HubConfig } from './config.ts';
+import { profileSummaries, type AgentConfig, HubConfig } from './config.ts';
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
 import { deliverEvents, notify } from './notify.ts';
@@ -30,6 +30,10 @@ const value = (r: Result) => { const t = r.content[0]!.text; try { return JSON.p
 
 function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo, bots }: HubDeps) {
   const mcp = new McpServer({ name: 'hub', version: '0.1.0' });
+  // Every tool call is a sign of life, saved before the tool runs.
+  const register = mcp.registerTool.bind(mcp) as unknown as (name: string, config: object, cb: (args: never, extra: never) => unknown) => unknown;
+  mcp.registerTool = ((name: string, config: object, cb: (args: never, extra: never) => unknown) =>
+    register(name, config, (args: never, extra: never) => { scheduler.tooled(me.name, name); return cb(args, extra); })) as unknown as McpServer['registerTool'];
   const once = operationOnce(store, tokens, me.name);
 
   mcp.registerTool('list_agents', { description: 'List the agents and bots you can message, with their roles.' }, async () =>
@@ -300,6 +304,7 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     capacity: fleet.capacity(),
     budget: scheduler.budget(),
     harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind, steer: canSteer(h) })),
+    profiles: profileSummaries(cfg), // id, name and mission; the rest is for the prompt
     // Urgent messages of the last hour: queued, or delivered with the time from sending to arriving.
     urgent: store.urgent(Date.now() - 3_600_000),
     findings: {
@@ -344,9 +349,10 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     ({ id }) => attempt(() => { if (!store.retry(id)) throw new Error('Only failed tasks can be retried.'); return `Task ${id} queued.`; }));
 
   mcp.registerTool('spawn_agent', {
-    description: 'Create an agent in its own VM. Returns its name at once; you are messaged when it is ready.',
-    inputSchema: { harness: z.string(), role, operationId: OPERATION_ID.optional() },
-  }, ({ harness, role, operationId }) => once(operationId, 'spawn_agent', { harness, role }, async () => ok({ name: fleet.spawn(harness, role) })));
+    description: 'Create an agent in its own VM. Returns its name at once; you are messaged when it is ready. ' +
+      'An optional profile (see status) gives it a mission and a way of working; it changes nothing else.',
+    inputSchema: { harness: z.string(), role, profile: z.string().optional(), operationId: OPERATION_ID.optional() },
+  }, ({ harness, role, profile, operationId }) => once(operationId, 'spawn_agent', { harness, role, profile }, async () => ok({ name: fleet.spawn(harness, role, profile) })));
 
   mcp.registerTool('remove_agent', { description: 'Delete a spawned agent and its VM. Finished tasks are kept.', inputSchema: { name: z.string() } },
     ({ name }) => attempt(async () => {

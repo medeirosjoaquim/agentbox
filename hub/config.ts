@@ -24,7 +24,13 @@ const Profile = z.object({
   name: z.string().min(1).max(100),
   mission: z.string().min(1).max(500),
   workingStyle: z.string().min(1).max(500),
+  /** How the agent writes: to the human and to other agents. */
+  communication: z.string().max(1000).default(''),
+  /** What it knows well, as short labels. */
+  expertise: z.array(z.string().min(1).max(100)).max(20).default([]),
 }).strict();
+
+const profileId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/);
 
 const Agent = z.object({
   heartbeat: Heartbeat.optional(),
@@ -40,6 +46,8 @@ const Agent = z.object({
   model: z.string().regex(/^[a-z0-9-]+\/[\w.:-]+$/).optional(),
   /** Set by the hub, from the top-level `orchestrator`. */
   orchestrator: z.literal(false).default(false),
+  /** An entry under `profiles`. It goes into the first prompt of each new session; it grants nothing. */
+  profile: profileId.optional(),
   /**
    * Durable worker protocol instead of ACP: the agent commits each step of a run to storage it keeps, and a turn cut
    * off by a crash continues from there. Needs `command`, as no built-in kind has a durable worker yet (AGENTS.md).
@@ -60,8 +68,6 @@ const Agent = z.object({
   ports: z.array(z.string()).default([]),
   cpus: z.number().int().optional(),
   memory: z.string().optional(),
-  /** The id of a profile in `profiles`. Its text is included in the agent's first task prompt. */
-  profile: z.string().optional(),
 });
 
 /** Everything about an agent except who it is. Host ports are left out, because copies would clash. */
@@ -147,7 +153,15 @@ const Config = z.object({
   .refine((c) => c.agents.every((a) => a.kind !== 'custom' || a.command), 'custom agents need a command')
   .refine((c) => c.agents.every((a) => !a.durable || a.command), 'durable agents need a command')
   .refine((c) => [...Object.values(c.harnesses), ...c.agents].every(kimiHasModel), 'kimi with KIMI_MODEL_API_KEY also needs `env.KIMI_MODEL_NAME`')
-  .refine((c) => c.agents.every((a) => !a.profile || c.profiles[a.profile]), 'agent `profile` must reference a profile in `profiles`');
+  // Every profile an agent or harness names must exist: a typo would otherwise silently give no personality.
+  .superRefine((c, add) => {
+    const users: [string, { name?: string; profile?: string }][] = [
+      ...c.agents.map((a) => [`agent "${a.name}"`, a] as [string, typeof a]),
+      ...Object.entries(c.harnesses).map(([n, h]) => [`harness "${n}"`, h] as [string, typeof h])];
+    for (const [where, a] of users) {
+      if (a.profile && !c.profiles[a.profile]) add.addIssue({ code: 'custom', message: `${where} names profile "${a.profile}", which is not under "profiles". Remove "profile" there or add it to "profiles".` });
+    }
+  });
 
 /** `harness` is set by the hub for agents made from a harness; agents listed in `agents` have none. */
 export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean; harness?: string };
@@ -157,11 +171,21 @@ export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: Agent
 export const budgetLimits = (cfg: HubConfig): import('./store.ts').RunLimits =>
   ({ turns: cfg.limits?.turns ?? null, timeMs: cfg.limits?.minutes === undefined ? null : Math.round(cfg.limits.minutes * 60_000), cost: cfg.limits?.cost ?? null });
 
-export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string): AgentConfig =>
-  ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness });
+/** All a profile is to a tool: its id, name and mission. The working style goes into the agent's prompt only. */
+export const profileSummaries = (cfg: HubConfig) =>
+  Object.entries(cfg.profiles).map(([id, p]) => ({ id, name: p.name, mission: p.mission }));
+
+export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string, profile?: string): AgentConfig =>
+  ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness, ...(profile ? { profile } : {}) });
 
 export function parseConfig(raw: unknown): HubConfig {
-  const cfg: HubConfig = Config.parse(raw);
+  let cfg: HubConfig;
+  try { cfg = Config.parse(raw); }
+  catch (e) {
+    // One line per problem, as an operator reads it; not the parser's JSON.
+    if (!(e instanceof z.ZodError)) throw e;
+    throw new Error(`Invalid config:${e.issues.map((i) => `\n  ${[...i.path].join('.')}: ${i.message}`).join('')}`);
+  }
   if (cfg.orchestrator) {
     // The harness is part of the name, so switching harness gives you a new VM and session.
     cfg.agents.unshift({ ...agentFromHarness(cfg, cfg.orchestrator, `orchestrator-${cfg.orchestrator}`, 'orchestrator'), orchestrator: true });
