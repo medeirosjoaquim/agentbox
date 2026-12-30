@@ -2325,6 +2325,8 @@ test('a spawned agent whose harness is gone after a restart blocks nothing: a wo
   assert.deepEqual([open, queued, pinned].map((id) => store.task(id)!.attempts), [0, 0, 0]); // the interrupted turn was not an attempt
   assert.equal(store.spawned().some((s) => s.name === 'coder-1'), false);
   await second.signal('SIGINT');
+});
+
 const heartbeat = (extra = {}) => parseConfig({ agents: [agent('triage', { heartbeat: { intervalMinutes: 30, purpose: 'triage new issues', ...extra } })] }).agents[0]!.heartbeat!;
 const at = (iso: string) => Date.parse(iso);
 
