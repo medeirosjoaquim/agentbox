@@ -116,6 +116,36 @@ mcp.registerTool('open_pr', {
   return openPr(cfg, store, new Repo(cfg.repo, store), id);
 }));
 
+mcp.registerTool('finding_promote', {
+  description: 'Promote a message or observation into a scoped finding tied to a task. ' +
+    'The author is always the human. Provide a topic and body; optionally reference the source message id.',
+  inputSchema: {
+    topic: z.string().min(1).max(200),
+    body: z.string().min(1).max(4000),
+    task_id: z.number().int().optional(),
+    source_message_id: z.number().int().optional(),
+    supersedes: z.number().int().optional(),
+  },
+}, ({ topic, body, task_id, source_message_id, supersedes }) => attempt(() => {
+  let storedBody = body;
+  let evidenceRef: string | null = null;
+  if (source_message_id !== undefined) {
+    const msg = store.message(source_message_id);
+    if (!msg) throw new Error(`Message ${source_message_id} not found.`);
+    evidenceRef = `message:${source_message_id}`;
+    storedBody = msg.body;
+  }
+  const id = store.addFinding({
+    author: 'human',
+    taskId: task_id ?? null,
+    topic,
+    body: storedBody,
+    evidenceRef,
+    supersedes: supersedes ?? null,
+  });
+  return `Finding ${id} created.`;
+}));
+
 // --- goal runs: shown from the database, so they are there even while the hub or the orchestrator is not ---
 const runId = z.number().int();
 mcp.registerTool('runs', { description: 'Every run of a goal: its current step, blockers and next action, from the database (the hub need not be running).' },
