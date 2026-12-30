@@ -1,6 +1,6 @@
 // A scripted ACP agent. It drives the real hub over real MCP, without an LLM.
 import { execSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -55,6 +55,20 @@ async function act(prompt: string) {
     update({ sessionUpdate: 'tool_call', toolCallId: 't', title: 't' });
     say('Only\r\n\n\x1b[31mone\x07 harness.');
     return void await call('finish_task', { status: 'done', summary: 'chatted' });
+  }
+  if (prompt.includes('step B done')) return void await call('send_message', { to: 'human', body: 'ACP reviewer saw step B done' });
+  if (/^Task \d+: .*DURABLE/ms.test(prompt)) { // the scripted steps without a checkpoint: asked again, all of it is redone
+    const log = process.env.STEP_LOG!;
+    {
+      const update = (u: object) => send({ method: 'session/update', params: { update: u } });
+      const say = (text: string) => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+      appendFileSync(log, 'A'); say('step A');
+      appendFileSync(log, 'B');
+      if (readFileSync(log, 'utf8').split('B').length === 2) process.exit(3); // the first time, in the tool step
+      update({ sessionUpdate: 'tool_call', toolCallId: 'b', title: 'step B' });
+      appendFileSync(log, 'C'); say('step C');
+    }
+    return void await call('finish_task', { status: 'done', summary: `ran ${readFileSync(log, 'utf8')}` });
   }
   if (prompt.includes('You are the orchestrator')) return lead(prompt);
   if (prompt.includes('NOTE-WRITE')) {
