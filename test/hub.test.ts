@@ -5590,3 +5590,50 @@ test('kimi-live redact keeps diagnostics readable and drops credential-shaped st
   assert.equal(redact('token 9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c'), 'token <redacted>');
   assert.equal(redact('commit 2d605ce, branch task/3'), 'commit 2d605ce, branch task/3');
 });
+
+// --- Urgent updates: a burst is one delivery, peers apart from operator commands (#111) ---
+
+test('a burst of peer mail, urgent or not, is one delivery with every body kept in order', async () => {
+  const { store } = await hub();
+  const a = store.createTask({ title: 'x', spec: 'BURST', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.prepared === 1);
+  for (const body of ['first note', 'second note', 'third note']) {
+    store.send({ from: 'planner', to: 'coder', body, taskId: null, urgent: body === 'second note' });
+  }
+  await until(() => store.task(a)!.status === 'done');
+  assert.equal(store.task(a)!.summary, 'burst ["first note","second note","third note"]');
+  assert.equal(store.turnsLastHour('coder'), 1); // one turn, not one per message
+  assert.equal(store.hasUnread('coder'), false);
+  assert.equal(store.recentMessages().find((m) => m.body === 'second note')!.delivered_ms !== null, true); // the urgent one records when it arrived
+});
+
+test('a burst respects the per-turn message cap: the oldest go first and the rest wait for the next turn', async () => {
+  const { store } = await hub({ maxMessagesPerTask: 2 });
+  const bursts = () => store.noteTitles().filter((n) => n.title.startsWith('burst ')).map((n) => JSON.parse(store.note(n.id)!.body));
+  const a = store.createTask({ title: 'x', spec: 'BURST', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.prepared === 1);
+  for (const body of ['first', 'second', 'third', 'fourth', 'fifth']) store.send({ from: 'planner', to: 'coder', body, taskId: null });
+  await until(() => store.task(a)!.status === 'done');
+  assert.deepEqual(bursts(), [['first', 'second']]); // the cap, oldest first
+  assert.equal(store.hasUnread('coder'), true); // the rest is still unread, claimed by nobody
+  await until(() => bursts().length === 3); // then two, then one: each a whole delivery, in order
+  assert.deepEqual(bursts(), [['first', 'second'], ['third', 'fourth'], ['fifth']]);
+  assert.equal(store.hasUnread('coder'), false);
+});
+
+test('peer content is passed apart from operator commands: agents first as information, the human and the hub as what may direct', async () => {
+  const { store } = await hub();
+  const a = store.createTask({ title: 'x', spec: 'PROMPT-SECTIONS', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.prepared === 1);
+  store.send({ from: 'human', to: 'coder', body: 'an operator order', taskId: null });
+  store.send({ from: 'planner', to: 'coder', body: 'a peer note', taskId: null });
+  store.send({ from: 'hub', to: 'coder', body: 'a hub notice', taskId: null });
+  await until(() => store.task(a)!.status === 'done' || store.task(a)!.status === 'failed');
+  assert.equal(store.task(a)!.summary, 'sections ok');
+  // Only peers: one section, and it is not called the operator's.
+  const b = store.createTask({ title: 'y', spec: 'BURST', role: 'reviewer', createdBy: 'human' });
+  await until(() => store.task(b)!.prepared === 1);
+  store.send({ from: 'coder', to: 'reviewer', body: 'just a peer', taskId: null });
+  await until(() => store.task(b)!.status === 'done');
+  assert.equal(store.noteTitles().filter((n) => n.title === 'burst 1').length, 1);
+});

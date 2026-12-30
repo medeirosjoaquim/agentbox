@@ -72,6 +72,10 @@ pull request and on every push to `main`.
 
 ## Behaviour to preserve
 
+- A burst of messages to one agent is a single delivery, every body kept in order and within `maxMessagesPerTask`; the rest wait for
+  the next turn. Peer messages and operator commands (human, hub) are separate sections of the prompt. Verified with the fake agent only:
+  no real harness has been shown to handle a long coalesced prompt or `session/steer` with it (see `canSteer` for which claim to).
+
 - `cfg.agents` changes at runtime. Look agents up when needed; do not cache the list.
 - Spawned agent names are never reused.
 - An agent runs one turn at a time and owns at most one unfinished task.
