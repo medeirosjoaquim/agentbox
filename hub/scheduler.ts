@@ -171,14 +171,24 @@ export class Scheduler {
 
   /** What each agent is doing, for the orchestrator. */
   progress() {
-    return this.workers.map((w) => ({
-      name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role,
-      state: w.unmade ? 'waiting for its VM' : w.runPaused ? 'paused (run limit)' : w.limited ? 'paused (hourly limit)' : w.busy ? 'working' : w.acp ? 'idle' : 'asleep',
-      task: this.store.currentTask(w.cfg.name)?.id ?? null,
-      turns_last_hour: this.store.turnsLastHour(w.cfg.name),
-      last_error: w.lastError,
-      heartbeat: heartbeatStatus(w.cfg),
-    }));
+    return this.workers.map((w) => {
+      const loop = this.store.replyStop(w.cfg.name);
+      return {
+        name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role,
+        state: w.unmade ? 'waiting for its VM' : loop ? `stopped (reply loop with ${loop.with})` : w.runPaused ? 'paused (run limit)' : w.limited ? 'paused (hourly limit)'
+          : w.busy ? 'working' : w.acp ? 'idle' : 'asleep',
+        task: this.store.currentTask(w.cfg.name)?.id ?? null,
+        turns_last_hour: this.store.turnsLastHour(w.cfg.name),
+        last_error: w.lastError,
+        heartbeat: heartbeatStatus(w.cfg),
+      };
+    });
+  }
+  /** The hub refused a message that would have gone on replying to `other` in a loop. Said in both agents' logs. */
+  replyLoopStopped(name: string, other: string) {
+    for (const w of this.workers.filter((x) => [name, other].includes(x.cfg.name))) {
+      this.log(w, `reply loop with ${w.cfg.name === name ? other : name} stopped by the hub; it stays stopped until the human writes`);
+    }
   }
   /**
    * Bring an urgent message to a busy agent at once, where its harness can be steered. It is marked delivered and

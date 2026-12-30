@@ -416,6 +416,31 @@ throwaway test databases.
 
 Agents identify themselves to the hub with tokens that exist only in memory and change on every hub start.
 
+## Live Claude Code check
+
+`npm test` never needs a VM, a key or the network. To verify the Claude Code harness against the real thing — a real
+`claude-agent-acp` in a real microVM, driven over ACP and the hub MCP tools — run the opt-in live check:
+
+    npm run cli -- login claude        # subscription sign-in, and/or: npm run cli -- login anthropic
+    AGENTBOX_CLAUDE_LIVE=1 npm run test:claude-live
+
+It is written for issue #76. Each configuration (the Claude Pro/Max subscription token, an Anthropic API key) runs on
+its own hub and VM with only its own store reference, so the two results stand alone and neither can fall back to the
+other. With a small turn and time budget (one VM per configuration, a few short tasks, one turn per task, minutes-long
+turn cap, idle stop on) it checks, per configuration, that:
+
+- ACP initializes, a session opens, and the model calls `list_agents`, sends a unique message to the human and finishes
+  a small task whose commit is collected in the mirror;
+- a task waiting on the human resumes after the idle stop (recording whether the session reopened or a fresh one fell
+  back; the VM was down in between, so this is also a model request after a VM restart without interactive login), and a
+  second task starts on a fresh session.
+
+Pull-request creation is off (the live plan has no `github` section). The run needs operator-provisioned store
+references (`AGENTBOX_CLAUDE_LIVE_STORE_SUBSCRIPTION`, default `claude`; `AGENTBOX_CLAUDE_LIVE_STORE_APIKEY`, default
+`anthropic`) and writes a sanitized report — pass/fail/blocked per check and configuration with the image, adapter and
+`msb` versions, no credentials and no transcripts — to `AGENTBOX_CLAUDE_LIVE_REPORT` (default
+`claude-live-results.json`). Exit code 0 means every check passed; 2 means skipped (not opted in).
+
 ## Runners
 
 `"runner": "local"` runs an agent on this machine with your permissions and **no isolation**.

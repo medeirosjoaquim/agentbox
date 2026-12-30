@@ -202,6 +202,15 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
       const asked = store.message(reply_to);
       if (!asked || asked.recipient !== me.name || asked.sender !== to) return fail(`Message ${reply_to} is not a message you got from "${to}".`);
     }
+    if (to !== 'human' && !task && !urgent) { // an idle agent: no task bounds what it sends, so a reply loop is stopped here
+      const loop = store.replyLoop(me.name, to, reply_to ?? null, cfg.maxReplyLoop);
+      if (loop) {
+        scheduler.replyLoopStopped(me.name, to);
+        notify(cfg, store, `${me.name} and ${to} kept replying to each other without a task. The hub stopped the loop after ${cfg.maxReplyLoop} messages; ` +
+          `both may still write to you. It stays stopped until you write to one of them.`, null, { alsoHuman: true });
+        return fail(loop);
+      }
+    }
     if (!task && store.countSend(me.name) >= cfg.maxMessagesPerTask)
       return fail(`Message limit reached: you sent ${cfg.maxMessagesPerTask} messages without a task in the last hour. Wait, or ask "human".`);
     if (urgent) {
