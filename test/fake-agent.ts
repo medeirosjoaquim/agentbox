@@ -128,6 +128,19 @@ async function act(prompt: string) {
     while (Date.now() < end && (await call('inbox') as any).content[0].text === 'No new messages.') await new Promise((r) => setTimeout(r, 20));
     return void await call('finish_task', { status: 'done', summary: `peer: ${Date.now() < end ? 'yes' : 'no'}` });
   }
+  if (prompt.includes('RUN-XCHANGE')) { // two harnesses exchange a message and a reply through the hub
+    // The spec names the peer: RUN-XCHANGE <peer>. Each side writes to the other and waits for the reply.
+    const peer = (prompt.match(/RUN-XCHANGE (\S+)/) ?? [])[1] ?? '';
+    if (peer) await call('send_message', { to: peer, body: 'ping from the other harness', wait_for_reply: false });
+    const end = Date.now() + 5000;
+    let replied = false;
+    while (Date.now() < end) {
+      const mail = await inbox();
+      if (mail.length) { replied = true; break; }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    return void await call('finish_task', { status: 'done', summary: `xchange: ${replied ? 'replied' : 'no reply'}` });
+  }
   if (prompt.includes('RUN-DEPS')) return void await call('finish_task', { status: 'done', summary: `deps: ${(prompt.match(/^- Task \d+ "/gm) ?? []).length}` });
   if (prompt.includes('Fix what the review of')) return void await call('finish_task', { status: 'done', summary: 'FIXED-NOW' }); // a fix task the hub made
   if (prompt.includes('RUN-REVIEW')) // fails until the fixed work is among its dependencies
