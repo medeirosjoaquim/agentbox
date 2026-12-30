@@ -689,6 +689,54 @@ test('auth, per-agent tools and message limits', async () => {
   await coder.close(); await lead.close();
 });
 
+test('a service bot gets only rooms and events: no tasks, PR or fleet tools, and it never leads', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder'), agent('watchdog', { bot: true })], maxTurnsPerHour: 0, maxSpawned: 1 });
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const bot = await client(cfg.port, tokens.of('watchdog'));
+  const names = async (c: Client) => (await c.listTools()).tools.map((t) => t.name);
+
+  const botTools = await names(bot);
+  for (const t of ['list_agents', 'note_add', 'note_list', 'inbox', 'send_message']) assert.ok(botTools.includes(t), t);
+  // No task control, no fleet controls, no PRs: only rooms and events.
+  for (const t of ['get_task', 'finish_task', 'create_task', 'cancel_task', 'retry_task', 'open_pr', 'status', 'spawn_agent', 'remove_agent', 'agent_output'])
+    assert.ok(!botTools.includes(t), t);
+  assert.ok((await names(lead)).includes('create_task'), 'the lead keeps its tools');
+
+  // The bot works as itself only: its token, not the human's identity.
+  const r = await bot.callTool({ name: 'send_message', arguments: { to: 'human', body: 'report' } });
+  assert.ok(!r.isError, 'send_message failed');
+  const sent = store.recentMessages().find((m) => m.recipient === 'human' && m.body === 'report');
+  assert.equal(sent!.sender, 'watchdog');
+  assert.ok(!(await bot.callTool({ name: 'note_add', arguments: { title: 't', body: 'b' } })).isError);
+  // The tools are not registered at all: the hub answers with "Tool ... not found", not a refusal to run them.
+  const missing = async (name: string) => {
+    const res = await bot.callTool({ name, arguments: {} });
+    assert.ok(res.isError, name);
+    assert.match((res.content as { text: string }[])[0]!.text, /not found/i);
+  };
+  await missing('get_task');
+  await missing('open_pr');
+  await missing('spawn_agent');
+  await bot.close(); await lead.close();
+});
+
+test('a bot never leads, whatever the config says, and is never given a task', async () => {
+  // A bot in the config stays a bot: it never leads, whatever the harnesses try.
+  const cfg = parseConfig({
+    ...led, orchestrator: 'fake', port: port++, db: join(mkdtempSync(join(tmpdir(), 'hub-')), 'hub.db'),
+    agents: [agent('coder'), agent('watchdog', { bot: true })],
+  });
+  assert.equal(cfg.agents.find((a) => a.bot)!.orchestrator, false);
+  assert.equal(cfg.agents.filter((a) => a.orchestrator).length, 1, 'only the real orchestrator leads; the bot does not');
+
+  // A task for the bot's role stays unclaimed: it is woken by messages only.
+  const { store } = await hub({ ...led, agents: [agent('coder'), agent('watchdog', { bot: true })], maxTurnsPerHour: 0, tickMs: 20 });
+  const t = store.createTask({ title: 'watch', spec: 'WATCH', role: 'watchdog', createdBy: 'human' });
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(store.task(t)!.status, 'ready');
+  assert.equal(store.task(t)!.owner, null);
+});
+
 test('a note from one agent is listed in the next task prompt of another, which can read it', async () => {
   const { store } = await hub();
   const a = store.createTask({ title: 'write', spec: 'NOTE-WRITE', role: 'coder', createdBy: 'human' });

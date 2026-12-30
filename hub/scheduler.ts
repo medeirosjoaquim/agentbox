@@ -248,7 +248,6 @@ export class Scheduler {
             : `${RULES}\n\nYou have no task. Reply with send_message if a reply is needed, then end your turn.`),
       };
     }
-    if (w.cfg.orchestrator) return null; // led by messages, not tasks
     if (task?.status === 'waiting') {
       if (task.waiting_on === 'human' || Date.now() - task.waiting_since! < this.cfg.replyTimeoutMs) return null;
       this.store.resume(name);
@@ -261,6 +260,8 @@ export class Scheduler {
       }
       return { task, prompt: `Task ${task.id} is still open.\n\n${this.taskPrompt(task)}` };
     }
+    if (w.cfg.orchestrator) return null; // led by messages, not tasks
+    if (w.cfg.bot) return null; // a service bot is woken by messages, never by tasks
     const claimed = this.store.claim(name, role);
     return claimed ? { task: claimed, prompt: this.taskPrompt(claimed) } : null;
   }

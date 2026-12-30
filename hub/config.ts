@@ -10,6 +10,8 @@ const Agent = z.object({
   /** ACP command for `custom` agents, or to override a built-in kind. */
   command: z.array(z.string()).min(1).optional(),
   role: z.string(),
+  /** A service bot. It only reads and writes rooms and events: no fleet, PR or task control. */
+  bot: z.literal(true).optional(),
   /** The model a Pi agent starts with, as "provider/model". */
   model: z.string().regex(/^[a-z0-9-]+\/[\w.:-]+$/).optional(),
   /** Set by the hub, from the top-level `orchestrator`. */
@@ -32,7 +34,7 @@ const Agent = z.object({
 });
 
 /** Everything about an agent except who it is. Host ports are left out, because copies would clash. */
-const Harness = Agent.omit({ name: true, role: true, orchestrator: true, ports: true })
+const Harness = Agent.omit({ name: true, role: true, orchestrator: true, bot: true, ports: true })
   .extend({ runner: z.enum(['msb', 'local']).default('msb') }).strict()
   .refine((h) => h.kind !== 'custom' || h.command, 'custom harnesses need a command')
   .refine((h) => !h.model || h.kind === 'pi', '`model` only works for pi harnesses');
@@ -93,14 +95,18 @@ const Config = z.object({
   .refine((c) => [...Object.values(c.harnesses), ...c.agents].every(kimiHasModel), 'kimi with KIMI_MODEL_API_KEY also needs `env.KIMI_MODEL_NAME`');
 
 /** `harness` is set by the hub for agents made from a harness; agents listed in `agents` have none. */
-export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean; harness?: string };
+export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator' | 'bot'> & { orchestrator: boolean; bot: boolean; harness?: string };
 export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: AgentConfig[] };
 
 export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string): AgentConfig =>
-  ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness });
+  ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, bot: false, harness });
 
 export function parseConfig(raw: unknown): HubConfig {
-  const cfg: HubConfig = Config.parse(raw);
+  const cfg = Config.parse(raw) as HubConfig;
+  for (const a of cfg.agents) {
+    if (a.bot) a.orchestrator = false; // a bot never leads
+    if (a.bot === undefined) a.bot = false;
+  }
   if (cfg.orchestrator) {
     // The harness is part of the name, so switching harness gives you a new VM and session.
     cfg.agents.unshift({ ...agentFromHarness(cfg, cfg.orchestrator, `orchestrator-${cfg.orchestrator}`, 'orchestrator'), orchestrator: true });

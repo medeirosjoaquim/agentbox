@@ -23,16 +23,33 @@ export type HubDeps = { cfg: HubConfig; store: Store; tokens: Tokens; scheduler:
 function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDeps) {
   const mcp = new McpServer({ name: 'hub', version: '0.1.0' });
 
+  const inbox = async () => {
+    const task = store.currentTask(me.name);
+    // As in the scheduler: a reply to the question the task waits for resumes it, other mail does not.
+    const mail = store.takeUnread(me.name, (m) => { if (task && m.some((x) => store.isReply(task, x))) store.resume(me.name); });
+    scheduler.delivered(me.name, mail.map((m) => m.id));
+    return mail.length ? ok(mail.map(({ id, sender, task_id, body, reply_to }) => ({ id, from: sender, task_id, body, reply_to }))) : ok('No new messages.');
+  };
+
+  const sendMessage = async ({ to, body, wait_for_reply, reply_to }: { to: string; body: string; wait_for_reply?: boolean; reply_to?: number }) => {
+    if (to === me.name) return fail('You cannot message yourself.');
+    if (to !== 'human' && !cfg.agents.some((a) => a.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
+    const task = store.currentTask(me.name);
+    if (task && store.messagesOnTask(task.id) >= cfg.maxMessagesPerTask)
+      return fail('Message limit for this task reached. Finish it, or call finish_task with status "failed".');
+    if (reply_to !== undefined) {
+      const asked = store.message(reply_to);
+      if (!asked || asked.recipient !== me.name || asked.sender !== to) return fail(`Message ${reply_to} is not a message you got from "${to}".`);
+    }
+    if (wait_for_reply && task) {
+      const id = store.ask(task.id, to, body);
+      return ok(`Sent as message ${id}. End your turn now; you will be resumed when a reply to it arrives.`);
+    }
+    return ok(`Sent as message ${store.send({ from: me.name, to, body, taskId: task?.id ?? null, replyTo: reply_to ?? null })}.`);
+  };
+
   mcp.registerTool('list_agents', { description: 'List the agents you can message, with their roles.' }, async () =>
     ok([...cfg.agents.map(({ name, role }) => ({ name, role })), { name: 'human', role: 'owner' }]));
-
-  mcp.registerTool('get_task', {
-    description: 'Read a task, including its result. Omit id for your current task.',
-    inputSchema: { id: z.number().int().optional() },
-  }, async ({ id }) => {
-    const task = id === undefined ? store.currentTask(me.name) : store.task(id);
-    return task ? ok(task) : fail('No such task.');
-  });
 
   mcp.registerTool('note_add', {
     description: 'Add a note to the board shared by all agents, for facts that later tasks need. Titles are listed in new task prompts.',
@@ -61,13 +78,7 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
 
   mcp.registerTool('inbox', {
     description: 'Read your unread messages, oldest first. Each has an id, which reply_to of send_message names to answer it.',
-  }, async () => {
-    const task = store.currentTask(me.name);
-    // As in the scheduler: a reply to the question the task waits for resumes it, other mail does not.
-    const mail = store.takeUnread(me.name, (m) => { if (task && m.some((x) => store.isReply(task, x))) store.resume(me.name); });
-    scheduler.delivered(me.name, mail.map((m) => m.id));
-    return mail.length ? ok(mail.map(({ id, sender, task_id, body, reply_to }) => ({ id, from: sender, task_id, body, reply_to }))) : ok('No new messages.');
-  });
+  }, inbox);
 
   mcp.registerTool('send_message', {
     description: 'Message another agent, or "human". Set wait_for_reply if you cannot continue without an answer, ' +
@@ -75,21 +86,18 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
       'To answer a question, set reply_to to its id (inbox lists ids): only a reply that names the question resumes the one waiting for it. ' +
       'A message without reply_to is delivered like any other; it never resumes a waiting agent.',
     inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional() },
-  }, async ({ to, body, wait_for_reply, reply_to }) => {
-    if (to === me.name) return fail('You cannot message yourself.');
-    if (to !== 'human' && !cfg.agents.some((a) => a.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
-    const task = store.currentTask(me.name);
-    if (task && store.messagesOnTask(task.id) >= cfg.maxMessagesPerTask)
-      return fail('Message limit for this task reached. Finish it, or call finish_task with status "failed".');
-    if (reply_to !== undefined) {
-      const asked = store.message(reply_to);
-      if (!asked || asked.recipient !== me.name || asked.sender !== to) return fail(`Message ${reply_to} is not a message you got from "${to}".`);
-    }
-    if (wait_for_reply && task) {
-      const id = store.ask(task.id, to, body);
-      return ok(`Sent as message ${id}. End your turn now; you will be resumed when a reply to it arrives.`);
-    }
-    return ok(`Sent as message ${store.send({ from: me.name, to, body, taskId: task?.id ?? null, replyTo: reply_to ?? null })}.`);
+  }, sendMessage);
+
+  // A service bot gets only rooms and events: its inbox, its messages, the shared notes board and the agent list.
+  // No tasks, no PRs, no fleet controls, and it never leads.
+  if (me.bot) return mcp;
+
+  mcp.registerTool('get_task', {
+    description: 'Read a task, including its result. Omit id for your current task.',
+    inputSchema: { id: z.number().int().optional() },
+  }, async ({ id }) => {
+    const task = id === undefined ? store.currentTask(me.name) : store.task(id);
+    return task ? ok(task) : fail('No such task.');
   });
 
   mcp.registerTool('finish_task', {
