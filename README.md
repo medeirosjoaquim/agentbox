@@ -87,7 +87,12 @@ a missing role, or an agent it is pinned to that no longer exists; or capacity, 
 the agents are doing, so for capacity it only lists who has the role.
 
 A turn that helps another task, such as answering a message, is counted on the helper's own task, the one it owns.
-Mail turns without a task are not counted. The orchestrator's own turns are not part of any task either.
+
+To see what happened, in order, run `npm run cli -- timeline` (the newest run of the hub, or one by its id, as
+`timeline <id>`). Each hub process is one run. It lists, with a time and an agent, every dispatch, wait, delivery,
+retry, decision (cancelled, given up, paused by the hourly limit), result and turn, including the orchestrator's and
+turns without a task. It keeps message bodies, prompts and summaries out: a delivery says who wrote to whom, about
+which task, nothing more. A run that was cut off (crash, kill) shows as never stopped.Mail turns without a task are not counted. The orchestrator's own turns are not part of any task either.
 
 `status` also lists, per agent, when the hub last saw it do something (`last_activity_at`: any ACP update or hub tool
 call, `unknown` when never, also after a hub restart) and what that was (`last_progress`, `acp: <text>` or

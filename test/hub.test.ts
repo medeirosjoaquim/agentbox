@@ -4219,6 +4219,73 @@ test('the human answers by message id from the CLI and the MCP client; without i
   assert.equal(store.task(a)!.summary, 'answered');
 });
 
+test('timeline: a scripted run is recorded in order by run and agent, with lead and taskless turns, and no message text', async () => {
+  const { store, scheduler, cfg } = await hub({ ...led, agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const run = store.hubRuns();
+  assert.equal(run.length, 1);
+  assert.equal(run[0]!.stopped_at, null);
+  const events = () => store.timeline();
+  const kinds = () => events().map((e) => e.kind);
+  const dump = () => events().map((e) => `${e.kind} ${e.agent}: ${e.summary}`).join('\n');
+  const matching = (kind: string, agent: string | null, part: string) => events().filter((e) => e.kind === kind && e.agent === agent && e.summary.includes(part));
+  const find = (kind: string, agent: string | null, part: string) => { const m = matching(kind, agent, part); assert.ok(m.length >= 1, `no ${kind} by ${agent} with "${part}" in:\n${dump()}`); return m; };
+  const one = (kind: string, agent: string | null, part: string) => assert.equal(matching(kind, agent, part).length, 1, `${kind} "${part}" in:\n${dump()}`);
+
+  // Dispatch, a wait, its delivery and answer, a result: coder asks reviewer, reviewer answers in a turn of its own.
+  const a = store.createTask({ title: 'build', spec: 'ASK first', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  assert.equal(find('dispatch', 'coder', `task ${a} (coder)`).length, 1);
+  one('wait', 'coder', `task ${a} waits for reviewer`);
+  one('wait', 'coder', `task ${a} answered, resumed`);
+  assert.ok(find('delivery', 'coder', 'to reviewer').length >= 1 && find('delivery', 'reviewer', 'to coder (reply').length >= 1);
+  one('result', 'coder', `task ${a} done commit abc1234`);
+  assert.ok(find('turn', 'reviewer', 'turn started: new messages').length >= 1, 'a turn without a task is on the timeline');
+  one('notify', null, `told orchestrator-fake about task ${a}`);
+
+  // Taskless activity: mail to the planner, and a turn of the lead.
+  store.send({ from: 'human', to: 'planner', body: 'NOTE-WRITE', taskId: null });
+  await until(() => matching('turn', 'planner', 'turn started: new messages').length === 1);
+  store.send({ from: 'human', to: 'orchestrator-fake', body: 'LEADRULES', taskId: null });
+  await until(() => matching('delivery', 'orchestrator-fake', 'to human').length >= 1);
+  await until(() => matching('turn', 'orchestrator-fake', 'turn ended').length >= 1);
+
+  // A retry, then a decision to give up: every attempt ends without finish_task.
+  const b = store.createTask({ title: 'lazy', spec: 'LAZY', role: 'planner', createdBy: 'human' });
+  await until(() => store.task(b)!.status === 'failed');
+  one('retry', 'planner', `task ${b} still open, attempt 2`);
+  one('decision', 'planner', `task ${b} given up`);
+  one('result', 'planner', `task ${b} failed (gave_up)`);
+
+  // In order: ids grow with time, and each turn that started also ended or failed.
+  const all = events();
+  assert.deepEqual(all.map((e) => e.id), all.map((e) => e.id).sort((x, y) => x - y));
+  assert.ok(all.every((e) => e.run === run[0]!.id && e.at >= run[0]!.started_at));
+  assert.ok(all.every((e) => e.summary.length <= 200 && !e.summary.includes('\n')));
+  const started = all.filter((e) => e.summary.startsWith('turn started')).length;
+  assert.equal(all.filter((e) => /^turn (ended|failed)/.test(e.summary)).length, started);
+
+  // No private payload: neither message bodies nor prompts are in the timeline.
+  const text = all.map((e) => e.summary).join('\n');
+  for (const s of ['tabs or spaces?', 'saw commit', 'rules ok', 'NOTE-WRITE', 'LEADRULES', 'ASK first', 'You are one of several agents']) assert.ok(!text.includes(s), s);
+
+  // The hub stopping closes the run.
+  await scheduler.stop();
+  assert.ok(store.hubRuns()[0]!.stopped_at !== null);
+
+  // The CLI prints the newest run, or one by the start of its id, and no run is an error.
+  const dir = mkdtempSync(join(tmpdir(), 'timeline-'));
+  const config = join(dir, 'hub.config.json');
+  writeFileSync(config, JSON.stringify({ ...led, db: cfg.db }));
+  store.close();
+  const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args],
+    { env: { ...process.env, HUB_CONFIG: config }, encoding: 'utf8', input: '', timeout: 20_000 });
+  const out = cli('timeline').stdout;
+  assert.match(out, new RegExp(`run ${run[0]!.id}: \\d\\d:\\d\\d:\\d\\d to \\d\\d:\\d\\d:\\d\\d`));
+  for (const s of ['dispatch', 'wait', 'delivery', 'result', 'retry', 'decision', 'turn ended', 'orchestrator-fake', 'given up']) assert.ok(out.includes(s), `${s} in:\n${out}`);
+  assert.ok(!out.includes('tabs or spaces?'));
+  assert.ok(cli('timeline', run[0]!.id.slice(0, 7)).stdout.includes('turn started: new messages'));
+  assert.equal(cli('timeline', 'nope').status, 1);
+});
 
 /** A hub with one agent on a heartbeat of one minute, whose due time the test sets by hand (nothing is persisted yet). */
 async function heartbeatHub(extra: { purpose?: string; maxTurnsPerRun?: number; hub?: object } = {}, names: string[] = ['triage']) {
