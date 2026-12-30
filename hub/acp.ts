@@ -23,6 +23,8 @@ export interface AgentChannel {
   /** Durable workers only: after `initialize`, the runs the storage holds that no turn finished, and how to end them. */
   unfinished?: number;
   abort?(): Promise<number>;
+  /** Kinds whose ACP agent can be steered: bring a message into the running turn. */
+  steer?(text: string): Promise<void>;
 }
 
 /** Minimal Agent Client Protocol (v1) client: newline-delimited JSON-RPC over stdio. */

@@ -5,13 +5,14 @@ import { DurableAgent } from './durable.ts';
 import { canSteer, hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
 import type { AgentConfig, HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
+import { checkBlockers } from './blockers.ts';
 import { notify } from './notify.ts';
 import type { Repo } from './repo.ts';
 import { advanceRuns } from './runs.ts';
-import { NOTE_LIMITS, type Message, type Store, type Task } from './store.ts';
+import { NOTE_LIMITS, type Delivery, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
-type Job = { task?: Task; prompt: string; mail?: number[] };
+type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
 type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>;
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
     lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean };
@@ -86,9 +87,9 @@ export function heartbeatStatus(a: AgentConfig, now = Date.now()): string {
   return due === null ? 'disabled' : `next heartbeat at ${zoneTime(due, a.heartbeat?.timezone).text}${a.heartbeat?.timezone ? ` (${a.heartbeat.timezone})` : ''}`;
 }
 
-const formatMail = (mail: Message[]) =>
+const formatMail = (mail: Delivery[]) =>
   mail.map((m) => {
-    const details = [`message ${m.id}`, m.task_id ? `task ${m.task_id}` : '', m.reply_to ? `re: ${m.reply_to}` : ''].filter(Boolean).join(', ');
+    const details = [`message ${m.id}`, m.task_id ? `task ${m.task_id}` : '', m.reply_to ? `re: ${m.reply_to}` : '', m.delivery_id ? `delivery ${m.delivery_id}` : ''].filter(Boolean).join(', ');
     return `From ${m.sender}${details ? ` (${details})` : ''}:\n${m.body}`;
   }).join('\n\n');
 
@@ -166,7 +167,7 @@ export class Scheduler {
   async steer(id: number, to: string, text: string): Promise<boolean> {
     const w = this.workers.find((x) => x.cfg.name === to);
     if (!w?.busy || !w.acp || w.acp.exited || !canSteer(w.cfg)) return false;
-    try { await w.acp.steer(text); }
+    try { await w.acp.steer?.(text); }
     catch (e) { this.log(w, `urgent message ${id} not steered, it waits for the next turn: ${(e as Error).message}`); return false; }
     this.store.delivered(id);
     this.store.markRead(id);
@@ -176,7 +177,14 @@ export class Scheduler {
   /** Mail an agent read during its turn goes back to unread if that turn fails. */
   delivered(name: string, ids: number[]) { this.workers.find((w) => w.cfg.name === name)?.mail.push(...ids); }
   /** The agent finished its task, so the mail it read was acted on: a later failure of that turn must not redeliver it. */
-  settle(name: string) { const w = this.workers.find((x) => x.cfg.name === name); if (w) w.mail = []; }
+  settle(name: string) {
+    const w = this.workers.find((x) => x.cfg.name === name);
+    if (!w) return;
+    w.mail = [];
+    if (w.turnId !== undefined) this.store.settle(name, w.turnId);
+  }
+  /** The turn the agent is in now, which mail it reads with `inbox` is claimed under; undefined between turns. */
+  turnOf(name: string) { return this.workers.find((w) => w.cfg.name === name)?.turnId; }
   output(name: string) { return this.workers.find((w) => w.cfg.name === name)?.output; }
 
   start() {
@@ -234,6 +242,8 @@ export class Scheduler {
 
   /** Plain code decides who runs next. Each worker does at most one turn at a time. Runs move on first, so a task that just ended starts the next step. */
   private tick() {
+    // Blockers first: a task that can start again is claimed in this same pass.
+    try { checkBlockers(this.cfg, this.store); } catch (e) { console.log(`[hub] blockers not checked: ${(e as Error).message}`); }
     try { advanceRuns(this.cfg, this.store); } catch (e) { console.log(`[hub] runs not advanced: ${(e as Error).message}`); }
     for (const w of this.workers) {
       this.checkStall(w);
@@ -266,7 +276,7 @@ export class Scheduler {
           const halted = this.onError(w, e);
           await halted; // no new turn while the VM is going down
         })
-        .finally(() => { w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); w.collecting = undefined; }); // a later turn must not wait on this one's collection
+        .finally(() => { w.turnId = undefined; w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); w.collecting = undefined; }); // a later turn must not wait on this one's collection
     }
   }
 
@@ -326,10 +336,13 @@ export class Scheduler {
     // Read for every job, so it cannot excuse a later turn.
     const cutOff = !!task && this.store.takeInterrupted(task.id);
     if (this.store.hasUnread(name)) {
+      const turn = this.store.recordTurn(name); // before the claim, so the claim names this turn
       // Only the answer to what the task waits for resumes it; other mail leaves the wait and its deadline as they are.
-      const mail = this.store.takeUnread(name, (m) => { if (task && m.some((x) => this.store.isReply(task, x))) this.store.resume(name); });
+      const mail = this.store.takeUnread(name, turn);
+      if (task && mail.some((x) => this.store.isReply(task, x))) this.store.resume(name);
       const now = this.store.currentTask(name); // read after the reply may have resumed it
       return {
+        turn,
         task: now,
         mail: mail.map((m) => m.id),
         prompt: `New messages:\n\n${formatMail(mail)}\n\n` + (w.cfg.orchestrator ? LEAD_RULES :
@@ -386,7 +399,7 @@ export class Scheduler {
   }
 
   private async turn(w: Worker, job: Job) {
-    this.store.recordTurn(w.cfg.name);
+    w.turnId = job.turn ?? this.store.recordTurn(w.cfg.name);
     const acp = await this.connect(w, job.task);
     w.output = '';
     let gap = false;

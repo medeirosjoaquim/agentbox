@@ -95,6 +95,12 @@ async function act(prompt: string) {
     execSync(`date +%s%N > ${file} && git add ${file} && git -c user.name=a -c user.email=a@a commit -qm login || true`);
   }
   if (prompt.includes('CRASH')) process.exit(3);
+  if (prompt.includes('FAIL-ONCE')) { // fails, and passes the next time, marked by a file
+    const once = join('.fail-once');
+    if (existsSync(once)) return void await call('finish_task', { status: 'done', summary: 'ok now' });
+    writeFileSync(once, 'x');
+    return void await call('finish_task', { status: 'failed', summary: 'broken' });
+  }
   if (prompt.includes('CHATTY')) { // two messages around a tool call, with line breaks and terminal escapes
     const update = (u: object) => send({ method: 'session/update', params: { update: u } });
     const say = (text: string) => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
