@@ -55,6 +55,9 @@ const STEP_FIELDS = new Set(['version', 'title', 'spec', 'kind', 'role', 'depend
  */
 export const NOTE_LIMITS = { title: 100, body: 4000, count: 100, perAuthor: 20, promptTitles: 20 };
 
+/** Columns a later version added to `messages`, with their type as in schema.sql. */
+const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER']] as const;
+
 export class Store {
   private db: DatabaseSync;
   private sends = new Map<string, number[]>(); // send times per agent, ms, for the hourly cap on taskless sends
@@ -68,6 +71,12 @@ export class Store {
     // and tests open a database the hub is writing to all the time.
     if (!this.get('SELECT 1 FROM sqlite_master WHERE name = ?', 'run_steps')) {
       this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+    }
+    // A database from before `messages` grew these columns gets them here. Reading them takes no lock; the write
+    // happens only for such a database, whatever else it already has.
+    const have = new Set(this.all<{ name: string }>('PRAGMA table_info(messages)').map((c) => c.name));
+    for (const [column, type] of ADDED) {
+      if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
     }
   }
 

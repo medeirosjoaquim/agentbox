@@ -3033,12 +3033,18 @@ for (const steer of [true, false]) {
     const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder', { cwd: work, steer }), agent('reviewer')] });
     const t = store.createTask({ title: 'steps', spec: 'STEPS', role: 'coder', createdBy: 'human' });
     const file = (n: string) => join(work, n);
-    await until(() => existsSync(file('step1')));
     const reviewer = await client(cfg.port, tokens.of('reviewer'));
     const call = async (args: Record<string, unknown>) => ((await reviewer.callTool({ name: 'send_message', arguments: args })).content as { text: string }[])[0]!.text;
+    // Steered: once step 1 is written the prompt is in flight. Queued: sent before step 1, so the inbox call cannot beat it.
+    if (steer) await until(() => existsSync(file('step1')));
+    else await until(() => store.task(t)!.prepared === 1);
     const sent = Date.now();
     const reply = await call({ to: 'coder', body: 'the benchmark is invalid, skip it', urgent: true });
     assert.match(reply, steer ? /brought into its current turn/ : /waits for its next turn or inbox call/);
+    // An urgent message is neither a question nor an answer: both are refused before anything is sent.
+    assert.match(await call({ to: 'coder', body: 'and answer me', urgent: true, wait_for_reply: true }), /exclude each other/);
+    assert.match(await call({ to: 'coder', body: 're', urgent: true, reply_to: 1 }), /not an answer/);
+    assert.equal(store.recentMessages().length, 1);
     /** What the orchestrator's status says about urgent messages. */
     const lead = async () => {
       const c = await client(cfg.port, tokens.of('orchestrator-fake'));
@@ -3169,6 +3175,57 @@ test('finding supersedes links are stored and readable', async () => {
   const f = store.finding(sup)!;
   assert.equal(f.supersedes, old);
   assert.equal(store.finding(old)!.supersedes, null);
+});
+
+test('a database made before urgent messages existed keeps working: the new columns are added on open', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'olddb-'));
+  const db = join(dir, 'hub.db');
+  const old = new DatabaseSync(db);
+  old.exec(`CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, spec TEXT NOT NULL, role TEXT NOT NULL, assignee TEXT,
+    status TEXT NOT NULL, owner TEXT, waiting_on TEXT, waiting_since INTEGER, attempts INTEGER NOT NULL DEFAULT 0, prepared INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL, summary TEXT, commit_sha TEXT);
+    CREATE TABLE messages (id INTEGER PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, task_id INTEGER REFERENCES tasks(id), body TEXT NOT NULL,
+    reply_to INTEGER REFERENCES messages(id), created_at INTEGER NOT NULL DEFAULT (unixepoch()), read_at INTEGER);`);
+  old.prepare('INSERT INTO messages (sender, recipient, body) VALUES (?, ?, ?)').run('planner', 'coder', 'old mail');
+  old.close();
+
+  const store = new Store(db);
+  const id = store.send({ from: 'planner', to: 'coder', body: 'new', taskId: null, urgent: true });
+  assert.deepEqual(store.takeUnread('coder').map((m) => [m.id, m.body, m.urgent]), [[1, 'old mail', 0], [id, 'new', 1]]);
+  assert.equal(store.urgent(0).length, 1);
+  store.delivered(id);
+  const again = new Store(db); // opening it a second time adds nothing twice
+  assert.equal(again.message(id)!.delivered_ms !== null, true);
+  again.close();
+  store.close();
+
+  // A database that already has run_steps (made after #129) but not the three columns: it gets them too.
+  const newer = join(mkdtempSync(join(tmpdir(), 'middb-')), 'hub.db');
+  const mid = new DatabaseSync(newer);
+  mid.exec(`CREATE TABLE run_steps (id INTEGER PRIMARY KEY);
+    CREATE TABLE messages (id INTEGER PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, task_id INTEGER, body TEXT NOT NULL,
+    reply_to INTEGER, created_at INTEGER NOT NULL DEFAULT (unixepoch()), read_at INTEGER);`);
+  mid.close();
+  const s = new Store(newer);
+  const late = s.send({ from: 'planner', to: 'coder', body: 'late', taskId: null, urgent: true });
+  s.delivered(late);
+  assert.equal(s.urgent(0)[0]!.latency_ms !== null, true);
+  s.close();
+});
+
+test('an urgent message is steered only into a prompt in flight: a worker that is busy without a turn leaves it queued', async () => {
+  const { store, scheduler } = await hub({ ...led, agents: [agent('coder', { steer: true }), agent('reviewer')] });
+  const warm = store.createTask({ title: 'warm', spec: 'LEAD-OK', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(warm)!.status === 'done'); // its agent process is up and idle
+  const coder = (scheduler as unknown as { workers: { cfg: { name: string }; busy: boolean; prompting: boolean }[] }).workers.find((w) => w.cfg.name === 'coder')!;
+  await until(() => !coder.busy); // its turn on the task has ended
+  assert.equal(coder.prompting, false);
+  coder.busy = true; // as while collecting a failed task or stopping the VM: busy, but nobody is listening
+  const id = store.send({ from: 'reviewer', to: 'coder', body: 'stop, the benchmark is invalid', taskId: null, urgent: true });
+  assert.equal(await scheduler.steer(id, 'coder', 'stop'), false);
+  assert.equal(store.urgent(0)[0]!.state, 'queued');
+  assert.equal(store.hasUnread('coder'), true); // it waits for the next turn
+  coder.busy = false;
 });
 
 test('finding_promote rejects task_id that is not the current task', async () => {
