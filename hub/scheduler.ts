@@ -5,14 +5,15 @@ import { DurableAgent } from './durable.ts';
 import { canSteer, hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
 import { budgetLimits, type AgentConfig, type HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
+import { checkBlockers } from './blockers.ts';
 import { notify } from './notify.ts';
 import type { Repo } from './repo.ts';
 import { advanceRuns } from './runs.ts';
-import { NOTE_LIMITS, type Message, type Budget, type Store, type Task } from './store.ts';
+import { NOTE_LIMITS, type Budget, type Delivery, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
-type Job = { task?: Task; prompt: string; mail?: number[] };
-type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void> 
+type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
+type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>;
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
     lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; runPaused?: boolean };
 
@@ -86,9 +87,9 @@ export function heartbeatStatus(a: AgentConfig, now = Date.now()): string {
   return due === null ? 'disabled' : `next heartbeat at ${zoneTime(due, a.heartbeat?.timezone).text}${a.heartbeat?.timezone ? ` (${a.heartbeat.timezone})` : ''}`;
 }
 
-const formatMail = (mail: Message[]) =>
+const formatMail = (mail: Delivery[]) =>
   mail.map((m) => {
-    const details = [`message ${m.id}`, m.task_id ? `task ${m.task_id}` : '', m.reply_to ? `re: ${m.reply_to}` : ''].filter(Boolean).join(', ');
+    const details = [`message ${m.id}`, m.task_id ? `task ${m.task_id}` : '', m.reply_to ? `re: ${m.reply_to}` : '', m.delivery_id ? `delivery ${m.delivery_id}` : ''].filter(Boolean).join(', ');
     return `From ${m.sender}${details ? ` (${details})` : ''}:\n${m.body}`;
   }).join('\n\n');
 
@@ -184,7 +185,14 @@ export class Scheduler {
   /** Mail an agent read during its turn goes back to unread if that turn fails. */
   delivered(name: string, ids: number[]) { this.workers.find((w) => w.cfg.name === name)?.mail.push(...ids); }
   /** The agent finished its task, so the mail it read was acted on: a later failure of that turn must not redeliver it. */
-  settle(name: string) { const w = this.workers.find((x) => x.cfg.name === name); if (w) w.mail = []; }
+  settle(name: string) {
+    const w = this.workers.find((x) => x.cfg.name === name);
+    if (!w) return;
+    w.mail = [];
+    if (w.turnId !== undefined) this.store.settle(name, w.turnId);
+  }
+  /** The turn the agent is in now, which mail it reads with `inbox` is claimed under; undefined between turns. */
+  turnOf(name: string) { return this.workers.find((w) => w.cfg.name === name)?.turnId; }
   output(name: string) { return this.workers.find((w) => w.cfg.name === name)?.output; }
 
   start() {
@@ -244,7 +252,7 @@ export class Scheduler {
     if (this.toldRunPause === reason) return;
     this.toldRunPause = reason;
     console.log(`[hub] ${reason}`);
-    notify(this.cfg, this.store, `${reason} No agent gets a turn until you resume it or raise the limits: npm run cli -- run resume, or npm run cli -- run limits --turns N --minutes N. It stays paused across restarts.`, null, { alsoHuman: true });
+    notify(this.cfg, this.store, `${reason} No agent gets a turn until you resume it or raise the limits: npm run cli -- budget resume, or npm run cli -- budget limits --turns N --minutes N. It stays paused across restarts.`, null, { alsoHuman: true });
   }
 
   private log(w: Worker, text: string) { console.log(`[${w.cfg.name}] ${oneLine(text)}`); }
@@ -252,6 +260,8 @@ export class Scheduler {
   /** Plain code decides who runs next. Each worker does at most one turn at a time. Runs move on first, so a task that just ended starts the next step. */
   private tick() {
     const budget = this.store.currentBudget() ?? this.store.openBudget(budgetLimits(this.cfg));
+    // Blockers first: a task that can start again is claimed in this same pass.
+    try { checkBlockers(this.cfg, this.store); } catch (e) { console.log(`[hub] blockers not checked: ${(e as Error).message}`); }
     try { advanceRuns(this.cfg, this.store); } catch (e) { console.log(`[hub] runs not advanced: ${(e as Error).message}`); }
     for (const w of this.workers) {
       this.checkStall(w);
@@ -278,7 +288,7 @@ export class Scheduler {
       if (w.cfg.orchestrator) this.checkIn(w);
       const job = this.nextJob(w);
       if (!job) { if (reserved) this.store.unreserveTurn(reserved.id); if (!w.busy) this.maybeSleep(w); continue; } // busy: a give-up is reading its VM
-            w.busy = true;
+      w.busy = true;
       w.cancelled = false;
       w.mail = job.mail ?? [];
       const endTiming = job.task && this.timeTurn(w, job.task.id);
@@ -298,8 +308,7 @@ export class Scheduler {
           const halted = this.onError(w, e);
           await halted; // no new turn while the VM is going down
         })
-        .finally(() => {
-          w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); w.collecting = undefined;
+        .finally(() => { w.turnId = undefined; w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); w.collecting = undefined;
           try { this.store.endTurn(reserved!.id, Date.now() - spentAt); } catch (e) { this.log(w, `run time not saved: ${(e as Error).message}`); }
         }); // a later turn must not wait on this one's collection
     }
@@ -361,10 +370,13 @@ export class Scheduler {
     // Read for every job, so it cannot excuse a later turn.
     const cutOff = !!task && this.store.takeInterrupted(task.id);
     if (this.store.hasUnread(name)) {
+      const turn = this.store.recordTurn(name); // before the claim, so the claim names this turn
       // Only the answer to what the task waits for resumes it; other mail leaves the wait and its deadline as they are.
-      const mail = this.store.takeUnread(name, (m) => { if (task && m.some((x) => this.store.isReply(task, x))) this.store.resume(name); });
+      const mail = this.store.takeUnread(name, turn);
+      if (task && mail.some((x) => this.store.isReply(task, x))) this.store.resume(name);
       const now = this.store.currentTask(name); // read after the reply may have resumed it
       return {
+        turn,
         task: now,
         mail: mail.map((m) => m.id),
         prompt: `New messages:\n\n${formatMail(mail)}\n\n` + (w.cfg.orchestrator ? LEAD_RULES :
@@ -431,7 +443,7 @@ export class Scheduler {
   }
 
   private async turn(w: Worker, job: Job) {
-    this.store.recordTurn(w.cfg.name);
+    w.turnId = job.turn ?? this.store.recordTurn(w.cfg.name);
     const acp = await this.connect(w, job.task);
     w.output = '';
     let gap = false;

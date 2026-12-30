@@ -144,7 +144,25 @@ once, and the pause is saved, so it outlives a hub restart. You decide what happ
 
 The lead sees the same budget as `budget` in `status`.
 
+For a conversation several agents should see, there are rooms: `room_open` names a room and its first members,
+`room_post` writes to it (with `reply_to`, as a correction under an earlier message), `room_history` reads what came
+after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the
+caller. Nothing in a room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay
+across hub restarts.
+
+Agents and the human promote observations into scoped findings with `finding_promote`. A finding ties a fact to a task,
+records who wrote it, and can link to the message it came from or to an older finding it replaces.
+
+- Agents call `finding_promote` with `topic`, `body`, and optionally `task_id`, `source_message_id`, `supersedes`.
+  The author is always the token owner. When `source_message_id` names a message the agent sent, the stored body is the
+  message body; the agent's `body` parameter is ignored. Private DM content (messages received) is never copied.
+- The human can promote with `finding_promote` in their MCP client, or `npm run cli -- finding promote <task_id> <topic> <body>`.
+- List active findings for a task: `npm run cli -- findings <task_id>`.
+- Findings stay in the database across goals; deleting `hub.db*` clears them, along with all tasks, messages and notes.
+
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
+An idle agent that has no task is limited to `maxMessagesPerTask` taskless sends per hour; the cap is per hub process
+and resets on restart. The human and hub events are never counted.
 Every message has an id, shown by `inbox` and in the mail a turn starts with. An agent that cannot continue without an answer
 sends a message with `wait_for_reply` and ends its turn; it is resumed only by a reply that sets `reply_to` to that message's id,
 from the agent it asked. Other mail reaches it in a turn of its own, without ending the wait or moving its deadline. After `replyTimeoutMs`
@@ -253,7 +271,7 @@ several is the join. Agents message each other as on any task. The hub enforces 
 have not started.
 
 When a step fails, the steps behind it are blocked and you are told once, with the command to retry it
-(`npm run cli -- budget retry <run> <step>`) or to stop the run (`run cancel <run>`). `npm run cli -- runs` and
+(`npm run cli -- run retry <run> <step>`) or to stop the run (`run cancel <run>`). `npm run cli -- runs` and
 `run <id>`, and `runs`, `get_run`, `decide_run`, `retry_run` and `cancel_run` in your MCP client, show the current
 step, the blockers and the next action from the database alone, so they work while the hub or the orchestrator is down.
 Tasks outside a run are not affected.

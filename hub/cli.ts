@@ -35,6 +35,8 @@ const USAGE = `usage:
   notes                                 the notes board: id, author, title
   note show <id>                        print one note in full
   note rm <id>                          delete a note (only the human can)
+  findings <task_id>                    active findings for a task
+  finding promote <task_id> <topic> <body>  promote an observation into a finding
   send <agent> [--reply <id>] <text>   message an agent; --reply answers its message <id>
   mcp                                   how to connect your own MCP client
   budget                                the budget of the run: turns and time used against the limits, cost, and whether it is paused
@@ -267,6 +269,29 @@ switch (cmd) {
       if (!store.deleteNote(id)) die(`No note ${id}`);
       console.log(`removed note ${id}`);
     }
+    break;
+  }
+  case 'findings': {
+    const taskId = Number(args[0]);
+    if (!Number.isInteger(taskId)) die(USAGE);
+    const findings = store.findingsFor(taskId);
+    if (!findings.length) console.log('No findings.');
+    else console.table(findings.map(({ id, author, topic, created_at }) => ({ id, author, topic, created_at })));
+    break;
+  }
+  case 'finding': {
+    const [action, ...rest] = args;
+    if (action !== 'promote') die(USAGE);
+    const [taskIdRaw, topic, ...bodyParts] = rest;
+    const taskId = Number(taskIdRaw);
+    if (!Number.isInteger(taskId) || !topic || !bodyParts.length) die(USAGE);
+    const id = store.addFinding({
+      author: 'human',
+      taskId,
+      topic,
+      body: bodyParts.join(' '),
+    });
+    console.log(`Finding ${id} created.`);
     break;
   }
   case 'send': {
