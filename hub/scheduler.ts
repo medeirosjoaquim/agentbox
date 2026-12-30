@@ -214,6 +214,8 @@ export class Scheduler {
       if (task) this.store.markInterrupted(task.id);
       w.cancelled = !!w.acp && !w.acp.exited;
       this.log(w, 'paused by the human, its turn cut off');
+      // What the turn had claimed goes back to unread now: the turn cannot settle it, and a resume delivers it once.
+      this.store.markUnread(w.mail);
       w.acp?.kill();
     } else this.log(w, 'pausing after its turn');
     return w.turn ?? Promise.resolve();
@@ -503,25 +505,28 @@ export class Scheduler {
 
   /** A heartbeat turn fell due while the agent was busy: it is rescheduled, never queued. Returns whether it did. */
   private heartbeatFellDue(w: Worker): boolean {
-    const due = this.storedHeartbeatDue(w);
+    const due = this.heartbeatAt(w);
     if (due === null || this.now() < due) return false;
-    this.store.setHeartbeatDue(w.cfg.name, nextHeartbeat(w.cfg, this.now())!);
+    this.scheduleHeartbeat(w, nextHeartbeat(w.cfg, this.now())!);
     this.log(w, 'heartbeat skipped: busy');
     return true;
   }
 
   /**
-   * The agent's heartbeat due time as the store has it, which is the one schedule: it survives a restart, so a hub that
-   * was down for several intervals runs one turn, not one per interval, and a due time that is already past fires once.
-   * Before the first tick there is none: the first due time is stored, without a turn.
+   * One schedule, kept twice: in the worker and in the store, so a restart resumes it and a hub that was down for
+   * several intervals runs one turn, not one per interval. Whichever is earlier counts. Before the first tick nothing
+   * is stored: the worker's due time is stored then, without a turn, and null is returned for that tick.
    */
-  private storedHeartbeatDue(w: Worker): number | null {
+  private heartbeatAt(w: Worker): number | null {
     if (!w.cfg.heartbeat) return null;
     const stored = this.store.heartbeatDue(w.cfg.name);
-    if (stored !== null) return stored;
-    const first = nextHeartbeat(w.cfg, this.now())!;
-    this.store.setHeartbeatDue(w.cfg.name, first);
-    return null;
+    const memory = w.heartbeatDue;
+    if (stored === null) { this.scheduleHeartbeat(w, memory ?? nextHeartbeat(w.cfg, this.now())!); return null; }
+    return memory === undefined ? stored : Math.min(stored, memory);
+  }
+  private scheduleHeartbeat(w: Worker, at: number) {
+    w.heartbeatDue = at;
+    this.store.setHeartbeatDue(w.cfg.name, at);
   }
 
   /**
@@ -530,7 +535,7 @@ export class Scheduler {
    * budget spent, or its VM not set up. A heartbeat counts as a turn like any other, so the hourly limit applies to it.
    */
   private heartbeatDue(w: Worker): boolean {
-    const due = this.storedHeartbeatDue(w);
+    const due = this.heartbeatAt(w);
     if (due === null || this.now() < due) return false;
     const { name } = w.cfg;
     const task = this.store.currentTask(name);
@@ -545,7 +550,7 @@ export class Scheduler {
     // Missed ticks come back as one: the next due time counts from now, and one due time stands for all of them.
     const next = nextHeartbeat(w.cfg, this.now()) ?? undefined;
     w.heartbeatDue = next;
-    if (why) { this.store.setHeartbeatDue(name, next!); this.log(w, `heartbeat skipped: ${why}`); return false; }
+    if (why) { this.scheduleHeartbeat(w, next!); this.log(w, `heartbeat skipped: ${why}`); return false; }
     // A heartbeat that sends nothing is a valid no-op: the hub notifies nobody about it, either way.
     w.heartbeats++;
     // Stored before the turn, so a crash in it does not fire a second one.
@@ -825,6 +830,9 @@ export class Scheduler {
     this.log(w, `turn ended (${reason}) ${tail(oneLine(w.output), 300)}`);
     w.lastError = null;
     if (w.cfg.orchestrator) this.answerHuman(w, before);
+    // The turn ended on its own, so the mail it delivered was acted on: it is read for good. Only a failed turn
+    // puts its mail back (the handler above); without this, a mail turn with no task kept its claims open for ever.
+    this.settle(w.cfg.name);
   }
 
   /** The human never sees turn text, so pass it on if a message from the human got no reply. */

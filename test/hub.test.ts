@@ -3364,7 +3364,7 @@ test('concurrent commands: the capacity holds under a rush, names stay unique, a
 
     // A busy agent is not removed; its task stays its own. Idle, it goes, and its queued work is unpinned.
     const pinned = JSON.parse((await human.call('add_task', { title: 'hang', spec: 'HANG', role: other.split('-')[0]!, agent: other })).text).id;
-    await until(() => stateOf(scheduler, other) === 'working');
+    await until(() => stateOf(scheduler, other) === 'active');
     const busy = await human.call('remove_agent', { name: other });
     assert.equal(busy.error, true);
     assert.match(busy.text, new RegExp(`${other} is working on task ${pinned}\\. Cancel it first\\.`));
@@ -5242,12 +5242,31 @@ function fakeClock(start = 1_000_000) {
   return { now: () => t, set: (at: number) => { t = at; } };
 }
 const checkIns = (store: Store) => toLead(store).filter(([, body]) => body.startsWith('Check-in')).length;
+/** The lead has read what it was sent and is between turns. A frozen clock cannot outwait a mail turn. */
+const settled = async (store: Store, scheduler: Scheduler) => {
+  await new Promise((r) => setTimeout(r, 60)); // a few ticks: a scheduler that just started has not acted yet
+  await until(() => !store.hasUnread('orchestrator-fake') && !store.unreadCount('orchestrator-fake'));
+  await until(() => ['idle', 'sleeping VM'].includes(scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.state));
+};
+/**
+ * Moves a frozen clock forward a tick at a time until the lead has checked in `n` times. A check-in that finds mail
+ * waiting (the notice that a task cannot start) is put back one tick, so the clock has to move past that too.
+ */
+const advanceToCheckIn = async (clock: { now: () => number; set: (at: number) => void }, store: Store, scheduler: Scheduler, n: number) => {
+  for (let i = 0; i < 400 && checkIns(store) < n; i++) {
+    clock.set(clock.now() + 1);
+    await new Promise((r) => setTimeout(r, 25));
+    await settled(store, scheduler);
+  }
+  assert.equal(checkIns(store), n);
+};
 
 test('a heartbeat is due at a stored time: a restart across several intervals fires it once', async () => {
   const clock = fakeClock();
   const interval = 1000;
   const h = await hub({ ...led, checkInMs: interval, agents: [...led.agents, agent('coder')] }, clock.now);
   h.store.createTask({ title: 'open', spec: 'x', role: 'nobody', createdBy: 'human' }); // a heartbeat has something to say
+  await settled(h.store, h.scheduler); // the notice that it cannot start is read before the clock moves
   assert.equal(h.store.heartbeatDue('orchestrator-fake'), clock.now() + interval);
   clock.set(clock.now() + interval - 1);
   await new Promise((r) => setTimeout(r, 100));
@@ -5262,10 +5281,7 @@ test('a heartbeat is due at a stored time: a restart across several intervals fi
   next.start();
   after(() => next.stop());
   clock.set(clock.now() + 5 * interval);
-  await until(() => checkIns(h.store) === 2);
-  await until(() => !['active', 'suspect'].includes(next.progress().find((p) => p.name === 'orchestrator-fake')!.state));
-  await new Promise((r) => setTimeout(r, 100));
-  assert.equal(checkIns(h.store), 2);
+  await advanceToCheckIn(clock, h.store, next, 2); // one for the intervals missed while it was down, not five
   clock.set(clock.now() + interval - 1);
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(checkIns(h.store), 2);
@@ -5279,9 +5295,9 @@ test('a clock that jumps forward fires one heartbeat, and one that jumps back do
   const interval = 1000;
   const { cfg, store, tokens, scheduler } = await hub({ ...led, checkInMs: interval }, clock.now);
   store.createTask({ title: 'open', spec: 'x', role: 'nobody', createdBy: 'human' });
+  await settled(store, scheduler); // the notice that it cannot start is read before the clock moves
   clock.set(clock.now() + 10 * interval); // forward: the intervals in between are not five turns
-  await until(() => checkIns(store) === 1);
-  await until(() => !['active', 'suspect'].includes(scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.state));
+  await advanceToCheckIn(clock, store, scheduler, 1);
   assert.equal(store.heartbeatDue('orchestrator-fake'), clock.now() + interval);
 
   await scheduler.stop();
@@ -5289,10 +5305,10 @@ test('a clock that jumps forward fires one heartbeat, and one that jumps back do
   const again = new Scheduler(cfg, store, tokens, undefined, clock.now);
   again.start();
   after(() => again.stop());
-  await new Promise((r) => setTimeout(r, 100));
+  await settled(store, again);
   assert.equal(store.heartbeatDue('orchestrator-fake'), clock.now() + interval); // brought near
   clock.set(clock.now() + interval);
-  await until(() => checkIns(store) === 2);
+  await advanceToCheckIn(clock, store, scheduler, 2);
 });
 
 test('operation id: send_message, spawn_agent and create_task replay after a lost response and refuse conflicting reuse', async () => {
