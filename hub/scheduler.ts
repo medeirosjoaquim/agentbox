@@ -3,7 +3,7 @@ import { AcpAgent } from './acp.ts';
 import { hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
 import type { AgentConfig, HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
-import { notify } from './notify.ts';
+import { deliverEvents, notify } from './notify.ts';
 import type { Repo } from './repo.ts';
 import { NOTE_LIMITS, type Message, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
@@ -116,6 +116,7 @@ export class Scheduler {
 
   start() {
     if (this.stopped) return;
+    deliverEvents(this.cfg, this.store); // what the last run finished without telling
     for (const w of this.workers) w.idleSince = Date.now(); // not the time spent creating VMs
     this.timer = setInterval(() => this.tick(), this.cfg.tickMs);
   }

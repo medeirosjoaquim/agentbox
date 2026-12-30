@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { AgentConfig, HubConfig } from './config.ts';
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
-import { notify } from './notify.ts';
+import { deliverEvents, notify } from './notify.ts';
 import { UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
 import type { Scheduler } from './scheduler.ts';
@@ -104,9 +104,10 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
       if (status === 'done') return fail(e instanceof UncommittedChanges ? e.message : `Could not collect your work: ${(e as Error).message}`);
     }
     if (store.currentTask(me.name)?.id !== task.id) return fail('This task was cancelled.');
-    store.finish(task.id, status, summary, sha);
+    // Told in the same commit as the finish, so a crash in between cannot lose it or tell it twice (#58).
+    store.finish(task.id, status, summary, sha, status, cfg.orchestrator ? { body: `Task ${task.id} "${task.title}" ${status} by ${me.name}: ${summary}` } : undefined);
     scheduler.settle(me.name);
-    if (cfg.orchestrator) notify(cfg, store, `Task ${task.id} "${task.title}" ${status} by ${me.name}: ${summary}`, task.id);
+    deliverEvents(cfg, store);
     if (repo && status === 'done' && task.role === cfg.github.autoPrAfter) {
       void openPr(cfg, store, repo, task.id).then(
         (url) => { console.log(`[hub] PR for task ${task.id}: ${url}`); tell(`PR ready: ${url}`); },

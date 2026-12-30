@@ -55,6 +55,14 @@ CREATE TABLE IF NOT EXISTS agents (
   session_id TEXT
 );
 
+-- A notification still to send, committed together with the change that caused it. Sent once at the next start (#58).
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY,
+  body TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  also_human INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS spawned (
   name TEXT PRIMARY KEY,
   harness TEXT NOT NULL,

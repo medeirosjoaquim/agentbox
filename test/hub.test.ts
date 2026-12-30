@@ -20,6 +20,7 @@ import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, s
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import type { AgentConfig } from '../hub/config.ts';
 import { Repo } from '../hub/repo.ts';
+import { deliverEvents } from '../hub/notify.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
@@ -1900,4 +1901,31 @@ test('a second done with uncommitted changes goes through, and the human and the
   assert.match(toHuman(store)[0]![1]!, new RegExp(`${warning}\n\\?\\? late\\.txt\n`));
   assert.deepEqual(firstLines(toHuman(store)), [warning]);
   assert.deepEqual(firstLines(toLead(store)), [warning, `Task ${a} "insist" done by coder: finished anyway`]);
+});
+
+test('the orchestrator is told of a finished task exactly once, also across a restart (#58)', async () => {
+  // The usual way: told as the finish is committed.
+  const h = await hub({ ...led, agents: [...led.agents, agent('coder')] });
+  const live = h.store.createTask({ title: 'x', spec: 'LEAD-live', role: 'coder', createdBy: 'human' });
+  await until(() => h.store.task(live)!.status === 'done');
+  await until(() => toLead(h.store).length === 1);
+  deliverEvents(h.cfg, h.store); // a second start finds nothing left to tell
+  assert.deepEqual(toLead(h.store), [['hub', `Task ${live} "x" done by coder: ok`]]);
+
+  // The hub died between the commit of a finish and the telling: the event is in that commit, so the next start tells it.
+  const dir = mkdtempSync(join(tmpdir(), 'events-'));
+  const cfg = parseConfig({ port: port++, db: join(dir, 'hub.db'), tickMs: 20, ...led, agents: [...led.agents, agent('coder')] });
+  const store = new Store(cfg.db);
+  const cut = store.createTask({ title: 'cut', spec: 'LEAD-cut', role: 'coder', createdBy: 'human' });
+  store.claim('coder', 'coder');
+  store.finish(cut, 'done', 'ok', null, 'done', { body: `Task ${cut} "cut" done by coder: ok` }); // what finish_task commits
+  assert.deepEqual(toLead(store), []);
+  const tokens = new Tokens(cfg.agents.map((a) => a.name));
+  const restarted = new Scheduler(cfg, store, tokens);
+  restarted.start();
+  after(() => restarted.stop());
+  await until(() => restarted.progress().find((p) => p.name === 'orchestrator-fake')!.turns_last_hour === 1); // it was woken for it
+  deliverEvents(cfg, store); // and the next start after that has nothing left
+  assert.deepEqual(toLead(store), [['hub', `Task ${cut} "cut" done by coder: ok`]]);
+  assert.deepEqual(toHuman(store), []);
 });

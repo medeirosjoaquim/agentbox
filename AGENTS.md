@@ -68,6 +68,8 @@ pull request and on every push to `main`.
 - If a turn fails, its messages go back to unread and its task is retried up to `maxAttempts`.
 - A new task gets a new session and branch. Later turns on that task reuse both.
 - Every finished task has a `task/<id>` branch in the mirror, even when it made no commit.
+- A task's completion is told to the orchestrator once: the message is committed with the finish (`events`), and sent at
+  once or by the next start.
 - A `done` with uncommitted changes in the working tree is refused once. The next `done` goes through and tells the human and the orchestrator.
 
 ## Common changes
