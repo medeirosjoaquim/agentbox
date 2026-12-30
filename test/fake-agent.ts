@@ -89,7 +89,7 @@ async function act(prompt: string) {
     const file = part[1] ? `${part[1]}.txt` : 'login.txt';
     execSync(`date +%s%N > ${file} && git add ${file} && git -c user.name=a -c user.email=a@a commit -qm login || true`);
   }
-  const OPEN = /^ROOM-OPEN (\S+) (\S+) (.*)$/m.exec(prompt), OTHER = /^ROOM-(THREAD|READ|POST) (\S+) ?(.*)$/m.exec(prompt);
+  const OPEN = /^ROOM-OPEN (\S+) (\S+) ?(.*)$/m.exec(prompt), OTHER = /^ROOM-(THREAD|READ|POST) (\S+) ?(.*)$/m.exec(prompt);
   const WAKE = /\(room "([^"]+)", post (\d+)\)/.exec(prompt); // a turn queued by a mention: read the room, thread a correction
   if (WAKE) {
     const [, room, post] = WAKE as unknown as [string, string, string];

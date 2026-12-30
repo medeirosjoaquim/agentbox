@@ -652,7 +652,7 @@ export class Store {
     return this.tx(() => {
       if (this.get('SELECT 1 FROM rooms WHERE name = ?', name)) throw new Error(`Room "${name}" exists.`);
       const id = Number(this.run('INSERT INTO rooms (name, created_by) VALUES (?, ?)', name, by).lastInsertRowid);
-      for (const m of new Set([by, ...members])) this.run('INSERT OR IGNORE INTO room_members VALUES (?, ?)', id, m);
+      for (const m of new Set([by, ...members])) this.run('INSERT OR IGNORE INTO room_members (room_id, agent) VALUES (?, ?)', id, m); // by column: the table grew `last_read`
       return id;
     });
   }
@@ -667,6 +667,8 @@ export class Store {
     return this.all<{ name: string; unread: number }>(`SELECT r.name, (SELECT count(*) FROM room_messages x WHERE x.room_id = r.id AND x.id > m.last_read) unread
       FROM rooms r JOIN room_members m ON m.room_id = r.id WHERE m.agent = ? ORDER BY r.id`, agent);
   }
+  /** How many messages a room holds. Reads nothing, so it moves no reader's cursor. */
+  roomSize(name: string) { return this.get<{ n: number }>('SELECT count(*) n FROM room_messages WHERE room_id = (SELECT id FROM rooms WHERE name = ?)', name)!.n; }
   unread(name: string, agent: string) { return this.roomUnread(agent).find((r) => r.name === name)?.unread ?? 0; }
   lastRead(name: string, agent: string) {
     return this.get<{ last_read: number }>('SELECT last_read FROM room_members WHERE agent = ? AND room_id = (SELECT id FROM rooms WHERE name = ?)', agent, name)?.last_read ?? 0;
@@ -675,7 +677,7 @@ export class Store {
     return !!this.get('SELECT 1 FROM room_members m JOIN rooms r ON r.id = m.room_id WHERE r.name = ? AND m.agent = ?', name, agent);
   }
   /** Membership changes take effect at once: a member who left reads nothing more and can post nothing. */
-  joinRoom(name: string, agent: string) { this.run('INSERT OR IGNORE INTO room_members SELECT id, ? FROM rooms WHERE name = ?', agent, name); }
+  joinRoom(name: string, agent: string) { this.run('INSERT OR IGNORE INTO room_members (room_id, agent) SELECT id, ? FROM rooms WHERE name = ?', agent, name); }
   /** Leaving a room one is not in (or that does not exist) is a mistake, not a silent success. */
   leaveRoom(name: string, agent: string) {
     if (!this.isMember(name, agent)) throw new Error(`You are not a member of room "${name}".`);

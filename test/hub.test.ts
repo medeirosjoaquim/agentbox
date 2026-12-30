@@ -302,7 +302,7 @@ test('rooms: a mention wakes the one named; the author and other members are not
   const end = Date.now() + 400;
   while (Date.now() < end) await new Promise((r) => setTimeout(r, 20));
   const after = turns();
-  assert.equal(after[0], base[0], 'the author is not woken by its own post');
+  assert.equal(after[0], base[0]! + 1, 'the author had only its posting turn, and no wake for its own post');
   assert.equal(after[1], base[1]! + 1, 'reviewer got exactly one turn for the mention');
   assert.equal(after[2], base[2], 'planner, a member who was not mentioned, is not woken');
   const [first, reply] = store.history('dev', 'coder');
@@ -335,7 +335,8 @@ test('rooms: unread is kept per agent and per room, survives a restart, and is c
   };
   await run('ROOM-POST dev plain post, no mention'); // pull delivery: nobody is woken
   await run('ROOM-POST dev @reviewer second');
-  await until(() => unread('dev', 'reviewer') === 0); // reviewer's mention turn read the room
+  await until(() => store.roomSize('dev') === 3); // reviewer's mention turn read the room and threaded its correction
+  await until(() => !store.hasUnread('reviewer')); // and its turn is over
   assert.ok(unread('dev', 'planner') >= 2); // planner was not woken and has not read
   assert.equal(unread('solo', 'reviewer'), 0);
   assert.ok(unread('dev', 'coder') >= 2); // the author's own posts are unread until it reads
@@ -352,7 +353,7 @@ test('rooms: unread is kept per agent and per room, survives a restart, and is c
   assert.match((await call('planner', 'room_history', { room: 'solo', since: 0 })).text, /not a member/);
   // A late joiner fetches the history after a restart, and the cursors are still there.
   const later = new Store(cfg.db);
-  assert.equal(later.unread('dev', 'reviewer'), 0);
+  assert.equal(later.unread('dev', 'reviewer'), 1); // its own correction counts until it reads again, as for every author
   assert.equal(later.history('dev', 'reviewer').length, all);
   later.close();
 });
@@ -1357,7 +1358,7 @@ test('rooms: a mention wakes the one named; the author and other members are not
   const end = Date.now() + 400;
   while (Date.now() < end) await new Promise((r) => setTimeout(r, 20));
   const after = turns();
-  assert.equal(after[0], base[0], 'the author is not woken by its own post');
+  assert.equal(after[0], base[0]! + 1, 'the author had only its posting turn, and no wake for its own post');
   assert.equal(after[1], base[1]! + 1, 'reviewer got exactly one turn for the mention');
   assert.equal(after[2], base[2], 'planner, a member who was not mentioned, is not woken');
   const [first, reply] = store.history('dev', 'coder');
@@ -1390,7 +1391,8 @@ test('rooms: unread is kept per agent and per room, survives a restart, and is c
   };
   await run('ROOM-POST dev plain post, no mention'); // pull delivery: nobody is woken
   await run('ROOM-POST dev @reviewer second');
-  await until(() => unread('dev', 'reviewer') === 0); // reviewer's mention turn read the room
+  await until(() => store.roomSize('dev') === 3); // reviewer's mention turn read the room and threaded its correction
+  await until(() => !store.hasUnread('reviewer')); // and its turn is over
   assert.ok(unread('dev', 'planner') >= 2); // planner was not woken and has not read
   assert.equal(unread('solo', 'reviewer'), 0);
   assert.ok(unread('dev', 'coder') >= 2); // the author's own posts are unread until it reads
@@ -1407,7 +1409,7 @@ test('rooms: unread is kept per agent and per room, survives a restart, and is c
   assert.match((await call('planner', 'room_history', { room: 'solo', since: 0 })).text, /not a member/);
   // A late joiner fetches the history after a restart, and the cursors are still there.
   const later = new Store(cfg.db);
-  assert.equal(later.unread('dev', 'reviewer'), 0);
+  assert.equal(later.unread('dev', 'reviewer'), 1); // its own correction counts until it reads again, as for every author
   assert.equal(later.history('dev', 'reviewer').length, all);
   later.close();
 });
