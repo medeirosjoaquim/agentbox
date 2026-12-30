@@ -219,6 +219,7 @@ instance; treat any failure as a possible test bug, not a hub bug.
 
 Coding agents started in this folder find skills in `.agents/skills/` (`.claude/skills` links to it): `run-tests`,
 `run-hub-demo` and `run-hub-vm`. Pi loads them only after you trust the project. Open work is in `TODO.SPEC.md`.
+What is done and what remains of the roadmap is in `docs/ROADMAP.md`.
 
 ## Verifying isolation in real VMs
 
