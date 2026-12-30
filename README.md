@@ -293,6 +293,25 @@ A VM whose creation or setup was interrupted is removed, at once or at the next 
 
 Without `orchestrator`, list fixed `agents` yourself and queue work with `npm run cli -- add`.
 
+## Profiles
+
+A profile is a personality you write, apart from the role and the harness, so two coders can work differently:
+
+```json
+"profiles": {
+  "cautious": { "name": "Cautious maintainer", "mission": "Keep the code working; change as little as possible.",
+                "working_style": "Read the tests first, add one for each change.", "communication": "Short, factual.",
+                "expertise": ["legacy code"] },
+  "bold": { "name": "Experimental profiler", "mission": "Find the fastest design that passes the tests." }
+}
+```
+
+An agent in `agents`, or a harness, names one with `"profile": "cautious"`; agents spawned from that harness get it too.
+The profile goes into the first prompt of each new session of the agent. A changed profile therefore applies to the
+agent's next new task, not to a task under way. A profile that is not under `profiles` is refused when the config is
+loaded, with one line per mistake. A profile only shapes how an agent works: it cannot grant tools, secrets, hosts or
+change limits.
+
 ## Goal runs
 
 A goal with several steps is a **run**: the orchestrator plans it with `start_run` (you can read it with `get_run`),
