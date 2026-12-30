@@ -16,9 +16,9 @@ export type TaskMetrics = {
 export type Message = {
   id: number; sender: string; recipient: string; task_id: number | null;
   body: string; reply_to: number | null; created_at: number; read_at: number | null;
-  urgent: 0 | 1; sent_ms: number | null; delivered_ms: number | null;
+  urgent: 0 | 1; sent_ms: number | null; delivered_ms: number | null; acknowledged_ms: number | null;
 };
-export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms'>;
+export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms' | 'acknowledged_ms'>;
 
 /** A message as delivered: the same delivery_id each time it is delivered again to the same recipient. */
 export type Delivery = Message & { delivery_id: string };
@@ -425,10 +425,12 @@ export class Store {
   }
   /** An urgent message reached the agent, steered into its turn or read between turns. */
   delivered(id: number) { this.run('UPDATE messages SET delivered_ms = ? WHERE id = ?', Date.now(), id); }
+  /** The agent acknowledged it acted on the urgent message. */
+  acknowledge(id: number) { this.run('UPDATE messages SET acknowledged_ms = ? WHERE id = ?', Date.now(), id); }
   /** Urgent messages of this run and earlier ones, newest last, with how long each took to arrive (`null` while queued). */
   urgent(sinceMs: number) {
-    return this.all<UrgentMessage>('SELECT id, sender, recipient, task_id, body, sent_ms, delivered_ms FROM messages WHERE urgent = 1 AND sent_ms >= ? ORDER BY id', sinceMs)
-      .map((m) => ({ ...m, state: m.delivered_ms === null ? 'queued' as const : 'delivered' as const, latency_ms: m.delivered_ms === null ? null : m.delivered_ms - m.sent_ms! }));
+    return this.all<UrgentMessage>('SELECT id, sender, recipient, task_id, body, sent_ms, delivered_ms, acknowledged_ms FROM messages WHERE urgent = 1 AND sent_ms >= ? ORDER BY id', sinceMs)
+      .map((m) => ({ ...m, state: m.acknowledged_ms !== null ? 'acknowledged' as const : m.delivered_ms === null ? 'queued' as const : 'delivered' as const, latency_ms: m.delivered_ms === null ? null : m.delivered_ms - m.sent_ms! }));
   }
   message(id: number) { return this.get<Message>('SELECT * FROM messages WHERE id = ?', id); }
   /** Counts a message an agent sends without a task, and tells how many it sent in the last hour. The limit is per sender; the human and hub events never pass here. */
@@ -486,10 +488,10 @@ export class Store {
   claims(to: string, turn: number) {
     return this.all<Claim>('SELECT * FROM claims WHERE recipient = ? AND turn = ? ORDER BY message_id', to, turn);
   }
-  /** The turn delivered its messages and the agent acted on them: they are read for good. */
+  /** The turn delivered its messages and the agent acted on them: they are read for good. Urgent messages are acknowledged. */
   settle(to: string, turn: number) {
     this.tx(() => {
-      this.run('UPDATE messages SET read_at = unixepoch() WHERE id IN (SELECT message_id FROM claims WHERE recipient = ? AND turn = ?)', to, turn);
+      this.run('UPDATE messages SET read_at = unixepoch(), acknowledged_ms = CASE WHEN urgent = 1 AND acknowledged_ms IS NULL THEN ? ELSE acknowledged_ms END WHERE id IN (SELECT message_id FROM claims WHERE recipient = ? AND turn = ?)', Date.now(), to, turn);
       this.run('DELETE FROM claims WHERE recipient = ? AND turn = ?', to, turn);
     });
   }
