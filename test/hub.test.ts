@@ -4277,3 +4277,29 @@ test('a run exports redacted: steps, tasks, timeline and spend, with no body, sp
   assert.match(cliRun(file, 'run', 'export', '99').stderr, /No run 99/);
 });
 
+
+test('a hub restart resumes a task session from the persisted cursor and does not lose the task', async () => {
+  // Issue #165: after a hub restart the agent reopens its saved session, so the task it was mid-way
+  // through carries on instead of starting over; the session cursor survives the restart.
+  const dir = mkdtempSync(join(tmpdir(), 'resume-'));
+  const file = join(dir, 'hub.config.json');
+  writeFileSync(file, JSON.stringify({ port: port++, db: 'hub.db', tickMs: 20, maxAttempts: 5, agents: [agent('coder')] }));
+  const peek = <T>(fn: (s: Store) => T): T => { const s = new Store(join(dir, 'hub.db')); try { return fn(s); } finally { s.close(); } };
+
+  // A task that asks a question and stays open: the first turn asks, the task waits, the session is saved.
+  const a = peek((s) => s.createTask({ title: 'resume me', spec: 'ASK-HUMAN', role: 'coder', createdBy: 'human' }));
+  let run = hubProcess(dir, process.env.PATH!);
+  await until(() => peek((s) => s.task(a)!.status === 'waiting'));
+  const firstSession = peek((s) => s.sessionOf('coder'));
+  assert.ok(firstSession, 'a session was persisted after the first turn');
+  assert.equal(peek((s) => s.task(a)!.prepared), 1);
+  await run.signal('SIGINT');
+
+  // The hub restarts. It reads the saved cursor and reopens the same session; the task is not lost.
+  run = hubProcess(dir, process.env.PATH!);
+  await until(() => peek((s) => s.sessionOf('coder')) === firstSession);
+  assert.equal(peek((s) => s.task(a)!.status), 'waiting'); // the task carried on, still waiting for the answer
+  assert.equal(peek((s) => s.task(a)!.prepared), 1);
+  await run.signal('SIGINT');
+  assert.equal(run.stderr(), '');
+});
