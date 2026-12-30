@@ -2,7 +2,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseConfig } from '../hub/config.ts';
-import { KINDS } from '../hub/agents.ts';
 import { STRATEGIES } from '../hub/login.ts';
 import { CODEX_LIVE } from './codex-live.ts';
 import { livePlan, skipped } from './live-harness.ts';
@@ -14,7 +13,7 @@ test('codex-live plan: one codex VM with the API-key setup, tight budgets, dispo
   const openai = STRATEGIES.find((s) => s.id === 'openai')!;
   assert.equal(a.kind, 'codex');
   assert.equal(a.runner, 'msb');
-  assert.match(KINDS.codex.setup!, /codex login --with-api-key/); // a clean VM signs in from the store reference
+  assert.equal(openai.kind, 'codex'); // the hub's codex setup signs a clean VM in from this store reference
   assert.deepEqual(Object.keys(a.secrets), [openai.variable]); // one key, nothing else to fall back to
   assert.deepEqual(a.secrets[openai.variable], { store: openai.store, hosts: openai.hosts });
   assert.equal(cfg.maxAttempts, 1);

@@ -89,6 +89,10 @@ the agents are doing, so for capacity it only lists who has the role.
 A turn that helps another task, such as answering a message, is counted on the helper's own task, the one it owns.
 Mail turns without a task are not counted. The orchestrator's own turns are not part of any task either.
 
+`status` also lists, per agent, when the hub last saw it do something (`last_activity_at`: any ACP update or hub tool
+call, `unknown` when never, also after a hub restart) and what that was (`last_progress`, `acp: <text>` or
+`tool: <name>`). The hub's own timers do not count: an agent whose turn hangs shows a `last_activity_at` that falls
+behind while its `time` keeps growing.
 ### If setup fails
 
 | Message | Fix |
@@ -169,10 +173,12 @@ For a conversation several agents should see, there are rooms: `room_open` names
 `room_post` writes to it (with `reply_to`, as a correction under an earlier message), `room_history` reads what came
 after the last id read, `room_join` lets a latecomer in, `room_leave` exits a room you are in, and `room_list`
 shows the rooms you are a member of. Only members read and post; the author is always the caller. Nothing in a
-room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay across hub restarts.
+room wakes anyone, so agents read rooms between major steps.
 after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the
-caller. Nothing in a room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay
-across hub restarts. A `room_post` with a `key` is stored once, so it can be sent again after a lost reply.
+caller. A post wakes nobody, so agents read rooms between major steps; only a post that says `@name` of a member
+queues a turn for that agent, never for the author. What was read is kept per agent (`room_list` counts unread per
+room). Rooms, their messages and the unread state stay across hub restarts. A `room_post` with a `key` is stored once,
+so it can be sent again after a lost reply.
 
 Agents and the human promote observations into scoped findings with `finding_promote`. A finding ties a fact to a task,
 records who wrote it, and can link to the message it came from or to an older finding it replaces.
@@ -182,9 +188,14 @@ records who wrote it, and can link to the message it came from or to an older fi
   message body; the agent's `body` parameter is ignored. Private DM content (messages received) is never copied.
 - The human can promote with `finding_promote` in their MCP client, or `npm run cli -- finding promote <task_id> <topic> <body>`.
 - List active findings for a task: `npm run cli -- findings <task_id>`.
+- Agents search with `finding_search` (`text`, `task_id`, `run_id`; archived ones included, newest first, at most 20) and
+  the human with `npm run cli -- finding search [--all] [--task <id>] [text]`. A fresh session sees the newest current findings,
+  its task's first, in the task prompt: at most 10 topics, marked as untrusted reports, not orders.
 - Findings stay in the database across goals; deleting `hub.db*` clears them, along with all tasks, messages and notes.
 
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
+Mail comes in pages, oldest first: at most `inboxPage.messages` (20) messages and `inboxPage.bytes` (16000) of text per turn or
+`inbox` call. What does not fit stays unread for the next page, and the agent is told how many are waiting, so nothing is lost.
 An idle agent that has no task is limited to `maxMessagesPerTask` taskless sends per hour; the cap is per hub process
 and resets on restart. The human and hub events are never counted.
 Every message has an id, shown by `inbox` and in the mail a turn starts with. An agent that cannot continue without an answer
@@ -208,6 +219,25 @@ instance; treat any failure as a possible test bug, not a hub bug.
 
 Coding agents started in this folder find skills in `.agents/skills/` (`.claude/skills` links to it): `run-tests`,
 `run-hub-demo` and `run-hub-vm`. Pi loads them only after you trust the project. Open work is in `TODO.SPEC.md`.
+
+## Verifying isolation in real VMs
+
+`npm test` runs the hub against a stand-in `msb`; it proves nothing about real VMs. The isolation gate
+(`scripts/gate-isolation.ts`, for [#75](https://github.com/medeirosjoaquim/agentbox/issues/75)) does, on this
+machine, with two disposable microsandbox VMs, a controlled endpoint on the host and a synthetic credential —
+no live key, provider or DNS name is involved:
+
+    npm run gate:isolation            # needs msb + KVM + the built image (see "Set up on Ubuntu")
+                                      # and the ability to bind 0.0.0.0:443 (the only port open for
+                                      # secret hosts): as an unprivileged user,
+                                      # sudo sysctl net.ipv4.ip_unprivileged_port_start=0
+
+It asserts: the permitted endpoint receives the substituted credential (the endpoint answers a boolean) and an
+unlisted endpoint on the same host is unreachable; each worker reaches the hub as itself, cannot call lead-only
+tools, and has no trace of the human's stdio MCP; after a hub restart the old tokens answer 401 and the workers
+run under rotated tokens; and the synthetic value appears in no artifact, log or VM argument (counted, never
+printed). The in-VM worker is `scripts/gate-worker.mjs`; both VMs, the probe and the secret are removed again
+(`--keep` leaves them for debugging). A pass covers this gate's checks only — provider sign-ins are untouched.
 
 ## Use it from your own agent (MCP)
 
@@ -239,9 +269,17 @@ For Kimi that is `~/.kimi-code/mcp.json`.
 | `inbox` | Read its replies, PR links and failures; can wait up to 50 seconds |
 | `status` | Is the hub running, which agents exist, how tasks are going |
 | `get_task` | One task in full, with its result |
-| `add_task` | Queue a task directly, without the orchestrator |
+| `add_task` | Queue a task directly, without the orchestrator; `agent` pins it to one agent |
 | `retry_task` | Queue a failed task again |
 | `open_pr` | Push a finished task and open a PR with your GitHub login |
+| `spawn_agent` | Create an agent from a configured harness; with `wait`, once it is ready |
+| `agents` | Every agent and what it is doing: waiting for its VM, idle, working, paused |
+| `send_message` | Guide one agent directly, without the orchestrator |
+| `cancel_task` | Stop an open task; what its agent committed is kept |
+| `pause_agent` | Pause an agent: no new turn, its mail waits. `now` cuts off a running turn, excused |
+| `resume_agent` | Resume it; the mail that waited is delivered once |
+| `drain_agent` | Let an agent finish its turn, then pause it |
+| `remove_agent` | Delete a spawned agent and its VM, once it is idle |
 
 Good to know:
 
@@ -253,6 +291,30 @@ Good to know:
 
 This is separate from the MCP server the hub offers to agents inside the VMs, which is set up for you.
 
+## Run the team yourself
+
+You need no orchestrator. From the CLI or your MCP client, spawn agents from your harnesses, pin work to one of
+them, guide it, cancel what went wrong, and retire what is done:
+
+    npm run cli -- spawn claude coder --wait
+    npm run cli -- agents
+    npm run cli -- add coder "Add logout" "The spec..." --agent coder-1
+    npm run cli -- send coder-1 "Start with the test."
+    npm run cli -- send coder-2 "Stop after this step."
+    npm run cli -- pause coder-2          # or: --now, to cut off its running turn
+    npm run cli -- resume coder-2
+    npm run cli -- cancel 7 "going the wrong way"
+    npm run cli -- drain coder-1
+    npm run cli -- remove coder-1
+
+These commands go to the running hub, which alone creates VMs, hands out tokens and starts turns. The hub
+accepts them only with a key it writes next to its database, readable by your user alone: no agent in a VM has it,
+and the agents' tokens are refused on that route. Without a running hub they say so and do nothing.
+
+A pause is saved, so it outlives a hub restart. Mail to a paused agent waits and is delivered once when it
+resumes. Pausing after a turn lets that turn end as it would have; pausing now cuts the turn off, and the task does
+not count that as an attempt.
+
 ## The orchestrator
 
 `"orchestrator": "codex"` puts that harness in charge. Switching later gives it a new VM and a fresh session.
@@ -261,6 +323,8 @@ It can create, assign, cancel and retry tasks, and spawn or remove agents. It ca
 or VM size: those come from `harnesses` in your config. The hub also enforces `maxSpawned`, `maxTurnsPerHour`
 (per agent), `maxAttempts` and `turnTimeoutMs`, whatever the orchestrator decides.
 
+Its `status` shows each agent as active, suspect, waiting, paused, idle or sleeping VM. Suspect means a turn is open
+but the agent has said nothing and run no tool for `stallMs` (5 minutes): a sign to look, never a reason to stop it.
 An urgent message (`urgent: true` on `send_message`) is brought into the recipient's open turn when its harness can be
 steered (`steer: true` on the agent or harness in the config); the orchestrator's `status` lists urgent messages as queued
 or delivered, with the time from sending to arriving. No built-in harness is known to support steering yet, so this was
@@ -268,6 +332,31 @@ only tested with the scripted test agent. Everywhere else an urgent message wait
 
 It wakes when you write, a task ends or an agent is ready, and after `checkInMs` if work is open but quiet.
 It is also told when you queue or retry a task yourself.
+
+### Profiles
+
+A profile gives an agent a mission and a way of working, besides its role and harness, so two coders can take
+different approaches. The orchestrator lists them with `status` (id, name and mission) and picks one when it spawns:
+`spawn_agent` with `"profile": "cautious-maintainer"`. You see the same list with `npm run cli -- profiles`.
+A listed agent in `agents` takes `"profile"` too.
+
+    "profiles": {
+      "cautious-maintainer": {
+        "name": "Cautious maintainer",
+        "mission": "Keep the code working; change as little as the task allows.",
+        "style": "Small steps, a test for each, and say what you left out.",
+        "communication": "Short reports; name the files you touched.",
+        "expertise": "Legacy code and migrations."
+      },
+      "experimental-profiler": {
+        "name": "Experimental profiler",
+        "mission": "Find out what is slow before changing anything.",
+        "style": "Measure, try boldly, and report numbers."
+      }
+    }
+
+A profile is text for the agent's first task prompt and nothing else. It cannot grant tools or keys, choose hosts,
+change the VM size or override hub limits: those come from the harness and the config, as for any agent.
 
 You always hear back. If a turn that had a message from you sends you nothing, the hub forwards that turn's text.
 An agent that is in a turn but shows no sign of life for `stallMs` (5 minutes by default: no text, no tool call, no hub tool)
@@ -278,6 +367,15 @@ If it reaches `maxTurnsPerHour` while something is waiting for it, the hub tells
 Two idle agents that keep replying to each other are stopped after `maxReplyLoop` messages in a row: the next reply is
 refused, `status` shows why on both, and you are told once. Your message to either of them ends the stop.
 
+### Heartbeat turns
+
+An agent in `agents` may have `heartbeat: { intervalMinutes, purpose }`: every so often, when it has no task and no
+mail, it gets a turn with that purpose as its prompt and nothing else. Such a turn that sends nothing is a fine
+no-op: the hub notifies nobody about it, in either case. `maxTurnsPerRun` (default 0, no limit) caps how many
+heartbeat turns one hub run spends on the agent. A heartbeat that falls due while the agent is busy, paused by
+`maxTurnsPerHour`, waiting on the human, or out of its run budget is skipped and rescheduled; a heartbeat turn
+counts as a turn like any other. `status` shows when the next one is due. Due times are kept in memory for now, so
+they restart with the hub. An agent without `heartbeat` never gets one.
 When a turn is cut off (cancel, `turnTimeoutMs`) or fails, the hub stops the agent's VM, so no command it
 started keeps running; Ctrl-C on the hub stops every agent's VM. Files and the saved session stay
 on the VM's disk, and the next turn starts it again. Background processes, such as a dev server, do not come back.
@@ -287,6 +385,25 @@ A turn cut off by Ctrl-C does not count against `maxAttempts`; one cut off by a 
 A VM whose creation or setup was interrupted is removed, at once or at the next start, and created again.
 
 Without `orchestrator`, list fixed `agents` yourself and queue work with `npm run cli -- add`.
+
+## Profiles
+
+A profile is a personality you write, apart from the role and the harness, so two coders can work differently:
+
+```json
+"profiles": {
+  "cautious": { "name": "Cautious maintainer", "mission": "Keep the code working; change as little as possible.",
+                "working_style": "Read the tests first, add one for each change.", "communication": "Short, factual.",
+                "expertise": ["legacy code"] },
+  "bold": { "name": "Experimental profiler", "mission": "Find the fastest design that passes the tests." }
+}
+```
+
+An agent in `agents`, or a harness, names one with `"profile": "cautious"`; agents spawned from that harness get it too.
+The profile goes into the first prompt of each new session of the agent. A changed profile therefore applies to the
+agent's next new task, not to a task under way. A profile that is not under `profiles` is refused when the config is
+loaded, with one line per mistake. A profile only shapes how an agent works: it cannot grant tools, secrets, hosts or
+change limits.
 
 ## Goal runs
 
@@ -308,6 +425,12 @@ When a step fails, the steps behind it are blocked and you are told once, with t
 `run <id>`, and `runs`, `get_run`, `decide_run`, `retry_run` and `cancel_run` in your MCP client, show the current
 step, the blockers and the next action from the database alone, so they work while the hub or the orchestrator is down.
 Tasks outside a run are not affected.
+
+To share how a run went, `npm run cli -- run export <run> [file]` (and `export_run` in your MCP client) writes a redacted
+document: the run, its steps and tasks with states and commits, a timeline of turns, finishes and messages, message counts
+and sizes, and turn time per agent and harness. Message bodies, specs, summaries, questions and answers never leave the
+database; the goal and the titles are kept as one line, cut to 200 characters, with anything that looks like a credential
+replaced. Usage and cost are marked unknown: the hub measures time only.
 
 **Recovery contract.** Everything about a run lives in `hub.db` (`runs`, `run_steps`): the plan and its version, each
 step's state, attempts, outputs, wake-up time and answer, and the run's result. A step's task, the question to you and
@@ -417,6 +540,54 @@ Substitution works for HTTPS only. Something like a database password would be a
 throwaway test databases.
 
 Agents identify themselves to the hub with tokens that exist only in memory and change on every hub start.
+
+## Live Claude Code check
+
+`npm test` never needs a VM, a key or the network. To verify the Claude Code harness against the real thing — a real
+`claude-agent-acp` in a real microVM, driven over ACP and the hub MCP tools — run the opt-in live check:
+
+    npm run cli -- login claude        # subscription sign-in, and/or: npm run cli -- login anthropic
+    AGENTBOX_CLAUDE_LIVE=1 npm run test:claude-live
+
+It is written for issue #76. Each configuration (the Claude Pro/Max subscription token, an Anthropic API key) runs on
+its own hub and VM with only its own store reference, so the two results stand alone and neither can fall back to the
+other. With a small turn and time budget (one VM per configuration, a few short tasks, one turn per task, minutes-long
+turn cap, idle stop on) it checks, per configuration, that:
+
+- ACP initializes, a session opens, and the model calls `list_agents`, sends a unique message to the human and finishes
+  a small task whose commit is collected in the mirror;
+- a task waiting on the human resumes after the idle stop (recording whether the session reopened or a fresh one fell
+  back; the VM was down in between, so this is also a model request after a VM restart without interactive login), and a
+  second task starts on a fresh session.
+
+Pull-request creation is off (the live plan has no `github` section). The run needs operator-provisioned store
+references (`AGENTBOX_CLAUDE_LIVE_STORE_SUBSCRIPTION`, default `claude`; `AGENTBOX_CLAUDE_LIVE_STORE_APIKEY`, default
+`anthropic`) and writes a sanitized report — pass/fail/blocked per check and configuration with the image, adapter and
+`msb` versions, no credentials and no transcripts — to `AGENTBOX_CLAUDE_LIVE_REPORT` (default
+`claude-live-results.json`). Exit code 0 means every check passed; 2 means skipped (not opted in).
+
+## Live Kimi check
+
+`npm test` never needs a VM, a key or the network. To verify the kimi harness against the real thing — a real
+`kimi acp` in a real microVM, driven over ACP and the hub MCP tools — run the opt-in live check:
+
+    npm run cli -- login kimi          # store the Moonshot key and build the image first
+    AGENTBOX_KIMI_LIVE=1 npm run test:kimi-live
+
+It is written for issue #78 and covers the model-selection regression of #39. With a small turn and time budget
+(one VM, a few short tasks, one turn per task, minutes-long turn cap, idle stop on) it checks that:
+
+- the generated `KIMI_MODEL_NAME` and the allowed host work with the stored key, and that the same key without
+  a model name still fails the turn with the clean "Authentication required" diagnostic, naming no credential;
+- a session opens over ACP and the model calls `list_agents`, sends a unique message to the human and finishes a
+  small task whose commit is collected in the mirror;
+- a task waiting on the human resumes after the idle stop (recording whether the session reopened or a fresh one
+  fell back), and a second task starts on a fresh session.
+
+Pull-request creation is off (the live plan has no `github` section). The run needs an operator-provisioned store
+reference (`AGENTBOX_KIMI_STORE`, default `kimi`) and writes a sanitized report — pass/fail/blocked per check with
+the image, adapter and model versions, no credentials and no transcripts — to `AGENTBOX_KIMI_LIVE_REPORT`
+(default `kimi-live-results.json`). Exit code 0 means every check passed.
 
 ## Live Codex check
 
