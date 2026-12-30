@@ -8,7 +8,7 @@
   "scripts": {
     "start": "node hub/main.ts",
     "cli": "node hub/cli.ts",
-    "test": "node --test test/hub.test.ts",
+    "test": "node --test test/hub.test.ts test/vm-lifecycle.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
