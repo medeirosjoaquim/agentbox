@@ -108,6 +108,13 @@ CREATE TABLE IF NOT EXISTS requests (
   prompt TEXT NOT NULL
 );
 
+-- When each agent's next heartbeat turn is due, in ms. Survives a restart, so a hub that was down does not fire
+-- one per interval it missed (#67).
+CREATE TABLE IF NOT EXISTS heartbeats (
+  name TEXT PRIMARY KEY,
+  due_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS spawned (
   name TEXT PRIMARY KEY,
   harness TEXT NOT NULL,
