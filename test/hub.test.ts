@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import assert from 'node:assert/strict';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -5,7 +6,7 @@ import { createServer as createHttpServer } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, test } from 'node:test';
+import { after, test as nodeTest, type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -39,6 +40,35 @@ const agent = (name: string, extra = {}) =>
 
 const led = { orchestrator: 'fake', harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } }, agents: [] };
 
+/**
+ * The suite must end with a summary, also on a loaded machine where `--test-timeout` cancels a test mid-wait. A
+ * cancelled body that keeps awaiting (a hub process that did not exit yet, a collect that never ends) holds the run
+ * up for ever: node:test reports nothing until the event loop drains, and the timers the cancelled hub was using
+ * leave it ref'ed. So the body is abandoned at its current await, its waits end at once, and once every test is
+ * reported the file exits as `--test-force-exit` would make it, after the reports reached the runner.
+ */
+const currentTest = new AsyncLocalStorage<TestContext>();
+let failed = false;
+function test(name: string, fn: (t: TestContext) => unknown) {
+  return nodeTest(name, async (t) => {
+    const body = Promise.resolve().then(() => currentTest.run(t, () => fn(t)));
+    body.catch(() => {}); // what the abandoned body ends with later is nobody's failure
+    try {
+      await Promise.race([body, new Promise<never>((_, reject) => t.signal.addEventListener('abort', () => reject(new Error('test cancelled')), { once: true }))]);
+    } catch (e) {
+      failed = true;
+      throw e;
+    }
+  });
+}
+after(async () => {
+  for (let i = 0; i < 5; i++) await new Promise<void>((r) => setImmediate(r)); // the last reports reach stdout
+  await new Promise<void>((r) => process.stdout.write('', () => r()));
+  await new Promise<void>((r) => process.stderr.write('', () => r()));
+  if (failed) process.exitCode = 1;
+  process.exit(process.exitCode ?? 0);
+});
+
 let port = 17777; // for hubs started as their own process below
 
 /** A port nothing listens on yet: another test run on this machine may be counting up from the same first one. */
@@ -70,7 +100,9 @@ async function hub(overrides = {}, now?: () => number) {
 }
 async function until(cond: () => boolean, ms = 20_000, detail: () => string = () => '') {
   const end = Date.now() + ms;
+  // A cancelled test's waits end at once, so its abandoned body holds no timer and the run can finish.
   while (!cond()) {
+    if (currentTest.getStore()?.signal.aborted) throw new Error('test cancelled');
     if (Date.now() > end) throw new Error(`timed out after ${ms}ms${detail() ? `: ${detail()}` : ''}`);
     await new Promise((r) => setTimeout(r, 20));
   }
