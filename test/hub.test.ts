@@ -1032,6 +1032,65 @@ test('an idle agent can send only so many messages per hour; the human still can
   await coder.close(); await lead.close();
 });
 
+test('rooms: only members read and post, as the token owner; DMs stay private; membership changes at once', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const [coder, reviewer, planner] = await Promise.all(['coder', 'reviewer', 'planner'].map((n) => client(cfg.port, tokens.of(n))));
+  /** The tool's text: an error message as is, or JSON of the result. */
+  const call = async (c: Client, name: string, args: Record<string, unknown>) => {
+    const r = await c.callTool({ name, arguments: args });
+    const text = (r.content as { text: string }[])[0]!.text;
+    return r.isError || !text.startsWith('{') ? text : JSON.parse(text);
+  };
+  const all = (reader: string) => store.history('findings', reader, 0, 500);
+  const room = await call(coder, 'room_open', { name: 'findings', members: ['reviewer'] });
+  assert.deepEqual(store.room('findings')!.members, ['coder', 'reviewer']);
+
+  // Who is not in the room neither reads nor posts, and the sender is whoever's token made the call.
+  assert.equal(await call(planner, 'room_history', { room: 'findings' }), 'You are not a member of room "findings".');
+  assert.equal(await call(planner, 'room_post', { room: 'findings', body: 'let me in' }), 'You are not a member of room "findings".');
+  assert.equal(await call(planner, 'room_history', { room: 'nope' }), 'You are not a member of room "nope".');
+  const own = await call(coder, 'room_post', { room: 'findings', body: 'not mine' });
+  assert.equal(all('coder').find((m) => m.id === own.id)!.author, 'coder');
+
+  // History pages: 55 posts come in two pages, oldest first, and reading again repeats nothing.
+  for (let i = 1; i <= 55; i++) await call(i % 2 ? coder : reviewer, 'room_post', { room: 'findings', body: `finding ${i}` });
+  const seen: number[] = [];
+  let since = 0;
+  for (;;) {
+    const page = await call(reviewer, 'room_history', { room: 'findings', since });
+    seen.push(...page.messages.map((m: { id: number }) => m.id));
+    if (!page.more) break;
+    since = seen.at(-1)!;
+  }
+  assert.equal(seen.length, all('reviewer').length); // 56: the first post and all 55
+  assert.deepEqual(seen, [...seen].sort((a, b) => a - b));
+  assert.equal(new Set(seen).size, seen.length); // none came twice
+  assert.deepEqual(await call(reviewer, 'room_history', { room: 'findings', since: seen.at(-1) }), { messages: [], more: false });
+
+  // A post sent twice with its key is delivered once.
+  const once = await call(reviewer, 'room_post', { room: 'findings', body: 'sent twice', key: 'r1' });
+  const again = await call(reviewer, 'room_post', { room: 'findings', body: 'sent twice', key: 'r1' });
+  assert.equal(once.id, again.id);
+  assert.equal(all('reviewer').filter((m) => m.body === 'sent twice').length, 1);
+  const other = await call(reviewer, 'room_post', { room: 'findings', body: 'sent twice', key: 'r2' });
+  assert.notEqual(once.id, other.id); // another key is another post
+
+  // Membership changes take effect at once: who left reads nothing more and posts nothing, not even with a key.
+  await call(reviewer, 'room_leave', { name: 'findings' });
+  assert.equal(await call(reviewer, 'room_history', { room: 'findings' }), 'You are not a member of room "findings".');
+  assert.equal(await call(reviewer, 'room_post', { room: 'findings', body: 'still here?', key: 'r3' }), 'You are not a member of room "findings".');
+  assert.equal(all('coder').length, 58);
+  store.leaveRoom('findings', 'coder'); // removed by the hub, not by the agent: the next call is refused too
+  assert.equal(await call(coder, 'room_history', { room: 'findings' }), 'You are not a member of room "findings".');
+
+  // A DM is for its two parties only: rooms show nothing of it, and a third agent's inbox stays empty.
+  store.send({ from: 'human', to: 'coder', body: 'just you', taskId: null, replyTo: null });
+  await call(coder, 'room_join', { name: 'findings' });
+  assert.ok(!JSON.stringify(await call(coder, 'room_history', { room: 'findings', since: 0 })).includes('just you'));
+  assert.equal(await call(planner, 'room_history', { room: 'findings' }), 'You are not a member of room "findings".');
+  await coder.close(); await reviewer.close(); await planner.close();
+});
+
 test('a note from one agent is listed in the next task prompt of another, which can read it', async () => {
   const { store } = await hub();
   const a = store.createTask({ title: 'write', spec: 'NOTE-WRITE', role: 'coder', createdBy: 'human' });

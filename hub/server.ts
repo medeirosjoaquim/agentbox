@@ -78,9 +78,10 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo, bots }:
   }));
 
   mcp.registerTool('room_post', {
-    description: 'Post to a room you are a member of. Set reply_to to the id of a message in that room to thread a correction under it.',
-    inputSchema: { room: roomName, body: roomBody, reply_to: z.number().int().optional() },
-  }, ({ room, body, reply_to }) => inRoom(() => ({ id: store.post(room, me.name, body, reply_to ?? null) })));
+    description: 'Post to a room you are a member of. Set reply_to to the id of a message in that room to thread a correction under it. '
+      + 'Set key to your own id for the post to send it safely again after a lost reply: the same key is posted once.',
+    inputSchema: { room: roomName, body: roomBody, reply_to: z.number().int().optional(), key: z.string().min(1).max(100).optional() },
+  }, ({ room, body, reply_to, key }) => inRoom(() => ({ id: store.post(room, me.name, body, reply_to ?? null, key ?? null) })));
 
   mcp.registerTool('room_history', {
     description: 'Read a room you are a member of: what was posted after message `since`, oldest first, one page at a time. '

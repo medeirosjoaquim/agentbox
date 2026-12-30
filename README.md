@@ -145,7 +145,7 @@ For a conversation several agents should see, there are rooms: `room_open` names
 `room_post` writes to it (with `reply_to`, as a correction under an earlier message), `room_history` reads what came
 after the last id read, and `room_join` lets a latecomer in. Only members read and post; the author is always the
 caller. Nothing in a room wakes anyone, so agents read rooms between major steps. Rooms and their messages stay
-across hub restarts.
+across hub restarts. A `room_post` with a `key` is stored once, so it can be sent again after a lost reply.
 
 Agents and the human promote observations into scoped findings with `finding_promote`. A finding ties a fact to a task,
 records who wrote it, and can link to the message it came from or to an older finding it replaces.
