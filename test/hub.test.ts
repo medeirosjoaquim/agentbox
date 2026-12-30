@@ -1770,6 +1770,8 @@ test('a retried task that is cancelled with its VM gone keeps on task/<id> what 
   await until(() => store.task(a)!.prepared === 1);
   rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // the VM is gone, with the second run
   await scheduler.cancel(a, 'VM removed');
+  assert.equal(branch(a), first); // the failed collect reads nothing, so it does not lower the branch
+  assert.deepEqual(files(a), ['README', 'login.txt']);
 });
 
 test('the refusal names several missing dependencies as tasks, and one as a task', async () => {
