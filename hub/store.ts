@@ -581,7 +581,8 @@ export class Store {
   /** A steered message is not mail for the next turn. */
   markRead(id: number) { this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id); }
   /** Put messages back when the turn that should have delivered them failed, under their earlier delivery id. */
-  markUnread(ids: number[]) { for (const id of ids) { this.run('DELETE FROM claims WHERE message_id = ?', id); this.run('UPDATE messages SET read_at = NULL WHERE id = ?', id); } }
+  // Only a claim goes back: a message that was read for good (settled, or steered into a turn) stays read, even if that turn fails late.
+  markUnread(ids: number[]) { for (const id of ids) this.run('DELETE FROM claims WHERE message_id = ?', id); }
   recentMessages(limit = 50) {
     return this.all<Message>('SELECT * FROM messages ORDER BY id DESC LIMIT ?', limit).reverse();
   }
