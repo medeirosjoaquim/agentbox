@@ -5084,6 +5084,23 @@ test('a new session prompt lists the findings of the task, bounded, and the newe
   assert.equal(store.task(ui)!.summary, 'findings 10 untrusted true'); // at most FINDING_LIMITS.prompt lines, from the task it builds on
 });
 
+// --- Room receipts: keyed by (room, author, key); a reused key for a different message is refused; leaving checks membership (#210) ---
+test('two members may use the same key in a room; a key reused for a different message is refused; a retry gives the first id', () => {
+  const store = new Store(join(mkdtempSync(join(tmpdir(), 'hub-')), 'hub.db'));
+  after(() => store.close());
+  store.createRoom('receipts', ['coder', 'reviewer'], 'coder');
+  const a = store.post('receipts', 'coder', 'first', null, 'key-1');
+  const b = store.post('receipts', 'reviewer', 'second', null, 'key-1'); // the same key string, another member
+  assert.notEqual(a, b);
+  assert.equal(store.post('receipts', 'coder', 'first', null, 'key-1'), a); // the same post sent again
+  assert.throws(() => store.post('receipts', 'coder', 'something else', null, 'key-1'), /Key "key-1" was already used in room "receipts" for a different message\./);
+  assert.throws(() => store.post('receipts', 'coder', 'first', b, 'key-1'), /different message/); // another thread is another message too
+  assert.deepEqual(store.history('receipts', 'coder').map((m) => m.id), [a, b]);
+  // Leaving is for members only.
+  store.leaveRoom('receipts', 'reviewer');
+  assert.throws(() => store.leaveRoom('receipts', 'reviewer'), /You are not a member of room "receipts"\./);
+  assert.throws(() => store.leaveRoom('nowhere', 'coder'), /You are not a member of room "nowhere"\./);
+  assert.ok(store.isMember('receipts', 'coder'));
 test('kimi-live plan: one kimi VM, tight budgets, disposable repo, PR creation off', () => {
   const plan = livePlan({ dir: '/tmp/kimi-live-x', port: 7791, store: 'kimi', model: 'kimi-k3' });
   const cfg = parseConfig(plan);

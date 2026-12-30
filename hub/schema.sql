@@ -122,12 +122,14 @@ CREATE TABLE IF NOT EXISTS room_messages (
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX IF NOT EXISTS room_messages_room ON room_messages (room_id, id);
--- A post the sender may send twice (a lost reply): the same key in the same room is stored once.
+-- A post the sender may send twice (a lost reply): the same key, in the same room, by the same author is stored once.
+-- The author is part of the key, so two members may each use a key string of their own.
 CREATE TABLE IF NOT EXISTS room_receipts (
   room_id INTEGER NOT NULL REFERENCES rooms(id),
+  author TEXT NOT NULL,
   key TEXT NOT NULL,
   message_id INTEGER NOT NULL REFERENCES room_messages(id),
-  PRIMARY KEY (room_id, key)
+  PRIMARY KEY (room_id, author, key)
 );
 
 CREATE TABLE IF NOT EXISTS notes (
