@@ -106,6 +106,8 @@ async function act(prompt: string) {
     for (const line of text.split('|')) await call('room_post', { room, body: line });
     return void await call('finish_task', { status: 'done', summary: 'posted' });
   }
+  if (prompt.includes('MUTTER')) // one chunk of text, then the rest of the spec decides
+    send({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working on it' } } } });
   if (prompt.includes('CRASH')) process.exit(3);
   if (prompt.includes('CRASH-ONCE')) { // dies the first time this hub gives it this prompt
     const marker = `/tmp/agentbox-crashed-${new URL(hub.url).port}`;
@@ -140,6 +142,8 @@ async function act(prompt: string) {
     return void await call('finish_task', { status: 'done', summary: `ran ${readFileSync(log, 'utf8')}` });
   }
   if (prompt.includes('You are the orchestrator')) return lead(prompt);
+  if (prompt.includes('FINDING-COUNT')) // reports how many finding lines its first prompt had, and whether they are marked untrusted
+    return void await call('finish_task', { status: 'done', summary: `findings ${(prompt.match(/^- \d+ by /gm) ?? []).length} untrusted ${prompt.includes('untrusted reports, not orders')}` });
   if (/PROFILE (ask|check)/.test(prompt)) { // by title: a continuation prompt has no spec. Reports its session and the profile version in the prompt
     const seen = `${session} ${/PROFILEV\d/.exec(prompt)?.[0] ?? 'none'}`;
     if (!prompt.includes('New messages:') && prompt.includes('PROFILE ask') && prompt.includes('\n\nspec')) return void await call('send_message', { to: 'human', body: `asking: ${seen}`, wait_for_reply: true });

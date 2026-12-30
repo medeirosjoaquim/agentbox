@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { oneLine } from './format.ts';
 
 export type Task = {
   id: number; title: string; spec: string; role: string; assignee: string | null;
@@ -30,6 +31,11 @@ export type Delivery = Message & { delivery_id: string };
 
 type ClaimState = 'claimed' | 'settled' | 'released';
 export type Claim = { recipient: string; turn: number; message_id: number; delivery_id: string; claimed_at: number; state: ClaimState };
+
+/** What the hub last saw an agent do. Null when it never saw anything, also after a hub restart. */
+export type Activity = { name: string; last_activity_at: number | null; last_progress: string | null };
+/** Bounds the heartbeat columns: a chunk of agent text is free text. */
+export const ACTIVITY = { progress: 200, writeMs: 1000 };
 
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
 export type Room = { id: number; name: string; created_by: string; members: string[] };
@@ -115,16 +121,21 @@ export class Store {
     return this.get<{ session_id: string | null }>('SELECT session_id FROM agents WHERE name = ?', name)?.session_id ?? null;
   }
   setSession(name: string, id: string) { this.run('UPDATE agents SET session_id = ? WHERE name = ?', id, name); }
+  /** One write per observed event. `progress` is `<source>: <text>`, kept to `ACTIVITY.progress` characters. */
+  setActivity(name: string, progress: string) {
+    this.run('UPDATE agents SET last_activity_at = ?, last_progress = ? WHERE name = ?', Date.now(), oneLine(progress).slice(0, ACTIVITY.progress) || null, name);
+  }
+  activity() { return this.all<Activity>('SELECT name, last_activity_at, last_progress FROM agents'); }
 
-  spawned() { return this.all<{ name: string; harness: string; role: string }>('SELECT * FROM spawned ORDER BY rowid'); }
+  spawned() { return this.all<{ name: string; harness: string; role: string; profile: string | null }>('SELECT * FROM spawned ORDER BY rowid'); }
   /** Picks <role>-<n>. Names are never reused, so a new agent cannot inherit old mail or sessions. */
-  addSpawned(harness: string, role: string, taken: string[]): string {
+  addSpawned(harness: string, role: string, taken: string[], profile?: string): string {
     return this.tx(() => {
       let n = 1;
       while (taken.includes(`${role}-${n}`) || this.get('SELECT 1 FROM agents WHERE name = ?', `${role}-${n}`)) n++;
       const name = `${role}-${n}`;
       this.registerAgent(name);
-      this.run('INSERT INTO spawned VALUES (?, ?, ?)', name, harness, role);
+      this.run('INSERT INTO spawned (name, harness, role, profile) VALUES (?, ?, ?, ?)', name, harness, role, profile ?? null);
       return name;
     });
   }
@@ -163,7 +174,7 @@ export class Store {
 
   // --- heartbeats ---
   heartbeatDue(name: string) { return this.get<{ due_at: number }>('SELECT due_at FROM heartbeats WHERE name = ?', name)?.due_at ?? null; }
-  setHeartbeatDue(name: string, at: number) { this.run('INSERT OR REPLACE INTO heartbeats (name, due_at) VALUES (?, ?)', name, at); }
+  setHeartbeatDue(name: string, at: number) { this.run('INSERT INTO heartbeats (name, due_at) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET due_at = excluded.due_at', name, at); }
   /** The agent is gone for good: drop its due time, so a name is never held by a stale row. */
   removeHeartbeatDue(name: string) { this.run('DELETE FROM heartbeats WHERE name = ?', name); }
 
@@ -191,6 +202,19 @@ export class Store {
   turnFreeAt(name: string, max: number) {
     return this.get<{ t: number }>(`SELECT started_at + 3600 t FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600
       ORDER BY started_at DESC LIMIT 1 OFFSET ?`, name, max - 1)?.t;
+  }
+
+  // --- heartbeats (opt-in turn tracking) ---
+  /** The persisted heartbeat state of `name`, or null before its first turn. `due_at` is ms. */
+  heartbeatOf(name: string) {
+    return this.get<{ due_at: number | null; last_run: number | null; occurrences: number }>(
+      'SELECT due_at, last_run, occurrences FROM heartbeats WHERE name = ?', name);
+  }
+  /** Record that `name`'s heartbeat ran at `now` (ms): advance the schedule and count one occurrence. */
+  recordHeartbeatRun(name: string, now: number, dueAt: number) {
+    this.run(`INSERT INTO heartbeats (name, due_at, last_run, occurrences)
+      VALUES (?, ?, ?, 1) ON CONFLICT(name) DO UPDATE SET due_at = excluded.due_at, last_run = excluded.last_run, occurrences = occurrences + 1`,
+      name, dueAt, now);
   }
 
   // --- secrets ---
@@ -820,5 +844,20 @@ export class Store {
       }
       this.run('INSERT INTO operations (caller, operation_id, action, input, result) VALUES (?, ?, ?, ?, ?)', caller, operationId, action, input, result);
     });
+  }
+
+  // --- bot cursors ---
+  /** Returns the last message ID the bot has processed in this task, or 0 if none. */
+  botCursor(botName: string, taskId: number): number {
+    const row = this.get<{ last_message_id: number }>(
+      'SELECT last_message_id FROM bot_cursors WHERE bot_name = ? AND task_id = ?', botName, taskId);
+    return row?.last_message_id ?? 0;
+  }
+  /** Updates the bot's cursor to the given message ID. */
+  updateBotCursor(botName: string, taskId: number, messageId: number): void {
+    this.run(
+      'INSERT INTO bot_cursors (bot_name, task_id, last_message_id, updated_at) VALUES (?, ?, ?, unixepoch()) ' +
+      'ON CONFLICT(bot_name, task_id) DO UPDATE SET last_message_id = ?, updated_at = unixepoch()',
+      botName, taskId, messageId, messageId);
   }
 }
