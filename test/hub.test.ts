@@ -2281,16 +2281,19 @@ test('heartbeat: quiet hours across a DST jump move the due time to the first va
   // Spring forward in Europe/Paris: 2025-03-30 02:00 -> 03:00 (clocks jump from 01:59 to 03:00).
   // Quiet hours 00:30-02:30, now 2025-03-29T23:00Z (00:00 local before DST), interval 30 min.
   // Due 23:30Z = 00:30 local (before DST), inside the quiet window.
-  // The end of the window is 02:30 local, which is skipped by DST (01:59 -> 03:00).
-  // Step forward minute by minute: 00:31, 00:32, ..., 01:59, then 03:00 (after jump).
-  // At 03:00 local = 01:00Z, we hit `to` (02:30), so we stop.
+  // c = due + ((02:30 - 00:30 + 1440) % 1440) * 60000 = 23:30Z + 120 min = 01:30Z = 02:30 local.
+  // But 02:30 local on jump day is skipped (01:59 -> 03:00), so mins(c) is not 02:30.
+  // DST gap: step forward from due (23:30Z) until outside the window.
+  // 23:31, 23:32, ..., 00:59, then 01:00 (after jump = 03:00 local).
+  // At 03:00 local, inside(03:00) is false (03:00 >= 02:30), so we return 01:00Z.
   assert.equal(h({ quietHours: { from: '00:30', to: '02:30' }, timezone: 'Europe/Paris' }, '2025-03-29T23:00:00Z'), at('2025-03-30T01:00:00Z'));
   // Quiet hours 01:00-04:00: now 2025-03-30T00:40Z (01:40 local before DST), interval 30 min.
   // Due 01:10Z = 02:10 local (before DST), inside quiet hours.
-  // The end of the window is 04:00 local. 04:00 local on jump day = 02:00Z (after DST).
-  // Normal case: due + (04:00 - 02:10) = 01:10Z + 110 min = 03:00Z = 04:00 local (after jump).
-  // But 04:00 local on jump day is 02:00Z, not 03:00Z. The arithmetic gives 03:00Z = 05:00 local.
-  // So we step forward: 03:01, 03:02, ..., until we hit 04:00 local = 02:00Z.
+  // c = due + ((04:00 - 02:10 + 1440) % 1440) * 60000 = 01:10Z + 110 min = 03:00Z = 05:00 local.
+  // But 04:00 local on jump day is 02:00Z, not 03:00Z. The arithmetic gives 05:00 local.
+  // So mins(c) is not 04:00. DST gap: step forward from due (01:10Z) until outside the window.
+  // 01:11, 01:12, ..., 01:59, then 02:00 (after jump = 04:00 local).
+  // At 04:00 local, inside(04:00) is false (04:00 >= 04:00), so we return 02:00Z.
   assert.equal(h({ quietHours: { from: '01:00', to: '04:00' }, timezone: 'Europe/Paris' }, '2025-03-30T00:40:00Z'), at('2025-03-30T02:00:00Z'));
 });
 

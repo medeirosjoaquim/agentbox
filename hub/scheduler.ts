@@ -70,33 +70,23 @@ const zoneTime = (ms: number, tz?: string) => {
 export function nextHeartbeat(a: AgentConfig, now = Date.now()): number | null {
   const h = a.heartbeat;
   if (!h) return null;
-  let due = now + h.intervalMinutes * 60_000;
-  if (h.quietHours) {
-    const from = clock(h.quietHours.from);
-    const to = clock(h.quietHours.to);
-    const local = zoneTime(due, h.timezone).minutes;
-    // Quiet from `from` up to, not including, `to`; a window that passes midnight wraps.
-    const inside = from < to ? local >= from && local < to : local >= from || local < to;
-    if (inside) {
-      if (from === to) {
-        // Whole day quiet: the end is the next `to` local, at least the following day.
-        // Compute the next `to` local time, which is at least 24 hours ahead.
-        const nextDay = new Date(due);
-        nextDay.setDate(nextDay.getDate() + 1);
-        nextDay.setHours(Math.floor(to / 60), to % 60, 0, 0);
-        due = nextDay.getTime();
-      } else {
-        // Normal case: step forward to the end of the window.
-        due = due + ((to - local + 1440) % 1440) * 60_000;
-      }
-      // DST gap: if the end time was skipped, step forward minute by minute until we hit `to`.
-      const limit = due + 3 * 3600_000;
-      while (zoneTime(due, h.timezone).minutes !== to && due < limit) {
-        due += 60_000;
-      }
-    }
+  const due = now + h.intervalMinutes * 60_000;
+  if (!h.quietHours) return due;
+  const from = clock(h.quietHours.from);
+  const to = clock(h.quietHours.to);
+  const mins = (d: number) => zoneTime(d, h.timezone).minutes;
+  const inside = (m: number) => from === to ? true : (from < to ? (m >= from && m < to) : (m >= from || m < to));
+  if (!inside(mins(due))) return due;
+  let c = due + ((to - mins(due) + 1440) % 1440) * 60_000;
+  if (from === to && c <= due) c += 1440 * 60_000;
+  if (mins(c) === to) return c;
+  // DST gap: step forward minute by minute until outside the window, up to 180 times.
+  let s = due;
+  for (let i = 0; i < 180; i++) {
+    s += 60_000;
+    if (!inside(mins(s))) return s;
   }
-  return due;
+  return c;
 }
 
 /** For `status`: "next heartbeat at HH:MM" in the heartbeat's zone, or "disabled". */
