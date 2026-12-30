@@ -4436,3 +4436,50 @@ test('a hub restart resumes a task session from the persisted cursor and does no
   await run.signal('SIGINT');
   assert.equal(run.stderr(), '');
 });
+
+test('a bot reconnects and resumes from its durable cursor', async () => {
+  // Issue #64: a bot can reconnect after disconnecting and resume from where it left off.
+  const { cfg, store, tokens, bots, botHttp } = await hub({ agents: [agent('coder')], bots: [{ name: 'reporter', role: 'test-reporter' }] });
+  const task = store.createTask({ title: 'build', spec: 's', role: 'coder', createdBy: 'human' });
+  store.claim('coder', 'coder');
+
+  // Send two messages to the bot
+  const coder = await client(cfg.port, tokens.of('coder'));
+  await coder.callTool({ name: 'send_message', arguments: { to: 'reporter', body: 'first', task_id: task } });
+  await coder.callTool({ name: 'send_message', arguments: { to: 'reporter', body: 'second', task_id: task } });
+
+  const token = bots.get('reporter')!.token;
+  const port = (botHttp.address() as AddressInfo).port;
+
+  // First connection: take messages
+  const bot1 = await botClient(port, token);
+  const inbox1 = await bot1.callTool({ name: 'subscribe', arguments: { task_id: task } });
+  const mail1 = JSON.parse((inbox1.content as { text: string }[])[0]!.text);
+  assert.equal(mail1.length, 2);
+  await bot1.close();
+
+  // Cursor should be set to the last message ID
+  const cursor = store.botCursor('reporter', task);
+  assert.equal(cursor, mail1[1].id);
+
+  // Send a third message
+  await coder.callTool({ name: 'send_message', arguments: { to: 'reporter', body: 'third', task_id: task } });
+
+  // Second connection: should only see the new message (cursor resumed)
+  const bot2 = await botClient(port, token);
+  const inbox2 = await bot2.callTool({ name: 'subscribe', arguments: { task_id: task } });
+  const mail2 = JSON.parse((inbox2.content as { text: string }[])[0]!.text);
+  assert.equal(mail2.length, 1);
+  assert.equal(mail2[0].body, 'third');
+  await bot2.close();
+
+  // Acknowledge tool updates the cursor
+  const bot3 = await botClient(port, token);
+  const ack = await bot3.callTool({ name: 'acknowledge', arguments: { task_id: task, message_id: mail2[0].id } });
+  assert.equal(ack.isError, undefined);
+  const newCursor = store.botCursor('reporter', task);
+  assert.equal(newCursor, mail2[0].id);
+  await bot3.close();
+
+  await coder.close();
+});
