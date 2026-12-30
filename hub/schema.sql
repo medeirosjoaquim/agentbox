@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS messages (
   body TEXT NOT NULL,
   reply_to INTEGER REFERENCES messages(id), -- the message this answers, if any
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-  read_at INTEGER
+  read_at INTEGER,
+  delivery_id TEXT -- set at the first delivery; the same whenever it is delivered again
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
 CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to IS NOT NULL;
@@ -44,6 +45,17 @@ CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to 
 CREATE TABLE IF NOT EXISTS stored_secrets (
   name TEXT PRIMARY KEY
 );
+
+-- Mail a turn delivered and has not settled yet. One row per message; the same message under a new turn gets a new row.
+CREATE TABLE IF NOT EXISTS claims (
+  recipient TEXT NOT NULL,
+  turn INTEGER NOT NULL REFERENCES turns(id),
+  message_id INTEGER NOT NULL REFERENCES messages(id),
+  delivery_id TEXT NOT NULL,
+  claimed_at INTEGER NOT NULL, -- ms
+  PRIMARY KEY (recipient, message_id)
+);
+CREATE INDEX IF NOT EXISTS claims_turn ON claims (recipient, turn);
 
 CREATE TABLE IF NOT EXISTS notes (
   id INTEGER PRIMARY KEY,
@@ -91,6 +103,7 @@ CREATE TABLE IF NOT EXISTS interrupted (
 );
 
 CREATE TABLE IF NOT EXISTS turns (
+  id INTEGER PRIMARY KEY,
   agent TEXT NOT NULL,
   started_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
