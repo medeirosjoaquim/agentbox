@@ -2880,6 +2880,7 @@ test('three workers share a finding in a room and thread a correction without th
   assert.deepEqual(again.store.history('findings', 'coder', detail.id).map((m) => m.id), [correction.id, late_]);
   assert.deepEqual(again.store.history('findings', 'coder', late_), []); // up to date: nothing is repeated
   assert.equal(again.store.history('findings', 'coder').filter((m) => m.id === first.id).length, 1);
+});
 
 // --- Urgent updates: steered into a long turn where the harness supports it (issue #109) ---
 
