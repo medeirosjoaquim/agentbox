@@ -307,6 +307,12 @@ When a step fails, the steps behind it are blocked and you are told once, with t
 step, the blockers and the next action from the database alone, so they work while the hub or the orchestrator is down.
 Tasks outside a run are not affected.
 
+To share how a run went, `npm run cli -- run export <run> [file]` (and `export_run` in your MCP client) writes a redacted
+document: the run, its steps and tasks with states and commits, a timeline of turns, finishes and messages, message counts
+and sizes, and turn time per agent and harness. Message bodies, specs, summaries, questions and answers never leave the
+database; the goal and the titles are kept as one line, cut to 200 characters, with anything that looks like a credential
+replaced. Usage and cost are marked unknown: the hub measures time only.
+
 **Recovery contract.** Everything about a run lives in `hub.db` (`runs`, `run_steps`): the plan and its version, each
 step's state, attempts, outputs, wake-up time and answer, and the run's result. A step's task, the question to you and
 the failure report are written in the same transaction as the step change that causes them, and each is marked on the

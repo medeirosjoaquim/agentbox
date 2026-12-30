@@ -2,6 +2,7 @@ import { ensureVm, listVms, removeVm } from './agents.ts';
 import { CONFIG_PATH, loadConfig, budgetLimits } from './config.ts';
 import { duration, oneLine } from './format.ts';
 import { fileURLToPath } from 'node:url';
+import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { restoreSpawned } from './fleet.ts';
@@ -10,6 +11,7 @@ import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
+import { exportRunJson } from './export.ts';
 import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
 import { isKeyed, missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
 import { Store, type WorkerState } from './store.ts';
@@ -50,6 +52,7 @@ const USAGE = `usage:
   run decide <id> <answer>              answer the step that waits for you
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
   run cancel <id>                       stop a run
+  run export <id> [file]               a redacted export of the run, as JSON: no message bodies or secrets
   pr <id> [--allow-workflows]           push a finished task and open a PR`;
 
 const cfg = loadConfig(CONFIG_PATH);
@@ -354,7 +357,15 @@ switch (cmd) {
       break;
     }
     if (action === 'cancel') { await cancelRun(store, cfg, one().id); console.log(`run ${id} cancelled.`); break; }
-    if (!['retry', 'decide', 'cancel'].includes(action ?? '')) die(Number.isInteger(shown) ? `No run ${action}` : USAGE);
+    if (action === 'export') {
+      const text = exportRunJson(store, one().id);
+      const file = rest[0];
+      if (!file) { process.stdout.write(text); break; }
+      writeFileSync(file, text, { mode: 0o600 });
+      console.log(`Run ${id} exported to ${file}: structure, times and counts only.`);
+      break;
+    }
+    if (!['retry', 'decide', 'cancel', 'export'].includes(action ?? '')) die(Number.isInteger(shown) ? `No run ${action}` : USAGE);
     one(); // a command with a run that is not there
     break;
   }
