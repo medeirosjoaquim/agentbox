@@ -769,8 +769,10 @@ export class Store {
    * Delivers the unread messages of `to`, oldest first. Under a turn they are claimed, not read: the claim names the turn
    * that has them, until `settle` or `markUnread`. Without a turn (the human reading) they are read at once.
    * An urgent message records when it reached the reader. `then` runs in the same transaction, so a reply taken is also acted on, or neither.
+   * Under a turn, at most `limit` messages are taken, oldest first: a burst is one delivery with every body kept in order, and what
+   * does not fit waits for the next turn.
    */
-  takeUnread(to: string, turn: number | null = null, then?: (mail: Message[]) => void): Delivery[] {
+  takeUnread(to: string, turn: number | null = null, then?: (mail: Message[]) => void, limit = Infinity): Delivery[] {
     const now = Date.now();
     if (turn === null) {
       return this.tx(() => {
@@ -782,7 +784,7 @@ export class Store {
     }
     return this.tx(() => {
       const mail = this.all<{ id: number }>(`SELECT m.id FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
-        AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') ORDER BY m.id`, to)
+        AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') ORDER BY m.id LIMIT ?`, to, limit)
       .map(({ id }) => {
         const message = this.deliverMessage(id);
         this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, Date.now());

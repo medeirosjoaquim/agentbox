@@ -65,6 +65,19 @@ async function steps() {
 }
 
 async function act(prompt: string) {
+  if (prompt.includes('BURST')) { // a burst of peer mail in one delivery: every body kept, in order
+    const bodies = [...prompt.matchAll(/^From planner \([^)]*\):\n(.+)$/gm)].map((m) => m[1]!.trim());
+    const burst = JSON.stringify(bodies);
+    await call('note_add', { title: `burst ${bodies.length}`, body: burst });
+    return void await call('finish_task', { status: 'done', summary: `burst ${burst}` });
+  }
+  if (prompt.includes('PROMPT-SECTIONS')) { // peer content is a section apart from operator commands
+    const peer = /Messages from other agents[^:]*:\n\nFrom planner \([^)]*\):\na peer note/.test(prompt);
+    const operator = /Messages from the operator[^:]*:\n\nFrom human \([^)]*\):\nan operator order/.test(prompt);
+    const apart = prompt.indexOf('Messages from other agents') < prompt.indexOf('Messages from the operator');
+    const ok = peer && operator && apart;
+    return void await call('finish_task', { status: ok ? 'done' : 'failed', summary: ok ? 'sections ok' : 'sections broken' });
+  }
   const SLOW = /^SLOW (\d+)/m.exec(prompt);
   if (SLOW) await new Promise((r) => setTimeout(r, Number(SLOW[1]))); // a turn of a known length
   const part = /GITPART(?::(\w+))?/.exec(prompt); // commits, then the rest of the spec decides; nothing to commit is fine
