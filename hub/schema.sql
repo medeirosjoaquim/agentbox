@@ -36,7 +36,10 @@ CREATE TABLE IF NOT EXISTS messages (
   reply_to INTEGER REFERENCES messages(id), -- the message this answers, if any
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   read_at INTEGER,
-  delivery_id TEXT -- set at the first delivery; the same whenever it is delivered again
+  delivery_id TEXT, -- set at the first delivery; the same whenever it is delivered again
+  urgent INTEGER NOT NULL DEFAULT 0, -- sent with urgent: delivered during a turn where the harness can be steered
+  sent_ms INTEGER, -- when it was sent, in ms: for the send-to-delivery time of urgent messages
+  delivered_ms INTEGER -- when an urgent message reached the agent
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
 CREATE INDEX IF NOT EXISTS messages_reply ON messages (reply_to) WHERE reply_to IS NOT NULL;
@@ -169,4 +172,17 @@ CREATE TABLE IF NOT EXISTS pr_attempts (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
   branch TEXT NOT NULL,
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+-- Findings promoted from messages or threads. Scoped to a task; supersedes links to an older finding it replaces.
+CREATE TABLE IF NOT EXISTS findings (
+  id INTEGER PRIMARY KEY,
+  author TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  topic TEXT NOT NULL,
+  body TEXT NOT NULL,
+  evidence_ref TEXT, -- free-text reference to the source (e.g. message id or commit)
+  supersedes INTEGER REFERENCES findings(id),
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  archived_at INTEGER -- set when archived; NULL while active
 );

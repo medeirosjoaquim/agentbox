@@ -23,6 +23,8 @@ export interface AgentChannel {
   /** Durable workers only: after `initialize`, the runs the storage holds that no turn finished, and how to end them. */
   unfinished?: number;
   abort?(): Promise<number>;
+  /** Kinds whose ACP agent can be steered: bring a message into the running turn. */
+  steer?(text: string): Promise<void>;
 }
 
 /** Minimal Agent Client Protocol (v1) client: newline-delimited JSON-RPC over stdio. */
@@ -136,6 +138,11 @@ export class AcpAgent implements AgentChannel {
     catch (e) { if (this.exited) throw e; return false; }
     this.sessionId = sessionId;
     return true;
+  }
+
+  /** Bring a message into the open turn. Fails when the agent does not take it; the turn itself is never touched. */
+  async steer(text: string): Promise<void> {
+    await this.request('session/steer', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] }, 10_000);
   }
 
   async prompt(text: string, timeoutMs: number): Promise<string> {

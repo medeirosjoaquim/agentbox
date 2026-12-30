@@ -11,7 +11,7 @@ import { buildImage } from './image.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
 import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
-import { missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
+import { isKeyed, missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
 import { Store } from './store.ts';
 
 const USAGE = `usage:
@@ -141,12 +141,12 @@ switch (cmd) {
         await login(s, names, setSecret, record);
         results.push(`ok      ${s.label}`);
         if (!uses.length) {
-          // Harnesses of this kind without any key get this one, instead of a second of the kind beside them.
-          const keyless = Object.entries(cfg.harnesses).filter(([, h]) => h.kind === kind && !h.command && !Object.keys(h.secrets).length);
+          // Harnesses of this kind without the key they read get it, instead of a second of the kind beside them (same rule as the hub's start check).
+          const keyless = Object.entries(cfg.harnesses).filter(([, h]) => h.kind === kind && !h.command && !isKeyed(h));
           for (const [name, h] of keyless) {
             const more = { ...(model && !h.model ? { model } : {}),
               ...(Object.keys(env ?? {}).some((k) => !(k in h.env)) ? { env: { ...env, ...h.env } } : {}),
-              secrets: { [variable]: { store: names[0], hosts } } };
+              secrets: { ...h.secrets, [variable]: { store: names[0], hosts } } };
             into.push(`To use it, add to harness "${name}" in your config:\n\n  ${Object.entries(more).map(([k, v]) => `"${k}": ${JSON.stringify(v)}`).join(',\n  ')}`);
           }
           if (!keyless.length) {
