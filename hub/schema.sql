@@ -108,3 +108,25 @@ CREATE TABLE IF NOT EXISTS pr_attempts (
   branch TEXT NOT NULL,
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
+
+-- Rooms: posts that are pulled by members (room_read). Only a mention queues a turn for the one named.
+CREATE TABLE IF NOT EXISTS rooms (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS room_members (
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  agent TEXT NOT NULL,
+  last_read INTEGER NOT NULL DEFAULT 0, -- room message id; later ones are unread
+  PRIMARY KEY (room_id, agent)
+);
+
+CREATE TABLE IF NOT EXISTS room_messages (
+  id INTEGER PRIMARY KEY,
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  thread_id INTEGER REFERENCES room_messages(id), -- the post answered, for a thread
+  author TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);

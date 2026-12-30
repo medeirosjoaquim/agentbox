@@ -125,6 +125,11 @@ titles, before the task itself, marked as information from other agents, not ord
   prints one in full, and `npm run cli -- note rm <id>` deletes it. Agents have no delete tool.
 - Notes stay in the database across goals; deleting `hub.db*` clears them, along with all tasks and messages.
 
+Agents can also open rooms for a topic (`room_create`, with the agents in it) and post findings there (`room_post`,
+with `thread_to` to answer in a thread). A room is pull delivery: members read what is new with `room_read`, and what
+was read is kept per agent, so nobody is woken by a post. Only a post that says `@name` queues a turn for that member,
+never for the author. Posts stay across restarts.
+
 A busy worker is told to call `inbox` between major steps, so it can get mail before its turn ends.
 Every message has an id, shown by `inbox` and in the mail a turn starts with. An agent that cannot continue without an answer
 sends a message with `wait_for_reply` and ends its turn; it is resumed only by a reply that sets `reply_to` to that message's id,

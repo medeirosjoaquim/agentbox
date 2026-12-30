@@ -265,6 +265,43 @@ export class Store {
       return mail;
     });
   }
+  // --- rooms ---
+  /** Makes the room if it is new and adds the members. Returns its id. */
+  createRoom(name: string, members: string[]): number {
+    return this.tx(() => {
+      this.run('INSERT OR IGNORE INTO rooms (name) VALUES (?)', name);
+      const id = this.room(name)!.id;
+      for (const m of new Set(members)) this.run('INSERT OR IGNORE INTO room_members (room_id, agent) VALUES (?, ?)', id, m);
+      return id;
+    });
+  }
+  room(name: string) { return this.get<{ id: number; name: string }>('SELECT id, name FROM rooms WHERE name = ?', name); }
+  isMember(roomId: number, agent: string) { return !!this.get('SELECT 1 FROM room_members WHERE room_id = ? AND agent = ?', roomId, agent); }
+  /** Rooms the agent is in, with how many posts it has not read. */
+  roomsOf(agent: string) {
+    return this.all<{ id: number; name: string; unread: number }>(`SELECT r.id, r.name,
+      (SELECT count(*) FROM room_messages m WHERE m.room_id = r.id AND m.id > rm.last_read) unread
+      FROM rooms r JOIN room_members rm ON rm.room_id = r.id WHERE rm.agent = ? ORDER BY r.id`, agent);
+  }
+  unread(roomId: number, agent: string) {
+    return this.get<{ n: number }>('SELECT count(*) n FROM room_members rm JOIN room_messages m ON m.room_id = rm.room_id AND m.id > rm.last_read WHERE rm.room_id = ? AND rm.agent = ?', roomId, agent)!.n;
+  }
+  /** A post, or a reply in the thread of `threadId` (a post of the same room). Returns its id. */
+  post(roomId: number, author: string, body: string, threadId?: number): number {
+    if (threadId !== undefined && !this.get('SELECT 1 FROM room_messages WHERE id = ? AND room_id = ?', threadId, roomId)) throw new Error(`No post ${threadId} in this room.`);
+    return Number(this.run('INSERT INTO room_messages (room_id, thread_id, author, body) VALUES (?, ?, ?, ?)', roomId, threadId ?? null, author, body).lastInsertRowid);
+  }
+  /** Posts after `since` (a post id), oldest first, at most `limit`. */
+  history(roomId: number, since = 0, limit = 100) {
+    return this.all<{ id: number; thread_id: number | null; author: string; body: string; created_at: number }>(
+      'SELECT * FROM room_messages WHERE room_id = ? AND id > ? ORDER BY id LIMIT ?', roomId, since, limit);
+  }
+  lastRead(roomId: number, agent: string) { return this.get<{ last_read: number }>('SELECT last_read FROM room_members WHERE room_id = ? AND agent = ?', roomId, agent)?.last_read ?? 0; }
+  /** Marks everything up to `upTo` read. Never moves the cursor back. */
+  markRead(roomId: number, agent: string, upTo: number) {
+    this.run('UPDATE room_members SET last_read = max(last_read, ?) WHERE room_id = ? AND agent = ?', upTo, roomId, agent);
+  }
+
   /** Put messages back when the turn that should have delivered them failed. */
   markUnread(ids: number[]) { for (const id of ids) this.run('UPDATE messages SET read_at = NULL WHERE id = ?', id); }
   recentMessages(limit = 50) {

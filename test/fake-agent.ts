@@ -45,6 +45,7 @@ async function lead(prompt: string) {
   }
 }
 
+let m: RegExpExecArray | null;
 async function act(prompt: string) {
   if (prompt.includes('GITPART')) // commits, then the rest of the spec decides; nothing to commit is fine
     execSync('date +%s%N > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login || true');
@@ -108,6 +109,20 @@ async function act(prompt: string) {
   }
   if (prompt.includes('RULESCHECK'))
     return void await call('finish_task', { status: prompt.includes('Call inbox between major steps and before finish_task') ? 'done' : 'failed', summary: 'rules' });
+  // Rooms. A task opens or posts; a turn woken by a mention reads the room and threads a correction.
+  if (m = /ROOM-OPEN (\S+) (\S+)/.exec(prompt)) {
+    await call('room_create', { name: m[1], members: m[2]!.split(',') });
+    return void await call('finish_task', { status: 'done', summary: `room ${m[1]}` });
+  }
+  if (m = /ROOM-POST (\S+) ([^\n]+)/.exec(prompt)) {
+    const r = await call('room_post', { room: m[1], body: m[2]!.trim() });
+    return void await call('finish_task', { status: r.isError ? 'failed' : 'done', summary: (r.content as { text: string }[])[0]!.text });
+  }
+  if (m = /\(room "([^"]+)", post (\d+)\)/.exec(prompt)) {
+    const read = data(await call('room_read', { room: m[1] }));
+    await call('room_post', { room: m[1], body: `correction to ${m[2]}: use spaces`, thread_to: Number(m[2]) });
+    return void await call('finish_task', { status: 'done', summary: `read ${read[0]?.posts.length ?? 0} posts` });
+  }
   if (prompt.includes('HANG')) return void await new Promise(() => {});
   if (prompt.includes('LAZY')) return;
   if (prompt.includes('has not replied')) return void await call('finish_task', { status: 'done', summary: 'went ahead alone' });

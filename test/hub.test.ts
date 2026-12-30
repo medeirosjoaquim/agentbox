@@ -91,6 +91,79 @@ for (const mode of ['CRASH', 'LAZY']) {
   });
 }
 
+test('rooms: a mention wakes the one named, the author and other members are not woken', async () => {
+  const { store } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const turns = () => ['coder', 'reviewer', 'planner'].map((a) => store.turnsLastHour(a));
+  const base = turns();
+  const open = store.createTask({ title: 'room', spec: 'ROOM-OPEN dev reviewer,planner', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(open)!.status === 'done');
+  const post = store.createTask({ title: 'finding', spec: 'ROOM-POST dev @reviewer tabs are wrong', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(post)!.status === 'done');
+  const posted = turns();
+  await until(() => store.history(store.room('dev')!.id).length === 2); // reviewer read the room and threaded a correction
+  const end = Date.now() + 400;
+  while (Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  const after = turns();
+  assert.equal(after[0], posted[0], 'the author is not woken by its own post'); // coder: one turn per task
+  assert.equal(after[1], base[1]! + 1, 'reviewer got exactly one turn for the mention');
+  assert.equal(after[2], base[2], 'planner, a member who was not mentioned, is not woken');
+  const [first, reply] = store.history(store.room('dev')!.id);
+  assert.equal(first!.author, 'coder');
+  assert.equal(reply!.author, 'reviewer');
+  assert.equal(reply!.thread_id, first!.id);
+  // A mention of the author itself wakes nobody either.
+  const self = store.createTask({ title: 'self', spec: 'ROOM-POST dev note to self @coder', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(self)!.status === 'done');
+  const before = turns();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(turns(), before);
+});
+
+test('rooms: unread is kept per agent and per room, survives a restart, and is cleared by reading', async () => {
+  const { store, cfg, tokens } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const call = async (who: string, name: string, args: Record<string, unknown>) => {
+    const c = await client(cfg.port, tokens.of(who));
+    const r = await c.callTool({ name, arguments: args });
+    await c.close();
+    const text = (r.content as { text: string }[])[0]!.text;
+    return { error: !!r.isError, text, data: text.startsWith('[') || text.startsWith('{') ? JSON.parse(text) : null };
+  };
+  const unread = (room: string, who: string) => store.unread(store.room(room)!.id, who);
+  assert.equal((await call('coder', 'room_create', { name: 'dev', members: ['reviewer', 'planner'] })).error, false);
+  assert.equal((await call('coder', 'room_create', { name: 'solo', members: ['reviewer'] })).error, false);
+  assert.match((await call('coder', 'room_create', { name: 'x', members: ['ghost'] })).text, /Unknown agents: ghost/);
+  assert.match((await call('planner', 'room_post', { room: 'solo', body: 'not a member' })).text, /You are not in room/); // the sender comes from its token
+  const post = async (spec: string) => {
+    const id = store.createTask({ title: 'post', spec, role: 'coder', createdBy: 'human' });
+    await until(() => store.task(id)!.status === 'done');
+  };
+  await post('ROOM-POST dev plain post, no mention'); // nobody is woken by it: a pull, not a push
+  await post('ROOM-POST dev @reviewer second');
+  await until(() => unread('dev', 'reviewer') === 0); // reviewer's mention turn read the room
+  assert.ok(unread('dev', 'planner') >= 2); // planner was not woken and has not read
+  assert.equal(unread('solo', 'reviewer'), 0);
+  assert.ok(unread('dev', 'coder') >= 2); // the author's own posts count as unread until it readss
+  await until(() => store.history(store.room('dev')!.id).length === 3); // reviewer's turn also threaded a correction
+  const all = store.history(store.room('dev')!.id).map((q) => q.id);
+  assert.deepEqual((await call('coder', 'room_read', {})).data.map((r: { room: string; posts: { id: number }[] }) => [r.room, r.posts.map((q) => q.id)]),
+    [['dev', all]]);
+  assert.equal(unread('dev', 'coder'), 0);
+  assert.equal(unread('dev', 'planner'), 3); // one agent reading does not mark it read for another
+  // Pagination: from the first post on, one at a time.
+  const dev = store.room('dev')!.id;
+  const [first, second] = store.history(dev);
+  assert.deepEqual(store.history(dev, first!.id).map((q) => q.id), [second!.id, all[2]]);
+  assert.equal(store.history(dev, 0, 1).length, 1);
+  assert.equal(store.history(dev, all.at(-1)!).length, 0); // reading the same again delivers nothing twice
+  // A late joiner fetches the history after a restart, and the cursors are still there.
+  const later = new Store(cfg.db);
+  assert.equal(later.unread(dev, 'planner'), 3);
+  assert.equal(later.history(dev).length, 3);
+  later.close();
+  // Reading a room one is not in is refused.
+  assert.match((await call('planner', 'room_read', { room: 'solo' })).text, /You are not in room/);
+});
+
 test('mail survives a crashed turn', async () => {
   const { store } = await hub();
   store.send({ from: 'human', to: 'coder', body: 'CRASH', taskId: null });

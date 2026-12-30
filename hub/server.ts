@@ -92,6 +92,56 @@ function toolsFor(me: AgentConfig, { cfg, store, scheduler, fleet, repo }: HubDe
     return ok(`Sent as message ${store.send({ from: me.name, to, body, taskId: task?.id ?? null, replyTo: reply_to ?? null })}.`);
   });
 
+  // Rooms are pull delivery: room_read fetches new posts. Only a mention (@name) of another member queues a turn for that agent.
+  const room = (name: string) => {
+    const r = store.room(name);
+    if (!r || !store.isMember(r.id, me.name)) throw new Error(`You are not in room "${name}". Use room_list.`);
+    return r;
+  };
+  mcp.registerTool('room_create', {
+    description: 'Open a room for a topic, with the agents in it (names from list_agents, yourself included). Members post and read with room_post and room_read.',
+    inputSchema: { name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/), members: z.array(z.string()).min(1) },
+  }, async ({ name, members }) => {
+    try {
+      const unknown = members.filter((m) => m !== me.name && !cfg.agents.some((a) => a.name === m));
+      if (unknown.length) return fail(`Unknown agents: ${unknown.join(', ')}. Use list_agents.`);
+      return ok({ id: store.createRoom(name, [...members, me.name]) });
+    } catch (e) { return fail((e as Error).message); }
+  });
+  mcp.registerTool('room_post', {
+    description: 'Post to a room. Other members read it with room_read; nobody is woken. Write @name (a member) to queue a turn for that agent, '
+      + 'never for yourself. Set thread_to to answer a post in its thread.',
+    inputSchema: { room: z.string(), body: z.string().min(1).max(8000), thread_to: z.number().int().optional() },
+  }, async ({ room: name, body, thread_to }) => {
+    try {
+      const r = room(name);
+      const id = store.post(r.id, me.name, body, thread_to);
+      const woken: string[] = [];
+      for (const [, , mentioned] of body.matchAll(/(^|[^\w-])@([a-z0-9][a-z0-9-]*)/g)) {
+        const to = mentioned!;
+        if (to === me.name || woken.includes(to) || !store.isMember(r.id, to)) continue;
+        woken.push(to);
+        store.send({ from: me.name, to, body: `(room "${r.name}", post ${id}) ${body}`, taskId: null });
+      }
+      return ok(`Posted as ${id} in "${r.name}".` + (woken.length ? ` ${woken.join(', ')} will read the mention.` : ' Nobody is woken by it.'));
+    } catch (e) { return fail((e as Error).message); }
+  });
+  mcp.registerTool('room_read', {
+    description: 'Read what is new in a room (all rooms with unread posts if omitted), oldest first. What you read counts as read: unread is kept per agent and per room.',
+    inputSchema: { room: z.string().optional() },
+  }, async ({ room: name }) => {
+    try {
+      const rooms = name ? [room(name)] : store.roomsOf(me.name).filter((u) => u.unread > 0);
+      return ok(rooms.map((r) => {
+        const posts = store.history(r.id, store.lastRead(r.id, me.name));
+        if (posts.length) store.markRead(r.id, me.name, posts.at(-1)!.id);
+        return { room: r.name, posts };
+      }).filter((x) => x.posts.length));
+    } catch (e) { return fail((e as Error).message); }
+  });
+  mcp.registerTool('room_list', { description: 'Your rooms and how many posts you have not read in each.' }, async () =>
+    ok(store.roomsOf(me.name).map(({ name, unread }) => ({ name, unread }))));
+
   mcp.registerTool('finish_task', {
     description: 'Finish your current task. Commit your work first and pass the commit hash. A "done" with uncommitted changes is refused once; they are never collected.',
     inputSchema: {
