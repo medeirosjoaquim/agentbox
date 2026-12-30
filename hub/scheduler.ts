@@ -9,7 +9,7 @@ import { NOTE_LIMITS, type Message, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[] };
-type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void> };
+type Worker = { cfg: AgentConfig; token: string; acp: AcpAgent | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; collecting?: Promise<void>; dueAt: number };
 
 /** Ctrl-C also ends the agents' processes. A turn that failed this shortly before the hub's own signal counts as cut off by it. */
 const SIGNAL_LAG_MS = 2000;
@@ -64,12 +64,15 @@ export class Scheduler {
   private cfg: HubConfig;
   private store: Store;
   private repo: Repo | undefined;
+  /** The time the heartbeat works with. Tests pass a clock of their own. */
+  private now: () => number;
 
-  constructor(cfg: HubConfig, store: Store, tokens: Tokens, repo?: Repo) {
+  constructor(cfg: HubConfig, store: Store, tokens: Tokens, repo?: Repo, now: () => number = Date.now) {
     this.cfg = cfg;
     this.repo = repo;
     this.store = store;
     this.tokens = tokens;
+    this.now = now;
     for (const a of cfg.agents) this.add(a);
   }
 
@@ -78,7 +81,9 @@ export class Scheduler {
     this.workers.push({
       cfg: a, token: this.tokens.of(a.name), acp: null, busy: false, idleSince: Date.now(), retryAt: 0, limited: false, output: '', lastError: null, mail: [],
       up: a.runner === 'msb', // just created, or left running by an earlier run
+      dueAt: 0,
     });
+    this.reschedule(this.workers[this.workers.length - 1]!, this.store.heartbeatDue(a.name)); // from what the last run left
   }
 
   remove(name: string) {
@@ -120,7 +125,7 @@ export class Scheduler {
 
   start() {
     if (this.stopped) return;
-    for (const w of this.workers) w.idleSince = Date.now(); // not the time spent creating VMs
+    for (const w of this.workers) w.idleSince = this.now(); // not the time spent creating VMs
     this.timer = setInterval(() => this.tick(), this.cfg.tickMs);
   }
   /** The part of shutdown that cannot wait: no new turns, and the running ones are cut off and excused. */
@@ -180,7 +185,7 @@ export class Scheduler {
       if (unmade && !w.unmade) this.log(w, `no turns until its VM is set up. If nothing is creating it, restart the hub or run: npm run cli -- rm ${w.cfg.name}`);
       w.unmade = unmade;
       if (unmade) continue;
-      if (w.cfg.orchestrator) this.checkIn(w);
+      this.heartbeat(w);
       const job = this.nextJob(w);
       if (!job) { if (!w.busy) this.maybeSleep(w); continue; } // busy: a give-up is reading its VM
       w.busy = true;
@@ -218,9 +223,27 @@ export class Scheduler {
     return () => { clearInterval(beat); safely(() => this.store.touchTaskTurn(turn)); };
   }
 
+  /**
+   * Each agent's heartbeat is due at a time kept in the store. A hub that was down, or a clock that jumped forward,
+   * finds the due time passed and fires once, not once per interval missed; a clock that jumped back finds a due time
+   * further ahead than one interval and brings it nearer. A busy agent fires after its turn. The due time is stored
+   * before the turn, so a crash in it does not fire a second one.
+   */
+  private heartbeat(w: Worker) {
+    const now = this.now();
+    if (w.dueAt - now > this.cfg.checkInMs) this.reschedule(w, now + this.cfg.checkInMs); // the clock went back
+    if (now < w.dueAt || this.store.hasUnread(w.cfg.name)) return; // mail wakes it: that turn is the heartbeat
+    this.reschedule(w, now + this.cfg.checkInMs);
+    if (w.cfg.orchestrator) this.checkIn(w);
+  }
+
+  private reschedule(w: Worker, dueAt: number | null) {
+    w.dueAt = dueAt ?? this.now() + this.cfg.checkInMs;
+    this.store.setHeartbeatDue(w.cfg.name, w.dueAt);
+  }
+
+  /** What the orchestrator does at a heartbeat: nothing unless work is open. */
   private checkIn(w: Worker) {
-    if (Date.now() - w.idleSince < this.cfg.checkInMs || this.store.hasUnread(w.cfg.name)) return;
-    w.idleSince = Date.now();
     if (this.store.tasks().some((t) => t.status !== 'done' && t.status !== 'failed'))
       notify(this.cfg, this.store, 'Check-in: tasks are still open. Look at status and unblock anything that is stuck.');
   }

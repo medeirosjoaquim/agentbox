@@ -68,6 +68,9 @@ pull request and on every push to `main`.
 - If a turn fails, its messages go back to unread and its task is retried up to `maxAttempts`.
 - A new task gets a new session and branch. Later turns on that task reuse both.
 - Every finished task has a `task/<id>` branch in the mirror, even when it made no commit.
+- Each agent's next heartbeat is due at a time kept in `heartbeats`. One fires once however many intervals were
+  missed, after a restart or a jump of the clock forward; a clock that jumps back brings a distant one nearer.
+  Only the orchestrator's heartbeat is a turn (#67).
 - A `done` with uncommitted changes in the working tree is refused once. The next `done` goes through and tells the human and the orchestrator.
 
 ## Common changes
