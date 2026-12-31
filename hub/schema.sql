@@ -264,7 +264,8 @@ CREATE INDEX IF NOT EXISTS event_log_run ON event_log (run, seq);
 CREATE TABLE IF NOT EXISTS turns (
   id INTEGER PRIMARY KEY,
   agent TEXT NOT NULL,
-  started_at INTEGER NOT NULL DEFAULT (unixepoch())
+  started_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  counted INTEGER NOT NULL DEFAULT 1 -- 0: a repeat of the previous turn's error, a retry rather than work (#339)
 );
 
 -- Alarms and recurring schedules an agent sets for itself with the `clock` tool. `at` is the next due time in ms;

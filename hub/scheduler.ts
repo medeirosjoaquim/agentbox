@@ -21,7 +21,7 @@ import type { Tokens } from './tokens.ts';
 import { nextCron, parseCron } from './cron.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
-type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number;
+type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number; /** Consecutive turns that failed with the same error (#339); 0 after a turn that did not. */ sameError: number; turnTask?: number;
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
     lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** The event that wakes an idle agent on its next tick (#314). */ wake?: HubEvent; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; /** Under turn_boundary and pull: the last message id before the prompt started; inbox in the turn reads nothing newer (#319). */ mailCutoff?: number; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
 
@@ -185,7 +185,7 @@ export class Scheduler {
     this.store.registerAgent(a.name);
     this.workers.push({
       cfg: a, token: this.tokens.of(a.name), acp: null, busy: false, idleSince: Date.now(), retryAt: 0, limited: false, output: '', lastError: null, mail: [],
-      lastActivity: 0, turnStarted: 0, prompting: false, stalled: false, claimableSeen: -1, lastTask: null, lastTool: null, up: a.runner === 'msb', // just created, or left running by an earlier run
+      lastActivity: 0, turnStarted: 0, prompting: false, stalled: false, sameError: 0, claimableSeen: -1, lastTask: null, lastTool: null, up: a.runner === 'msb', // just created, or left running by an earlier run
       dueAt: 0, heartbeatDue: nextHeartbeat(a, this.now()) ?? undefined, heartbeats: 0, // in memory: the store keeps only the orchestrator's
       paused: this.store.isPaused(a.name),
     });
@@ -289,7 +289,7 @@ export class Scheduler {
       const loop = this.store.replyStop(w.cfg.name);
       return {
         name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role, profile: w.cfg.profile ?? null,
-        state: w.paused || w.draining ? this.state(w) : w.unmade ? 'waiting for its VM' : loop ? `stopped (reply loop with ${loop.with})` : w.runPaused ? 'paused (run limit)' : w.limited ? 'paused (hourly limit)'
+        state: w.paused || w.draining ? this.state(w) : w.unmade ? 'waiting for its VM' : loop ? `stopped (reply loop with ${loop.with})` : w.runPaused ? 'paused (run limit)' : (w.limited || this.overBudget(w.cfg.name)) ? 'paused (hourly limit)'
           : w.prompting ? (this.quietFor(w) >= this.cfg.stallMs ? 'suspect' : 'active') : w.busy ? 'active'
           : this.store.currentTask(w.cfg.name)?.status === 'waiting' ? 'waiting' : w.acp ? 'idle' : 'sleeping VM',
         quiet_ms: w.prompting ? this.quietFor(w) : null,
@@ -577,7 +577,7 @@ export class Scheduler {
       const paused = budget.paused_reason;
       if (paused) { w.runPaused = true; this.tellRunPaused(paused); this.maybeSleep(w); continue; }
       // Over its hourly limit is decided, and said, by nextJob: it takes nothing from the run.
-      const over = this.store.turnsLastHour(w.cfg.name) >= this.cfg.maxTurnsPerHour;
+      const over = this.store.countedTurnsLastHour(w.cfg.name) >= this.limit(w);
       if (!over && !this.hasWork(w)) {
         // A manual wake from the operator runs one heartbeat turn now, even while the heartbeat is paused or disabled.
         const wake = this.wakeDue(w);
@@ -708,7 +708,7 @@ export class Scheduler {
     const why = ctl?.state === 'disabled' ? 'disabled'
       : ctl?.state === 'paused' ? `paused until ${zoneTime(ctl.paused_until!, w.cfg.heartbeat?.timezone).text}`
       : w.unmade ? 'waiting for its VM'
-      : this.store.turnsLastHour(name) >= this.cfg.maxTurnsPerHour ? 'paused (hourly limit)'
+      : this.overBudget(name) ? 'paused (hourly limit)'
       : task?.status === 'waiting' && task.waiting_on === 'human' ? 'waiting on the human'
       : budget > 0 && w.heartbeats >= budget ? 'run budget spent' : null;
     // Missed ticks come back as one: the next due time counts from now, and one due time stands for all of them.
@@ -835,7 +835,7 @@ export class Scheduler {
     }
     if (now < scheduled) return null; // not due yet
     // Due. Respect the same gates a task turn does: hourly budget, unread mail (a human waits), and the pause.
-    if (this.store.turnsLastHour(w.cfg.name) >= this.cfg.maxTurnsPerHour) return null;
+    if (this.store.countedTurnsLastHour(w.cfg.name) >= this.limit(w)) return null;
     if (this.store.hasUnread(w.cfg.name)) return null;
     const due = nextHeartbeat(w.cfg, now)!; // the next interval from now: coalesces missed ticks into this one turn
     const turn = this.store.recordTurn(w.cfg.name);
@@ -861,7 +861,7 @@ export class Scheduler {
 
   private nextJob(w: Worker): Job | null {
     const { name, role } = w.cfg;
-    const over = this.store.turnsLastHour(name) >= this.cfg.maxTurnsPerHour;
+    const over = this.store.countedTurnsLastHour(name) >= this.limit(w);
     if (over !== w.limited) { w.limited = over; this.log(w, over ? 'hourly turn limit reached, pausing' : 'resuming'); this.store.event('decision', name, over ? 'paused: hourly turn limit' : 'resumed'); }
     if (over) { this.tellPaused(w); return null; }
 
@@ -958,12 +958,22 @@ export class Scheduler {
   private tellPaused(w: Worker) {
     const { name, orchestrator } = w.cfg;
     if (!orchestrator || Date.now() - (w.toldPausedAt ?? 0) < 3_600_000 || !this.store.hasUnread(name)) return;
-    const free = this.store.turnFreeAt(name, this.cfg.maxTurnsPerHour);
+    const free = this.store.turnFreeAt(name, this.limit(w));
     if (free === undefined) return; // a turn just aged out
     w.toldPausedAt = Date.now();
     const at = new Date(free * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
     this.store.send({ from: 'hub', to: 'human', taskId: null,
-      body: `${name} reached its limit of ${this.cfg.maxTurnsPerHour} turns per hour and is paused. It resumes about ${at}; messages to it wait until then.` });
+      body: `${name} reached its limit of ${this.limit(w)} turns per hour and is paused. It resumes about ${at}; messages to it wait until then. `
+        + `To let it go on sooner, raise ${w.cfg.orchestrator ? 'orchestratorMaxTurnsPerHour' : 'maxTurnsPerHour'} in the config and restart the hub.` });
+  }
+
+  /** An agent's hourly turn budget: the orchestrator has its own, higher one. */
+  private limit(w: Worker): number {
+    return w.cfg.orchestrator ? this.cfg.orchestratorMaxTurnsPerHour : this.cfg.maxTurnsPerHour;
+  }
+  private overBudget(name: string): boolean {
+    const w = this.workers.find((x) => x.cfg.name === name);
+    return !!w && this.store.countedTurnsLastHour(name) >= this.limit(w);
   }
 
   /** The operator-authored profile of the worker's agent, in every prompt kind that addresses a task, or ''. */
@@ -1007,6 +1017,7 @@ export class Scheduler {
   private async turn(w: Worker, job: Job) {
     if (job.task) w.lastTask = job.task.id;
     w.turnId = job.turn ?? this.store.recordTurn(w.cfg.name);
+    w.turnTask = job.task?.id; // a task turn is bounded by its attempts; the error budget (#339) is for the others
     this.store.event('turn', w.cfg.name, `turn started: ${job.task ? `task ${job.task.id}` : job.mail ? 'new messages' : 'no task'}`, job.task?.id ?? null);
     const { acp, started } = await this.connect(w, job.task);
     w.output = '';
@@ -1051,6 +1062,8 @@ export class Scheduler {
     if (w.cfg.durable) this.store.endRequest(w.cfg.name);
     this.log(w, `turn ended (${reason}) ${tail(oneLine(w.output), 300)}`);
     w.lastError = null;
+    w.sameError = 0;
+    w.sameError = 0;
     if (w.cfg.orchestrator) this.answerHuman(w, before);
     // The turn ended on its own, so the mail it delivered was acted on: it is read for good. Only a failed turn
     // puts its mail back (the handler above); without this, a mail turn with no task kept its claims open for ever.
@@ -1091,12 +1104,32 @@ export class Scheduler {
   }
 
   private onError(w: Worker, e: Error) {
-    if (!w.cancelled) {
-      this.log(w, `error: ${e.message}`);
-      w.lastError = e.message.slice(0, 500);
+    if (w.cancelled) return this.retryLater(w, 10 * this.cfg.tickMs);
+    // A task turn is retried under the task's own attempts, as before. It is the taskless turns, the orchestrator's
+    // mail and heartbeat turns, that looped on one failing step and ate the hourly budget.
+    if (w.turnTask !== undefined) return this.retryLater(w, 10 * this.cfg.tickMs);
+    // The same error as the turn before (#339): a retry, not work. It is not counted against the hourly budget, it backs
+    // off, and after maxErrorRetries the agent is paused and the human told once, with the command to resume it.
+    const same = w.lastError === e.message.slice(0, 500);
+    w.sameError = same ? w.sameError + 1 : 1;
+    w.lastError = e.message.slice(0, 500);
+    this.log(w, `error: ${e.message}`);
+    if (w.sameError > this.cfg.maxErrorRetries) {
+      this.store.event('turn', w.cfg.name, `turn failed ${w.sameError} times with the same error: ${e.message}`);
+      this.store.setPaused(w.cfg.name);
+      w.paused = true;
+      this.store.send({ from: 'hub', to: 'human', taskId: null,
+        body: `${w.cfg.name} failed ${w.sameError} turns in a row with the same error and is paused: ${w.lastError}\nFix the cause, then: npm run cli -- resume ${w.cfg.name}` });
+      return this.retryLater(w, 0, w.turnId);
     }
-    w.retryAt = this.now() + 10 * this.cfg.tickMs;
-    this.store.event('turn', w.cfg.name, `turn failed: ${e.message}`);
+    return this.retryLater(w, Math.min(10 * this.cfg.tickMs * 2 ** (w.sameError - 1), 5 * 60_000), w.sameError > 1 ? w.turnId : undefined); // the first failure of an error is work; only its repeats give their turn back
+  }
+
+  /** Try again after `ms`; a turn that only repeated an error gives its row back, so it does not pause the agent for the hour. */
+  private retryLater(w: Worker, ms: number, turn?: number) {
+    if (turn !== undefined) this.store.unrecordTurn(turn);
+    w.retryAt = this.now() + ms;
+    this.store.event('turn', w.cfg.name, `turn failed: ${w.lastError ?? 'cancelled'}`);
     // An open task is retried by nextJob, which counts the attempt.
     // A removed agent's VM is being deleted, so there is nothing to stop.
     if (this.workers.includes(w)) return this.halt(w);

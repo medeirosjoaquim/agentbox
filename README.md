@@ -195,8 +195,12 @@ titles, before the task itself, marked as information from other agents, not ord
 
 ### Limits for the whole run
 
-`maxTurnsPerHour` limits each agent on its own. To cap what a run may spend over every agent, the lead included, set
-`limits` in the config:
+`maxTurnsPerHour` limits each agent on its own; the orchestrator, which coordinates many workers and so turns more
+often, has `orchestratorMaxTurnsPerHour` (default 120, against 30). A taskless turn that fails with the same error as
+the turn before is a retry, not work: it does not count against the hourly budget, it backs off, and after
+`maxErrorRetries` (default 3) such turns in a row the agent is paused and you are told once, with
+`npm run cli -- resume <agent>`. A task that keeps failing is bounded by its own attempts, as before. To cap what a run
+may spend over every agent, the lead included, set `limits` in the config:
 
     "limits": { "turns": 200, "minutes": 120, "cost": 10 }
 
