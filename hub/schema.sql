@@ -185,6 +185,14 @@ CREATE TABLE IF NOT EXISTS agents (
   last_progress TEXT -- "<source>: <text>", bounded, from the agent's last event
 );
 
+-- A provider's cool-off per agent (#394, kept across restarts by #461): no turn runs until `until` (ms) has passed.
+CREATE TABLE IF NOT EXISTS agent_quota (
+  agent TEXT PRIMARY KEY,
+  fault TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  until INTEGER NOT NULL
+);
+
 -- A notification still to send, committed together with the change that caused it. Sent once at the next start (#58).
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY,

@@ -693,6 +693,15 @@ export class Store {
       return this.task(id);
     });
   }
+  /** A provider's cool-off (#394), kept so a restart does not forget it and tell the human again (#461). */
+  setQuota(agent: string, fault: 'over quota' | 'sign-in error', provider: string, until: number) {
+    this.run('INSERT INTO agent_quota (agent, fault, provider, until) VALUES (?, ?, ?, ?) ON CONFLICT(agent) DO UPDATE SET fault = excluded.fault, provider = excluded.provider, until = excluded.until', agent, fault, provider, until);
+  }
+  clearQuota(agent: string) { this.run('DELETE FROM agent_quota WHERE agent = ?', agent); }
+  quotaOf(agent: string): { fault: 'over quota' | 'sign-in error'; provider: string; until: number } | null {
+    return this.get<{ fault: 'over quota' | 'sign-in error'; provider: string; until: number }>('SELECT fault, provider, until FROM agent_quota WHERE agent = ?', agent) ?? null;
+  }
+
   /** Work `agent` re-offered that is still waiting (#394: its harness was over quota and is back): `claim` may give it to the agent again. */
   takeBack(agent: string) {
     this.run("UPDATE tasks SET reoffered_from = NULL WHERE status = 'ready' AND reoffered_from = ? AND owner IS NULL", agent);
