@@ -1,9 +1,13 @@
 {
-  "name": "agentbox-hub",
+  "name": "agentbox",
   "private": true,
   "type": "module",
   "engines": {
     "node": ">=22.18"
+  },
+  "bin": {
+    "agentbox": "./bin/agentbox",
+    "ab": "./bin/agentbox"
   },
   "scripts": {
     "start": "node hub/main.ts",

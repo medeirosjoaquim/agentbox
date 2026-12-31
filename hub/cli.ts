@@ -28,50 +28,63 @@ import { Meter, usd } from './metering.ts';
 import { Store, prLabel, type WorkerState } from './store.ts';
 
 const USAGE = `usage:
+  agentbox <command> [options]
+
+RUN
+  live --goal <text> --agents <harness[:model[=n]],...> [--kit team|chat|review] [--budget-usd X] [--seconds Y]
+         [--stop-when-idle] [--runs-root DIR] [--port N]
+                                         one call, one run: a directory with a hub in it, the agents of the kit, the goal as the first task
+  add <role> <title> <spec> [dep,dep] [--agent name]   queue a task, for one agent only with --agent
+  spawn <harness> <role> [--wait]       create an agent from a harness; --wait until it is ready
+  build                                 build the VM template
+  up [agent...]                         create missing VMs
+  rm <agent...>                         delete VMs and any work not collected by the hub
+
+TALK
   chat                                  talk to the orchestrator
   ask <text>                            send it one message; replies go to your inbox
   ask --reply <id> <text>              answer its message <id>; only this resumes an agent waiting for you
+  send <agent> [--reply <id>] <text>   message an agent; --reply answers its message <id>
 
+SEE STATE
+  status                                list tasks, with what each one cost and why one is not running
+  board                                 one read: unowned, claimed and stalled tasks, findings, notes, decisions
+  agents                                the agents of the running hub: state, task, unread mail
+  report [run|latest|all] [--out DIR] [--live [--for MS]]
+                                         the run report from the event log: agents, task timeline, who talked to whom,
+                                         claims, stalls, cost and the rubric; --out writes report.md and report.html there,
+                                         --live prints it, then streams new events until Ctrl-C (or --for)
+  timeline [run]                        what happened, in order: the newest run, or one by its id
+  inspect [--after-seq n] [--limit k] [--wait-idle]   the append-only event log after a sequence number; next: is the cursor
+  replay <run> --to-seq <n>              the board as it was at a sequence number
+  runs                                  every goal run: current step, blockers, next action
+  run <id>                              one run in full
+  profiles                              the profiles an agent can be given: id, name, mission
+
+BUDGET
+  budget                                the budget of the run: turns and time used against the limits, cost, and whether it is paused
+  budget resume                            let a run paused at a limit go on
+  budget limits [--turns N] [--minutes N] [--cost X]   raise or lower the limits; what you leave out stays
+  budget new                               end this run; the next turn opens one with a fresh budget
+
+MAINTAIN
   login [provider...]      sign in and store the token or key; shows a menu without a name
   login status                          which providers are recorded as stored, or signed in with Pi
   secret set <name>                     store or replace a key (asks for it, or reads stdin)
   secret rm <name>                      delete a stored key
   secret ls                             which agents use which key
-  build                                 build the VM template
-  up [agent...]                         create missing VMs
-  rm <agent...>                         delete VMs and any work not collected by the hub
-
-  spawn <harness> <role> [--wait]       create an agent from a harness; --wait until it is ready
-  agents                                the agents of the running hub: state, task, unread mail
   pause <agent> [--now]                 no new turns; --now cuts off a running turn. Mail waits
   resume <agent>                        let a paused agent work again; its mail is delivered
   drain <agent>                         let it finish its turn, then pause it
   remove <agent>                        delete a spawned agent and its VM, when it is idle
-  send <agent> <text>                   message an agent; it reads this before its next step
   cancel <id> <reason>                  stop an open task; what was committed is kept
   claim <agent> [--label x] [--lane n]   claim a task for an agent, as its task_claim does
-  live --goal <text> --agents <harness[:model[=n]],...> [--kit team|chat|review] [--budget-usd X] [--seconds Y]
-         [--stop-when-idle] [--runs-root DIR] [--port N]
-                                         one call, one run: a directory with a hub in it, the agents of the kit, the goal as the first task
   monitor add <source> <repo> [--branch b] [--tag-pattern p] [--interval-ms n]
                                          an event source the hub polls: github-release, github-check, fake-ci
   monitor list | rm <id>
   rule add <event> task <role> <title> <spec> | rule add <event> wake|unblock <agent>
                                          what source.release, source.ci-red or source.ci-green does
   rule list | rm <id>
-
-  add <role> <title> <spec> [dep,dep] [--agent name]   queue a task, for one agent only with --agent
-  status                                list tasks, with what each one cost and why one is not running
-  board                                 one read: unowned, claimed and stalled tasks, findings, notes, decisions
-  report [run|latest|all] [--out DIR] [--live [--for MS]]
-                                         the run report from the event log: agents, task timeline, who talked to whom,
-                                         claims, stalls, cost and the rubric; --out writes report.md and report.html there,
-                                         --live prints it, then streams new events until Ctrl-C (or --for)
-  profiles                              the profiles an agent can be given: id, name, mission
-
-  timeline [run]                        what happened, in order: the newest run, or one by its id
-  inspect [--after-seq n] [--limit k] [--wait-idle]   the append-only event log after a sequence number; next: is the cursor
-  replay <run> --to-seq <n>              the board as it was at a sequence number
   heartbeat <agent> disable             no scheduled heartbeat turns for the agent
   heartbeat <agent> enable              scheduled heartbeat turns again
   heartbeat <agent> pause <minutes>     none until then; it resumes on its own
@@ -84,7 +97,6 @@ const USAGE = `usage:
   findings <task_id>                    active findings for a task
   finding promote <task_id> <topic> <body>  promote an observation into a finding
   finding search [--all] [--task <id>] [text]  findings, archived ones only with --all; the retention policy is shown
-  send <agent> [--reply <id>] <text>   message an agent; --reply answers its message <id>
   mcp                                   how to connect your own MCP client
   team charter <name> [text]             the team's charter note, set or shown
   team members <name> [agent ...]        the team's members, listed or set (role 'lead' with --lead <agent>)
@@ -98,8 +110,6 @@ const USAGE = `usage:
   budget limits [--turns N] [--minutes N] [--cost X]   raise or lower the limits; what you leave out stays
   budget new                               end this run; the next turn opens one with a fresh budget
   retry <id>                            requeue a failed task
-  runs                                  every goal run: current step, blockers, next action
-  run <id>                              one run in full
   run decide <id> <answer>              answer the step that waits for you
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
   run cancel <id>                       stop a run

@@ -1372,21 +1372,21 @@ export class Store {
 
   addTeamMember(team: string, member: string, role: 'lead' | 'member' = 'member'): void {
     this.run(
-      'INSERT INTO team_members (team, member, role, joined_at) VALUES (?, ?, ?, unixepoch()) ' +
+      'INSERT INTO team_roster_407 (team, member, role, joined_at) VALUES (?, ?, ?, unixepoch()) ' +
       'ON CONFLICT(team, member) DO UPDATE SET role = ?',
       team, member, role, role);
   }
 
   removeTeamMember(team: string, member: string): void {
-    this.run('DELETE FROM team_members WHERE team = ? AND member = ?', team, member);
+    this.run('DELETE FROM team_roster_407 WHERE team = ? AND member = ?', team, member);
   }
 
   getTeamMembers(team: string): { member: string; role: string }[] {
-    return this.all<{ member: string; role: string }>('SELECT member, role FROM team_members WHERE team = ?', team);
+    return this.all<{ member: string; role: string }>('SELECT member, role FROM team_roster_407 WHERE team = ?', team);
   }
   /** The teams an agent is a member of, oldest membership first (#407). */
   teamsOf(member: string): string[] {
-    return this.all<{ team: string }>('SELECT team FROM team_members WHERE member = ? ORDER BY joined_at', member).map((r) => r.team);
+    return this.all<{ team: string }>('SELECT team FROM team_roster_407 WHERE member = ? ORDER BY joined_at', member).map((r) => r.team);
   }
 
   /** The newest veto that applies to a team: one naming that team, or one naming no team (every team). */
@@ -1423,7 +1423,7 @@ export class Store {
     this.run(`UPDATE decisions SET ${field} = ? WHERE id = ?`, JSON.stringify(tally), id);
   }
 
-  getDecision(id: number): { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null; accepted_by: string | null; rejected_by: string | null; applied_at: number | null; outcome: string | null; created_at: number } | null {
+  getDecision(id: number): Decision | null {
     return this.get<Decision>('SELECT * FROM decisions WHERE id = ?', id) ?? null;
   }
   /** Every decision, oldest first; one team's decisions with `team`. */
@@ -1468,8 +1468,37 @@ export class Store {
 
   getVetoes(team?: string): { id: number; by: string; team: string | null; reason: string | null }[] {
     if (team) {
-      return this.all('SELECT * FROM vetoes WHERE team = ? OR team IS NULL', team);
+      return this.all('SELECT * FROM vetoes WHERE team = ? OR team IS NULL ORDER BY id', team);
     }
-    return this.all('SELECT * FROM vetoes');
+    return this.all('SELECT * FROM vetoes ORDER BY id');
+  }
+
+  // --- teams ---
+  createTeam(name: string, aim: string, charter: string | null, lead: string | null): number {
+    return Number(this.run('INSERT INTO teams (name, aim, charter, lead) VALUES (?, ?, ?, ?)', name, aim, charter, lead).lastInsertRowid);
+  }
+  team(id: number) { return this.get<{ id: number; name: string; aim: string; charter: string | null; lead: string | null; formed_at: number; dissolved_at: number | null }>('SELECT * FROM teams WHERE id = ?', id); }
+  teamByName(name: string) { return this.get<{ id: number; name: string; aim: string; charter: string | null; lead: string | null; formed_at: number; dissolved_at: number | null }>('SELECT * FROM teams WHERE name = ?', name); }
+  joinTeam(teamId: number, agent: string, role: string): void {
+    this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', teamId, agent, role, Date.now());
+  }
+  teamMembers(teamId: number): Array<{ agent: string; role: string; joined_at: number }> {
+    return this.all<{ agent: string; role: string; joined_at: number }>('SELECT agent, role, joined_at FROM team_members WHERE team_id = ?', teamId);
+  }
+  createTeamCall(teamId: number, caller: string, aim: string, rolesNeeded: string[]): number {
+    return Number(this.run('INSERT INTO team_calls (team_id, caller, aim, roles_needed) VALUES (?, ?, ?, ?)',
+      teamId, caller, aim, JSON.stringify(rolesNeeded)).lastInsertRowid);
+  }
+  teamCall(id: number) {
+    return this.get<{ id: number; team_id: number; caller: string; aim: string; roles_needed: string; status: string; created_at: number; closed_at: number | null }>('SELECT * FROM team_calls WHERE id = ?', id);
+  }
+  closeTeamCall(id: number, status: 'filled' | 'withdrawn' | 'expired'): void {
+    this.run('UPDATE team_calls SET status = ?, closed_at = ? WHERE id = ?', status, Date.now(), id);
+  }
+  openTeamCalls(): Array<{ id: number; team_id: number; caller: string; aim: string; roles_needed: string; created_at: number }> {
+    return this.all<{ id: number; team_id: number; caller: string; aim: string; roles_needed: string; created_at: number }>('SELECT * FROM team_calls WHERE status = ? ORDER BY created_at', 'open');
+  }
+  dissolveTeam(id: number): void {
+    this.run('UPDATE teams SET dissolved_at = ? WHERE id = ?', Date.now(), id);
   }
 }
