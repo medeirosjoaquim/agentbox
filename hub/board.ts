@@ -4,6 +4,7 @@
 // and says so), the agent tool and the human's MCP client show the same text.
 import type { Store, Task, WorkerState } from './store.ts';
 import { describeCoordination } from './coordination.ts';
+import { prLabel } from './store.ts';
 
 export type BoardOptions = {
   /** A claim older than this, with the task still open, is stalled. The hub's turnTimeoutMs. */
@@ -18,6 +19,8 @@ export type BoardOptions = {
   communication?: { agents: { name: string; mode: string }[]; runs: { id: number; goal: string; topology: string }[] };
   /** #398: when given, a human wait the scheduler nudged is listed as stalled, whatever the claim limit (the nudge event, read from the log, is what counts). */
   humanNudgeMs?: number;
+  /** #481: the one-line diff summary of each finished task (files, +/−), from the mirror. Omitted: no diff shown. */
+  diffs?: Map<number, string>;
 };
 /** How a delivery mode is named on the board: the task's coordination block wins over the profile; none means mail as before. */
 export const DELIVERY_TEXT: Record<string, string> = { midturn: 'midturn', turn_boundary: 'turn_boundary', pull: 'pull' };
@@ -106,6 +109,19 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
   const findings = store.activeFindings();
   const notes = store.noteTitles(opts.notes);
   const decisions = store.decisions();
+  // #481: the three most recent finished tasks, each with title, agent, outcome, PR link, diff summary and link to the task.
+  const taskById = new Map(store.tasks().map((t) => [t.id, t]));
+  const lastResults = store.lastOutcomes(3).map((o) => {
+    const t = taskById.get(o.task_id);
+    const pr = store.prOf(o.task_id);
+    const diff = opts.diffs?.get(o.task_id);
+    return {
+      id: o.task_id, title: t?.title ?? `task ${o.task_id}`,
+      agent: t?.owner ?? t?.created_by ?? '?', outcome: o.outcome ?? 'done',
+      pr: pr?.url ? prLabel(pr.url) : pr?.branch ? `branch ${pr.branch}` : null,
+      diff: diff ?? null,
+    };
+  });
   // Who is woken by events (#314) and who reads on their next turn.
   const subs = store.eventSubs();
   const named = [...new Set([...workers.map((w) => w.name), ...subs.keys()])].sort();
@@ -144,6 +160,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       section('FINDINGS', findings.map((f) => `#${f.id} by ${f.author}${f.task_id ? ` (task ${f.task_id})` : ''}: ${f.topic}`)),
       section('NOTES', notes.map((n) => `#${n.id} by ${n.author}: ${n.title}`)),
       section('DECISIONS', decisions.map((d) => `${when(d.at)} ${d.by}: ${d.text}`)),
+      section('LAST RESULTS', lastResults.map((r) => `#${r.id} "${r.title}": ${r.agent}, ${r.outcome}${r.pr ? `, ${r.pr}` : ''}${r.diff ? ` — ${r.diff}` : ''}. Full diff: task ${r.id}.`)),
       ...(opts.communication ? [section('COMMUNICATION', [
         ...opts.communication.agents.map((a) => `${a.name}: delivery ${a.mode}`),
         ...opts.communication.runs.map((r) => `run ${r.id} "${r.goal}": topology ${r.topology}`),
