@@ -1469,7 +1469,7 @@ test('an idle agent can send only so many messages per hour; the human still can
   assert.ok(!(await send(lead, 'coder', 'a reply')).isError); // each sender is counted on its own
   // The human sends through the real path (the CLI), and is never counted against the taskless cap.
   const cfgFile = join(mkdtempSync(join(tmpdir(), 'hub-human-')), 'hub.config.json');
-  writeFileSync(cfgFile, JSON.stringify({ db: cfg.db, agents: [agent('coder')] }));
+  writeFileSync(cfgFile, JSON.stringify({ port: await freePort(), db: cfg.db, agents: [agent('coder')] })); // no hub there: the CLI writes the database itself, as when the hub is down
   const cliSend = spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'send', 'coder', 'human can still send'],
     { env: { ...process.env, HUB_CONFIG: cfgFile }, encoding: 'utf8' });
   assert.equal(cliSend.status, 0, cliSend.stderr);
@@ -4571,8 +4571,8 @@ test('the board and the activity feed are MCP Apps on the human client: same dat
 test('the human answers by message id from the CLI and the MCP client; without it the wait stays and the hint says how', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'reply-cli-'));
   const file = join(dir, 'c.json');
-  writeFileSync(file, JSON.stringify({ ...led, db: 'hub.db', agents: [agent('coder')] }));
   const { store } = await hub({ db: join(dir, 'hub.db'), agents: [agent('coder')] });
+  writeFileSync(file, JSON.stringify({ ...led, port: await freePort(), db: 'hub.db', agents: [agent('coder')] })); // no hub there: the CLI writes the database itself, as when the hub is down
   const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args], {
     env: { ...process.env, HUB_CONFIG: file }, encoding: 'utf8', cwd: dir });
   const a = store.createTask({ title: 'x', spec: 'WAIT-INBOX', role: 'coder', createdBy: 'human' });
