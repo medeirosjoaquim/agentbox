@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { proxyEnv } from './llm.ts';
 import { mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -56,10 +57,10 @@ export async function inAgent(a: AgentConfig, script: string, signal?: AbortSign
   return (await run(cmd!, args, { timeout: 120_000, signal })).stdout.trim();
 }
 
-export function launchSpec(a: AgentConfig, port: number, token: string): { argv: string[]; env: Record<string, string>; stdin?: string } {
+export function launchSpec(a: AgentConfig, port: number, token: string, proxy: Record<string, string> = {}): { argv: string[]; env: Record<string, string>; stdin?: string } {
   const command = a.command ?? KINDS[a.kind]!.acp;
   // The hub's own variables come last, so an agent's `env` cannot replace them.
-  if (a.runner === 'local') return { argv: command, env: { ...a.env, HUB_URL: hubUrl(a, port), HUB_TOKEN: token } };
+  if (a.runner === 'local') return { argv: command, env: { ...a.env, HUB_URL: hubUrl(a, port), HUB_TOKEN: token, ...proxy } };
   // The token goes in as the first line of stdin, because `msb exec -e` would show it in the host's process list.
   const wrapper = 'IFS= read -r HUB_TOKEN; export HUB_TOKEN; exec "$@"';
   return {
@@ -70,13 +71,14 @@ export function launchSpec(a: AgentConfig, port: number, token: string): { argv:
 }
 
 /** Arguments for `msb create`. Nothing is reachable except DNS, the hub and the listed hosts. */
-export function createArgs(a: AgentConfig, cfg: HubConfig, secretConfPath: string, creation?: string): string[] {
+export function createArgs(a: AgentConfig, cfg: HubConfig, secretConfPath: string, creation?: string, proxy: Record<string, string> = {}): string[] {
   const secretHosts = Object.values(a.secrets).flatMap((s) => s.hosts);
   const hosts = new Set([...cfg.vm.allow, ...a.allow, ...secretHosts]);
   const env = {
     HUB_URL: hubUrl(a, cfg.port),
     NODE_EXTRA_CA_CERTS: '/.msb/tls/ca.pem', // Node does not read the system CA store
     ...(a.model ? { AGENT_MODEL: a.model } : {}),
+    ...proxy, // the metering proxy's variables: after the agent's own env, which cannot replace them
     ...a.env,
   };
   return [
@@ -132,7 +134,7 @@ export async function createVm(a: AgentConfig, cfg: HubConfig, store: Store, sig
     // Recorded first and cleared after setup, so a hub that dies in between leaves a trace.
     const other = store.startCreation(a.name, id, alive);
     if (other) throw new Error(beingCreated(a.name, other));
-    await msb(createArgs(a, cfg, conf, id), cfg.vmCreateTimeoutMs, signal);
+    await msb(createArgs(a, cfg, conf, id, proxyEnv(a, cfg, store.proxyKey(a.name))), cfg.vmCreateTimeoutMs, signal);
     const setup = KINDS[a.kind]?.setup;
     if (setup && !a.command) await inAgent(a, setup, signal);
     store.endCreation(a.name, id);
