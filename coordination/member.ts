@@ -374,8 +374,8 @@ export class Member extends DurableObject<Env> {
 
   private async getActiveTurn(): Promise<TurnState | null> {
     const stored = await this.env.DB
-      .prepare('SELECT state FROM turns WHERE status = ? LIMIT 1')
-      .bind('running')
+      .prepare('SELECT state FROM turns WHERE status = ? AND memberId = ? LIMIT 1')
+      .bind('running', this.state!.name)
       .first<{ state: string }>();
     
     if (!stored) {
