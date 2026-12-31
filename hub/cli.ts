@@ -126,7 +126,7 @@ const store = new Store(cfg.db);
 restoreSpawned(cfg, store);
 const lead = cfg.agents.find((a) => a.orchestrator)?.name;
 const [cmd, ...args] = process.argv.slice(2);
-const die = (msg: string): never => { console.error(msg); process.exit(1); };
+function die(msg: string): never { console.error(msg); process.exit(1); }
 
 process.on('uncaughtException', (e: Error & { stderr?: string }) => die(e.stderr?.trim() || e.message));
 
