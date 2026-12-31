@@ -7,13 +7,20 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CAN, solutionFor } from './solver.ts';
-import { EVAL_ROOT, allTasks } from './harness.ts';
+import { EVAL_ROOT, allTasks, splitSolvable } from './harness.ts';
 
 const tasks = allTasks();
 
 test('every eval task has a scripted solution, and the solver names exactly those', () => {
   assert.deepEqual([...CAN].sort(), [...tasks].sort());
   for (const t of tasks) assert.ok(solutionFor(t), `${t} has no solution`);
+});
+
+test('a solver run is given only the tasks the solver can do; the others are named as skipped', () => {
+  assert.deepEqual(splitSolvable(['sum-file', 'fizzbuzz'], null), { runnable: ['sum-file', 'fizzbuzz'], skipped: [] }); // a real harness: everything
+  assert.deepEqual(splitSolvable(['sum-file', 'fizzbuzz'], CAN), { runnable: ['sum-file', 'fizzbuzz'], skipped: [] }); // today: nothing to skip
+  assert.deepEqual(splitSolvable(['sum-file', 'not-scripted', 'fizzbuzz'], ['sum-file']), { runnable: ['sum-file'], skipped: ['not-scripted', 'fizzbuzz'] }); // a task added without a solution
+  assert.deepEqual(splitSolvable(['not-scripted'], []), { runnable: [], skipped: ['not-scripted'] }); // nothing it can do: an empty run, not a hang
 });
 
 for (const name of tasks) {
