@@ -12,10 +12,10 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { agentFromHarness, parseConfig, budgetLimits, profileHash } from '../hub/config.ts';
+import { agentFromHarness, parseConfig, budgetLimits, profileHash, routingFor, routingOf } from '../hub/config.ts';
 import { nextCron, parseAt, parseCron, parseDuration } from '../hub/cron.ts';
 import { runLoginLive, skippedLogin } from './login-live.ts';
-import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
+import { heartbeatStatus, leadRules, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
 import { buildImage } from '../hub/image.ts';
@@ -615,3 +615,40 @@ test('teams: create, join, leave (auto-dissolve), dissolve, events, and restart 
 });
 
 finishFile();
+
+// --- Routing: claim for a team of three or more, push below that, as a config default (#453) ---
+test('routing: auto lets a team of three or more claim for itself and hands work to a team of two; an agent or the config can say otherwise', async () => {
+  const firstTurns = (store: Store, name: string) => store.allEvents().filter((e) => e.kind === 'turn' && e.agent === name).map((e) => e.summary);
+  /** A task for the coders; what the first coder's turns looked like until the task was done. */
+  const run = async (overrides: object) => {
+    const { cfg, store } = await hub(overrides);
+    const a = store.createTask({ title: 'x', spec: 'RULESCHECK', role: 'coder', createdBy: 'human' });
+    await until(() => store.task(a)!.status === 'done');
+    const w = cfg.agents.find((x) => x.name === store.task(a)!.owner!)!;
+    return { cfg, store, turns: firstTurns(store, w.name) };
+  };
+
+  // Three agents: the first turn is the idle turn, in which the agent claims for itself; no lead mail hands it out.
+  const three = await run({ agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  assert.equal(routingOf(three.cfg), 'claim');
+  assert.match(three.turns[0]!, /^turn started: no task$/); // claimed inside that turn, with task_claim
+  // Two agents: the hub gives the idle agent the task itself, so its first turn is the task.
+  const two = await run({ agents: [agent('coder'), agent('reviewer')] });
+  assert.equal(routingOf(two.cfg), 'push');
+  assert.match(two.turns[0]!, /^turn started: task 1$/);
+  // The config says push for three; one agent says claim for two. An agent's own word wins over the hub's.
+  const pushed = await run({ agents: [agent('coder'), agent('reviewer'), agent('planner')], coordination: { routing: 'push' } });
+  assert.equal(routingOf(pushed.cfg), 'push');
+  assert.match(pushed.turns[0]!, /^turn started: task 1$/);
+  const own = await run({ agents: [agent('coder', { routing: 'claim' }), agent('reviewer')] });
+  assert.equal(routingOf(own.cfg), 'push');
+  assert.equal(routingFor(own.cfg, own.cfg.agents[0]!), 'claim');
+  assert.match(own.turns[0]!, /^turn started: no task$/);
+
+  // The lead is told how work is handed out under the routing in force, and the report says which it was.
+  const claimRules = leadRules('claim'), pushRules = leadRules('push');
+  assert.match(claimRules, /let idle agents claim them for themselves/);
+  assert.match(pushRules, /the hub then gives each one to a free agent of the role itself/);
+  const report = buildReport(three.store, 'latest');
+  assert.equal(report.routing, 'routing: claim (coordination.routing: auto)');
+});

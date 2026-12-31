@@ -12,6 +12,8 @@ export type ReportEdge = { from: string; to: string; kind: 'dm' | 'room'; room: 
 export type RunReport = {
   run: { id: string; started_at: number | null; stopped_at: number | null; events: number; first_seq: number | null; last_seq: number | null };
   agents: ReportAgent[];
+  /** How work reached the agents in this run, from the hub's `routing` event; null for a run before the knob (#453). */
+  routing: string | null;
   tasks: ReportTask[];
   /** Who talked to whom: direct messages, and posts in a room read as edges from author to each other member. */
   messages: ReportEdge[];
@@ -87,6 +89,7 @@ export function buildReport(store: Store, run: string | 'latest' | null, prices:
   return {
     run: { id: id ?? 'all events', started_at: hub?.started_at ?? events[0]?.at ?? null, stopped_at: hub?.stopped_at ?? null, events: events.length, first_seq: events[0]?.seq ?? null, last_seq: events.at(-1)?.seq ?? null },
     agents, tasks: reportTasks, messages, claims, stalls,
+    routing: events.filter((e) => e.kind === 'routing').at(-1)?.summary ?? null,
     cost: { calls: sums.calls, usd: sums.cost_usd, unpriced: sums.unpriced, by_agent: sums.by_agent.map((s) => ({ agent: s.key, calls: s.calls, usd: usdOf(s) })), by_task: sums.by_task.map((s) => ({ task: s.key === 'null' ? null : Number(s.key), calls: s.calls, usd: usdOf(s) })) },
     metrics: {
       completion: reportTasks.length ? done / reportTasks.length : 1,
@@ -111,6 +114,7 @@ export function reportMarkdown(r: RunReport): string {
   out.push(`# Run report ${r.run.id}`, '');
   out.push(`- Started: ${r.run.started_at === null ? 'unknown' : clock(r.run.started_at)}${r.run.stopped_at !== null ? `; ended: ${clock(r.run.stopped_at)}, after ${age(r.run.started_at ?? r.run.stopped_at, r.run.stopped_at)}` : '; still running'}`);
   out.push(`- Events: ${r.run.events} (seq ${r.run.first_seq ?? '–'} to ${r.run.last_seq ?? '–'})`);
+  if (r.routing) out.push(`- Routing: ${r.routing}`);
   out.push(`- Agents: ${r.agents.length}; tasks: ${r.tasks.length} (${r.tasks.filter((t) => t.status === 'done').length} done, ${r.tasks.filter((t) => t.status === 'failed').length} failed, ${r.tasks.filter((t) => t.status !== 'done' && t.status !== 'failed').length} open)`);
   out.push(`- Cost: ${usd(r.cost.usd)} over ${r.cost.calls} metered call${r.cost.calls === 1 ? '' : 's'}${r.cost.unpriced ? ` (${r.cost.unpriced} unpriced, so unknown)` : ''}`, '');
   out.push('## Rubric', '');
