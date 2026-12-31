@@ -1,0 +1,30 @@
+[project]
+name = "autosaddler-agentbox"
+version = "0.1.0"
+description = "The agentbox scenario plugin for AutoSaddler V3 (epic #370): harness space, evaluator, evidence, prompt pack, splits."
+requires-python = ">=3.13,<3.14"
+dependencies = [
+  "autosaddler @ git+https://github.com/microsoft/AutoSaddler@main",
+]
+
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.3.0"]
+
+[project.entry-points."autosaddler.v3.scenarios"]
+agentbox_fake = "agentbox_scenario.plugin:plugin"
+
+[build-system]
+requires = ["setuptools>=77.0.1", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["agentbox_scenario*"]
+
+[tool.setuptools.package-data]
+agentbox_scenario = ["prompt_pack/*.md", "prompt_pack/**/*.md", "configs/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
