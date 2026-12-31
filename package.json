@@ -14,6 +14,7 @@
     "test:claude-live": "node test/claude-live.ts",
     "test:kimi-live": "node test/kimi-live.ts",
     "compare:runs": "node scripts/compare-runs.ts",
+    "eval": "node eval/cli.ts",
     "compare": "node scripts/compare-runs.ts",
     "test:codex-live": "node test/codex-live.ts",
     "test:cross-provider-live": "node test/cross-provider-live.ts",

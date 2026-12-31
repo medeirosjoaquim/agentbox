@@ -1,0 +1,9 @@
+{
+  "name": "swarm-mixed",
+  "repetitions": 3,
+  "tasks": "all",
+  "coordination": { "pattern": "swarm", "routing": "claim", "workers": 3 },
+  "merge": "lead",
+  "roles": { "coder": { "harness": "codex", "model": "gpt-5" }, "reviewer": { "harness": "kimi", "model": null }, "lead": { "harness": "pi", "model": "zai/glm-4.6" } },
+  "budget": { "turns": 80, "minutes": 25 }
+}

@@ -430,6 +430,19 @@ subscription is a pull agent and sees things on its next turn, as before; `board
 You are never woken by an event you caused, nor while you are busy, paused or gone (the next turn reads the board).
 Mail to you is still one turn, the mail turn. The wake-up is a turn through ACP, not a message on a stream: idle agents
 have no open stream to the hub's MCP endpoint, and the installed MCP SDK has no Events extension.
+## Evaluation
+
+`npm run eval -- eval/configs/<config>.json [more.json ...] [--tasks a,b] [--repetitions N]` measures agentbox runs on a
+fixed task set: six small coding tasks with a hidden `check.sh` each and two two-part tasks under `eval/tasks/`, scored as
+`eval/rubric.md` says (success, wall time, turns per agent, tokens and cost from the metering proxy, messages,
+reassignments, human interventions). A configuration names the harness and model per role, the coordination pattern
+(solo, pair, swarm), push or claim routing, who merges (lead or human) and the budgets; see `eval/configs/`. Every
+repetition runs on a fresh hub and fresh repositories and writes `eval/results/<timestamp>/<config>/run-N.events.json`
+(timeline and event log) and `run-N.metrics.json`; `summary.md` is a table of mean and spread per metric per
+configuration. Real harnesses need the image and stored keys of a real hub; `--solver` runs the scripted solver
+(`eval/solver.ts`) on the stand-in msb instead, which checks the harness and nothing about a model. The normal suite has a
+smoke test of the harness with one task and one repetition.
+
 ## Event sources
 
 The hub itself polls GitHub and turns a change into an event; no agent polls. `npm run cli -- monitor add github-release OWNER/REPO [--tag-pattern v.*]`

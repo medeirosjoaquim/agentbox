@@ -38,6 +38,7 @@ import { exportRun, scrub } from '../hub/export.ts';
 import { OPERATOR, operator } from '../hub/operator.ts';
 import { pollSources } from '../hub/sources.ts';
 import { goalTasks, parseRoster, rosterAgents } from '../hub/lifecycle.ts';
+import { evalRoster, loadEvalConfig, partsOf, runEval, standInMsb } from '../eval/harness.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { gateConfig } from '../scripts/gate-isolation.ts';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
@@ -7448,6 +7449,38 @@ test('an agent whose cwd is the hub\'s own checkout: npm start refuses with the 
 });
 
 // --- Run report from the event log (hub/report.ts, #353) ---
+
+// --- Eval harness (#352): end to end on the stand-in msb, one task, one repetition, with the scripted solver ---
+test('eval: the harness runs one configuration on one task once, checks the work and writes events, metrics and a summary', async () => {
+  const results = mkdtempSync(join(tmpdir(), 'eval-results-'));
+  const path = process.env.PATH;
+  process.env.PATH = `${standInMsb(join(results, 'msb'))}:${path}`;
+  try {
+    const config = loadEvalConfig(fileURLToPath(new URL('../eval/configs/example.json', import.meta.url)));
+    const out = await runEval([{ ...config, repetitions: 1 }], { tasks: ['sum-file'], resultsRoot: results,
+      command: [process.execPath, fileURLToPath(new URL('../eval/solver.ts', import.meta.url))] });
+    assert.equal(out.results.length, 1);
+    const run = out.results[0]!;
+    assert.equal(run.success, 1); // check.sh of sum-file exits 0 on the solver's committed tree
+    assert.equal(run.tasks[0]!.task, 'sum-file');
+    assert.equal(run.tasks[0]!.status, 'done');
+    assert.equal(run.turns_mean, 1);
+    assert.equal(run.reassignments, 0);
+    assert.equal(run.cost_usd, null); // no metering proxy: unpriced
+    for (const f of ['config.json', 'run-1.events.json', 'run-1.metrics.json']) assert.ok(existsSync(join(out.dir, config.name, f)), f);
+    assert.ok(existsSync(join(out.dir, 'summary.md')));
+    assert.match(out.summary, /\| solo-codex \| 1 \| 100% \|/);
+    const events = JSON.parse(readFileSync(join(out.dir, config.name, 'run-1.events.json'), 'utf8')) as { timeline: { kind: string }[] };
+    assert.ok(events.timeline.some((e) => e.kind === 'turn'));
+    // The parts of a multi-part task are cut from its text, and the roster follows the pattern.
+    assert.deepEqual(partsOf('api-and-docs').map((p) => p.name), ['part-a', 'part-b']);
+    assert.equal(evalRoster({ ...config, coordination: { pattern: 'swarm', routing: 'claim', workers: 3 } }).agents.length, 3);
+    assert.equal(evalRoster({ ...config, merge: 'lead', roles: { ...config.roles, lead: { harness: 'codex', model: null } } }).orchestrator, 'eval-lead');
+    assert.throws(() => evalRoster({ ...config, coordination: { pattern: 'pair', routing: 'push', workers: 3 } }), /role "reviewer"/);
+  } finally { process.env.PATH = path; rmSync(results, { recursive: true, force: true }); }
+});
+
+// --- Message-based self-organization: announce, offer, request_help, the roster (#354) ---
 
 test('report: a scripted run gives the agents, the tasks over time, who talked to whom, claims, stalls, cost and the rubric, as markdown, HTML and from the CLI', async () => {
   const { cfg, store, tokens } = await hub(); // coder, reviewer, planner
