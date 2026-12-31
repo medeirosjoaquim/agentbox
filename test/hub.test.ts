@@ -7064,9 +7064,17 @@ test('delivery turn_boundary: a message in a long turn is not steered and inbox 
   await until(() => existsSync(file('got.txt'))); // written between step 1 and step 2, after an inbox call
   assert.equal(readFileSync(file('got.txt'), 'utf8'), '|No new messages.'); // the turn began before both: inbox sees nothing newer
   await until(() => store.task(t)!.status === 'done');
-  assert.ok(store.recentMessages().every((m) => m.read_at === null)); // still unread at the end of the task turn
   await until(() => !store.hasUnread('coder')); // the next turn is the mail turn that brings both
   assert.deepEqual(store.recentMessages(50).filter((m) => m.recipient === 'coder').map((m) => m.read_at !== null), [true, true]);
+  // Delivered when the turn ended, not in it: each message was claimed by a turn after the task turn's end. (Whether the
+  // test sees the moment between the two is a matter of timing on a loaded machine; the records are not.)
+  const db = new DatabaseSync(cfg.db);
+  const ended = (db.prepare('SELECT max(ended_at) e FROM task_turns WHERE task_id = ?').get(t) as { e: number }).e;
+  const toCoder = store.recentMessages(50).filter((m) => m.recipient === 'coder' && m.sender === 'reviewer');
+  const claimedAt = toCoder.map((m) => (db.prepare('SELECT claimed_at FROM claims WHERE message_id = ?').get(m.id) as { claimed_at: number }).claimed_at);
+  db.close();
+  assert.deepEqual(claimedAt.length, 2);
+  for (const at of claimedAt) assert.ok(at >= ended, `claimed at ${at}, before the task turn ended at ${ended}`);
   await reviewer.close();
 });
 
