@@ -176,7 +176,7 @@ test('mail that crashes every turn does not retry forever', async () => {
 });
 
 test('mail acted on before finish_task is not redelivered when the turn then fails', async () => {
-  const { store, scheduler } = await hub();
+  const { store, scheduler } = await hub({ coordination: { routing: 'push' } });
   const a = store.createTask({ title: 'x', spec: 'DONE-THEN-DIE', role: 'coder', createdBy: 'human' });
   await until(() => store.task(a)!.prepared === 1);
   store.send({ from: 'human', to: 'coder', body: 'do it', taskId: null });
@@ -294,7 +294,7 @@ test('settlement keeps what a finished turn claimed, also across a restart, and 
 
 test('unrelated mail, hub traffic and a stale reply from the same agent leave the wait and its deadline intact, on both delivery paths', async () => {
   const c = clock(); // the hub's time is this clock: the deadline passes when the test moves it, not when real time does
-  const { store, scheduler } = await hub({ replyTimeoutMs: 1200, agents: [agent('coder'), agent('reviewer'), agent('planner')] }, c.now);
+  const { store, scheduler } = await hub({ replyTimeoutMs: 1200, coordination: { routing: 'push' }, agents: [agent('coder'), agent('reviewer'), agent('planner')] }, c.now);
   const old = store.send({ from: 'planner', to: 'coder', body: 'earlier note', taskId: null });
   store.takeUnread('coder');
   const a = store.createTask({ title: 'x', spec: 'WAIT-PEER planner', role: 'coder', createdBy: 'human' });
@@ -331,7 +331,7 @@ test('unrelated mail, hub traffic and a stale reply from the same agent leave th
 test('a matching reply resumes the task once, also across a restart; a human wait never times out', async () => {
   const db = join(mkdtempSync(join(tmpdir(), 'reply-')), 'hub.db');
   const c = clock();
-  const first = await hub({ db, replyTimeoutMs: 100 }, c.now);
+  const first = await hub({ db, replyTimeoutMs: 100, coordination: { routing: 'push' } }, c.now);
   const a = first.store.createTask({ title: 'x', spec: 'ASK-HUMAN', role: 'coder', createdBy: 'human' });
   await until(() => first.store.task(a)!.status === 'waiting');
   const w = waitingFor(first.store, a);
@@ -344,7 +344,7 @@ test('a matching reply resumes the task once, also across a restart; a human wai
   // The answer arrives while the hub is down; a restart delivers it and resumes the task once.
   first.store.send({ from: 'human', to: 'coder', body: 'spaces', taskId: a, replyTo: w.for });
   first.store.close();
-  const { store } = await hub({ db, replyTimeoutMs: 100 }, c.now);
+  const { store } = await hub({ db, replyTimeoutMs: 100, coordination: { routing: 'push' } }, c.now);
   await until(() => store.task(a)!.status === 'running');
   assert.equal(store.task(a)!.waiting_for, null);
   assert.equal(store.turnsLastHour('coder'), 2); // the question, then one resumed turn
@@ -352,7 +352,7 @@ test('a matching reply resumes the task once, also across a restart; a human wai
 });
 
 test('reading unrelated messages cannot make the scheduler retry or give up the waiting task', async () => {
-  const { store, scheduler } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const { store, scheduler } = await hub({ coordination: { routing: 'push' }, agents: [agent('coder'), agent('reviewer'), agent('planner')] });
   const a = store.createTask({ title: 'x', spec: 'WAIT-INBOX', role: 'coder', createdBy: 'human' });
   await until(() => store.task(a)!.status === 'waiting');
   const w = waitingFor(store, a);
@@ -421,7 +421,7 @@ test('an urgent message is steered only into a prompt in flight: a worker that i
 });
 
 test('a burst of peer mail, urgent or not, is one delivery with every body kept in order', async () => {
-  const { store } = await hub();
+  const { store } = await hub({ coordination: { routing: 'push' } });
   const a = store.createTask({ title: 'x', spec: 'BURST', role: 'coder', createdBy: 'human' });
   await until(() => store.task(a)!.prepared === 1);
   for (const body of ['first note', 'second note', 'third note']) {
