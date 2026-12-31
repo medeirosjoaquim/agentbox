@@ -58,8 +58,6 @@ export type Room = { id: number; name: string; created_by: string; members: stri
 export type RoomMessage = { id: number; room_id: number; author: string; thread: number | null; body: string; created_at: number };
 /** page bounds one read of a room: the rest comes with `since` set to the last id read. body bounds one message. */
 export const ROOM_LIMITS = { page: 50, body: 4000 };
-/** The room the hub's self-organization talks in (#354); made on first use. */
-export const COORDINATION_ROOM = 'coordination';
 
 export type Finding = {
   id: number; author: string; task_id: number | null; topic: string; body: string;
@@ -426,6 +424,24 @@ export class Store {
   /** Every agent with a subscription and its classes; agents not in it are pull agents. */
   eventSubs(): Map<string, string[]> {
     return new Map(this.all<{ agent: string; classes: string }>('SELECT agent, classes FROM event_subs ORDER BY agent').map((r) => [r.agent, JSON.parse(r.classes) as string[]]));
+  }
+
+  // --- report (hub/report.ts): who talked to whom, and every event ---
+  /** Every event of the log, oldest first. */
+  allEvents(): LogEvent[] { return this.all<LogEvent>('SELECT * FROM event_log ORDER BY seq'); }
+  /** Direct messages and room posts sent between `since` and `until` (ms): who talked to whom, how urgently, and how fast it arrived. */
+  talkBetween(since: number, until: number) {
+    const direct = this.all<{ room_id: number | null; sender: string; recipient: string | null; urgent: number; sent_ms: number | null; delivered_ms: number | null }>(
+      'SELECT NULL room_id, sender, recipient, urgent, sent_ms, delivered_ms FROM messages WHERE coalesce(sent_ms, created_at * 1000) >= ? AND coalesce(sent_ms, created_at * 1000) < ?', since, until);
+    const rooms = this.all<{ room_id: number; sender: string; recipient: null; urgent: 0; sent_ms: null; delivered_ms: null }>(
+      'SELECT room_id, author sender, NULL recipient, 0 urgent, NULL sent_ms, NULL delivered_ms FROM room_messages WHERE created_at * 1000 >= ? AND created_at * 1000 < ?', since, until);
+    return [...direct, ...rooms];
+  }
+  roomName(roomId: number): string | null { return this.get<{ name: string }>('SELECT name FROM rooms WHERE id = ?', roomId)?.name ?? null; }
+  roomMembers(roomId: number): string[] { return this.all<{ agent: string }>('SELECT agent FROM room_members WHERE room_id = ?', roomId).map((r) => r.agent); }
+  /** The role an agent was last configured with, from its tasks or its claims; null when unknown. */
+  agentRole(name: string): string | null {
+    return this.get<{ role: string }>("SELECT role FROM tasks WHERE owner = ? OR claimed_by = ? ORDER BY id DESC LIMIT 1", name, name)?.role ?? null;
   }
 
   // --- board (hub/board.ts): one read of where everything is ---
@@ -867,48 +883,6 @@ export class Store {
   openRunTasks(runId: number) {
     return this.all<{ task_id: number; fix_task_id: number | null }>(
       "SELECT task_id, fix_task_id FROM run_steps WHERE run_id = ? AND task_id IS NOT NULL AND status IN ('queued', 'running', 'waiting', 'fixing')", runId);
-  }
-
-  /** What an agent says it can do. `can` are short words; `free` says it is idle and asking for work. */
-  announce(agent: string, can: string[], free: boolean, note: string) {
-    this.run('INSERT OR REPLACE INTO roster VALUES (?, ?, ?, ?, ?)', agent, JSON.stringify(can), free ? 1 : 0, note, Date.now());
-  }
-  roster(): { agent: string; can: string[]; free: boolean; note: string; updated_at: number }[] {
-    return this.all<{ agent: string; can: string; free: number; note: string; updated_at: number }>('SELECT * FROM roster ORDER BY agent')
-      .map((r) => ({ agent: r.agent, can: JSON.parse(r.can) as string[], free: r.free === 1, note: r.note, updated_at: r.updated_at }));
-  }
-  forgetAnnouncement(agent: string) { this.run('DELETE FROM roster WHERE agent = ?', agent); }
-  /** An offer for an open task: one per agent and task, the newest replacing the older. */
-  offer(taskId: number, agent: string, capability: string | null, note: string) {
-    const t = this.task(taskId);
-    if (!t) throw new Error(`No task ${taskId}.`);
-    if (t.status === 'done' || t.status === 'failed') throw new Error(`Task ${taskId} is ${t.status}: nothing to offer for.`);
-    this.run('INSERT OR REPLACE INTO offers VALUES (?, ?, ?, ?, ?)', taskId, agent, capability, note, Date.now());
-  }
-  withdrawOffers(agent: string) { this.run('DELETE FROM offers WHERE agent = ?', agent); }
-  offers(): { task_id: number; agent: string; capability: string | null; note: string; at: number }[] {
-    return this.all('SELECT o.* FROM offers o JOIN tasks t ON t.id = o.task_id WHERE t.status NOT IN (\'done\', \'failed\') ORDER BY o.at, o.task_id');
-  }
-  /** A working agent asks the group for help with a task. Open until someone takes it. */
-  requestHelp(taskId: number, by: string, what: string): number {
-    const t = this.task(taskId);
-    if (!t) throw new Error(`No task ${taskId}.`);
-    if (t.status === 'done' || t.status === 'failed') throw new Error(`Task ${taskId} is ${t.status}: no help needed.`);
-    return Number(this.run('INSERT INTO help_requests (task_id, by, what, at) VALUES (?, ?, ?, ?)', taskId, by, what, Date.now()).lastInsertRowid);
-  }
-  helpRequests(): { id: number; task_id: number; by: string; what: string; at: number; taken_by: string | null; taken_at: number | null }[] {
-    return this.all('SELECT * FROM help_requests ORDER BY id');
-  }
-  takeHelp(id: number, agent: string) { this.run('UPDATE help_requests SET taken_by = ?, taken_at = ? WHERE id = ? AND taken_by IS NULL', agent, Date.now(), id); }
-  /** The room the hub coordinates in: made on first use, joined by whoever posts in it. */
-  coordinationPost(author: string, body: string, key: string): number | null {
-    if (!this.room(COORDINATION_ROOM)) this.createRoom(COORDINATION_ROOM, [], 'hub');
-    this.joinRoom(COORDINATION_ROOM, author);
-    // The same key again is the same post: an announcement repeated is not a storm.
-    const before = this.roomSize(COORDINATION_ROOM);
-    this.post(COORDINATION_ROOM, author, body, null, key);
-    const after = this.roomSize(COORDINATION_ROOM);
-    return after > before ? this.history(COORDINATION_ROOM, author).at(-1)!.id : null;
   }
 
   // --- notes ---

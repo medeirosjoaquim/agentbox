@@ -121,11 +121,6 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
     ],
     sections: [
       section('UNOWNED', unowned),
-      section('OFFERS AND HELP', [
-        ...store.offers().map((o) => `#${o.task_id}: offer by ${o.agent}${o.capability ? ` (${o.capability})` : ''}${o.note ? `: ${o.note}` : ''}`),
-        ...store.helpRequests().filter((h) => h.taken_by === null).map((h) => `#${h.task_id}: help request ${h.id} by ${h.by}: ${h.what}`),
-      ]),
-      section('ROSTER', store.roster().map((r) => `${r.agent}: ${r.free ? 'free' : 'busy'}, can do ${r.can.join(', ')}${r.note ? `: ${r.note}` : ''}`)),
       section('CLAIMED', claimed),
       section('STALLED', stalled),
       section('FINDINGS', findings.map((f) => `#${f.id} by ${f.author}${f.task_id ? ` (task ${f.task_id})` : ''}: ${f.topic}`)),

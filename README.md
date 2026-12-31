@@ -595,6 +595,15 @@ and sizes, and turn time per agent and harness. Message bodies, specs, summaries
 database; the goal and the titles are kept as one line, cut to 200 characters, with anything that looks like a credential
 replaced. Usage and cost are marked unknown: the hub measures time only.
 
+`npm run cli -- report [run|latest|all]` answers "how did this run go and how did the agents coordinate", from the event log
+and what the hub keeps: the agents and their roles, every task over time, who talked to whom (direct messages, with the
+urgent ones counted, and room posts to each other member), claims and reassignments, stalls and escalations, cost per
+task and per agent from the metering, and the rubric of the evaluation harness (completion, retries per task, the share
+of turns without a task, messages per agent and their delivery latency). `--out DIR` writes `report.md` and
+`report.html` (the timeline as bars, the message graph as a picture); `--live` prints the report, then every new event as
+it is logged, then the report again. No message body is ever in it.
+
+
 **Recovery contract.** Everything about a run lives in `hub.db` (`runs`, `run_steps`): the plan and its version, each
 step's state, attempts, outputs, wake-up time and answer, and the run's result. A step's task, the question to you and
 the failure report are written in the same transaction as the step change that causes them, and each is marked on the
