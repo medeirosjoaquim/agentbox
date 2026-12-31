@@ -9,8 +9,17 @@ import { z } from 'zod';
 import { CONFIG_PATH, loadConfig } from './config.ts';
 import { restoreSpawned } from './fleet.ts';
 import { openPr } from './github.ts';
+import { NOT_RUNNING, operator, operatorTools, type OperatorStatus } from './operator.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
+import { exportRun } from './export.ts';
+import { appHtml, appMeta, appUri, viewOf } from './app.ts';
+import { activity, activityText, ACTIVITY_LIMIT } from './activity.ts';
+import { boardFrom, boardText } from './board.ts';
+import { inspect, inspectText } from './inspect.ts';
+import { replayRun, replayText } from './replay.ts';
+import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
+import { heartbeatControlLine, heartbeatStatus } from './scheduler.ts';
 import { Store } from './store.ts';
 
 const store = new Store(loadConfig(CONFIG_PATH).db);
@@ -22,7 +31,16 @@ const hubRunning = (port: number) => new Promise<boolean>((resolve) => {
   const end = (up: boolean) => { s.destroy(); resolve(up); };
   s.once('connect', () => end(true)).once('error', () => end(false)).once('timeout', () => end(false));
 });
-const NOT_RUNNING = 'The hub is not running, so nothing will happen until the user starts it with `npm start` in the agentbox folder.';
+
+/** A tool that is also an MCP App: the same data as JSON for the page, and as text for every other client. */
+const appAttempt = async (fn: () => unknown, text: (data: unknown) => string) => {
+  try {
+    const data = await fn();
+    return { content: [{ type: 'text' as const, text: text(data) }], structuredContent: data as Record<string, unknown> };
+  } catch (e) {
+    return { content: [{ type: 'text' as const, text: (e as Error).message }], isError: true };
+  }
+};
 
 const attempt = async (fn: () => unknown) => {
   try {
@@ -74,11 +92,13 @@ mcp.registerTool('inbox', {
 
 mcp.registerTool('status', { description: 'Is the hub running, which agents exist, and the state of recent tasks.' }, () => attempt(async () => {
   const cfg = config();
-  const running = await hubRunning(cfg.port);
+  // What the running hub knows is the truth about agents; without it, the config and the database are all there is.
+  const live = await operator(cfg, 'status', {}).catch((e: Error) => { if (e.message === NOT_RUNNING) return null; throw e; }) as OperatorStatus | null;
   return {
-    hub: running ? 'running' : NOT_RUNNING,
-    agents: cfg.agents.map((a) => ({ name: a.name, kind: a.kind, role: a.role, task: store.currentTask(a.name)?.id ?? null })),
-    tasks: store.tasks().slice(-50).map((t) => ({ id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on })),
+    hub: live ? 'running' : NOT_RUNNING,
+    agents: live ? live.agents : cfg.agents.map((a) => ({ name: a.name, kind: a.kind, role: a.role, task: store.currentTask(a.name)?.id ?? null,
+      heartbeat: heartbeatControlLine(store.heartbeatControl(a.name), a.heartbeat?.timezone, Date.now()) ?? heartbeatStatus(a) })),
+    tasks: live ? live.tasks : store.tasks().slice(-50).map((t) => ({ id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on })),
   };
 }));
 
@@ -86,16 +106,19 @@ mcp.registerTool('get_task', { description: 'Read one task in full, including it
   ({ id }) => attempt(() => store.task(id) ?? (() => { throw new Error(`No task ${id}`); })()));
 
 mcp.registerTool('add_task', {
-  description: 'Queue a task yourself, for a role that already has an agent. Prefer ask: the orchestrator also spawns agents and arranges reviews.',
+  description: 'Queue a task yourself, for a role that already has an agent. Set agent to pin it to one, even one still being created. Prefer ask: the orchestrator also spawns agents and arranges reviews.',
   inputSchema: {
     title: z.string().min(1).max(200), spec: z.string().min(1).max(20_000),
-    role: z.string(), depends_on: z.array(z.number().int()).default([]),
+    role: z.string(), agent: z.string().optional(), depends_on: z.array(z.number().int()).default([]),
   },
-}, ({ title, spec, role, depends_on }) => attempt(() => {
+}, ({ title, spec, role, agent, depends_on }) => attempt(() => {
   const cfg = config();
-  if (role === 'orchestrator' || !cfg.agents.some((a) => a.role === role)) throw new Error(`No agent has the role "${role}".`);
-  const id = store.createTask({ title, spec, role, createdBy: 'human', dependsOn: depends_on });
-  tellLead(cfg, store, `The human queued task ${id} "${title}" for role ${role}.`, id);
+  const known = (n: string) => cfg.agents.some((a) => a.name === n && a.role === role);
+  if (role === 'orchestrator' || !(agent ? known(agent) : cfg.agents.some((a) => a.role === role))) {
+    throw new Error(agent ? `No agent "${agent}" with role "${role}".` : `No agent has the role "${role}".`);
+  }
+  const id = store.createTask({ title, spec, role, assignee: agent, createdBy: 'human', dependsOn: depends_on });
+  tellLead(cfg, store, `The human queued task ${id} "${title}" for role ${role}${agent ? `, pinned to ${agent}` : ''}.`, id);
   return { id };
 }));
 
@@ -114,5 +137,126 @@ mcp.registerTool('open_pr', {
   if (!cfg.repo) throw new Error('"repo" is not set in the config.');
   return openPr(cfg, store, new Repo(cfg.repo, store), id);
 }));
+
+mcp.registerTool('heartbeat', {
+  description: 'Control an agent\'s heartbeat turns: its periodic turn with its own purpose, from its config. ' +
+    'disable and enable switch the scheduled turns off and on; pause keeps them off for the given minutes (it resumes on its own); ' +
+    'wake runs one heartbeat turn now, even while paused or disabled, without moving the schedule. ' +
+    'The running hub reads the state from the database, so this also works while the hub is down (a wake waits for it).',
+  inputSchema: {
+    agent: z.string().min(1),
+    action: z.enum(['disable', 'enable', 'pause', 'wake']),
+    minutes: z.number().int().min(1).max(24 * 60).optional(),
+  },
+}, ({ agent, action, minutes }) => attempt(async () => {
+  const cfg = config();
+  if (!cfg.agents.some((a) => a.name === agent)) throw new Error(`Unknown agent "${agent}".`);
+  if (action === 'pause' && minutes === undefined) throw new Error('pause needs minutes (1-1440).');
+  if (action === 'disable') store.setHeartbeatControl(agent, 'disabled', null);
+  else if (action === 'enable') store.setHeartbeatControl(agent, 'on', null);
+  else if (action === 'pause') store.setHeartbeatControl(agent, 'paused', Date.now() + minutes! * 60_000);
+  else store.requestHeartbeatWake(agent);
+  const done = action === 'disable' ? 'disabled' : action === 'enable' ? 'on' : action === 'pause' ? `paused for ${minutes} min` : 'wake requested';
+  return `${agent}: heartbeat ${done}. ${await hubRunning(cfg.port) ? 'The running hub sees it at once.' : NOT_RUNNING}`;
+}));
+
+mcp.registerTool('finding_promote', {
+  description: 'Promote a message or observation into a scoped finding tied to a task. ' +
+    'The author is always the human. Provide a topic and body; optionally reference the source message id.',
+  inputSchema: {
+    topic: z.string().min(1).max(200),
+    body: z.string().min(1).max(4000),
+    task_id: z.number().int().optional(),
+    source_message_id: z.number().int().optional(),
+    supersedes: z.number().int().optional(),
+  },
+}, ({ topic, body, task_id, source_message_id, supersedes }) => attempt(() => {
+  let storedBody = body;
+  let evidenceRef: string | null = null;
+  if (source_message_id !== undefined) {
+    const msg = store.message(source_message_id);
+    if (!msg) throw new Error(`Message ${source_message_id} not found.`);
+    evidenceRef = `message:${source_message_id}`;
+    storedBody = msg.body;
+  }
+  const id = store.addFinding({
+    author: 'human',
+    taskId: task_id ?? null,
+    topic,
+    body: storedBody,
+    evidenceRef,
+    supersedes: supersedes ?? null,
+  });
+  return `Finding ${id} created.`;
+}));
+
+// --- goal runs: shown from the database, so they are there even while the hub or the orchestrator is not ---
+const runId = z.number().int();
+mcp.registerTool('runs', { description: 'Every run of a goal: its current step, blockers and next action, from the database (the hub need not be running).' },
+  () => attempt(() => {
+    const all = runsSummary(store);
+    return all.length ? all : 'No runs.';
+  }));
+
+// The board and the activity feed are MCP Apps too: a client that supports them shows the page from the `ui` resource
+// beside the chat, and the page calls the same tool for its data. The text stays for every other client.
+const app = (view: 'board' | 'activity') => ({ _meta: appMeta(view) });
+mcp.registerTool('board', {
+  description: 'One read of where everything is, from the database: open tasks as UNOWNED, CLAIMED and STALLED (with the reason), then active findings, the newest note titles and the decisions. '
+    + 'The hub is not asked for agent states, so only a role nobody has counts as missing.',
+  ...app('board'),
+}, () => appAttempt(() => boardFrom(store, config()), (b) => boardText(b as ReturnType<typeof boardFrom>)));
+mcp.registerResource('board', appUri('board'), { title: 'agentbox board', mimeType: 'text/html' },
+  (uri) => ({ contents: [{ uri: uri.href, mimeType: 'text/html', text: appHtml('board') }] }));
+
+mcp.registerTool('activity', {
+  description: `What happened, newest first: events, claims, merges and escalations, from the database (the hub need not be running). `
+    + 'Filter by agent or by lane. At most 50 unless limit says more, never more than ' + ACTIVITY_LIMIT + '.',
+  inputSchema: { agent: z.string().optional(), lane: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(ACTIVITY_LIMIT).default(50) },
+  ...app('activity'),
+}, ({ agent, lane, limit }) => appAttempt(() => ({ items: activity(store, { agent, lane, limit }), agent: agent ?? null, lane: lane ?? null }),
+  (d) => activityText((d as { items: ReturnType<typeof activity> }).items, { agent, lane })));
+mcp.registerResource('activity', appUri('activity'), { title: 'agentbox activity', mimeType: 'text/html' },
+  (uri) => ({ contents: [{ uri: uri.href, mimeType: 'text/html', text: appHtml('activity') }] }));
+
+mcp.registerTool('inspect', { description: 'What happened after a sequence number of the append-only event log, oldest first, with the cursor for the next call: '
+    + 'two calls with that cursor return disjoint, complete ranges. wait_idle first lets the running hub finish its turns. The hub need not be running.',
+  inputSchema: { after_seq: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(1000).default(200), wait_idle: z.boolean().default(false) },
+}, ({ after_seq, limit, wait_idle }) => attempt(async () => {
+  const { events, next } = await inspect(config(), store, { afterSeq: after_seq, limit, waitIdle: wait_idle });
+  return { next, text: inspectText({ events, next }) };
+}));
+
+mcp.registerTool('replay', { description: 'The board as it was at a sequence number of a run: who owned what and what was open, folded from the event log. No agent runs.',
+  inputSchema: { run: z.string(), to_seq: z.number().int().min(1) },
+}, ({ run, to_seq }) => attempt(() => replayText(replayRun(store, run, to_seq))));
+
+mcp.registerTool('export_run', { description: 'A run as a redacted document to share: steps, tasks, a timeline, message counts and sizes, and turn time per agent and harness. '
+    + 'No message bodies, specs, summaries or answers; the goal and titles are kept as one scrubbed line; usage and cost are marked unknown.',
+  inputSchema: { id: runId } }, ({ id }) => attempt(() => exportRun(store, id)));
+
+mcp.registerTool('get_run', { description: 'One run in full: every step with its task and result, what is current, what blocks it and the next action.', inputSchema: { id: runId } },
+  ({ id }) => attempt(() => {
+    const run = store.getRun(id);
+    if (!run) throw new Error(`No run ${id}.`);
+    return runView(store, run);
+  }));
+
+mcp.registerTool('decide_run', {
+  description: 'Answer the decision step a run waits for. The run goes on with the next step.',
+  inputSchema: { id: runId, answer: z.string().min(1).max(4000) },
+}, ({ id, answer }) => attempt(async () => {
+  decideRun(store, config(), id, answer);
+  return runView(store, store.getRun(id)!);
+}));
+
+mcp.registerTool('retry_run', { description: 'Queue a failed step\'s task again (all failed steps without a step number); what waited on it starts.', inputSchema: { id: runId, step: runId.optional() } },
+  ({ id, step }) => attempt(() => { retryRun(store, config(), id, step); return runView(store, store.getRun(id)!); }));
+
+mcp.registerTool('cancel_run', { description: 'Stop a run for good: its open tasks are cancelled. A running task stops when the hub next sees it.', inputSchema: { id: runId } },
+  ({ id }) => attempt(async () => { await cancelRun(store, config(), id); return runView(store, store.getRun(id)!); }));
+
+// Run the team yourself: spawn, look, steer, pause, retire. Each tool says when the hub is down.
+operatorTools(mcp, config);
 
 await mcp.connect(new StdioServerTransport());

@@ -21,7 +21,11 @@ pull request and on every push to `main`.
 | `hub/config.ts` | Zod schema for `hub.config.json` |
 | `hub/schema.sql`, `hub/store.ts` | SQLite; the only place that contains SQL |
 | `hub/scheduler.ts` | Plain code that decides who runs next; prompts, retries, limits, idle stop |
+| `hub/blockers.ts` | Says once why a ready task cannot start (failed prerequisite, no agent with the role) and once when it can again |
+| `hub/board.ts` | One board read: every open task once as UNOWNED, CLAIMED or STALLED (with the reason), then findings, notes and decisions; CLI, agent tool and human MCP show the same text |
+| `hub/runs.ts` | Goal runs: a validated plan of steps, each one task; moved on from the database on every tick, so restarts resume |
 | `hub/fleet.ts` | Spawns and removes agents while the hub runs |
+| `hub/events.ts` | Push wake-ups: the event classes an agent can subscribe to, and the one-line prompt it is woken with |
 | `hub/notify.ts` | Sends hub events to the orchestrator, or to the human if there is none |
 | `hub/acp.ts` | ACP client: hub to agent, JSON-RPC over stdio |
 | `hub/server.ts` | MCP server: agent to hub, the tools agents call |
@@ -31,10 +35,16 @@ pull request and on every push to `main`.
 | `hub/secrets.ts` | References to keys in microsandbox's host secret store |
 | `hub/login.ts` | One sign-in strategy per provider |
 | `hub/tokens.ts` | In-memory hub tokens, one per agent |
+| `hub/cron.ts` | Five-field cron lines and the time formats of the `clock` tool |
 | `hub/repo.ts` | Bare git mirror that relays commits |
 | `hub/github.ts` | Opens PRs with the user's own `gh` login |
 | `hub/image.ts` | Builds the VM image and loads it into microsandbox |
-| `hub/cli.ts` | Human CLI; opens the database directly |
+| `hub/operator.ts` | The human's commands to the running hub (spawn, inspect, steer, pause, retire) and their key check |
+| `hub/cli.ts` | Human CLI; reads the database directly, sends commands to the hub through `operator.ts` |
+| `scripts/gate-isolation.ts` | Isolation gate for #75: two real VMs, a controlled endpoint and a synthetic credential; `npm run gate:isolation` |
+| `scripts/gate-worker.mjs` | Scripted ACP agent the gate injects into the VMs; runs the checks and reports through `finish_task` |
+| `scripts/compare-runs.ts` | Issue #46: runs one goal solo and as a mixed team, recording quality, wall time and turns; `npm run compare:runs` |
+| `hub/export.ts` | Redacted export of one run for sharing: structure, times and counts; never a body, spec or answer |
 | `template/Dockerfile` | Base VM image with pinned agent CLIs |
 | `test/fake-agent.ts` | Scripted ACP agent; keywords in a task's spec select its behaviour |
 | `test/fake-durable.ts` | Scripted durable worker for the protocol in `hub/durable.ts`, with a JSONL journal as its storage |
@@ -45,12 +55,14 @@ pull request and on every push to `main`.
   constructor parameter properties. Import local files with the `.ts` extension.
 - ESM only. Prefer Node built-ins; ask before adding a dependency.
 - Pass external commands as argument arrays. Never build a shell string from config, task or agent input.
-- There are no database migrations. After changing `schema.sql`, delete your local `hub.db*`.
+- There are no database migrations, except the columns `ADDED` in `hub/store.ts` adds to an existing `messages` table.
+  After any other change to `schema.sql`, delete your local `hub.db*`.
 
 ## Rules that keep it safe
 
 - An agent's identity comes from its bearer token, never from tool input.
 - `hub/mcp.ts` acts with the human's authority. Never expose it to agents in VMs or over the network.
+- The same goes for `POST /operator`: its key is in `<db>.operator`, readable by your user only. No agent gets it.
 - Everything from an agent is untrusted: messages, summaries, commit hashes, git objects.
 - Secret values never go into VM arguments, files, logs or the database. The hub handles
   store references only; `msb` reads the values itself.
@@ -64,19 +76,37 @@ pull request and on every push to `main`.
 
 ## Behaviour to preserve
 
+- A claim (`claimed_by`, `claimed_at`) is one statement: two agents claiming at once get different tasks. It ends
+  with the task or with the agent; a claimed task with no turn for `stallMs` shows as stalled.
+
+- A burst of messages to one agent is a single delivery, every body kept in order and within `maxMessagesPerTask`; the rest wait for
+  the next turn. Peer messages and operator commands (human, hub) are separate sections of the prompt. Verified with the fake agent only:
+  no real harness has been shown to handle a long coalesced prompt or `session/steer` with it (see `canSteer` for which claim to).
+
 - `cfg.agents` changes at runtime. Look agents up when needed; do not cache the list.
 - Spawned agent names are never reused.
 - An agent runs one turn at a time and owns at most one unfinished task.
 - If a turn fails, its messages go back to unread and its task is retried up to `maxAttempts`.
 - A new task gets a new session and branch. Later turns on that task reuse both.
 - Every finished task has a `task/<id>` branch in the mirror, even when it made no commit.
+- The hub never runs an agent's git in its own checkout, its working directory, the source repository or the mirror: a
+  `runner: "local"` agent with such a `cwd` is refused at `npm start` and before any repository work. Tests give every agent a
+  scratch `cwd` (`scratch()` in `test/hub.test.ts`), never `process.cwd()`.
+- Each agent's next heartbeat is due at a time kept in `heartbeats`. One fires once however many intervals were
+  missed, after a restart or a jump of the clock forward; a clock that jumps back brings a distant one nearer.
+  Only the orchestrator's heartbeat is a turn (#67).
+- A task's completion is told to the orchestrator once: the message is committed with the finish (`events`), and sent at
+  once or by the next start.
+- An agent's heartbeat can be disabled, paused until a time, or woken by hand (CLI and the human MCP, state in
+  `heartbeat_control`). A paused or disabled agent never gets a scheduled turn; a wake runs one turn now without
+  moving the schedule (#67).
 - A `done` with uncommitted changes in the working tree is refused once. The next `done` goes through and tells the human and the orchestrator.
 
 ## Common changes
 
 - **New agent kind:** add it to `KINDS` in `hub/agents.ts` and to the enum in `hub/config.ts`, then pin its CLI
   in `template/Dockerfile`. Check over ACP that it reports `mcpCapabilities.http`; if not, it needs a `setup`
-  command like Pi's.
+  command like Pi's. Set `steer: true` only once you have checked over ACP that it answers `session/steer` during an open turn.
 - **New hub tool:** register it in `toolsFor` in `hub/server.ts` (`leadTools` if only the orchestrator may use it) and cover it in `test/hub.test.ts`.
 - **New `msb` flag:** confirm it with `msb <command> --help`. The CLI is beta and its flags change.
 
