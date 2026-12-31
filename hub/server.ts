@@ -169,6 +169,51 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
       return `You are in ${name}.`;
     }));
 
+  // Self-organization by message (#354): what I can do, what I offer, what I need. State is kept by the hub and
+  // shown by the board; the coordination room holds the conversation, one post per fact, however often repeated.
+  const cap = z.string().min(1).max(40).regex(/^[^\p{C}\p{Z}]+$/u, 'one word or short phrase');
+  const announceArgs = { can: z.array(cap).min(1).max(20), free: z.boolean().default(true), note: z.string().max(300).default('') };
+  const announce = (me: AgentConfig, { can, free, note }: { can: string[]; free: boolean; note: string }) => inRoom(() => {
+    store.announce(me.name, can, free, note);
+    const text = `${me.name} ${free ? 'is free and can do' : 'is busy, but can do'} ${can.join(', ')}${note ? `: ${note}` : ''}.`;
+    return { said: text, posted: store.coordinationPost(me.name, text, `announce:${me.name}:${JSON.stringify([can, free, note])}`) };
+  });
+  mcp.registerTool('announce', {
+    description: 'Say what you can do, and whether you are free. The hub keeps a roster from it and matches offers and help requests by it; '
+      + 'the coordination room hears it once, however often you repeat it. Announce again when your skills or load change.',
+    inputSchema: announceArgs,
+  }, (args) => announce(me, args));
+  mcp.registerTool('roster', { description: 'What every agent has announced it can do, and who is free.' }, () => inRoom(() => store.roster()));
+  mcp.registerTool('offer', {
+    description: 'Offer to take an open task, stalled or not yet claimed. The hub assigns by announced capability and load when several offer; '
+      + 'the board claim stays as the fallback.',
+    inputSchema: { task: z.number().int(), note: z.string().max(300).default('') },
+  }, ({ task, note }) => inRoom(() => {
+    const can = store.roster().find((r) => r.agent === me.name)?.can ?? [];
+    store.offer(task, me.name, can[0] ?? null, note);
+    const t = store.task(task)!;
+    const text = `${me.name} offers to take task ${task} ("${t.title}")${note ? `: ${note}` : ''}.`;
+    store.coordinationPost(me.name, text, `offer:${me.name}:${task}`);
+    const settled = scheduler.settleOffers(task, me.name);
+    return { said: text, ...settled, ...(settled.accepted ? { outcome: `You take the help request: go to task ${task}.` } : settled.assigned ? { outcome: `Task ${task} is yours: claim it now.` } : {}) };
+  }));
+  mcp.registerTool('request_help', {
+    description: 'Ask the group for help with a task you are on: say what is needed, in one line. Matching agents are woken with it; '
+      + 'the board and the coordination room show it until someone takes it.',
+    inputSchema: { task: z.number().int(), what: z.string().min(1).max(300) },
+  }, ({ task, what }) => inRoom(() => {
+    const id = store.requestHelp(task, me.name, what);
+    const text = `${me.name} needs help with task ${task}: ${what} (request ${id}).`;
+    store.coordinationPost(me.name, text, `help:${id}`);
+    // Matching agents are woken, at most a few, by announced skill; the rest see the board.
+    const suggested = scheduler.matchHelpers(what, me.name);
+    for (const name of suggested) scheduler.fire({ class: 'help.requested', by: me.name, text, only: name });
+    return { request: id, said: text, suggested };
+  }));
+  mcp.registerTool('help_list', { description: 'Open help requests and offers, newest last.' }, () => inRoom(() => ({
+    help: store.helpRequests(), offers: store.offers(),
+  })));
+
   mcp.registerTool('room_leave', { description: 'Leave a room: you can neither read it nor post to it from then on.', inputSchema: { name: roomName } },
     ({ name }) => inRoom(() => {
       if (!store.isMember(name, me.name)) throw new Error(`You are not a member of room "${name}".`);

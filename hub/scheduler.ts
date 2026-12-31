@@ -5,6 +5,7 @@ import { DurableAgent } from './durable.ts';
 import { canSteer, ensureVm, hubLabel, hubUrl, launchSpec, listVms, removeVm, startVm, stopVm, vmsToStop } from './agents.ts';
 import { age, leadStatus, type LeadStatus } from './board.ts';
 import { eventPrompt, type HubEvent } from './events.ts';
+import { bestOffer, matchHelpers, skillsIn } from './swarm.ts';
 import { budgetLimits, deliveryOf, type AgentConfig, type DeliveryMode, type HubConfig } from './config.ts';
 import { Meter } from './metering.ts';
 import { oneLine, tail } from './format.ts';
@@ -495,6 +496,49 @@ export class Scheduler {
     this.toldRunPause = reason;
     console.log(`[hub] ${reason}`);
     notify(this.cfg, this.store, `${reason} No agent gets a turn until you resume it or raise the limits: npm run cli -- budget resume, or npm run cli -- budget limits --turns N --minutes N. It stays paused across restarts.`, null, { alsoHuman: true });
+  }
+
+  /** How much open work an agent has: the tasks it owns, and those pinned to it that it has not taken yet. */
+  loadOf(agent: string): number {
+    return this.store.tasks().filter((t) => t.status !== 'done' && t.status !== 'failed' && (t.owner === agent || t.assignee === agent)).length;
+  }
+
+  /** Who to wake for a help request: by announced skill, then free, then least loaded (#354). */
+  matchHelpers(what: string, exclude: string): string[] {
+    return matchHelpers(what, this.store.roster(), exclude, (a) => this.loadOf(a));
+  }
+
+  /**
+   * Settle the offers on a task when one is made. An open help request takes the best offer (never the requester's):
+   * the offerer is woken to help, the requester is told. An unowned task takes the best offer as its assignee and
+   * the offerer is woken to claim it. Anything else stays on the board for the fallback claim.
+   */
+  settleOffers(taskId: number, by: string): { accepted?: string; assigned?: string } {
+    const offers = this.store.offers().filter((o) => o.task_id === taskId);
+    const task = this.store.task(taskId)!;
+    const request = this.store.helpRequests().find((h) => h.task_id === taskId && h.taken_by === null);
+    if (request) {
+      const win = bestOffer(`${request.what}`, offers.filter((o) => o.agent !== request.by), this.store.roster(), request.by, (a) => this.loadOf(a));
+      if (!win || win.agent === request.by) return {};
+      this.store.takeHelp(request.id, win.agent);
+      const text = `${win.agent} takes request ${request.id}: help ${request.by} with task ${taskId}: ${request.what}`;
+      this.store.coordinationPost('hub', text, `accepted:${request.id}`);
+      this.store.send({ from: 'hub', to: request.by, taskId, body: text });
+      this.fire({ class: 'help.accepted', by, text, only: win.agent });
+      return { accepted: win.agent };
+    }
+    if (task.status === 'ready' && task.assignee === null) {
+      // Held until an offer names a skill the task asks for: the win goes by capability, not by who came first.
+      const skilled = offers.filter((o) => skillsIn(`${task.title} ${task.spec}`, o.agent, this.store.roster()));
+      const win = bestOffer(`${task.title} ${task.spec}`, skilled, this.store.roster(), null, (a) => this.loadOf(a));
+      if (!win) return {};
+      this.store.assign(taskId, win.agent);
+      const text = `${task.title}" (task ${taskId}) goes to ${win.agent} by its offer`;
+      this.store.coordinationPost('hub', text, `assigned:${taskId}`);
+      this.fire({ class: 'task.assigned', by, text, only: win.agent });
+      return { assigned: win.agent };
+    }
+    return {};
   }
 
   private log(w: Worker, text: string) { console.log(`[${w.cfg.name}] ${oneLine(text)}`); }

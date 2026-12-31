@@ -97,6 +97,14 @@ async function act(prompt: string) {
   if (more) appendFileSync(join(tmpdir(), `agentbox-pages-${new URL(hub.url).port}`), `${more[1]} `);
   if (prompt.includes('STEPS')) return void await steps();
   // Push wake-ups (#314): an event turn notes what woke it and ends; SUBSCRIBE <classes> asks the hub for them.
+  const EV = /^Event (help\.requested|task\.assigned|help\.accepted): (.+)$/m.exec(prompt); // part 2: act on a wake-up
+  if (EV) {
+    const [, what, text] = EV as unknown as [string, string, string];
+    const task = Number(/task (\d+)/.exec(text)![1]);
+    if (what === 'help.requested') { await call('offer', { task, note: 'from the event' }); return void await call('finish_task', { status: 'done', summary: 'offered' }); }
+    if (what === 'task.assigned') { await call('task_claim'); return void await call('finish_task', { status: 'done', summary: 'claimed' }); }
+    return; // help.accepted: nothing to do in this script
+  }
   if (prompt.startsWith('Event ')) {
     await call('note_add', { title: `event ${/^Event ([\w.]+):/.exec(prompt)![1]}`, body: prompt.split('\n')[0]!.slice(0, 120) });
     return;
@@ -345,6 +353,25 @@ async function act(prompt: string) {
   if (/^Review the work of task \d+/m.test(prompt)) { // the verdict of a pair's review (#279): from what the worker reported
     const bad = prompt.includes("REVIEW-FAIL"); // the worker's spec says the work is not what was asked
     return void await call('finish_task', { status: bad ? 'failed' : 'done', summary: bad ? 'tests are missing' : 'looks right' });
+  }
+  const AN = /^ANNOUNCE (.+)$/m.exec(prompt); // says what it can do: words, then optional "busy", then a note
+  if (AN) {
+    const [words, ...rest] = AN[1]!.trim().split(/\s+/);
+    const busy = rest[0] === 'busy';
+    const free = rest[0] === 'free';
+    await call('events_subscribe', { classes: ['help.requested', 'task.assigned', 'help.accepted'] }); // a swarm agent wants to be woken
+    await call('announce', { can: words!.split(','), free: !busy, note: (busy || free ? rest.slice(1) : rest).join(' ') });
+    return void await call('finish_task', { status: 'done', summary: 'announced' });
+  }
+  const OFFER = /^OFFER (\d+)(?: (.+))?$/m.exec(prompt);
+  if (OFFER) {
+    const r = await call('offer', { task: Number(OFFER[1]), note: OFFER[2] ?? '' });
+    return void await call('finish_task', { status: r.isError ? 'failed' : 'done', summary: (r.content as { text: string }[])[0]!.text.slice(0, 200) });
+  }
+  const HELP = /^HELP (\d+) (.+)$/m.exec(prompt);
+  if (HELP) {
+    const r = await call('request_help', { task: Number(HELP[1]), what: HELP[2]! });
+    return void await call('finish_task', { status: r.isError ? 'failed' : 'done', summary: (r.content as { text: string }[])[0]!.text.slice(0, 200) });
   }
   if (prompt.includes('LEAD-')) return void await call('finish_task', { status: 'done', summary: 'ok' });
   if (/^SUMMARY (.+)$/m.test(prompt)) return void await call('finish_task', { status: 'done', summary: /^SUMMARY (.+)$/m.exec(prompt)![1]! });
