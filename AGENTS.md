@@ -45,6 +45,7 @@ pull request and on every push to `main`.
 | `scripts/gate-worker.mjs` | Scripted ACP agent the gate injects into the VMs; runs the checks and reports through `finish_task` |
 | `scripts/compare-runs.ts` | Issue #46: runs one goal solo and as a mixed team, recording quality, wall time and turns; `npm run compare:runs` |
 | `hub/export.ts` | Redacted export of one run for sharing: structure, times and counts; never a body, spec or answer |
+| `hub/report.ts` | The run report from the event log: agents, task timeline, who talked to whom, claims, stalls, cost and the rubric, as markdown and HTML; `npm run cli -- report` |
 | `template/Dockerfile` | Base VM image with pinned agent CLIs |
 | `test/fake-agent.ts` | Scripted ACP agent; keywords in a task's spec select its behaviour |
 | `test/fake-durable.ts` | Scripted durable worker for the protocol in `hub/durable.ts`, with a JSONL journal as its storage |

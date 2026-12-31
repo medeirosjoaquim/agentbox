@@ -5,13 +5,14 @@ import { createServer, type AddressInfo } from 'node:net';
 import { join, resolve } from 'node:path';
 import { duration, oneLine } from './format.ts';
 import { fileURLToPath } from 'node:url';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { restoreSpawned } from './fleet.ts';
 import { freeName, login, pickStrategies, providerStates, RECORD_NOTE, secretNames, STRATEGIES } from './login.ts';
 import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
+import { buildReport, reportHtml, reportMarkdown } from './report.ts';
 import { boardFrom, boardText } from './board.ts';
 import { NOT_RUNNING, operator, type OperatorCommand } from './operator.ts';
 import { inspect, inspectText } from './inspect.ts';
@@ -61,6 +62,10 @@ const USAGE = `usage:
   add <role> <title> <spec> [dep,dep] [--agent name]   queue a task, for one agent only with --agent
   status                                list tasks, with what each one cost and why one is not running
   board                                 one read: unowned, claimed and stalled tasks, findings, notes, decisions
+  report [run|latest|all] [--out DIR] [--live [--for MS]]
+                                         the run report from the event log: agents, task timeline, who talked to whom,
+                                         claims, stalls, cost and the rubric; --out writes report.md and report.html there,
+                                         --live prints it, then streams new events until Ctrl-C (or --for)
   profiles                              the profiles an agent can be given: id, name, mission
 
   timeline [run]                        what happened, in order: the newest run, or one by its id
@@ -386,6 +391,34 @@ switch (cmd) {
       else die(USAGE);
     }
     console.log(await through('claim', { agent: who ?? '', ...filter }));
+    break;
+  }
+  case 'report': {
+    const arg = args.find((a) => !a.startsWith('--') && !['out', 'live', 'for'].includes(a)) ?? 'latest';
+    const opt = (flag: string) => { const i = args.indexOf(flag); return i === -1 ? undefined : args[i + 1]; };
+    const out = opt('--out');
+    const render = (to: string | null) => { const r = buildReport(store, to); return { md: reportMarkdown(r), html: reportHtml(r), r }; };
+    const run = arg === 'all' ? null : arg;
+    if (!args.includes('--live')) {
+      const { md, html } = render(run);
+      if (!out) { process.stdout.write(md); break; }
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, 'report.md'), md);
+      writeFileSync(join(out, 'report.html'), html);
+      console.log(`Report written to ${join(out, 'report.md')} and ${join(out, 'report.html')}`);
+      break;
+    }
+    // Live: the report now, then every new event as it is logged, then the report again at the end.
+    const id = run && run !== 'latest' ? run : store.hubRuns().at(-1)?.id;
+    process.stdout.write(render(run).md + '\n## Live: new events\n');
+    const until = opt('--for') ? Date.now() + Number(opt('--for')) : Infinity;
+    let cursor = store.lastSeq();
+    while (Date.now() < until) {
+      const fresh = store.eventsAfter(cursor, 200, id);
+      for (const e of fresh) { console.log(`${new Date(e.at).toLocaleTimeString('en-GB')} #${e.seq} ${e.kind} ${e.agent ?? 'hub'}${e.task_id ? ` task ${e.task_id}` : ''}: ${e.summary}`); cursor = e.seq; }
+      await sleep(1000);
+    }
+    process.stdout.write('\n' + render(run).md);
     break;
   }
   case 'board': {
