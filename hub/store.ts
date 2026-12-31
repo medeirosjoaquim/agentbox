@@ -329,6 +329,12 @@ export class Store {
   dropCreation(name: string) { this.run('DELETE FROM creating WHERE name = ?', name); }
 
   recordTurn(name: string): number { return Number(this.run('INSERT INTO turns (agent) VALUES (?)', name).lastInsertRowid); }
+  /** A turn that failed again with the same error does not count against the hourly budget (#339). The row stays: claims and task turns name it. */
+  unrecordTurn(id: number) { this.run('UPDATE turns SET counted = 0 WHERE id = ?', id); }
+  /** The turns that count against the hourly budget: a repeat of the previous turn's error is not among them (#339). */
+  countedTurnsLastHour(name: string) {
+    return this.get<{ n: number }>('SELECT count(*) n FROM turns WHERE agent = ? AND counted = 1 AND started_at > unixepoch() - 3600', name)!.n;
+  }
   turnsLastHour(name: string) {
     return this.get<{ n: number }>('SELECT count(*) n FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600', name)!.n;
   }
@@ -337,7 +343,7 @@ export class Store {
   lastTurnStart(name: string) { const t = this.get<{ t: number | null }>('SELECT max(started_at) t FROM turns WHERE agent = ?', name)!.t; return t === null ? null : t * 1000; }
   /** When an agent at its limit may run again, in seconds: once the `max`th newest turn is an hour old. */
   turnFreeAt(name: string, max: number) {
-    return this.get<{ t: number }>(`SELECT started_at + 3600 t FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600
+    return this.get<{ t: number }>(`SELECT started_at + 3600 t FROM turns WHERE agent = ? AND counted = 1 AND started_at > unixepoch() - 3600
       ORDER BY started_at DESC LIMIT 1 OFFSET ?`, name, max - 1)?.t;
   }
 
