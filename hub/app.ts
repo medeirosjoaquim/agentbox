@@ -6,6 +6,7 @@
 export const APP_VIEWS = {
   board: { tool: 'board', title: 'agentbox board', args: '{}' },
   activity: { tool: 'activity', title: 'agentbox activity', args: '{}' },
+  page: { tool: 'page', title: 'agentbox: the human\'s page', args: '{}' },
 } as const;
 export type AppView = keyof typeof APP_VIEWS;
 
@@ -13,7 +14,7 @@ export const appUri = (view: AppView) => `ui://agentbox/${view}`;
 
 /** Which tool a `ui` resource is for. */
 export function viewOf(uri: string): AppView | null {
-  const m = /^ui:\/\/agentbox\/(board|activity)$/.exec(uri);
+  const m = /^ui:\/\/agentbox\/(board|activity|page)$/.exec(uri);
   return m ? (m[1] as AppView) : null;
 }
 
@@ -49,7 +50,7 @@ export function appHtml(view: AppView): string {
 <form id="filters" hidden><input id="agent" placeholder="agent" size="10"> <input id="lane" placeholder="lane" size="4" type="number" min="0"> <button>Filter</button></form>
 <div id="view"></div>
 <script>
-  const TOOL = ${JSON.stringify(tool)}, IS_ACTIVITY = ${tool === 'activity'};
+  const TOOL = ${JSON.stringify(tool)}, IS_ACTIVITY = ${tool === 'activity'}, IS_PAGE = ${tool === 'page'};
   const $ = (id) => document.getElementById(id);
   let host = null, nextId = 1, filterArgs = {}; const waiting = new Map();
   function call(args) {
@@ -80,11 +81,23 @@ export function appHtml(view: AppView): string {
       const r = await call(filterArgs);
       if (r && r.isError) throw new Error(text(r));
       $('state').textContent = 'updated ' + new Date().toLocaleTimeString();
+      lastResult = r;
       render(r);
     } catch (e) { $('state').textContent = String(e.message || e); $('view').textContent = ''; }
   }
+  function act(a, rowText) {
+    // An action is the human's own tool call, through the host: a client that asks before tool calls keeps asking.
+    if (a.tool === 'cli') { $('state').textContent = a.command; return; }
+    const args = { ...a.args };
+    if (a.tool === 'send_message' && !args.body) { args.body = window.prompt(rowText + '\n\nYour reply:'); if (!args.body) return; }
+    call({}).catch(() => {}); // no host: nothing to do; the command is on the row
+    host && window.parent.postMessage({ jsonrpc: '2.0', id: nextId++, method: 'tools/call', params: { name: a.tool, arguments: args } }, '*');
+    $('state').textContent = a.label + ': ' + a.command + ' (sent)';
+    setTimeout(load, 1500);
+  }
   function render(r) {
     const d = data(r);
+    if (IS_PAGE) return renderPage(d && d.counts ? d : null, text(r));
     if (IS_ACTIVITY) return renderActivity(d && d.items ? d : null, text(r));
     if (!d) return ($('view').innerHTML = '<pre>' + esc(text(r)) + '</pre>');
     const c = d.counts || {};
@@ -94,6 +107,21 @@ export function appHtml(view: AppView): string {
       + (d.sections || []).map((s) => '<h4 style="margin:8px 0 2px">' + esc(s.title) + '</h4>'
         + (s.lines.length ? s.lines.map((l) => '<div class="item"><span class="k"></span><span></span><span>' + esc(l) + '</span></div>').join('') : '<div class="mute">none</div>')).join('');
   }
+  function renderPage(d, fallback) {
+    if (!d) return ($('view').innerHTML = '<pre>' + esc(fallback) + '</pre>');
+    const section = (title, rows, key) => '<h4 style="margin:8px 0 2px">' + esc(title) + (rows.length ? ' (' + rows.length + ')' : '') + '</h4>'
+      + (rows.length ? rows.map((r) => '<div class="item"><span class="k"></span><span>' + esc(r.text) + '</span><span>'
+        + (r.action ? '<button data-i="' + key + ':' + rows.indexOf(r) + '">' + esc(r.action.label) + '</button> <span class="mute">' + esc(r.action.command) + '</span>' : '') + '</span></div>').join('') : '<div class="mute">none</div>');
+    $('view').innerHTML = '<p class="mute">' + (d.header || []).map(esc).join('<br>') + '</p>'
+      + section('Waiting on you', d.waiting, 'waiting') + section('Stuck or over quota', d.stuck, 'stuck') + section('In flight', d.inflight, 'inflight');
+    let all = null;
+    $('view').querySelectorAll('button[data-i]').forEach((b) => b.onclick = () => {
+      if (!all) { const p = data(lastResult); all = p; }
+      const [k, i] = b.dataset.i.split(':'); const row = all[k][Number(i)];
+      if (row && row.action) act(row.action, row.text);
+    });
+  }
+  let lastResult = null;
   function renderActivity(d, fallback) {
     if (!d) return ($('view').innerHTML = '<pre>' + esc(fallback) + '</pre>');
     $('filters').hidden = false;

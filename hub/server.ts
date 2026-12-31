@@ -84,7 +84,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     // pull (#319): the board is where such an agent gets its mail, read at once as the human's is.
     const own = scheduler.deliveryOf(me.name) === 'pull' ? store.takeUnread(me.name, null) : [];
     const communication = { agents: cfg.agents.map((a) => ({ name: a.name, mode: modeName(store.currentTask(a.name), a.profile ? cfg.profiles[a.profile]?.delivery : undefined) })), runs: store.openRuns().map((r) => ({ id: r.id, goal: r.goal, topology: r.topology })) };
-    const text = boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, ...(verify ? { verify: verify.counts() } : {}), ...(() => { const lead = scheduler.leadStatus(); return lead ? { lead } : {}; })(), communication }));
+    const text = boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, humanNudgeMs: cfg.humanNudgeMs, ...(verify ? { verify: verify.counts() } : {}), ...(() => { const lead = scheduler.leadStatus(); return lead ? { lead } : {}; })(), communication }));
     if (own.length) return ok(text + '\n\nYOUR MAIL (pull: your mail arrives here, ' + own.length + ' message' + (own.length === 1 ? '' : 's') + '):\n'
       + own.map((m) => `  ${m.id} from ${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}: ${JSON.stringify(m.body.slice(0, 200))}${m.reply_to ? ` (reply_to ${m.reply_to})` : ''}`).join('\n'));
     return ok(text);
