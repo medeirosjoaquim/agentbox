@@ -76,8 +76,8 @@ CREATE TABLE IF NOT EXISTS stored_secrets (
 );
 
 -- A run's budget: what every agent together may spend. Opened with the configured limits, open until it is ended. The pause
--- is saved, so it outlives a hub restart. Cost is kept as a limit only: the hub cannot measure it, so it is reported
--- as unknown. (A goal run, in `runs`, is a plan of steps; this is the spending side.)
+-- is saved, so it outlives a hub restart. Cost is measured from the calls recorded in llm_calls (#320); calls with no
+-- price are unknown, never free. (A goal run, in `runs`, is a plan of steps; this is the spending side.)
 CREATE TABLE IF NOT EXISTS budgets (
   id INTEGER PRIMARY KEY,
   turns_limit INTEGER, -- null: no limit
@@ -85,10 +85,29 @@ CREATE TABLE IF NOT EXISTS budgets (
   cost_limit REAL, -- accepted, never measured
   turns_used INTEGER NOT NULL DEFAULT 0,
   active_ms INTEGER NOT NULL DEFAULT 0,
+  cost_used REAL NOT NULL DEFAULT 0, -- the sum of the priced calls in llm_calls; unpriced ones are not free, only unknown
   paused_reason TEXT,
   started_at INTEGER NOT NULL DEFAULT (unixepoch()),
   ended_at INTEGER
 );
+
+-- Metering (#320): one row per model call an agent reports through the hub's metering endpoint. Cost is null and
+-- priced is 0 for a model with no price: unknown, never free. The raw exchange, when the project keeps it, is a file.
+CREATE TABLE IF NOT EXISTS llm_calls (
+  id INTEGER PRIMARY KEY,
+  budget_id INTEGER NOT NULL REFERENCES budgets(id), -- the run it was made in
+  agent TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id), -- null: a call outside any task
+  model TEXT NOT NULL,
+  tokens_in INTEGER NOT NULL,
+  tokens_out INTEGER NOT NULL,
+  latency_ms INTEGER,
+  cost_usd REAL, -- null when the model has no price
+  priced INTEGER NOT NULL DEFAULT 1, -- 0: no price list entry, so the cost is unknown
+  raw_path TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX IF NOT EXISTS llm_calls_budget ON llm_calls(budget_id);
 
 -- Mail a turn delivered and has not settled yet. One row per message; the same message under a new turn gets a new row.
 CREATE TABLE IF NOT EXISTS claims (
@@ -225,23 +244,41 @@ CREATE TABLE IF NOT EXISTS hub_runs (
   stopped_at INTEGER -- ms, null while the hub runs or after a crash
 );
 
--- What happened, in order: dispatch, waits, delivery, retries, decisions, results and turns. Never a message body,
--- a prompt or anything secret: `summary` is a few words by the hub itself, with names and task ids.
-CREATE TABLE IF NOT EXISTS timeline (
-  id INTEGER PRIMARY KEY,
-  run TEXT NOT NULL REFERENCES hub_runs(id),
-  agent TEXT, -- null for the hub itself
-  kind TEXT NOT NULL,
+-- What happened, in order, append-only: tasks made, claimed, ended; mail; turns; merges; decisions. Never a message
+-- body, a prompt or anything secret: `summary` is a few words by the hub itself, with names and task ids.
+-- `seq` is the cursor of `inspect --after-seq`: nothing is updated or deleted, so two reads with it never overlap.
+CREATE TABLE IF NOT EXISTS event_log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  run TEXT REFERENCES hub_runs(id), -- null: outside a hub run, as when the CLI queues a task
   at INTEGER NOT NULL, -- ms
+  kind TEXT NOT NULL,
+  agent TEXT, -- null for the hub itself
+  task_id INTEGER REFERENCES tasks(id),
   summary TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS timeline_run ON timeline(run, id);
+-- The timeline of the newest design is the log, read per run. (An older database has a `timeline` table: delete hub.db*.)
+DROP TABLE IF EXISTS timeline;
+CREATE VIEW timeline AS SELECT seq AS id, run, agent, kind, at, summary FROM event_log;
+CREATE INDEX IF NOT EXISTS event_log_run ON event_log (run, seq);
 
 CREATE TABLE IF NOT EXISTS turns (
   id INTEGER PRIMARY KEY,
   agent TEXT NOT NULL,
   started_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
+
+-- Alarms and recurring schedules an agent sets for itself with the `clock` tool. `at` is the next due time in ms;
+-- for `every` it moves to the next match of `cron` before the turn runs, so a crash does not fire it twice.
+CREATE TABLE IF NOT EXISTS clocks (
+  id INTEGER PRIMARY KEY,
+  agent TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('in', 'at', 'every')),
+  at INTEGER NOT NULL, -- ms
+  cron TEXT,
+  reason TEXT NOT NULL,
+  created_at INTEGER NOT NULL -- ms
+);
+CREATE INDEX IF NOT EXISTS clocks_due ON clocks (at);
 
 -- What each task cost, for comparing team setups. One row per agent turn spent on a task.
 CREATE TABLE IF NOT EXISTS task_turns (
@@ -251,6 +288,13 @@ CREATE TABLE IF NOT EXISTS task_turns (
   harness TEXT NOT NULL, -- kept here because spawned agents are deleted
   started_at INTEGER NOT NULL, -- ms
   ended_at INTEGER NOT NULL -- ms, moved forward while the turn runs, so a hub crash keeps it
+);
+
+-- Which event classes an agent asked to be woken by (hub/events.ts). An agent without a row is a pull agent.
+CREATE TABLE IF NOT EXISTS event_subs (
+  agent TEXT PRIMARY KEY,
+  classes TEXT NOT NULL, -- JSON array of event classes
+  at INTEGER NOT NULL -- ms
 );
 
 -- Why a ready task cannot start, as long as it cannot: one notice when it is recorded, one when the row goes.

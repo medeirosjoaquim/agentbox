@@ -25,6 +25,7 @@ pull request and on every push to `main`.
 | `hub/board.ts` | One board read: every open task once as UNOWNED, CLAIMED or STALLED (with the reason), then findings, notes and decisions; CLI, agent tool and human MCP show the same text |
 | `hub/runs.ts` | Goal runs: a validated plan of steps, each one task; moved on from the database on every tick, so restarts resume |
 | `hub/fleet.ts` | Spawns and removes agents while the hub runs |
+| `hub/events.ts` | Push wake-ups: the event classes an agent can subscribe to, and the one-line prompt it is woken with |
 | `hub/notify.ts` | Sends hub events to the orchestrator, or to the human if there is none |
 | `hub/acp.ts` | ACP client: hub to agent, JSON-RPC over stdio |
 | `hub/server.ts` | MCP server: agent to hub, the tools agents call |
@@ -34,6 +35,7 @@ pull request and on every push to `main`.
 | `hub/secrets.ts` | References to keys in microsandbox's host secret store |
 | `hub/login.ts` | One sign-in strategy per provider |
 | `hub/tokens.ts` | In-memory hub tokens, one per agent |
+| `hub/cron.ts` | Five-field cron lines and the time formats of the `clock` tool |
 | `hub/repo.ts` | Bare git mirror that relays commits |
 | `hub/github.ts` | Opens PRs with the user's own `gh` login |
 | `hub/image.ts` | Builds the VM image and loads it into microsandbox |

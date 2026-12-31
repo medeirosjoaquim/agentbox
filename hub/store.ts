@@ -33,7 +33,7 @@ export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_
 export type WorkerState = { name: string; role: string; state: string };
 export type RunLimits = { turns: number | null; timeMs: number | null; cost: number | null };
 /** One row of `budgets`: the limits as columns, what was spent, and why it is paused, if it is. */
-export type Budget = { id: number; turns_limit: number | null; time_limit_ms: number | null; cost_limit: number | null; turns_used: number; active_ms: number; paused_reason: string | null; started_at: number; ended_at: number | null };
+export type Budget = { id: number; turns_limit: number | null; time_limit_ms: number | null; cost_limit: number | null; turns_used: number; active_ms: number; cost_used: number; paused_reason: string | null; started_at: number; ended_at: number | null };
 /** A message as delivered: the same delivery_id each time it is delivered again to the same recipient. */
 export type Delivery = Message & { delivery_id: string };
 
@@ -47,6 +47,8 @@ export const ACTIVITY = { progress: 200, writeMs: 1000 };
 
 /** A timeline event. `summary` is the hub's own few words, never an agent's text. */
 export type TimelineEvent = { id: number; run: string; agent: string | null; kind: string; at: number; summary: string };
+/** One line of the append-only `event_log`. */
+export type LogEvent = { seq: number; run: string | null; at: number; kind: string; agent: string | null; task_id: number | null; summary: string };
 export type HubRun = { id: string; started_at: number; stopped_at: number | null };
 /** Bounds a timeline summary. */
 export const EVENT_SUMMARY = 200;
@@ -68,6 +70,7 @@ export type StepKind = 'work' | 'review' | 'decision' | 'timer';
 export type StepStatus = 'pending' | 'queued' | 'running' | 'waiting' | 'fixing' | 'done' | 'failed' | 'blocked' | 'cancelled';
 export type Topology = 'mesh' | 'star' | 'none';
 export type Run = { id: number; goal: string; created_by: string; created_at: number; version: number; status: RunStatus; result: string | null; topology: Topology };
+export type Clock = { id: number; agent: string; kind: 'in' | 'at' | 'every'; at: number; cron: string | null; reason: string; created_at: number };
 export type Step = {
   run_id: number; n: number; version: number; title: string; spec: string; kind: StepKind; role: string | null; depends_on: string;
   status: StepStatus; task_id: number | null; fix_task_id: number | null; attempts: number; fixes: number; max_fixes: number;
@@ -109,6 +112,11 @@ export class Store {
     for (const [column, type] of ADDED) {
       if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
     }
+    // A run from before metering (#320) gets what was spent, as nothing measured then.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'budgets'")
+      && !this.all<{ name: string }>('PRAGMA table_info(budgets)').some((c) => c.name === 'cost_used')) {
+      this.db.exec('ALTER TABLE budgets ADD COLUMN cost_used REAL NOT NULL DEFAULT 0');
+    }
     // Tasks from before takeover (#317) get their two columns the same way.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'tasks'")) {
       const taskColumns = new Set(this.all<{ name: string }>('PRAGMA table_info(tasks)').map((c) => c.name));
@@ -145,14 +153,40 @@ export class Store {
   }
   get currentRun() { return this.runId; }
   /**
-   * Record what happened, in this run. Nothing is recorded outside a run. `summary` is one bounded line; the
-   * caller keeps message bodies, prompts and secrets out of it.
+   * Append what happened to the log, in the current hub run or outside any. `summary` is one bounded line; the
+   * caller keeps message bodies, prompts and secrets out of it. Returns the sequence number, the cursor of `inspect`.
    */
-  event(kind: string, agent: string | null, summary: string) {
-    if (!this.runId) return;
-    this.run('INSERT INTO timeline (run, agent, kind, at, summary) VALUES (?, ?, ?, ?, ?)', this.runId, agent, kind, Date.now(), oneLine(summary).slice(0, EVENT_SUMMARY));
+  event(kind: string, agent: string | null, summary: string, taskId: number | null = null): number {
+    return Number(this.run('INSERT INTO event_log (run, at, kind, agent, task_id, summary) VALUES (?, ?, ?, ?, ?, ?)',
+      this.runId, Date.now(), kind, agent, taskId, oneLine(summary).slice(0, EVENT_SUMMARY)).lastInsertRowid);
   }
+  /** The newest sequence number: what `inspect --after-seq` starts from to see only what comes next. */
+  lastSeq(): number { return this.get<{ seq: number }>('SELECT coalesce(max(seq), 0) seq FROM event_log')!.seq; }
+  /** Everything after `seq`, oldest first, at most `limit`; `run` keeps one run only. */
+  eventsAfter(seq: number, limit = 200, run?: string): LogEvent[] {
+    return this.all<LogEvent>(`SELECT * FROM event_log WHERE seq > ?${run ? ' AND run = ?' : ''} ORDER BY seq LIMIT ?`, seq, ...(run ? [run] : []), limit);
+  }
+  /** Everything of `run` up to `seq`, oldest first: what `replay` folds. */
+  eventsUpTo(run: string, seq: number): LogEvent[] { return this.all<LogEvent>('SELECT * FROM event_log WHERE run = ? AND seq <= ? ORDER BY seq', run, seq); }
   /** The events of `run`, or the newest run, in order. */
+  /** The newest `limit` events of every run, newest first: the human's activity feed. */
+  recentTimeline(limit: number): TimelineEvent[] {
+    return this.all<TimelineEvent>('SELECT * FROM timeline ORDER BY id DESC LIMIT ?', limit);
+  }
+  /** What reached the human and wants its attention, newest first: the hub's notices and urgent mail. Bodies stay out of the feed. */
+  escalations(limit: number) {
+    return this.all<Pick<Message, 'id' | 'sender' | 'task_id' | 'created_at' | 'sent_ms'>>(`SELECT id, sender, task_id, created_at, sent_ms FROM messages
+      WHERE recipient = 'human' AND (sender = 'hub' OR urgent = 1) ORDER BY id DESC LIMIT ?`, limit);
+  }
+  /** The first turn spent on each task: who claimed it and when, in ms. One row per task that ever ran. */
+  firstTurns() {
+    return this.all<{ task_id: number; agent: string; started_at: number }>('SELECT task_id, agent, min(started_at) started_at FROM task_turns GROUP BY task_id');
+  }
+  /** When the task of a pull request attempt ended, in ms: the moment of the merge. Null without an attempt. */
+  prAttemptAt(id: number) {
+    return this.get<{ finished_at: number }>(`SELECT o.finished_at FROM task_outcomes o JOIN pr_attempts p ON p.task_id = o.task_id
+      WHERE o.task_id = ?`, id)?.finished_at ?? null;
+  }
   /** The timeline of `run`, or the newest hub run, in order. */
   timeline(run?: string): TimelineEvent[] {
     const id = run ?? this.get<{ id: string }>('SELECT id FROM hub_runs ORDER BY started_at DESC LIMIT 1')?.id;
@@ -344,6 +378,21 @@ export class Store {
       GROUP BY t.id ORDER BY t.id`, Date.now());
   }
 
+  // --- events (hub/events.ts): who asked to be woken ---
+  /** Records the classes an agent subscribes to; an empty list is a pull agent again. */
+  subscribeEvents(agent: string, classes: string[]) {
+    if (!classes.length) { this.run('DELETE FROM event_subs WHERE agent = ?', agent); return; }
+    this.run('INSERT OR REPLACE INTO event_subs VALUES (?, ?, ?)', agent, JSON.stringify(classes), Date.now());
+  }
+  /** The agents subscribed to a class. */
+  eventSubscribers(cls: string): string[] {
+    return this.all<{ agent: string; classes: string }>('SELECT agent, classes FROM event_subs').filter((r) => (JSON.parse(r.classes) as string[]).includes(cls)).map((r) => r.agent);
+  }
+  /** Every agent with a subscription and its classes; agents not in it are pull agents. */
+  eventSubs(): Map<string, string[]> {
+    return new Map(this.all<{ agent: string; classes: string }>('SELECT agent, classes FROM event_subs ORDER BY agent').map((r) => [r.agent, JSON.parse(r.classes) as string[]]));
+  }
+
   // --- board (hub/board.ts): one read of where everything is ---
   /** When the first turn on the task started, in ms; null before any turn. */
   firstTurnOf(taskId: number) {
@@ -404,6 +453,7 @@ export class Store {
         if (d === id || !this.task(d)) throw new Error(`Unknown dependency: task ${d}`);
         this.run('INSERT INTO task_deps VALUES (?, ?)', id, d);
       }
+      this.event('task', null, `task ${id} "${t.title}" (${t.role}) queued by ${t.createdBy}${t.dependsOn?.length ? `, after ${t.dependsOn.join(', ')}` : ''}`, id);
       return id;
     });
   }
@@ -500,7 +550,7 @@ export class Store {
           AND (? OR t.reoffered_from IS NULL OR t.reoffered_from <> ?)
         ORDER BY t.id LIMIT 1)
       RETURNING *`, agent, agent, Date.now(), role, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? []), filter.byLead ? 1 : 0, agent);
-    if (task) this.event('dispatch', agent, `task ${task.id} (${role})${task.claimed_by === agent ? ' claimed' : ''}`);
+    if (task) this.event(task.claimed_by === agent ? 'claim' : 'dispatch', agent, `task ${task.id} (${role})${task.claimed_by === agent ? ' claimed' : ' resumed'}`, task.id);
     return task && this.withCoordination(task as unknown as Omit<Task, 'coordination'> & { coordination: string | null });
   }
   /** Tasks an agent with `role` could claim now, newest last: open, dependencies done, nobody's claim. */
@@ -593,7 +643,7 @@ export class Store {
       this.run("UPDATE tasks SET status = ?, summary = ?, commit_sha = ?, claimed_by = NULL, claimed_at = NULL WHERE id = ?", status, summary, commit, id);
       this.run('INSERT OR REPLACE INTO task_outcomes VALUES (?, ?, ?)', id, outcome, Date.now());
       this.event('result', this.get<{ owner: string | null }>('SELECT owner FROM tasks WHERE id = ?', id)?.owner ?? null,
-        `task ${id} ${status}${outcome !== status ? ` (${outcome})` : ''}${commit ? ` commit ${commit.slice(0, 7)}` : ''}`);
+        `task ${id} ${status}${outcome !== status ? ` (${outcome})` : ''}${commit ? ` commit ${commit.slice(0, 7)}` : ''}`, id);
       if (event) this.run('INSERT INTO events (body, task_id, also_human) VALUES (?, ?, ?)', event.body, id, event.alsoHuman ? 1 : 0);
       this.run('DELETE FROM uncommitted_refused WHERE task_id = ?', id);
     });
@@ -620,7 +670,10 @@ export class Store {
     this.run("UPDATE tasks SET status = 'waiting', waiting_on = ?, waiting_for = NULL, waiting_since = ?, commit_sha = ? WHERE id = ?", `review ${reviewId}`, Date.now(), commit, id);
   }
   /** The branch a PR was asked for, before gh is called: a retry looks for that PR first. */
-  recordPrAttempt(id: number, branch: string) { this.run('INSERT OR REPLACE INTO pr_attempts VALUES (?, ?, unixepoch())', id, branch); }
+  recordPrAttempt(id: number, branch: string) {
+    this.run('INSERT OR REPLACE INTO pr_attempts VALUES (?, ?, unixepoch())', id, branch);
+    this.event('merge', null, `task ${id}: pull request attempt on ${branch}`, id);
+  }
   prAttempt(id: number) { return this.get<{ branch: string }>('SELECT branch FROM pr_attempts WHERE task_id = ?', id)?.branch ?? null; }
   /** Turns already spent stay counted; only the outcome is cleared. */
   retry(id: number) {
@@ -659,7 +712,8 @@ export class Store {
       if (!open) throw new Error('No run is open.');
       if (open.paused_reason) throw new Error(open.paused_reason);
       hit = open.turns_limit !== null && open.turns_used >= open.turns_limit ? 'turn limit'
-        : open.time_limit_ms !== null && open.active_ms >= open.time_limit_ms ? 'time limit' : null;
+        : open.time_limit_ms !== null && open.active_ms >= open.time_limit_ms ? 'time limit'
+        : open.cost_limit !== null && open.cost_used >= open.cost_limit ? 'cost limit' : null;
       if (hit) return open;
       this.run('UPDATE budgets SET turns_used = turns_used + 1 WHERE id = ?', open.id);
       return { ...open, turns_used: open.turns_used + 1 };
@@ -676,6 +730,38 @@ export class Store {
   /** A reservation that found no turn to do, e.g. a task cancelled in between, goes back. */
   unreserveTurn(runId: number) { this.run('UPDATE budgets SET turns_used = max(turns_used - 1, 0) WHERE id = ?', runId); }
   endTurn(runId: number, activeMs: number) { this.run('UPDATE budgets SET active_ms = active_ms + ? WHERE id = ?', activeMs, runId); }
+  // --- metering (#320) ---
+  /** One model call, added to its run's spend in the same transaction. */
+  recordCall(c: Omit<import('./metering.ts').Call, 'id' | 'created_at'>): number {
+    return this.tx(() => {
+      const id = Number(this.run('INSERT INTO llm_calls (budget_id, agent, task_id, model, tokens_in, tokens_out, latency_ms, cost_usd, priced, raw_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        c.budget_id, c.agent, c.task_id, c.model, c.tokens_in, c.tokens_out, c.latency_ms, c.cost_usd, c.priced, c.raw_path).lastInsertRowid);
+      if (c.priced && c.cost_usd !== null) this.run('UPDATE budgets SET cost_used = cost_used + ? WHERE id = ?', c.cost_usd, c.budget_id);
+      return id;
+    });
+  }
+  call(id: number) { return this.get<import('./metering.ts').Call>('SELECT * FROM llm_calls WHERE id = ?', id); }
+  setCallRawPath(id: number, file: string) { this.run('UPDATE llm_calls SET raw_path = ? WHERE id = ?', file, id); }
+  /** The calls of one run (the open one by default), oldest first. */
+  /** One line for the board: the open run's spend and its budget state, from the recorded calls. Null when nothing is recorded. */
+  spendLine() {
+    const rows = this.calls();
+    const run = this.currentBudget();
+    if (!rows.length && !run?.paused_reason) return null;
+    const priced = rows.filter((c) => c.priced && c.cost_usd !== null);
+    const usd = priced.reduce((t, c) => t + c.cost_usd!, 0);
+    const unpriced = rows.length - priced.length;
+    const per = new Map<string, number>();
+    for (const c of priced) per.set(c.agent, (per.get(c.agent) ?? 0) + c.cost_usd!);
+    const byAgent = [...per].map(([a, v]) => `${a} $${v.toFixed(4)}`).join(', ');
+    const limit = run?.cost_limit === null || run?.cost_limit === undefined ? '' : ` of $${run.cost_limit} budget`;
+    return `SPEND: ${rows.length} model calls, $${usd.toFixed(4)}${limit}${unpriced ? `, ${unpriced} unpriced (unknown, not free)` : ''}`
+      + `${byAgent ? `; ${byAgent}` : ''}${run?.paused_reason ? `. ${run.paused_reason}` : ''}`;
+  }
+  calls(budgetId?: number) {
+    const id = budgetId ?? this.currentBudget()?.id;
+    return id === undefined ? [] : this.all<import('./metering.ts').Call>('SELECT * FROM llm_calls WHERE budget_id = ? ORDER BY id', id);
+  }
   resumeBudget() { this.run('UPDATE budgets SET paused_reason = NULL WHERE ended_at IS NULL'); }
   /** The human's override: new limits for the open run. `null' means no limit, as in the config. */
   setBudgetLimits(limits: RunLimits) {
@@ -921,7 +1007,7 @@ export class Store {
    * A message from the human to an agent ends a reply loop that was stopped between them. */
   send(m: { from: string; to: string; body: string; taskId: number | null; replyTo?: number | null; urgent?: boolean }): number {
     // Who wrote to whom is the timeline's business; what was written is not.
-    this.event('delivery', m.from, `to ${m.to}${m.taskId ? ` about task ${m.taskId}` : ''}${m.replyTo ? ` (reply ${m.replyTo})` : ''}`);
+    this.event('delivery', m.from, `to ${m.to}${m.urgent ? ' (urgent)' : ''}${m.taskId ? ` about task ${m.taskId}` : ''}${m.replyTo ? ` (reply ${m.replyTo})` : ''}`, m.taskId);
     if (m.from === 'human') this.run('DELETE FROM reply_stops WHERE a = ? OR b = ?', m.to, m.to);
     return Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to, urgent, sent_ms) VALUES (?, ?, ?, ?, ?, ?, ?)',
       m.from, m.to, m.taskId, m.body, m.replyTo ?? null, m.urgent ? 1 : 0, m.urgent ? Date.now() : null).lastInsertRowid);
@@ -1111,6 +1197,27 @@ export class Store {
       }
       this.run('INSERT INTO operations (caller, operation_id, action, input, result) VALUES (?, ?, ?, ?, ?)', caller, operationId, action, input, result);
     });
+  }
+
+  // --- clocks ---
+  /** A clock the agent set for itself. `at` is its next due time, ms. */
+  addClock(c: { agent: string; kind: 'in' | 'at' | 'every'; at: number; cron?: string; reason: string }): number {
+    return Number(this.run('INSERT INTO clocks (agent, kind, at, cron, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      c.agent, c.kind, c.at, c.cron ?? null, c.reason, Date.now()).lastInsertRowid);
+  }
+  clock(id: number) { return this.get<Clock>('SELECT * FROM clocks WHERE id = ?', id); }
+  clocksOf(agent: string) { return this.all<Clock>('SELECT * FROM clocks WHERE agent = ? ORDER BY at, id', agent); }
+  clockCount(agent?: string) {
+    return this.get<{ n: number }>(`SELECT count(*) n FROM clocks${agent ? ' WHERE agent = ?' : ''}`, ...(agent ? [agent] : []))!.n;
+  }
+  /** Deletes the clock when it is the agent's own. Returns whether there was one. */
+  cancelClock(id: number, agent: string) { return Number(this.run('DELETE FROM clocks WHERE id = ? AND agent = ?', id, agent).changes) > 0; }
+  /** Clocks due at or before `now` (ms), earliest first. */
+  dueClocks(now: number) { return this.all<Clock>('SELECT * FROM clocks WHERE at <= ? ORDER BY at, id', now); }
+  /** A clock fired: a one-off clock is gone; a recurring one waits for its next match (none: it is gone too). */
+  clockFired(id: number, next: number | null) {
+    if (next === null) this.run('DELETE FROM clocks WHERE id = ?', id);
+    else this.run('UPDATE clocks SET at = ? WHERE id = ?', next, id);
   }
 
   // --- bot cursors ---

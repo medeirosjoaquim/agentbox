@@ -92,7 +92,17 @@ To see what happened, in order, run `npm run cli -- timeline` (the newest run of
 `timeline <id>`). Each hub process is one run. It lists, with a time and an agent, every dispatch, wait, delivery,
 retry, decision (cancelled, given up, paused by the hourly limit), result and turn, including the orchestrator's and
 turns without a task. It keeps message bodies, prompts and summaries out: a delivery says who wrote to whom, about
-which task, nothing more. A run that was cut off (crash, kill) shows as never stopped.Mail turns without a task are not counted. The orchestrator's own turns are not part of any task either.
+which task, nothing more. A run that was cut off (crash, kill) shows as never stopped.
+
+Every event is one row of an append-only log with a sequence number (`event_log`; `timeline` is a view of it), so a
+run can be followed without polling for deltas: `npm run cli -- inspect --after-seq <n>` prints what came after
+`n` and ends with `next: <cursor>`; the next call with that cursor returns exactly what came since, disjoint and
+complete. `--wait-idle` first lets the running hub finish the turns it has (a hub that is down is idle), `--limit`
+bounds the page. The same is the `inspect` tool on your own MCP client.
+`npm run cli -- replay <run> --to-seq <n>` folds the log up to a sequence number into the board as it was then:
+who owned what, and what was open, without running an agent (also the `replay` tool).
+An older database has a `timeline` table where the log now goes: delete `hub.db*` after this change.
+Mail turns without a task are not counted. The orchestrator's own turns are not part of any task either.
 
 `status` also lists, per agent, when the hub last saw it do something (`last_activity_at`: any ACP update or hub tool
 call, `unknown` when never, also after a hub restart) and what that was (`last_progress`, `acp: <text>` or
@@ -141,6 +151,15 @@ only tool that runs a command: nothing else in the hub starts a test suite for a
 how long one run may take (default 10 minutes) before the hub ends it, by the PID it recorded, never by a process name.
 `board` and `status` show `VERIFY RUNS: running / waiting (budget)`.
 
+## Board and activity as apps
+
+In an MCP client that supports MCP Apps, `board` and `activity` on your own MCP client also show a small page:
+the board with its counts, the lead line, verify runs and the unowned, claimed and stalled tasks; the activity
+feed with the newest 50 events, claims, merges and escalations, filterable by agent and lane. The page calls
+the same tool for its data, so it shows what the text shows, and it asks again every 10 seconds or on Refresh:
+a claim or a pull request shows up without restarting anything. Clients without MCP Apps get the text, as before.
+`activity` takes `agent`, `lane` and `limit` (at most 200) and works while the hub is down.
+
 ## Heartbeat
 
 An agent with a `heartbeat` block in its config gets turns of its own between tasks. The block requires
@@ -175,8 +194,8 @@ titles, before the task itself, marked as information from other agents, not ord
 
     "limits": { "turns": 200, "minutes": 120, "cost": 10 }
 
-Leave any of the three out for no such limit. `cost` is a ceiling you set; the hub cannot measure what a turn costs,
-so it reports that value as unknown, never as spent. A turn is taken from the budget only when an agent has one to
+Leave any of the three out for no such limit. `cost` is spent by the model calls the meter records (below): when the
+priced calls of a run reach it, the run is paused with `cost limit` as the reason. A turn is taken from the budget only when an agent has one to
 do, so idle agents cost nothing. When a limit is reached, the run is paused: no agent gets a turn, the human is told
 once, and the pause is saved, so it outlives a hub restart. You decide what happens next:
 
@@ -380,6 +399,27 @@ hub records who claimed what, so two agents asking at once get different tasks; 
 finished task and the next claim. `status` shows each claim, and `stalled` for one that has had no turn for `stallMs`.
 A claim ends with its task, or when the agent is gone. The CLI has `claim <agent> [--label x] [--lane n]` too.
 
+## Live runs
+
+One call makes a run: `npm run cli -- live --goal "fix the login form\nadd a test" --agents codex:gpt-5=2,claude --kit team --stop-when-idle`
+creates `runs/<id>/` with a hub of its own, provisions the agents of the roster (`harness`, `harness:model` or
+`harness:model=count`; each becomes `<harness>-<n>`), posts every line of the goal as a task and prints the run id. A kit is
+a named preset: `team` (board, git and claim: every agent claims work for itself), `chat` (rooms and mail only, no tasks, no
+repository) and `review` (team, and finished work is reviewed in pairs). `--budget-usd` is recorded with the run (the hub
+cannot measure dollars), `--seconds` ends the run at that age. With `--stop-when-idle` the run ends by itself once every
+agent is parked with no open task, no unread mail and no open goal run for ten seconds; `summary.json` in the run directory
+lists the outcomes, the open tasks and the spend in turns. Over your MCP client or the CLI: `run_inspect` (agents, tasks with
+claims, the board, notes), `run_steer <agent> <text>`, `run_agent add|restart|remove` (a restarted agent gets a new VM and
+keeps its claims and notes), `run_stop`. Verified with the scripted agents; the real harnesses were not run here.
+
+
+**Push wake-ups.** An agent that calls `events_subscribe` with any of `task.claimable`, `task.verdict`, `mail.arrived`,
+`lead.stalled`, `verify.finished` is woken at once when one fires for it: a new turn whose prompt is one short line
+with the id to act on (`Event task.verdict: Task 12 "review" (reviewer) ended done by reviewer. …`). An agent without a
+subscription is a pull agent and sees things on its next turn, as before; `board` shows who is push and who is pull.
+You are never woken by an event you caused, nor while you are busy, paused or gone (the next turn reads the board).
+Mail to you is still one turn, the mail turn. The wake-up is a turn through ACP, not a message on a stream: idle agents
+have no open stream to the hub's MCP endpoint, and the installed MCP SDK has no Events extension.
 ## Event sources
 
 The hub itself polls GitHub and turns a change into an event; no agent polls. `npm run cli -- monitor add github-release OWNER/REPO [--tag-pattern v.*]`
@@ -476,6 +516,23 @@ is paused or has its VM stopped is never reported.
 If it reaches `maxTurnsPerHour` while something is waiting for it, the hub tells you when it resumes (at most once an hour).
 Two idle agents that keep replying to each other are stopped after `maxReplyLoop` messages in a row: the next reply is
 refused, `status` shows why on both, and you are told once. Your message to either of them ends the stop.
+
+### Clocks
+
+An agent can set alarms for itself with the `clock` tool, and the hub wakes it with the reason it gave as its next
+input: "wake me in 10 minutes", "retry the flaky pair in 5 minutes", "check the release every hour".
+
+    clock set in 10m "the verify budget may have freed a slot"     once, from now: 30s, 10m, 2h, 1d
+    clock set at 18:00 "check the release"                        once, at a local time today (tomorrow when passed) or a date
+    clock every "0 9 * * 1-5" "weekday standup"                   a five-field cron line, at every match
+    clock list                                                     its clocks, with the next due time
+    clock cancel <id>
+
+A clock is a turn like any other: it waits while the agent is busy, paused or out of hourly budget, and a recurring
+clock's next match is stored before its turn runs, so a crash never fires it twice. Clocks are kept in the hub database
+and survive a restart. `clocks.max` (default 20) bounds the clocks one agent may hold and `clocks.globalMax`
+(default 200) all of them together. The operator's heartbeat settings take precedence: while an agent's heartbeat is
+paused or disabled (`npm run cli -- heartbeat <agent> pause|disable`), its clocks wait too.
 
 ### Heartbeat turns
 
@@ -654,6 +711,25 @@ Substitution works for HTTPS only. Something like a database password would be a
 throwaway test databases.
 
 Agents identify themselves to the hub with tokens that exist only in memory and change on every hub start.
+
+## Metering: cost per task and per agent
+
+Every model call an agent makes is recorded by the hub with its cost. The hub already limits the hosts a VM may reach;
+the call is reported to it as it happens, with the agent's own token naming the agent and its current task:
+
+    POST /meter   { "model": "m-mini", "tokens_in": 1200, "tokens_out": 300, "latency_ms": 840 }
+
+The hub prices it with `prices` (USD per million tokens in and out) and keeps one row per call in `llm_calls`: agent,
+task, model, tokens in and out, latency, estimated cost and the run it was made in. A model that is not in the price
+list is flagged `unpriced` and its cost is unknown, never free: it is counted in the totals as an unknown call, and the
+`status` tool, `npm run cli -- status` and the board say how many there are. The raw request and response are kept,
+one file per call under `index.jsonl`, only when `metering.rawDir` names a directory; off by default:
+
+    "prices": { "m-mini": { "input": 0.15, "output": 0.6 } },
+    "metering": { "rawDir": "/var/lib/agentbox/llm_calls" }
+
+`status` (tool and CLI) shows the spend per task and per agent; the board's `SPEND` line sums the run and names the
+budget the run is paused at, if it is.
 
 ## Live Claude Code check
 

@@ -74,10 +74,37 @@ async function steps() {
 }
 
 async function act(prompt: string) {
+  // METER:<model>:<tokens_in>:<tokens_out> reports one model call to the hub's meter (#320), as a metering proxy would,
+  // and notes the hub's answer (status, cost, priced) in a file the test reads.
+  const meter = /METER:([\w.\/-]+):(\d+):(\d+)/.exec(prompt);
+  if (meter) {
+    const url = new URL('/meter', hub.url.replace('host.microsandbox.internal', '127.0.0.1'));
+    const r = await fetch(url, { method: 'POST', headers: { ...Object.fromEntries(hub.headers.map((h) => [h.name, h.value])), 'content-type': 'application/json' },
+      body: JSON.stringify({ model: meter[1], tokens_in: Number(meter[2]), tokens_out: Number(meter[3]), latency_ms: 5 }) });
+    appendFileSync(join(tmpdir(), `agentbox-meter-${url.port}`), `${r.status} ${await r.text()}\n`);
+  const clock = /^Clock (\d+) fired: (.*)$/m.exec(prompt);
+  if (clock) return void await call('send_message', { to: 'human', body: `clock ${clock[1]} fired: ${clock[2]}` });
+  if (prompt.includes('CLOCKSET')) { // sets a clock with the reason the spec gives after it, and reports what the hub answered
+    const reason = prompt.split('CLOCKSET ')[1]!.split('\n')[0]!;
+    const every = /CLOCKEVERY (\S+ \S+ \S+ \S+ \S+)/.exec(prompt)?.[1];
+    const r = await call('clock', every ? { action: 'every', cron: every, reason } : { action: 'set', in: '2s', reason });
+    await call('send_message', { to: 'human', body: `clock set: ${(r.content as { text: string }[])[0]!.text}` });
+    return void await call('finish_task', { status: 'done', summary: 'clock set' });
+  }
   // Records how many unread messages each mail prompt says are still waiting, for the paging test (#95).
   const more = /\((\d+) more unread messages?: call inbox/.exec(prompt);
   if (more) appendFileSync(join(tmpdir(), `agentbox-pages-${new URL(hub.url).port}`), `${more[1]} `);
   if (prompt.includes('STEPS')) return void await steps();
+  // Push wake-ups (#314): an event turn notes what woke it and ends; SUBSCRIBE <classes> asks the hub for them.
+  if (prompt.startsWith('Event ')) {
+    await call('note_add', { title: `event ${/^Event ([\w.]+):/.exec(prompt)![1]}`, body: prompt.split('\n')[0]!.slice(0, 120) });
+    return;
+  }
+  const SUBSCRIBE = /\bSUBSCRIBE ([\w.,\s-]+)/.exec(prompt);
+  if (SUBSCRIBE) {
+    const r = await call('events_subscribe', { classes: SUBSCRIBE[1]!.split(/[,\s]+/).filter(Boolean) });
+    return void await call('finish_task', { status: 'done', summary: `subscribed: ${(r as any).isError ? 'refused' : 'ok'}` });
+  }
   // The pages after a capped burst: mail turns without a task, each a whole delivery of the burst test's bodies.
   const pages = [...prompt.matchAll(/^From planner \([^)]*\):\n((?:first|second|third|fourth|fifth))$/gm)].map((m) => m[1]!);
   if (pages.length && !/^Task \d+:/m.test(prompt)) {
