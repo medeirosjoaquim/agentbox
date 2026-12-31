@@ -374,6 +374,12 @@ async function act(prompt: string) {
     const r = await call('offer', { task: Number(OFFER[1]), note: OFFER[2] ?? '' });
     return void await call('finish_task', { status: r.isError ? 'failed' : 'done', summary: (r.content as { text: string }[])[0]!.text.slice(0, 200) });
   }
+  // COUNTER <task> <harness> <model>: one counter-offer on that task (#452); the reply is the summary.
+  const COUNTER = /^COUNTER (\d+) ([\w-]+) ([\w.-]+)$/m.exec(prompt);
+  if (COUNTER) {
+    const r = await call('counter_offer', { task: Number(COUNTER[1]), harness: COUNTER[2]!, model: COUNTER[3]! });
+    return void await call('finish_task', { status: r.isError ? 'failed' : 'done', summary: (r.content as { text: string }[])[0]!.text.slice(0, 300) });
+  }
   const HELP = /^HELP (\d+) (.+)$/m.exec(prompt);
   if (HELP) {
     const r = await call('request_help', { task: Number(HELP[1]), what: HELP[2]! });

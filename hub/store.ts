@@ -1052,6 +1052,18 @@ export class Store {
       WHERE room_id = (SELECT id FROM rooms WHERE name = ?) AND body LIKE ? ORDER BY id DESC LIMIT 1`, COORDINATION_ROOM, `%task ${taskId}%`);
     return p ? { author: p.author, body: p.body, at: p.created_at * 1000 } : null;
   }
+
+  // --- one-round negotiation (#452) ---
+  /** A counter-offer, one per agent and task. `first` is false when this agent already made one: that is dropped. */
+  counterOffer(taskId: number, agent: string, harness: string, model: string): { id: number; first: boolean } {
+    const first = Number(this.run("INSERT OR IGNORE INTO counter_offers (task_id, agent, harness, model, outcome, at) VALUES (?, ?, ?, ?, 'dropped', ?)", taskId, agent, harness, model, Date.now()).changes) > 0;
+    return { id: this.get<{ id: number }>('SELECT rowid AS id FROM counter_offers WHERE task_id = ? AND agent = ?', taskId, agent)!.id, first };
+  }
+  countersOf(taskId: number) {
+    return this.all<{ id: number; task_id: number; agent: string; harness: string; model: string; outcome: string; at: number }>('SELECT rowid AS id, * FROM counter_offers WHERE task_id = ? ORDER BY rowid', taskId);
+  }
+  setCounterOutcome(id: number, outcome: string) { this.run('UPDATE counter_offers SET outcome = ? WHERE rowid = ?', outcome, id); }
+
   /** The room the hub coordinates in: made on first use, joined by whoever posts in it. */
   coordinationPost(author: string, body: string, key: string): number | null {
     if (!this.room(COORDINATION_ROOM)) this.createRoom(COORDINATION_ROOM, [], 'hub');
