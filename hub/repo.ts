@@ -2,6 +2,8 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { execPrefix, inAgent } from './agents.ts';
 import type { AgentConfig, HubConfig } from './config.ts';
@@ -50,6 +52,26 @@ export async function repoProblem(cfg: NonNullable<HubConfig['repo']>): Promise<
   if ((await git('rev-parse', '-q', '--verify', `refs/heads/${branch}`)) !== null) {
     const branches = (await run('git', ['-C', path, 'branch', '--format=%(refname:short)'], { timeout: 30_000, env }).catch(() => ({ stdout: '' }))).stdout.trim().split('\n').filter(Boolean).join(', ') || 'none';
     return `repo.path has no branch "${branch}": ${path} (branches: ${branches})`;
+  }
+  return null;
+}
+
+/** The directories the hub must never run an agent's git in: its own code, its working directory, the source repository, the mirror. */
+const HUB_DIRS: string[] = [fileURLToPath(new URL('../', import.meta.url)), process.cwd()];
+
+/**
+ * Why a local agent must not have `cwd` as its working directory (#347): inside the hub's own checkout, its working
+ * directory, the source repository or the mirror, the hub would push refs into that repository and check the mirror
+ * out over it. With the stand-in or a real VM the cwd is the VM's, so only `runner: "local"` is checked.
+ */
+export function cwdProblem(a: { name: string; cwd?: string; runner?: string }, repo?: { path: string; mirror: string }): string | null {
+  if (a.runner === 'msb' || !a.cwd) return null;
+  const cwd = resolve(a.cwd);
+  const forbidden: [string, string][] = [
+    ...[...HUB_DIRS, ...(repo ? [repo.path, repo.mirror] : [])].map((d) => [resolve(d), d] as [string, string]),
+  ];
+  for (const [dir, shown] of forbidden) {
+    if (cwd === dir || cwd.startsWith(dir + sep)) return `Agent ${a.name} has cwd ${cwd}, inside ${shown}: the hub would check its mirror out there. Give the agent a "cwd" of its own.`;
   }
   return null;
 }
@@ -111,10 +133,17 @@ export class Repo {
   /** Show the orchestrator the current main branch, with every task branch as hub/task/<id>. */
   view(a: AgentConfig) {
     return this.serial(async () => {
+      this.guard(a);
       await this.refresh();
       await this.send(a);
       await inAgent(a, `git checkout -q -f --detach refs/remotes/hub/${this.main}`);
     });
+  }
+
+  /** Refuses, before any git runs, to work in the hub's own directories (#347). */
+  private guard(a: AgentConfig) {
+    const problem = cwdProblem(a, { path: this.source, mirror: this.dir });
+    if (problem) throw new Error(problem);
   }
 
   private async send(a: AgentConfig) {
@@ -125,6 +154,7 @@ export class Repo {
   /** Send every branch to the agent and check out a fresh branch for the task. */
   prepare(a: AgentConfig, task: Task) {
     return this.serial(async () => {
+      this.guard(a);
       await this.refresh();
       const deps = this.store.dependencies(task.id);
       const base = deps.length === 1 ? branch(deps[0]!.id) : this.main;

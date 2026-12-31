@@ -26,7 +26,7 @@ import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, r
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import type { AgentConfig } from '../hub/config.ts';
 import { deliverEvents } from '../hub/notify.ts';
-import { Repo, UncommittedChanges } from '../hub/repo.ts';
+import { Repo, UncommittedChanges, cwdProblem } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
 import { board, boardFrom, boardText, leadLine, modeName } from '../hub/board.ts';
 import { replayRun, replayText } from '../hub/replay.ts';
@@ -44,10 +44,12 @@ import { Verify } from '../hub/verify.ts';
 import { livePlan, redact } from './kimi-live.ts';
 
 const fake = [process.execPath, fileURLToPath(new URL('./fake-agent.ts', import.meta.url))];
+/** A fresh empty directory for an agent to work in. Never the checkout: with a repository configured, the hub checks the mirror out in an agent's cwd (#347). */
+const scratch = () => mkdtempSync(join(tmpdir(), 'agentbox-cwd-'));
 const agent = (name: string, extra = {}) =>
-  ({ name, kind: 'custom', command: fake, role: name, runner: 'local', cwd: process.cwd(), ...extra });
+  ({ name, kind: 'custom', command: fake, role: name, runner: 'local', cwd: scratch(), ...extra });
 
-const led = { orchestrator: 'fake', harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } }, agents: [] };
+const led = { orchestrator: 'fake', harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: scratch() } }, agents: [] };
 
 /**
  * The suite must end with a summary, also on a loaded machine where `--test-timeout` cancels a test mid-wait. A
@@ -1783,7 +1785,7 @@ test('orchestrator rules cover harnesses, failing agents and the notes board', a
 
 test('status shows each spawned agent its harness name, and null for agents from the config', async () => {
   const { scheduler, fleet } = await hub({
-    harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } },
+    harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: scratch() } },
   });
   const name = fleet.spawn('fake', 'reviewer');
   await until(() => scheduler.progress().some((p) => p.name === name));
@@ -2261,7 +2263,7 @@ async function withPath<T>(path: string, fn: () => Promise<T>) {
 
 test('no turn starts once SIGTERM arrived, even while a spawned VM is still being created', async () => {
   const msb = fakeMsb();
-  const harness = { kind: 'custom', command: fake, cwd: process.cwd() };
+  const harness = { kind: 'custom', command: fake, cwd: scratch() };
   writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({
     port: port++, tickMs: 20, shutdownTimeoutMs: 1500, orchestrator: 'lead',
     harnesses: { lead: { ...harness, runner: 'local' }, fake: { ...harness, runner: 'msb' } }, agents: [agent('coder')],
@@ -2291,7 +2293,7 @@ function assertInterrupted(store: Store) {
 
 test('Ctrl-C during spawn_agent is not reported as a failed creation', async () => {
   const msb = fakeMsb();
-  const harness = { kind: 'custom', command: fake, cwd: process.cwd() };
+  const harness = { kind: 'custom', command: fake, cwd: scratch() };
   writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({
     port: port++, tickMs: 20, orchestrator: 'lead',
     harnesses: { lead: { ...harness, runner: 'local' }, fake: { ...harness, runner: 'msb' } }, agents: [],
@@ -2660,7 +2662,7 @@ test('the hub and `up` stop before any VM work while a key is missing, and the h
 
 test('spawn_agent names a key msb says is gone, as `npm start` and `up` do, and the record is forgotten', async () => {
   const msb = fakeMsb();
-  const harness = { kind: 'custom', command: fake, cwd: process.cwd() };
+  const harness = { kind: 'custom', command: fake, cwd: scratch() };
   writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({
     port: port++, tickMs: 20, orchestrator: 'lead',
     harnesses: { lead: { ...harness, runner: 'local' }, fake: { ...harness, runner: 'msb', secrets: { TOKEN: { store: 'tok', hosts: ['x.com'] } } } }, agents: [],
@@ -3736,7 +3738,7 @@ test('a cancelled parent keeps its child waiting; the retried parent done, the c
 });
 
 test('a task for a role nobody has waits, and runs once a worker with that role is spawned', async () => {
-  const { store, fleet } = await hub({ harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } } });
+  const { store, fleet } = await hub({ harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: scratch() } } });
   const t = store.createTask({ title: 'x', spec: 'LEAD-', role: 'nobody', createdBy: 'human' });
   await new Promise((r) => setTimeout(r, 200));
   assert.equal((({ status, owner }) => `${status} ${owner}`)(store.task(t)!), 'ready null');
@@ -5290,7 +5292,7 @@ test('finding supersedes links are stored and readable', async () => {
 test('a note written by one task is visible to a worker on another task', async () => {
   // Only the writer is configured; the reader is a worker spawned later, so the note must reach a new agent's prompt.
   const { store, fleet, scheduler } = await hub({
-    harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } }, agents: [agent('coder')],
+    harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: scratch() } }, agents: [agent('coder')],
   });
   // One task writes a note.
   const writer = store.createTask({ title: 'write', spec: 'NOTE-WRITE', role: 'coder', createdBy: 'human' });
@@ -5356,7 +5358,7 @@ test('a cancelled parent keeps its child waiting; the retried parent done, the c
 });
 
 test('a task for a role nobody has waits, and runs once a worker with that role is spawned', async () => {
-  const { store, fleet } = await hub({ harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() } } });
+  const { store, fleet } = await hub({ harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: scratch() } } });
   const t = store.createTask({ title: 'x', spec: 'LEAD-', role: 'nobody', createdBy: 'human' });
   await new Promise((r) => setTimeout(r, 200));
   assert.equal((({ status, owner }) => `${status} ${owner}`)(store.task(t)!), 'ready null');
@@ -5454,12 +5456,12 @@ test('two harness kinds exchange messages through the hub with run and task refe
   const { cfg, store } = await hub({
     orchestrator: 'acp-harness',
     harnesses: {
-      'acp-harness': { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() },
-      'proc-harness': { kind: 'custom', command: fake, runner: 'local', cwd: process.cwd() },
+      'acp-harness': { kind: 'custom', command: fake, runner: 'local', cwd: scratch() },
+      'proc-harness': { kind: 'custom', command: fake, runner: 'local', cwd: scratch() },
     },
     agents: [
-      { name: 'alpha', kind: 'custom', command: fake, role: 'coder', runner: 'local', cwd: process.cwd() },
-      { name: 'beta', kind: 'custom', command: fake, role: 'coder', runner: 'local', cwd: process.cwd() },
+      { name: 'alpha', kind: 'custom', command: fake, role: 'coder', runner: 'local', cwd: scratch() },
+      { name: 'beta', kind: 'custom', command: fake, role: 'coder', runner: 'local', cwd: scratch() },
     ],
   });
 
@@ -7334,3 +7336,43 @@ test('a task that keeps failing is still bounded by its own attempts, not by the
   assert.equal(store.isPaused('coder'), false);
   assert.equal(store.turnsLastHour('coder'), 2); // both counted: a task turn is work under its attempts
 });
+
+// --- The hub never checks a mirror out into its own checkout (#347) ---
+
+test('an agent whose cwd is the hub\'s own checkout: npm start refuses with the path, nothing is written there, and Repo.view refuses too', async () => {
+  const msb = fakeMsb();
+  const here = process.cwd(); // the checkout these tests run in: exactly the directory a default cwd would name
+  const gitState = () => execSync('git status --porcelain', { cwd: here, encoding: 'utf8', stdio: 'pipe' });
+  const before = gitState();
+  const dir = mkdtempSync(join(tmpdir(), 'own-cwd-'));
+  const sh = (c: string) => execSync(c, { cwd: dir, encoding: 'utf8', stdio: 'pipe' });
+  sh('git init -q -b main src && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
+  // With a repository: the agent at the checkout, as a default cwd would put it.
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ port: port++, agents: [agent('coder', { runner: 'msb', cwd: dir }), agent('planner', { cwd: here })], repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') } }));
+  const start = hubProcess(dir, msb.PATH);
+  await start.exited;
+  assert.equal(start.code(), 1, start.stderr());
+  assert.match(start.stderr(), new RegExp(`Agent planner has cwd ${here.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}, inside `));
+  assert.match(start.stderr(), /Give each of these agents its own "cwd" \(an empty directory\)\.\nThe hub did not start\./);
+  assert.equal(msb.has('vms'), false, 'no VM was made');
+  assert.equal(gitState(), before, 'the checkout is as it was');
+  assert.equal(existsSync(join(here, 'hub/schema.sql')), true);
+  assert.equal(existsSync(join(dir, 'repo.git')), false, 'not even the mirror was made');
+  // Without a repository the checkout is still refused: it is the hub\'s own code.
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ port: port++, agents: [agent('planner', { cwd: here })] }));
+  const again = hubProcess(dir, msb.PATH);
+  await again.exited;
+  assert.equal(again.code(), 1, again.stderr());
+  assert.match(again.stderr(), /Agent planner has cwd .*: the hub would check its mirror out there/);
+  assert.equal(gitState(), before);
+  // And inside a running hub, the repository code refuses before any git runs: a VM agent\'s cwd is the VM\'s own, a local one\'s is checked.
+  const { cfg, store } = await hub({ repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') } });
+  const repo = new Repo(cfg.repo!, store);
+  await assert.rejects(repo.view({ ...agent('planner', { cwd: here }) } as AgentConfig), /must have a "cwd" of its own|Give the agent a "cwd" of its own/);
+  assert.equal(existsSync(join(dir, 'repo.git')), false, 'nothing was fetched before the refusal');
+  assert.match(cwdProblem(agent('coder', { cwd: join(here, 'sub') }))!, /inside/); // a subdirectory counts as inside too
+  assert.equal(cwdProblem(agent('coder', { cwd: dir })), null);
+  assert.equal(cwdProblem(agent('coder', { runner: 'msb', cwd: here })), null); // a VM agent's cwd is the VM's own, never checked
+  assert.equal(gitState(), before);
+});
+
