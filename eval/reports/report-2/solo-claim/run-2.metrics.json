@@ -1,0 +1,84 @@
+{
+  "config": "solo-claim",
+  "repetition": 2,
+  "dir": "/home/strikeragent/agentbox-worktrees/issue-479/eval/results/20261231T175302/solo-claim",
+  "success": 8,
+  "tasks": [
+    {
+      "task": "sum-file",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 107
+    },
+    {
+      "task": "fizzbuzz",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 116
+    },
+    {
+      "task": "reverse",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 123
+    },
+    {
+      "task": "vowels",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 97
+    },
+    {
+      "task": "todo-cli",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 113
+    },
+    {
+      "task": "palindrome",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 113
+    },
+    {
+      "task": "api-and-docs",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 119
+    },
+    {
+      "task": "fix-and-test",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 85
+    }
+  ],
+  "coordination": {
+    "pattern": "solo",
+    "routing": "claim",
+    "workers": 3
+  },
+  "merge": "human",
+  "routing": "claim",
+  "wall_ms": 5011,
+  "turns": {
+    "coder-1": 16
+  },
+  "turns_mean": 8,
+  "tokens_in": 0,
+  "tokens_out": 0,
+  "cost_usd": null,
+  "messages": 0,
+  "room_posts": 0,
+  "communication": 97,
+  "reassignments": 0,
+  "interventions": 0
+}
