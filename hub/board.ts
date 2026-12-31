@@ -14,7 +14,15 @@ export type BoardOptions = {
   verify?: { running: number; waiting: number; budget: number };
   /** The lead's line, from `leadStatus`; omitted when there is no lead. */
   lead?: LeadStatus;
+  /** #319: each agent's delivery mode (as `modeOf` names it) and the open runs with their topology. Omitted: the section is left out. */
+  communication?: { agents: { name: string; mode: string }[]; runs: { id: number; goal: string; topology: string }[] };
 };
+/** How a delivery mode is named on the board: the task's coordination block wins over the profile; none means mail as before. */
+export const DELIVERY_TEXT: Record<string, string> = { midturn: 'midturn', turn_boundary: 'turn_boundary', pull: 'pull' };
+export function modeName(task: { coordination: { delivery?: string } | null } | undefined, profileDelivery: string | undefined): string {
+  const mode = task?.coordination?.delivery ?? profileDelivery;
+  return mode ? `${DELIVERY_TEXT[mode] ?? mode}${task?.coordination?.delivery ? ' (task)' : ' (profile)'}` : 'default';
+}
 
 /** The lead (orchestrator), watched: `active` within a minute of its last turn, `idle` after that, `dead` past the stall limit. */
 export type LeadStatus = { name: string; state: 'active' | 'idle' | 'dead'; idleMs: number | null; lastTurn: number | null; unowned: number; pending: number };
@@ -118,6 +126,10 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       section('FINDINGS', findings.map((f) => `#${f.id} by ${f.author}${f.task_id ? ` (task ${f.task_id})` : ''}: ${f.topic}`)),
       section('NOTES', notes.map((n) => `#${n.id} by ${n.author}: ${n.title}`)),
       section('DECISIONS', decisions.map((d) => `${when(d.at)} ${d.by}: ${d.text}`)),
+      ...(opts.communication ? [section('COMMUNICATION', [
+        ...opts.communication.agents.map((a) => `${a.name}: delivery ${a.mode}`),
+        ...opts.communication.runs.map((r) => `run ${r.id} "${r.goal}": topology ${r.topology}`),
+      ])] : []),
     ],
   };
 }
@@ -128,8 +140,12 @@ export function boardText(b: Board): string {
 }
 
 /** One call for callers that have only the store and a config: workers come from the config with unknown state. */
-export function boardFrom(store: Store, cfg: { agents: { name: string; role: string; orchestrator?: boolean }[]; harnesses: Record<string, unknown>; turnTimeoutMs: number; lead?: { stallMinutes: number } }, opts?: Partial<BoardOptions>) {
+export function boardFrom(store: Store, cfg: { agents: { name: string; role: string; orchestrator?: boolean; profile?: string }[]; profiles?: Record<string, { delivery?: string }>; harnesses: Record<string, unknown>; turnTimeoutMs: number; lead?: { stallMinutes: number } }, opts?: Partial<BoardOptions>) {
   const workers: WorkerState[] = cfg.agents.map((a) => ({ name: a.name, role: a.role, state: 'unknown' as const }));
   const lead = cfg.agents.find((a) => a.orchestrator);
-  return board(store, workers, Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, ...(lead ? { lead: leadStatus(store, lead.name, { stalledMs: (cfg.lead?.stallMinutes ?? 15) * 60_000 }) } : {}), ...opts });
+  const communication = cfg.profiles ? {
+    agents: cfg.agents.map((a) => ({ name: a.name, mode: modeName(store.currentTask(a.name), a.profile ? cfg.profiles?.[a.profile]?.delivery : undefined) })),
+    runs: store.openRuns().map((r) => ({ id: r.id, goal: r.goal, topology: r.topology })),
+  } : undefined;
+  return board(store, workers, Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, ...(lead ? { lead: leadStatus(store, lead.name, { stalledMs: (cfg.lead?.stallMinutes ?? 15) * 60_000 }) } : {}), ...(communication ? { communication } : {}), ...opts });
 }

@@ -29,6 +29,8 @@ const Profile = z.preprocess((p) => {
 }, z.object({
   name: z.string().min(1).max(60).regex(/^[^\p{C}\p{Zl}\p{Zp}]+$/u, 'must be one line'),
   mission: z.string().min(1).max(2000),
+  /** How mail reaches the agent during a turn (#319): midturn (brought in at the next tool boundary), turn_boundary (when the turn ends) or pull (it reads the board itself). */
+  delivery: z.enum(['midturn', 'turn_boundary', 'pull']).optional(),
   working_style: z.string().max(2000).default(''),
   communication: z.string().max(1000).default(''),
   expertise: z.array(z.string().min(1).max(100)).max(20).default([]),
@@ -237,4 +239,11 @@ export function loadConfig(path: string): HubConfig {
   if (cfg.repo) { cfg.repo.path = abs(cfg.repo.path); cfg.repo.mirror = abs(cfg.repo.mirror); }
   if (cfg.vm.dockerfile) cfg.vm.dockerfile = abs(cfg.vm.dockerfile);
   return cfg;
+}
+
+/** The delivery modes of #319. Without one, mail behaves as before: urgent is steered where the harness can, the rest is read with inbox or at the next turn. */
+export type DeliveryMode = 'midturn' | 'turn_boundary' | 'pull';
+/** The delivery mode that applies to an agent right now: its task's coordination block first, then its profile. */
+export function deliveryOf(cfg: HubConfig, agent: { profile?: string } | undefined, task: { coordination: { delivery?: DeliveryMode } | null } | undefined): DeliveryMode | undefined {
+  return task?.coordination?.delivery ?? (agent?.profile ? cfg.profiles[agent.profile]?.delivery : undefined);
 }

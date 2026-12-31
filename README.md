@@ -480,8 +480,33 @@ refused when the config is loaded. For a spawned agent the hub records the profi
 Each entry is `name`, `mission` and optionally `workingStyle` (also written `working_style`), `communication` and
 `expertise`. The key is the id: do not repeat it inside the entry.
 
-A profile is text for the agent's first task prompt and nothing else. It cannot grant tools or keys, choose hosts,
-change the VM size or override hub limits: those come from the harness and the config, as for any agent.
+A profile is text for the agent's first task prompt and nothing else, with one setting: `delivery`, how mail reaches
+the agent during a turn (see "Delivery mode and topology" below).
+
+### Delivery mode and topology
+
+How messages move is a setting, enforced by the hub, never a prompt. Defaults keep the usual behaviour: `urgent`
+messages are steered into a running turn where the harness can take it, other mail is read with `inbox` or at the
+next turn.
+
+**Delivery mode**, per task (in its coordination block) and per agent (in its profile, `delivery`); the task's wins:
+
+- `midturn`: every message to the agent is brought into its running turn at once, at the next tool boundary, where
+  the harness can be steered; otherwise it waits as before.
+- `turn_boundary`: nothing enters a running turn. An `inbox` call in the turn sees only what existed when the turn
+  began; the rest, urgent or not, is delivered when the turn ends.
+- `pull`: nothing is pushed. The agent reads its mail on its next `board` call (the board then lists it); only the
+  answer to a question its task waits for still wakes it.
+
+    coordination:
+      pattern: solo
+      delivery: turn_boundary
+
+**Topology**, per run (`start_run` with `topology`, default `mesh`): `mesh`, any agent may message any other;
+`star`, agents on the run talk only to the lead, peer mail is refused with the reason and the lead relays it;
+`none`, board only, agent-to-agent mail is refused. The lead and the human are never refused.
+
+`board` shows both: a COMMUNICATION section with each agent's delivery mode and each open run's topology.
 
 You always hear back. If a turn that had a message from you sends you nothing, the hub forwards that turn's text.
 An agent that is in a turn but shows no sign of life for `stallMs` (5 minutes by default: no text, no tool call, no hub tool)

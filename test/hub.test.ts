@@ -28,7 +28,7 @@ import type { AgentConfig } from '../hub/config.ts';
 import { deliverEvents } from '../hub/notify.ts';
 import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
-import { board, boardFrom, boardText, leadLine } from '../hub/board.ts';
+import { board, boardFrom, boardText, leadLine, modeName } from '../hub/board.ts';
 import { replayRun, replayText } from '../hub/replay.ts';
 import { costOf, Meter } from '../hub/metering.ts';
 import { parseCoordination } from '../hub/coordination.ts';
@@ -4509,6 +4509,7 @@ test('inspect --wait-idle returns once the fleet has nothing in hand, with every
   const human = await humanClient(file);
   assert.match((await human.call('inspect', { after_seq: cursor, wait_idle: true })).text, /turn ended\\nnext: \d+/);
   await human.close();
+});
 test('the board and the activity feed are MCP Apps on the human client: same data as the text, and the feed follows a claim and a merge without a restart', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'app-'));
   const file = join(dir, 'c.json');
@@ -4540,7 +4541,7 @@ test('the board and the activity feed are MCP Apps on the human client: same dat
   const structured = board.structuredContent as { counts: { open: number; stalled: number }; sections: { title: string; lines: string[] }[] };
   assert.equal(structured.counts.open, 1);
   assert.ok((board.content as { text: string }[])[0]!.text.startsWith('BOARD: 1 open task'));
-  assert.deepEqual(structured.sections.map((sec) => sec.lines.length), [1, 0, 0, 0, 0, 0]); // the review is UNOWNED: ready to claim
+  assert.deepEqual(structured.sections.map((sec) => sec.lines.length), [1, 0, 0, 0, 0, 0, 2]); // the review is UNOWNED: ready to claim; COMMUNICATION lists the two agents
   // The feed, newest first, before and after more happened, with the same client (no restart).
   const feed = async (args: Record<string, unknown> = {}) => {
     const r = await c.callTool({ name: 'activity', arguments: args });
@@ -6448,7 +6449,8 @@ test('board: every open task is listed once under UNOWNED, CLAIMED or STALLED, t
   store.addNote('planner', 'build tip', 'run make first');
   store.addFinding({ author: 'reviewer', taskId: null, topic: 'login breaks', body: 'on an empty email' });
 
-  const text = boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, verify: verify.counts() }));
+  const communication = { agents: cfg.agents.map((a) => ({ name: a.name, mode: modeName(store.currentTask(a.name), a.profile ? cfg.profiles[a.profile]?.delivery : undefined) })), runs: store.openRuns().map((r) => ({ id: r.id, goal: r.goal, topology: r.topology })) };
+  const text = boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, verify: verify.counts(), communication }));
   const lines = text.split('\n');
   const sectionOf = (id: number) => { const hit = lines.findIndex((l) => l.includes(`#${id} "`)); assert.ok(hit > 0, `#${id} is on the board`); return lines.slice(0, hit).filter((l) => /^[A-Z]+ \(/.test(l)).at(-1)!; };
   // Eight open tasks (three held, five added), each in exactly one section; the finished one is not listed.
@@ -6927,6 +6929,130 @@ test('a GitHub source is read with gh, one poll per interval, and a source that 
   console.log = (l: string) => { lines.push(l); };
   try { assert.equal((await pollSources(cfg, store, now + 5000, standIn)).length, 0); } finally { console.log = logged; }
   assert.ok(lines.some((l) => l.includes('monitor 2 (file ') && l.includes('not read')));
+});
+
+// --- Communication physics (#319): delivery mode per task and per agent, topology per run; the defaults keep today's behaviour ---
+
+const deliveryProfiles = { ...Object.fromEntries(['midturn', 'boundary', 'pull'].map((m) => [m, { name: m, mission: 'take your time', delivery: m === 'boundary' ? 'turn_boundary' : m }])) };
+
+test('delivery midturn: a plain message to an agent in a long turn is brought into the turn before its next step (profile, and the task block over a profile)', async () => {
+  for (const via of ['profile', 'task block'] as const) {
+    const work = mkdtempSync(join(tmpdir(), 'midturn-'));
+    const coder = via === 'profile' ? agent('coder', { cwd: work, steer: true, profile: 'midturn' }) : agent('coder', { cwd: work, steer: true, profile: 'boundary' });
+    const { cfg, store, tokens, scheduler } = await hub({ ...led, profiles: deliveryProfiles, agents: [coder, agent('reviewer')] });
+    // With the task block first in the spec, the task's midturn wins over the profile's turn_boundary.
+    const spec = via === 'profile' ? 'STEPS' : 'coordination:\n  pattern: solo\n  delivery: midturn\n\nSTEPS';
+    const t = store.createTask({ title: 'steps', spec, role: 'coder', createdBy: 'human' });
+    assert.equal(store.task(t)!.spec, spec);
+    assert.equal(scheduler.deliveryOf('coder'), via === 'profile' ? 'midturn' : 'turn_boundary'); // no task yet: the profile
+    const file = (n: string) => join(work, n);
+    await until(() => existsSync(file('step1')));
+    assert.equal(scheduler.deliveryOf('coder'), 'midturn'); // with the task block, the task's midturn wins over the profile
+
+    const reviewer = await client(cfg.port, tokens.of('reviewer'));
+    const call = async (args: Record<string, unknown>) => ((await reviewer.callTool({ name: 'send_message', arguments: args })).content as { text: string }[])[0]!.text;
+    const reply = await call({ to: 'coder', body: 'the benchmark is invalid, skip it' }); // not urgent: the mode makes it mid-turn
+    assert.match(reply, /Sent as message \d+\. coder takes mail mid-turn: it was brought into its current turn\./);
+    await until(() => existsSync(file('got.txt')));
+    assert.match(readFileSync(file('got.txt'), 'utf8'), /^Message from reviewer:\nthe benchmark is invalid, skip it\|No new messages\.$/);
+    assert.equal(existsSync(file('step2')), false); // before its next step
+    const [m] = store.recentMessages();
+    assert.ok(m!.read_at !== null && m!.delivered_ms !== null); // steered: delivered and read, not mail again
+    await reviewer.close();
+  }
+});
+
+test('delivery turn_boundary: a message in a long turn is not steered and inbox in the turn sees nothing newer; it is delivered when the turn ends', async () => {
+  const work = mkdtempSync(join(tmpdir(), 'boundary-'));
+  const { cfg, store, tokens, scheduler } = await hub({ ...led, profiles: deliveryProfiles, agents: [agent('coder', { cwd: work, steer: true, profile: 'boundary' }), agent('reviewer')] });
+  assert.equal(scheduler.deliveryOf('coder'), 'turn_boundary');
+  const t = store.createTask({ title: 'steps', spec: 'STEPS', role: 'coder', createdBy: 'human' });
+  const file = (n: string) => join(work, n);
+  const reviewer = await client(cfg.port, tokens.of('reviewer'));
+  const call = async (args: Record<string, unknown>) => ((await reviewer.callTool({ name: 'send_message', arguments: args })).content as { text: string }[])[0]!.text;
+  await until(() => existsSync(file('step1')));
+  const plain = await call({ to: 'coder', body: 'the benchmark is invalid, skip it' });
+  assert.match(plain, /Sent as message \d+\. coder is not in a turn that can take it now \(its delivery mode is turn_boundary: it reads the message when its current turn ends\); it reads it at its next turn or inbox call\./);
+  const urgent = await call({ to: 'coder', body: 'and the fixtures too', urgent: true });
+  assert.match(urgent, /Status: queued: its delivery mode is turn_boundary: it reads the message when its current turn ends/);
+  assert.ok(store.recentMessages().every((m) => m.read_at === null)); // nothing entered the turn
+  await until(() => existsSync(file('got.txt'))); // written between step 1 and step 2, after an inbox call
+  assert.equal(readFileSync(file('got.txt'), 'utf8'), '|No new messages.'); // the turn began before both: inbox sees nothing newer
+  await until(() => store.task(t)!.status === 'done');
+  assert.ok(store.recentMessages().every((m) => m.read_at === null)); // still unread at the end of the task turn
+  await until(() => !store.hasUnread('coder')); // the next turn is the mail turn that brings both
+  assert.deepEqual(store.recentMessages(50).filter((m) => m.recipient === 'coder').map((m) => m.read_at !== null), [true, true]);
+  await reviewer.close();
+});
+
+test('delivery pull: nothing is pushed, not by a turn either; the agent reads its mail on its next board call, which shows every mode', async () => {
+  const work = mkdtempSync(join(tmpdir(), 'pull-'));
+  const { cfg, store, tokens, scheduler } = await hub({ ...led, profiles: deliveryProfiles, agents: [agent('coder', { cwd: work, profile: 'pull' }), agent('reviewer')] });
+  const file = (n: string) => join(work, n);
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const reviewer = await client(cfg.port, tokens.of('reviewer'));
+  const send = async (args: Record<string, unknown>) => ((await reviewer.callTool({ name: 'send_message', arguments: args })).content as { text: string }[])[0]!.text;
+  assert.equal(scheduler.deliveryOf('coder'), 'pull');
+  assert.equal(scheduler.deliveryOf('reviewer'), undefined);
+  await new Promise((r) => setTimeout(r, 500)); // past any start-up turn
+  const turnsBefore = store.turnsLastHour('coder');
+  assert.match(await send({ to: 'coder', body: 'no rush, when you read the board' }), /Sent as message \d+\. coder is not in a turn that can take it now \(its delivery mode is pull: nothing is pushed to it, it reads the board\); it reads it at its next turn or inbox call or board read\./);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(store.turnsLastHour('coder'), turnsBefore); // no mail turn: nothing is pushed to a pull agent: nothing is pushed to a pull agent
+  assert.equal(store.unreadCount('coder'), 1);
+  // A turn of its own is where a pull agent reads: the task turn's inbox call brings the first message.
+  const t = store.createTask({ title: 'steps', spec: 'STEPS', role: 'coder', createdBy: 'human' });
+  await until(() => existsSync(file('got.txt'))); // the inbox call between the steps read the first message
+  assert.match(readFileSync(file('got.txt'), 'utf8'), /"body": "no rush, when you read the board"/);
+  assert.equal(store.unreadCount('coder'), 0);
+  // What arrives after that inbox call waits: nothing is pushed into the turn, and no mail turn follows it.
+  assert.match(await send({ to: 'coder', body: 'and this one while you work' }), /Sent as message \d+\. coder is not in a turn that can take it now \(its delivery mode is pull: nothing is pushed to it, it reads the board\); it reads it at its next turn or inbox call or board read\./);
+  await until(() => store.task(t)!.status === 'done');
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(store.unreadCount('coder'), 1); // no mail turn either
+  // The board is where such an agent gets its mail, read at once; and it shows every agent's mode and the runs.
+  const board = ((await coder.callTool({ name: 'board', arguments: {} })).content as { text: string }[])[0]!.text;
+  assert.match(board, /\nCOMMUNICATION \(\d+\)\n  orchestrator-fake: delivery default\n  coder: delivery pull \(profile\)\n  reviewer: delivery default\n/);
+  assert.match(board, /\n\nYOUR MAIL \(pull: your mail arrives here, 1 message\):\n  \d+ from reviewer: "and this one while you work"$/);
+  assert.equal(store.unreadCount('coder'), 0);
+  // Only a pull agent's board read takes mail: coder's board has no mail section once its own is read.
+  assert.match(((await coder.callTool({ name: 'send_message', arguments: { to: 'reviewer', body: 'for you' } })).content as { text: string }[])[0]!.text, /^Sent as message \d+\.$/);
+  assert.doesNotMatch(((await coder.callTool({ name: 'board', arguments: {} })).content as { text: string }[])[0]!.text, /YOUR MAIL/);
+  await coder.close(); await reviewer.close();
+});
+
+test('topology per run: under star peer mail is refused with the reason and the lead named; under none it is board only; the lead and mesh are free', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')] });
+  const lead = await leadClient(cfg, tokens);
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const send = async (args: Record<string, unknown>) => { const r = await coder.callTool({ name: 'send_message', arguments: args }); return { error: !!r.isError, text: (r.content as { text: string }[])[0]!.text }; };
+  const start = async (topology?: string) => JSON.parse(await lead.call('start_run', { goal: `g ${topology ?? 'mesh'}`, steps: [{ n: 1, title: 'hang', spec: 'HANG', role: 'coder' }], ...(topology ? { topology } : {}) })) as { id: number; topology: string };
+  // star: a worker's peer mail is refused with the reason and offered as a relay through the lead; lead and human are free.
+  const star = await start('star');
+  assert.equal(star.topology, 'star');
+  await until(() => store.currentTask('coder')?.status === 'running');
+  assert.equal(store.runOfTask(store.currentTask('coder')!.id)!.topology, 'star');
+  const refused = await send({ to: 'reviewer', body: 'check my work' });
+  assert.equal(refused.error, true);
+  assert.equal(refused.text, `Refused: run ${star.id} has topology star, so agents talk only to the lead. Send it to "orchestrator-fake", who relays it to reviewer, or post it to a room.`);
+  assert.equal(store.recentMessages().filter((m) => m.recipient === 'reviewer').length, 0);
+  assert.match((await send({ to: 'orchestrator-fake', body: 'please have reviewer check my work' })).text, /^Sent as message \d+\./);
+  assert.match((await send({ to: 'human', body: 'stuck' })).text, /^Sent as message \d+\./);
+  assert.match(await lead.call('send_message', { to: 'reviewer', body: 'the lead may message anyone' }), /^Sent as message \d+\./);
+  await lead.call('cancel_run', { id: star.id });
+  // none: board only.
+  const none = await start('none');
+  await until(() => store.currentTask('coder')?.status === 'running');
+  assert.equal((await send({ to: 'reviewer', body: 'psst' })).text, `Refused: run ${none.id} has topology none (board only): no agent-to-agent mail. Post it to a room or a note; reviewer reads the board.`);
+  await lead.call('cancel_run', { id: none.id });
+  // mesh is the default and keeps today's behaviour; the board shows each agent's mode and each open run's topology.
+  const mesh = await start();
+  assert.equal(mesh.topology, 'mesh');
+  await until(() => store.currentTask('coder')?.status === 'running');
+  assert.match((await send({ to: 'reviewer', body: 'as before' })).text, /^Sent as message \d+\./);
+  const text = ((await coder.callTool({ name: 'board', arguments: {} })).content as { text: string }[])[0]!.text;
+  assert.match(text, /\nCOMMUNICATION \(\d+\)\n  orchestrator-fake: delivery default\n  coder: delivery default\n  reviewer: delivery default\n  run \d+ "g mesh": topology mesh$/);
+  await coder.close(); await lead.close();
 });
 
 // --- Metering (#320): every model call recorded with cost, per agent and per task, against the run's budget ---

@@ -5,7 +5,7 @@ import { DurableAgent } from './durable.ts';
 import { canSteer, ensureVm, hubLabel, hubUrl, launchSpec, listVms, removeVm, startVm, stopVm, vmsToStop } from './agents.ts';
 import { age, leadStatus, type LeadStatus } from './board.ts';
 import { eventPrompt, type HubEvent } from './events.ts';
-import { budgetLimits, type AgentConfig, type HubConfig } from './config.ts';
+import { budgetLimits, deliveryOf, type AgentConfig, type DeliveryMode, type HubConfig } from './config.ts';
 import { Meter } from './metering.ts';
 import { oneLine, tail } from './format.ts';
 import { checkBlockers } from './blockers.ts';
@@ -23,7 +23,7 @@ import { nextCron, parseCron } from './cron.ts';
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
 type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number;
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
-    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** The event that wakes an idle agent on its next tick (#314). */ wake?: HubEvent; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
+    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** The event that wakes an idle agent on its next tick (#314). */ wake?: HubEvent; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; /** Under turn_boundary and pull: the last message id before the prompt started; inbox in the turn reads nothing newer (#319). */ mailCutoff?: number; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
 
 /** A duration for a message to the human: seconds to a tenth, minutes from 90 s. */
 const lasted = (ms: number) => (ms >= 90_000 ? `${(ms / 60_000).toFixed(1)}min` : `${(ms / 1000).toFixed(1)}s`);
@@ -335,9 +335,23 @@ export class Scheduler {
    * Bring an urgent message to a busy agent at once, where its harness can be steered. It is marked delivered and
    * read, so the next turn does not bring it again. Returns whether it was steered; otherwise it stays queued mail.
    */
+  /** The delivery mode that applies to an agent now (#319): its task's coordination block, else its profile, else none (as before). */
+  deliveryOf(name: string): DeliveryMode | undefined {
+    const w = this.workers.find((x) => x.cfg.name === name);
+    return w ? deliveryOf(this.cfg, w.cfg, this.store.currentTask(name)) : undefined;
+  }
+  /** For inbox under turn_boundary and pull: the cutoff of the agent's running turn, else undefined. */
+  mailCutoff(name: string) {
+    const w = this.workers.find((x) => x.cfg.name === name);
+    const mode = this.deliveryOf(name);
+    return w?.prompting && (mode === 'turn_boundary' || mode === 'pull') ? w.mailCutoff : undefined;
+  }
   /** Why an urgent message to `to` cannot be steered into a turn right now, or null when a steer could be tried. */
   whyNotSteered(to: string): string | null {
     const w = this.workers.find((x) => x.cfg.name === to);
+    const mode = this.deliveryOf(to);
+    if (mode === 'turn_boundary') return 'its delivery mode is turn_boundary: it reads the message when its current turn ends';
+    if (mode === 'pull') return 'its delivery mode is pull: nothing is pushed to it, it reads the board';
     if (!w || !canSteer(w.cfg)) return 'its harness takes no steering, so it reads the message at the end of its turn or at its next turn';
     if (!w.prompting || w.acp?.exited) return 'it is not in a turn, so it reads the message at its next turn';
     return null;
@@ -345,6 +359,9 @@ export class Scheduler {
 
   async steer(id: number, to: string, text: string): Promise<boolean> {
     const w = this.workers.find((x) => x.cfg.name === to);
+    // turn_boundary and pull: nothing enters a running turn; the message waits as unread mail for the turn's end or a board read.
+    const mode = this.deliveryOf(to);
+    if (mode === 'turn_boundary' || mode === 'pull') return false;
     // Only a prompt in flight can take it. A worker is also busy while it collects a failed task or stops its VM:
     // then nobody is listening, and the message must stay queued for the next turn.
     if (!w?.prompting || !w.acp?.steer || w.acp.exited || !canSteer(w.cfg)) return false;
@@ -851,14 +868,17 @@ export class Scheduler {
     const task = this.store.currentTask(name);
     // Read for every job, so it cannot excuse a later turn.
     const cutOff = !!task && this.store.takeInterrupted(task.id);
-    if (w.wake && !this.store.hasUnread(name)) { // mail goes first and carries the wake-up
+    // pull (#319): nothing is pushed, so unread mail alone starts no turn; the agent reads it with inbox or the board
+    // in a turn of its own. Only the answer to what its task waits for still wakes it, or the task would never end.
+    const pushed = this.deliveryOf(name) !== 'pull' || this.store.unreadOf(name).some((m) => task && this.store.isReply(task, m));
+    if (w.wake && !(this.store.hasUnread(name) && pushed)) { // mail goes first and carries the wake-up
       const e = w.wake;
       w.wake = undefined;
       this.log(w, `woken by event ${e.class}`);
       return { turn: this.store.recordTurn(name), prompt: eventPrompt(e) };
     }
     w.wake = undefined;
-    if (this.store.hasUnread(name)) {
+    if (this.store.hasUnread(name) && pushed) {
       const turn = this.store.recordTurn(name); // before the claim, so the claim names this turn
       // Only the answer to what the task waits for resumes it; other mail leaves the wait and its deadline as they are.
       // A burst is one delivery, every body kept in order, within the per-turn cap; the rest wait for the next turn.
@@ -909,9 +929,10 @@ export class Scheduler {
   private hasWork(w: Worker): boolean {
     const { name, role } = w.cfg;
     if (w.wake) return true; // an event is waiting to wake it (#314)
-    if (this.store.hasUnread(name)) return true;
-    if (w.cfg.orchestrator) return false; // led by messages, not tasks
     const task = this.store.currentTask(name);
+    // pull (#319): unread mail alone is no work; only the answer to what the task waits for wakes the agent.
+    if (this.store.hasUnread(name) && (this.deliveryOf(name) !== 'pull' || this.store.unreadOf(name).some((m) => task && this.store.isReply(task, m)))) return true;
+    if (w.cfg.orchestrator) return false; // led by messages, not tasks
     if (task) return task.status !== 'waiting' || (task.waiting_on !== 'human' && !(task.waiting_on ?? '').startsWith('review ') && Date.now() - task.waiting_since! >= this.cfg.replyTimeoutMs);
     return this.store.claimable(role, name, this.fullLanes());
   }
@@ -1022,6 +1043,7 @@ export class Scheduler {
     // The prompt started: the turn has turnTimeoutMs left from now, whatever happens. A sign of life never extends it.
     w.turnStarted = Date.now();
     w.prompting = true;
+    w.mailCutoff = before;
     this.seen(w);
     let reason = '';
     try { reason = await acp.prompt(prompt, this.cfg.turnTimeoutMs, requestId); }

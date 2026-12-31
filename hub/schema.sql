@@ -313,7 +313,8 @@ CREATE TABLE IF NOT EXISTS runs (
   version INTEGER NOT NULL DEFAULT 1, -- the plan version; each revision of its pending steps adds one
   status TEXT NOT NULL DEFAULT 'active'
     CHECK (status IN ('active', 'waiting', 'blocked', 'done', 'cancelled')),
-  result TEXT
+  result TEXT,
+  topology TEXT NOT NULL DEFAULT 'mesh' CHECK (topology IN ('mesh', 'star', 'none')) -- who may message whom for this run (#319)
 );
 
 CREATE TABLE IF NOT EXISTS run_steps (

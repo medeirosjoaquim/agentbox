@@ -8,12 +8,12 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import type { Bots } from './bots.ts';
-import { profileSummaries, type AgentConfig, type HubConfig } from './config.ts';
+import { deliveryOf, profileSummaries, type AgentConfig, type HubConfig } from './config.ts';
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
 import { deliverEvents, notify } from './notify.ts';
 import { stripCoordination } from './coordination.ts';
-import { board, boardText } from './board.ts';
+import { board, boardText, modeName } from './board.ts';
 import { EVENT_CLASSES, type EventClass } from './events.ts';
 import { accepts, newKey, OPERATOR_FILE, runOperator } from './operator.ts';
 import { UncommittedChanges } from './repo.ts';
@@ -79,8 +79,16 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   });
 
   mcp.registerTool('board', { description: 'One read of where everything is: open tasks as UNOWNED (claim one), CLAIMED (by whom, for how long) and STALLED (why), then active findings, '
-    + 'the newest note titles and the decisions so far. Newest first in each section. The counts in the first line match the sections.' }, async () =>
-    ok(boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, ...(verify ? { verify: verify.counts() } : {}), ...(() => { const lead = scheduler.leadStatus(); return lead ? { lead } : {}; })() }))));
+    + 'the newest note titles and the decisions so far. Newest first in each section. The counts in the first line match the sections. '
+    + 'COMMUNICATION shows each agent\'s delivery mode and each open run\'s topology. An agent whose delivery mode is pull reads its unread mail here; nothing is pushed to it.' }, async () => {
+    // pull (#319): the board is where such an agent gets its mail, read at once as the human's is.
+    const own = scheduler.deliveryOf(me.name) === 'pull' ? store.takeUnread(me.name, null) : [];
+    const communication = { agents: cfg.agents.map((a) => ({ name: a.name, mode: modeName(store.currentTask(a.name), a.profile ? cfg.profiles[a.profile]?.delivery : undefined) })), runs: store.openRuns().map((r) => ({ id: r.id, goal: r.goal, topology: r.topology })) };
+    const text = boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, ...(verify ? { verify: verify.counts() } : {}), ...(() => { const lead = scheduler.leadStatus(); return lead ? { lead } : {}; })(), communication }));
+    if (own.length) return ok(text + '\n\nYOUR MAIL (pull: your mail arrives here, ' + own.length + ' message' + (own.length === 1 ? '' : 's') + '):\n'
+      + own.map((m) => `  ${m.id} from ${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}: ${JSON.stringify(m.body.slice(0, 200))}${m.reply_to ? ` (reply_to ${m.reply_to})` : ''}`).join('\n'));
+    return ok(text);
+  });
   if (verify) mcp.registerTool('verify', {
     description: 'Run a verification command (tests, a linter, a build) in your own work directory, under the fleet\'s verify budget: '
       + 'the hub runs so many at once on the host and holds the rest in a queue. Every request ends: with the exit code and output, '
@@ -299,7 +307,8 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   }, async () => {
     const task = store.currentTask(me.name);
     // One page, as a turn's mail is: at most the per-turn cap, and peers before the operator's commands.
-    const mail = store.takeUnread(me.name, scheduler.turnOf(me.name) ?? null, undefined, Math.min(cfg.maxMessagesPerTask, cfg.inboxPage.messages), cfg.inboxPage.bytes);
+    // turn_boundary and pull (#319): in a turn, only what existed when the turn began; the rest waits for the turn's end or a board read.
+    const mail = store.takeUnread(me.name, scheduler.turnOf(me.name) ?? null, undefined, Math.min(cfg.maxMessagesPerTask, cfg.inboxPage.messages), cfg.inboxPage.bytes, scheduler.mailCutoff(me.name));
     if (task && mail.some((x) => store.isReply(task, x))) store.resume(me.name);
     scheduler.delivered(me.name, mail.map((m) => m.id));
     if (!mail.length) return ok('No new messages.');
@@ -327,6 +336,13 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     if (urgent && reply_to !== undefined) return fail('An urgent message is a correction for the current turn, not an answer: leave reply_to out.');
     if (to !== 'human' && !cfg.agents.some((a) => a.name === to) && !bots.list().some((b) => b.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
     const task = store.currentTask(me.name);
+    // Topology of the sender's run (#319): the lead may always message; a worker's peer mail is refused under star and none.
+    const run = task ? store.runOfTask(task.id) : null;
+    const leadName = cfg.agents.find((a) => a.orchestrator)?.name ?? 'human';
+    if (run && run.topology !== 'mesh' && !me.orchestrator && to !== 'human' && to !== leadName)
+      return fail(run.topology === 'star'
+        ? `Refused: run ${run.id} has topology star, so agents talk only to the lead. Send it to "${leadName}", who relays it to ${to}, or post it to a room.`
+        : `Refused: run ${run.id} has topology none (board only): no agent-to-agent mail. Post it to a room or a note; ${to} reads the board.`);
     if (task && store.messagesOnTask(task.id) >= cfg.maxMessagesPerTask)
       return fail('Message limit for this task reached. Finish it, or call finish_task with status "failed".');
     if (reply_to !== undefined) {
@@ -350,6 +366,19 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
       if (steered) return ok(`Sent as urgent message ${id}. Status: delivered. It was brought into its current turn.`);
       // Queued, said so with the reason. It goes out at the recipient's next safe boundary: the end of its turn, or its next turn.
       return ok(`Sent as urgent message ${id}. Status: queued: ${scheduler.whyNotSteered(to)}. Nothing is lost: it waits as unread mail until then. Ask message_status for it.`);
+    }
+    const mode = scheduler.deliveryOf(to);
+    if (mode && !(wait_for_reply && task)) {
+      // midturn (#319): every message is brought into the running turn at once, where the harness can be steered.
+      // turn_boundary and pull: nothing enters a turn; the message waits, and the sender is told where it will be read.
+      const id = store.send({ from: me.name, to, body, taskId: task?.id ?? null, replyTo: reply_to ?? null });
+      // pull gets no wake-up event either: nothing is pushed to it.
+      if (mode !== 'pull') scheduler.fire({ class: 'mail.arrived', by: me.name, only: to, text: `Message ${id} from ${me.name} to you${task ? ` (task ${task.id})` : ''}.` });
+      if (mode === 'midturn') {
+        const steered = await scheduler.steer(id, to, `Message from ${me.name}${task ? ` (task ${task.id})` : ''}:\n${body}`);
+        if (steered) return ok(`Sent as message ${id}. ${to} takes mail mid-turn: it was brought into its current turn.`);
+      }
+      return ok(`Sent as message ${id}. ${to} is not in a turn that can take it now (${scheduler.whyNotSteered(to)}); it reads it at its next turn or inbox call${mode === 'pull' ? ' or board read' : ''}.`);
     }
     if (wait_for_reply && task) {
       const id = store.ask(task.id, to, body);
@@ -550,9 +579,10 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
   mcp.registerTool('start_run', {
     description: 'Plan a goal as steps the hub runs in order, each as a task for a role, until the goal is done or a step fails. ' +
       'It survives restarts and your own session: status and get_run show it. Kinds: work and review (spec + role), decision (question for the human), ' +
-      'timer (wait_seconds). A failed review gets up to max_fixes fix tasks before it fails. depends_on names step numbers that must be done first.',
-    inputSchema: { goal: z.string().min(1).max(4000), steps: z.array(step).min(1).max(20) },
-  }, ({ goal, steps }) => attempt(() => runView(store, store.getRun(startRun(store, goal, steps, me.name))!)));
+      'timer (wait_seconds). A failed review gets up to max_fixes fix tasks before it fails. depends_on names step numbers that must be done first. '
+      + 'topology: who may message whom while on this run: mesh (default, anyone), star (agents talk only to the lead, peer mail is refused) or none (board only).',
+    inputSchema: { goal: z.string().min(1).max(4000), steps: z.array(step).min(1).max(20), topology: z.enum(['mesh', 'star', 'none']).optional() },
+  }, ({ goal, steps, topology }) => attempt(() => runView(store, store.getRun(startRun(store, goal, steps, me.name, topology))!)));
 
   mcp.registerTool('revise_run', {
     description: 'Replace the steps of a run that have not started with a new plan. Steps underway or finished stay. New steps may build on them by number.',
