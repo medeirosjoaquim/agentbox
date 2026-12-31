@@ -28,6 +28,7 @@ import type { AgentConfig } from '../hub/config.ts';
 import { deliverEvents } from '../hub/notify.ts';
 import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
+import { prLabel } from '../hub/store.ts';
 import { board, boardFrom, boardText, leadLine, modeName } from '../hub/board.ts';
 import { replayRun, replayText } from '../hub/replay.ts';
 import { costOf, Meter } from '../hub/metering.ts';
@@ -962,6 +963,72 @@ elif [ -e ${dir}/created ]; then echo https://example.test/pr/1; fi
     await until(() => store.task(later)!.status === 'done');
     await assert.rejects(openPr(cfg, store, repo!, later), /not on GitHub/);
     assert.ok(!heads().includes(`task-${later}`));
+  } finally { process.env.PATH = path; }
+});
+
+test('pr from the host: --base and --title reach gh; with open off the branch is pushed and the command printed; without a GitHub remote the commands are printed; status shows PR #n or branch pushed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pr-'));
+  const sh = (c: string) => execSync(c, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
+  sh('git init -q --bare origin.git && git -C origin.git symbolic-ref HEAD refs/heads/main && git init -q src && git -C src symbolic-ref HEAD refs/heads/main && cd src && git remote add origin ../origin.git');
+  sh(`cd src && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init && git remote set-url origin ${join(dir, 'origin.git')} && git push -q origin main`);
+  for (const n of ['w1', 'lead', 'bin']) mkdirSync(join(dir, n));
+  writeFileSync(join(dir, 'prs'), '');
+  // Stand-in gh: records its arguments; `pr create --repo R --head BR` opens a PR and `pr list` then answers with its url.
+  writeFileSync(join(dir, 'bin', 'gh'), `#!/bin/bash
+echo "$@" >> ${dir}/gh.log
+if [ "$2" = create ]; then n=$(wc -l < ${dir}/prs); echo "https://github.com/me/app/pull/$((n + 2)) $6" >> ${dir}/prs; cut -d' ' -f1 ${dir}/prs | tail -1
+elif [ "$2" = list ]; then grep " $6$" ${dir}/prs 2>/dev/null | cut -d' ' -f1
+fi
+`);
+  chmodSync(join(dir, 'bin', 'gh'), 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${join(dir, 'bin')}:${path}`;
+  try {
+    // The origin is a local path, not GitHub: without github.repo nothing can be opened. The lead works in its own directory.
+    const { cfg, store, repo, tokens } = await hub({
+      ...led, harnesses: { fake: { ...led.harnesses.fake, cwd: join(dir, 'lead') } },
+      repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') },
+      agents: [agent('coder', { cwd: join(dir, 'w1') })],
+    });
+    const task = (title: string) => store.createTask({ title, spec: 'GITWRITE', role: 'coder', createdBy: 'human' });
+    const heads = () => sh('git --git-dir origin.git for-each-ref --format="%(refname:short)" refs/heads');
+    const log = () => existsSync(join(dir, 'gh.log')) ? readFileSync(join(dir, 'gh.log'), 'utf8') : '';
+
+    const a = task('Add login');
+    await until(() => store.task(a)!.status === 'done');
+    const printed = await openPr(cfg, store, repo!, a, { base: 'dev', title: 'Login form' });
+    assert.match(printed, new RegExp(`^Branch agentbox/task-${a} pushed to ${join(dir, 'origin.git')}\\. That remote is not on GitHub, so no pull request was opened from here\\.`));
+    assert.match(printed, new RegExp(`gh pr create --repo OWNER/REPO --head agentbox/task-${a} --base dev --title="Login form"$`));
+    assert.ok(heads().includes(`task-${a}`));
+    assert.deepEqual({ ...store.prOf(a)! }, { branch: `agentbox/task-${a}`, url: null });
+    assert.equal(log(), ''); // gh was never asked anything
+
+    // A GitHub repo named in the config: the PR is opened from the host, with the base and title given.
+    const withGithub = parseConfig({ db: cfg.db, repo: cfg.repo, github: { repo: 'me/app', draft: false }, agents: [agent('coder', { cwd: join(dir, 'w1') })] });
+    const b = task('Add logout');
+    await until(() => store.task(b)!.status === 'done');
+    const url = await openPr(withGithub, store, repo!, b, { base: 'dev', title: 'Logout, cleanly' });
+    assert.equal(url, 'https://github.com/me/app/pull/2');
+    assert.match(log(), new RegExp(`pr create --repo me/app --head agentbox/task-${b} --base dev --title=Logout, cleanly --body-file -\n`));
+    assert.equal(store.prOf(b)!.url, url);
+    assert.equal(prLabel(url), 'PR #2');
+    // A retry returns it, and does not open a second one.
+    assert.equal(await openPr(withGithub, store, repo!, b, { base: 'dev', title: 'Logout, cleanly' }), url);
+    assert.equal(log().match(/pr create/g)!.length, 1);
+
+    // Open off: the branch is pushed, the exact command printed, and nothing new is asked of gh.
+    const c = task('Add docs');
+    await until(() => store.task(c)!.status === 'done');
+    const off = await openPr(withGithub, store, repo!, c, { base: 'dev', open: false });
+    assert.match(off, new RegExp(`^Branch agentbox/task-${c} pushed to .*\\. Opening the pull request is off, so run this on the host with your gh login:\n  gh pr create --repo me/app --head agentbox/task-${c} --base dev --title="Add docs"\n`));
+    assert.ok(heads().includes(`task-${c}`));
+    assert.deepEqual({ ...store.prOf(c)! }, { branch: `agentbox/task-${c}`, url: null });
+    assert.equal(log().match(/pr create/g)!.length, 1);
+    // The lead's status shows each: PR #n, branch pushed, or nothing.
+    const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+    const status = JSON.parse(((await lead.callTool({ name: 'status', arguments: {} })).content as { text: string }[])[0]!.text) as { tasks: { id: number; pr: string | null }[] };
+    await lead.close();
+    assert.deepEqual(status.tasks.filter((t) => [a, b, c].includes(t.id)).map((t) => t.pr), ['branch pushed', 'PR #2', 'branch pushed']);
   } finally { process.env.PATH = path; }
 });
 

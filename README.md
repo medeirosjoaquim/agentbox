@@ -662,7 +662,12 @@ Agents never see that login.
 
 With `"github": { "autoPrAfter": "reviewer" }`, a task with the role `reviewer` that finishes as done pushes the
 code it reviewed to `agentbox/task-<id>` and opens a draft PR. Results show up in `npm run cli -- inbox`.
-Remove `autoPrAfter` to turn this off. To do it by hand for any finished task: `npm run cli -- pr <id>`.
+Remove `autoPrAfter` to turn this off. To do it by hand for any finished task: `npm run cli -- pr <id>`, from the host,
+where your `gh` login is; the VMs never hold a GitHub credential. `--base <branch>` and `--title <text>` override the
+project's branch and the task's title. With `--print`, or `"open": false` under `github`, the branch is only pushed and
+the exact `gh pr create` command is printed for you to run. If the project's origin is not on GitHub and `github.repo`
+is not set, nothing can be opened: the push and `gh` commands are printed instead. `status` shows `PR #n` once a pull
+request exists and `branch pushed` when only the branch was pushed.
 
 The hub refuses to publish when:
 

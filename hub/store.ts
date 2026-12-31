@@ -90,6 +90,9 @@ export const NOTE_LIMITS = { title: 100, body: 4000, count: 100, perAuthor: 20, 
 /** Columns a later version added to `messages`, with their type as in schema.sql. */
 const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER'], ['acknowledged_ms', 'INTEGER'], ['delivery_id', 'TEXT']] as const;
 
+/** `PR #12` from a GitHub pull request url, else the url as it is (#340). */
+export const prLabel = (url: string | null | undefined) => (url ? (/pull\/(\d+)/.exec(url) ? `PR #${/pull\/(\d+)/.exec(url)![1]}` : url) : '');
+
 export class Store {
   private db: DatabaseSync;
   /** The hub run this process started with `startHubRun`; null in the CLI and before the scheduler starts. */
@@ -117,6 +120,11 @@ export class Store {
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'budgets'")
       && !this.all<{ name: string }>('PRAGMA table_info(budgets)').some((c) => c.name === 'cost_used')) {
       this.db.exec('ALTER TABLE budgets ADD COLUMN cost_used REAL NOT NULL DEFAULT 0');
+    }
+    // PR attempts from before #340 had no url column.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'pr_attempts'")
+      && !this.all<{ name: string }>('PRAGMA table_info(pr_attempts)').some((c) => c.name === 'url')) {
+      this.db.exec('ALTER TABLE pr_attempts ADD COLUMN url TEXT');
     }
     // Runs from before topologies (#319) were all mesh, which is the default.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'runs'")
@@ -696,10 +704,14 @@ export class Store {
   }
   /** The branch a PR was asked for, before gh is called: a retry looks for that PR first. */
   recordPrAttempt(id: number, branch: string) {
-    this.run('INSERT OR REPLACE INTO pr_attempts VALUES (?, ?, unixepoch())', id, branch);
+    this.run("INSERT OR REPLACE INTO pr_attempts (task_id, branch, created_at) VALUES (?, ?, unixepoch())", id, branch);
     this.event('merge', null, `task ${id}: pull request attempt on ${branch}`, id);
   }
+  /** The pull request opened for the branch: on record, so status can show it and a retry returns it. */
+  setPrUrl(id: number, url: string) { this.run('UPDATE pr_attempts SET url = ? WHERE task_id = ?', url, id); }
   prAttempt(id: number) { return this.get<{ branch: string }>('SELECT branch FROM pr_attempts WHERE task_id = ?', id)?.branch ?? null; }
+  /** The PR attempt of a task: the branch pushed and, once opened, the pull request's url. */
+  prOf(id: number) { return this.get<{ branch: string; url: string | null }>('SELECT branch, url FROM pr_attempts WHERE task_id = ?', id) ?? null; }
   /** Turns already spent stay counted; only the outcome is cleared. */
   retry(id: number) {
     return this.tx(() => {

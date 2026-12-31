@@ -356,7 +356,8 @@ CREATE TABLE IF NOT EXISTS task_outcomes (
 CREATE TABLE IF NOT EXISTS pr_attempts (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
   branch TEXT NOT NULL,
-  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  url TEXT -- the pull request once opened (#340); null while only the branch was pushed or the commands were printed
 );
 
 -- Findings promoted from messages or threads. Scoped to a task; supersedes links to an older finding it replaces.

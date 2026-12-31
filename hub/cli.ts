@@ -23,7 +23,7 @@ import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from '.
 import { heartbeatControlLine, heartbeatStatus } from './scheduler.ts';
 import { isKeyed, missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
 import { Meter, usd } from './metering.ts';
-import { Store, type WorkerState } from './store.ts';
+import { Store, prLabel, type WorkerState } from './store.ts';
 
 const USAGE = `usage:
   chat                                  talk to the orchestrator
@@ -91,8 +91,9 @@ const USAGE = `usage:
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
   run cancel <id>                       stop a run
   run export <id> [file]               a redacted export of the run, as JSON: no message bodies or secrets
-  pr <id> [--allow-workflows]           push a finished task and open a PR
-  pr <id> [--allow-workflows]           push a finished task and open a PR
+  pr <id> [--base <branch>] [--title <text>] [--allow-workflows] [--print]
+                                         push a finished task and open a PR from the host, with your gh login;
+                                         --print (or github.open off) pushes only and prints the gh command
 spawn, agents, pause, resume, drain, remove, cancel and send go through the running hub: start it first (npm start).`;
 
 const cfg = loadConfig(CONFIG_PATH);
@@ -398,8 +399,10 @@ switch (cmd) {
     console.table(store.tasks().map(({ id, status, role, owner, title, commit_sha, claimed_by }) => {
       // A task created after the metrics were read has no row yet.
       const m = metrics.get(id) ?? { harness: null, agents: null, turns: 0, active_ms: null, wall_ms: null, outcome: null };
+      const pr = store.prOf(id);
       return { id, status, role, owner, title: printable(title), commit: commit_sha, agents: m.agents,
         harness: m.harness, turns: m.turns, time: duration(m.active_ms), wall: duration(m.wall_ms), outcome: m.outcome,
+        pr: pr ? (pr.url ? prLabel(pr.url) : 'branch pushed') : '-',
         claim: claimed_by ? `${claimed_by}${store.claimState(store.task(id)!, cfg.stallMs) === 'stalled' ? ' (stalled)' : ''}` : '-' };
     }));
     // What each agent is doing lives in the running hub, which the CLI does not ask; the VM record is all it can see.
@@ -602,7 +605,9 @@ switch (cmd) {
     const id = Number(args[0]);
     if (!Number.isInteger(id)) die(USAGE);
     if (!cfg.repo) die('Set "repo" in the config first');
-    console.log(await openPr(cfg, store, new Repo(cfg.repo!, store), id, { allowWorkflows: args.includes('--allow-workflows') }));
+    const flag = (name: string) => { const at = args.indexOf(name); return at >= 0 ? args[at + 1] : undefined; };
+    console.log(await openPr(cfg, store, new Repo(cfg.repo!, store), id, {
+      allowWorkflows: args.includes('--allow-workflows'), base: flag('--base'), title: flag('--title'), open: !args.includes('--print') }));
     break;
   }
   case 'mcp': {

@@ -101,6 +101,8 @@ const Config = z.object({
     /** Open a PR by itself when a task with this role is done, e.g. "reviewer". Off when omitted. */
     autoPrAfter: z.string().optional(),
     draft: z.boolean().default(true),
+    /** Whether `pr` and auto-PR open the pull request with the host's gh login. Off: the branch is pushed and the exact gh command is printed (#340). */
+    open: z.boolean().default(true),
   }).strict().prefault({}),
   vm: z.object({
     image: z.string().default('agentbox:latest'),
