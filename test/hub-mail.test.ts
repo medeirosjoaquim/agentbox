@@ -318,8 +318,9 @@ test('unrelated mail, hub traffic and a stale reply from the same agent leave th
   still(store, a, w);
   assert.equal(store.turnsLastHour('coder'), 4); // the question, and one turn per delivery
 
-  // The deadline is the original one, and only the clock passing it ends the wait: no mail did.
-  // The deadline counts from the question (stamped by the store in real time): move the hub's clock past it.
+  // The deadline is the original one: the wait ends when it would have without the mail.
+  // The deadline is the original one, and only the clock passing it ends the wait: no mail did. It counts from the
+  // question, which the store stamps in real time, so move the hub's clock past that.
   c.advance(Math.max(0, w.since + 1300 - c.now()));
   await until(() => store.task(a)!.status === 'done');
   assert.equal(store.task(a)!.summary, 'went ahead alone');
