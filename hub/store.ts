@@ -428,6 +428,24 @@ export class Store {
     return new Map(this.all<{ agent: string; classes: string }>('SELECT agent, classes FROM event_subs ORDER BY agent').map((r) => [r.agent, JSON.parse(r.classes) as string[]]));
   }
 
+  // --- report (hub/report.ts): who talked to whom, and every event ---
+  /** Every event of the log, oldest first. */
+  allEvents(): LogEvent[] { return this.all<LogEvent>('SELECT * FROM event_log ORDER BY seq'); }
+  /** Direct messages and room posts sent between `since` and `until` (ms): who talked to whom, how urgently, and how fast it arrived. */
+  talkBetween(since: number, until: number) {
+    const direct = this.all<{ room_id: number | null; sender: string; recipient: string | null; urgent: number; sent_ms: number | null; delivered_ms: number | null }>(
+      'SELECT NULL room_id, sender, recipient, urgent, sent_ms, delivered_ms FROM messages WHERE coalesce(sent_ms, created_at * 1000) >= ? AND coalesce(sent_ms, created_at * 1000) < ?', since, until);
+    const rooms = this.all<{ room_id: number; sender: string; recipient: null; urgent: 0; sent_ms: null; delivered_ms: null }>(
+      'SELECT room_id, author sender, NULL recipient, 0 urgent, NULL sent_ms, NULL delivered_ms FROM room_messages WHERE created_at * 1000 >= ? AND created_at * 1000 < ?', since, until);
+    return [...direct, ...rooms];
+  }
+  roomName(roomId: number): string | null { return this.get<{ name: string }>('SELECT name FROM rooms WHERE id = ?', roomId)?.name ?? null; }
+  roomMembers(roomId: number): string[] { return this.all<{ agent: string }>('SELECT agent FROM room_members WHERE room_id = ?', roomId).map((r) => r.agent); }
+  /** The role an agent was last configured with, from its tasks or its claims; null when unknown. */
+  agentRole(name: string): string | null {
+    return this.get<{ role: string }>("SELECT role FROM tasks WHERE owner = ? OR claimed_by = ? ORDER BY id DESC LIMIT 1", name, name)?.role ?? null;
+  }
+
   // --- board (hub/board.ts): one read of where everything is ---
   /** When the first turn on the task started, in ms; null before any turn. */
   firstTurnOf(taskId: number) {

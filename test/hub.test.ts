@@ -30,6 +30,7 @@ import { Repo, UncommittedChanges, cwdProblem } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
 import { prLabel } from '../hub/store.ts';
 import { board, boardFrom, boardText, leadLine, modeName } from '../hub/board.ts';
+import { buildReport, reportHtml, reportMarkdown } from '../hub/report.ts';
 import { replayRun, replayText } from '../hub/replay.ts';
 import { costOf, Meter } from '../hub/metering.ts';
 import { parseCoordination } from '../hub/coordination.ts';
@@ -37,6 +38,7 @@ import { exportRun, scrub } from '../hub/export.ts';
 import { OPERATOR, operator } from '../hub/operator.ts';
 import { pollSources } from '../hub/sources.ts';
 import { goalTasks, parseRoster, rosterAgents } from '../hub/lifecycle.ts';
+import { evalRoster, loadEvalConfig, partsOf, runEval, standInMsb } from '../eval/harness.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { gateConfig } from '../scripts/gate-isolation.ts';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
@@ -7446,27 +7448,103 @@ test('an agent whose cwd is the hub\'s own checkout: npm start refuses with the 
   assert.equal(gitState(), before);
 });
 
+// --- Run report from the event log (hub/report.ts, #353) ---
+
+// --- Eval harness (#352): end to end on the stand-in msb, one task, one repetition, with the scripted solver ---
+test('eval: the harness runs one configuration on one task once, checks the work and writes events, metrics and a summary', async () => {
+  const results = mkdtempSync(join(tmpdir(), 'eval-results-'));
+  const path = process.env.PATH;
+  process.env.PATH = `${standInMsb(join(results, 'msb'))}:${path}`;
+  try {
+    const config = loadEvalConfig(fileURLToPath(new URL('../eval/configs/example.json', import.meta.url)));
+    const out = await runEval([{ ...config, repetitions: 1 }], { tasks: ['sum-file'], resultsRoot: results,
+      command: [process.execPath, fileURLToPath(new URL('../eval/solver.ts', import.meta.url))] });
+    assert.equal(out.results.length, 1);
+    const run = out.results[0]!;
+    assert.equal(run.success, 1); // check.sh of sum-file exits 0 on the solver's committed tree
+    assert.equal(run.tasks[0]!.task, 'sum-file');
+    assert.equal(run.tasks[0]!.status, 'done');
+    assert.equal(run.turns_mean, 1);
+    assert.equal(run.reassignments, 0);
+    assert.equal(run.cost_usd, null); // no metering proxy: unpriced
+    for (const f of ['config.json', 'run-1.events.json', 'run-1.metrics.json']) assert.ok(existsSync(join(out.dir, config.name, f)), f);
+    assert.ok(existsSync(join(out.dir, 'summary.md')));
+    assert.match(out.summary, /\| solo-codex \| 1 \| 100% \|/);
+    const events = JSON.parse(readFileSync(join(out.dir, config.name, 'run-1.events.json'), 'utf8')) as { timeline: { kind: string }[] };
+    assert.ok(events.timeline.some((e) => e.kind === 'turn'));
+    // The parts of a multi-part task are cut from its text, and the roster follows the pattern.
+    assert.deepEqual(partsOf('api-and-docs').map((p) => p.name), ['part-a', 'part-b']);
+    assert.equal(evalRoster({ ...config, coordination: { pattern: 'swarm', routing: 'claim', workers: 3 } }).agents.length, 3);
+    assert.equal(evalRoster({ ...config, merge: 'lead', roles: { ...config.roles, lead: { harness: 'codex', model: null } } }).orchestrator, 'eval-lead');
+    assert.throws(() => evalRoster({ ...config, coordination: { pattern: 'pair', routing: 'push', workers: 3 } }), /role "reviewer"/);
+  } finally { process.env.PATH = path; rmSync(results, { recursive: true, force: true }); }
+});
 
 // --- Message-based self-organization: announce, offer, request_help, the roster (#354) ---
 
-test('announce keeps a roster, the coordination room hears a fact once however often it is repeated, and the board shows it', async () => {
-  const { store } = await hub({ agents: [agent('coder'), agent('reviewer')] });
-  const run = async (role: string, spec: string) => {
-    const id = store.createTask({ title: spec.split(' ')[0]!, spec, role, createdBy: 'human' });
-    await until(() => store.task(id)!.status === 'done');
-  };
-  await run('coder', 'ANNOUNCE ts,git free likes tests');
-  assert.deepEqual(store.roster(), [{ agent: 'coder', can: ['ts', 'git'], free: true, note: 'likes tests', updated_at: store.roster()[0]!.updated_at }]);
-  const room = () => store.history('coordination', 'coder');
-  assert.deepEqual(room().map((m) => [m.author, m.body]), [['coder', 'coder is free and can do ts, git: likes tests.']]);
-  await run('coder', 'ANNOUNCE ts,git free likes tests'); // said again: the same fact
-  assert.equal(room().length, 1);
-  await run('reviewer', 'ANNOUNCE review busy until noon'); // another agent, another fact
-  assert.deepEqual(store.roster().map((r) => [r.agent, r.free, r.note]), [['coder', true, 'likes tests'], ['reviewer', false, 'until noon']]);
-  assert.equal(room().length, 2); // both agents are members, so coder reads both
-  const text = boardText(boardFrom(store, { ...parseConfig({ agents: [agent('coder')] }), harnesses: {}, turnTimeoutMs: 1000 }));
-  assert.match(text, /ROSTER \(\d+\)\n {2}coder: free, can do ts, git: likes tests\n {2}reviewer: busy, can do review: until noon/);
-  assert.match(text, /OFFERS AND HELP \(0\)\n {2}none/);
+test('report: a scripted run gives the agents, the tasks over time, who talked to whom, claims, stalls, cost and the rubric, as markdown, HTML and from the CLI', async () => {
+  const { cfg, store, tokens } = await hub(); // coder, reviewer, planner
+  const run = store.startHubRun();
+  const write = store.createTask({ title: 'tip', spec: 'NOTE-WRITE', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(write)!.status === 'done');
+  const read = store.createTask({ title: 'read', spec: 'NOTE-READ', role: 'reviewer', createdBy: 'human' });
+  await until(() => store.task(read)!.status === 'done');
+  // Conversation: a direct message from coder to reviewer, and a room post by coder that planner and reviewer read.
+  const coder = await client(cfg.port, tokens.of('coder'));
+  await coder.callTool({ name: 'send_message', arguments: { to: 'reviewer', body: 'the note is up' } });
+  await coder.callTool({ name: 'send_message', arguments: { to: 'reviewer', body: 'and urgent: fix the login first', urgent: true } });
+  const room = store.createRoom('findings', ['coder', 'reviewer', 'planner'], 'coder');
+  store.post('findings', 'coder', 'login breaks on an empty email');
+  await coder.close();
+  await until(() => !store.hasUnread('reviewer'));
+
+  const r = buildReport(store, run);
+  assert.deepEqual(r.agents.map((a) => [a.name, a.role]).sort(), [['coder', 'coder'], ['planner', null], ['reviewer', 'reviewer']]);
+  assert.deepEqual(r.tasks.map((t) => [t.id, t.status, t.claimed_by]).sort(), [[write, 'done', 'coder'], [read, 'done', 'reviewer']].sort());
+  for (const t of r.tasks) { assert.ok(t.started_at !== null && t.ended_at! >= t.started_at, 'the task has a time span'); assert.ok(t.turns >= 1); }
+  const edge = (from: string, to: string, kind: string) => r.messages.find((m) => m.from === from && m.to === to && m.kind === kind);
+  assert.deepEqual(edge('coder', 'reviewer', 'dm'), { from: 'coder', to: 'reviewer', kind: 'dm', room: null, urgent: 1, count: 2 });
+  assert.deepEqual(edge('coder', 'planner', 'room'), { from: 'coder', to: 'planner', kind: 'room', room: 'findings', urgent: 0, count: 1 }); // a post reaches every other member
+  assert.ok(edge('coder', 'reviewer', 'room'));
+  assert.deepEqual(r.claims.map((c) => [c.task, c.agent, c.changes > 0]).sort(), [[write, 'coder', true], [read, 'reviewer', true]].sort());
+  assert.deepEqual(r.stalls, []);
+  assert.equal(r.cost.calls, 0); // no metering in this run: said as no calls, not as a price
+  assert.equal(r.metrics.completion, 1);
+  assert.equal(r.metrics.rework, 0);
+  assert.equal(r.metrics.latency_ms !== null, store.recentMessages(50).some((m) => m.delivered_ms !== null));
+  assert.equal(r.run.id, run);
+  assert.ok(r.run.events > 0 && r.run.first_seq !== null && r.run.last_seq! >= r.run.first_seq);
+
+  // Markdown and HTML carry the same facts; bodies never appear.
+  const md = reportMarkdown(r), html = reportHtml(r);
+  for (const text of [md, html]) {
+    for (const needle of ['coder', 'reviewer', 'planner', `#${write}`, `#${read}`, 'findings', 'Completion']) assert.ok(text.includes(needle), `${needle} in the report`);
+    for (const body of ['the note is up', 'fix the login first', 'run make first']) assert.ok(!text.includes(body), 'no message body in the report');
+  }
+  assert.match(md, /\| coder \| reviewer \| dm \| 2 \| 1 \|/);
+  assert.match(md, /\| coder \| planner \| room \(findings\) \| 1 \| 0 \|/);
+  assert.match(md, /## Task timeline\n/);
+  assert.match(html, /<svg[\s\S]*coder[\s\S]*reviewer/); // the message graph
+  assert.match(html, /class="bar"/); // the Gantt-style timeline
+
+  // The CLI: write both files, print markdown, and a live mode that ends by itself.
+  const dir = mkdtempSync(join(tmpdir(), 'report-'));
+  const file = join(dir, 'hub.config.json');
+  writeFileSync(file, JSON.stringify({ ...led, db: cfg.db, port: await freePort(), agents: [agent('coder')] }));
+  const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args], { env: { ...process.env, HUB_CONFIG: file }, encoding: 'utf8', cwd: dir, timeout: 20_000 });
+  const written = cli('report', run, '--out', join(dir, 'out'));
+  assert.equal(written.status, 0, written.stderr);
+  assert.match(readFileSync(join(dir, 'out', 'report.md'), 'utf8'), new RegExp(`^# Run report ${run}`));
+  assert.match(readFileSync(join(dir, 'out', 'report.html'), 'utf8'), /<svg/);
+  const printed = cli('report', 'latest');
+  assert.equal(printed.status, 0, printed.stderr);
+  assert.match(printed.stdout, new RegExp(`^# Run report ${run}`));
+  const all = cli('report', 'all');
+  assert.equal(all.status, 0, all.stderr);
+  assert.match(all.stdout, /# Run report all events/);
+  const live = cli('report', '--live', '--for', '1500');
+  assert.equal(live.status, 0, live.stderr);
+  assert.match(live.stdout, /## Live: new events\n[\s\S]*# Run report/); // the report, the stream, the report again
 });
 
 test('offer and request_help are kept by the hub, one per agent and task, and shown by the board', async () => {

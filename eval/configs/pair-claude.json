@@ -1,0 +1,9 @@
+{
+  "name": "pair-claude",
+  "repetitions": 3,
+  "tasks": "all",
+  "coordination": { "pattern": "pair", "routing": "claim" },
+  "merge": "lead",
+  "roles": { "coder": { "harness": "claude", "model": null }, "reviewer": { "harness": "claude", "model": null } },
+  "budget": { "turns": 60, "minutes": 20 }
+}

@@ -430,6 +430,19 @@ subscription is a pull agent and sees things on its next turn, as before; `board
 You are never woken by an event you caused, nor while you are busy, paused or gone (the next turn reads the board).
 Mail to you is still one turn, the mail turn. The wake-up is a turn through ACP, not a message on a stream: idle agents
 have no open stream to the hub's MCP endpoint, and the installed MCP SDK has no Events extension.
+## Evaluation
+
+`npm run eval -- eval/configs/<config>.json [more.json ...] [--tasks a,b] [--repetitions N]` measures agentbox runs on a
+fixed task set: six small coding tasks with a hidden `check.sh` each and two two-part tasks under `eval/tasks/`, scored as
+`eval/rubric.md` says (success, wall time, turns per agent, tokens and cost from the metering proxy, messages,
+reassignments, human interventions). A configuration names the harness and model per role, the coordination pattern
+(solo, pair, swarm), push or claim routing, who merges (lead or human) and the budgets; see `eval/configs/`. Every
+repetition runs on a fresh hub and fresh repositories and writes `eval/results/<timestamp>/<config>/run-N.events.json`
+(timeline and event log) and `run-N.metrics.json`; `summary.md` is a table of mean and spread per metric per
+configuration. Real harnesses need the image and stored keys of a real hub; `--solver` runs the scripted solver
+(`eval/solver.ts`) on the stand-in msb instead, which checks the harness and nothing about a model. The normal suite has a
+smoke test of the harness with one task and one repetition.
+
 ## Event sources
 
 The hub itself polls GitHub and turns a change into an event; no agent polls. `npm run cli -- monitor add github-release OWNER/REPO [--tag-pattern v.*]`
@@ -594,6 +607,15 @@ document: the run, its steps and tasks with states and commits, a timeline of tu
 and sizes, and turn time per agent and harness. Message bodies, specs, summaries, questions and answers never leave the
 database; the goal and the titles are kept as one line, cut to 200 characters, with anything that looks like a credential
 replaced. Usage and cost are marked unknown: the hub measures time only.
+
+`npm run cli -- report [run|latest|all]` answers "how did this run go and how did the agents coordinate", from the event log
+and what the hub keeps: the agents and their roles, every task over time, who talked to whom (direct messages, with the
+urgent ones counted, and room posts to each other member), claims and reassignments, stalls and escalations, cost per
+task and per agent from the metering, and the rubric of the evaluation harness (completion, retries per task, the share
+of turns without a task, messages per agent and their delivery latency). `--out DIR` writes `report.md` and
+`report.html` (the timeline as bars, the message graph as a picture); `--live` prints the report, then every new event as
+it is logged, then the report again. No message body is ever in it.
+
 
 **Recovery contract.** Everything about a run lives in `hub.db` (`runs`, `run_steps`): the plan and its version, each
 step's state, attempts, outputs, wake-up time and answer, and the run's result. A step's task, the question to you and

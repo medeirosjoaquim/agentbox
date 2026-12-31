@@ -1,0 +1,252 @@
+// The eval harness (#352): one configuration applied to the task set, N times, each run on a fresh hub and fresh
+// repositories; metrics from the hub's own records; results under eval/results/<timestamp>/.
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
+import { canSteer } from '../hub/agents.ts';
+import { Bots, startBotServer } from '../hub/bots.ts';
+import { parseConfig, type AgentConfig, type HubConfig } from '../hub/config.ts';
+import { Fleet } from '../hub/fleet.ts';
+import { Scheduler } from '../hub/scheduler.ts';
+import { startServer } from '../hub/server.ts';
+import { Store } from '../hub/store.ts';
+import { Tokens } from '../hub/tokens.ts';
+
+export const EVAL_ROOT = fileURLToPath(new URL('.', import.meta.url));
+
+export const EvalConfig = z.object({
+  name: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
+  repetitions: z.number().int().min(1).max(20).default(3),
+  /** "all", or task names separated by commas. */
+  tasks: z.string().default('all'),
+  coordination: z.object({ pattern: z.enum(['solo', 'pair', 'swarm']), routing: z.enum(['push', 'claim']).default('push'), workers: z.number().int().min(2).max(8).default(3) }),
+  /** lead: the orchestrator merges (autoPrAfter the reviewer); human: nobody merges, work stays on task branches. */
+  merge: z.enum(['lead', 'human']),
+  /** Harness and model per role. The lead role is used when merge is lead. */
+  roles: z.record(z.string(), z.object({ harness: z.string(), model: z.string().nullable().default(null) })),
+  budget: z.object({ turns: z.number().int().positive(), minutes: z.number().positive() }),
+  /** Where the real harnesses' keys come from: the msb store references, as in hub.config.json. */
+  secrets: z.record(z.string(), z.record(z.string(), z.object({ store: z.string(), hosts: z.array(z.string()) }))).default({}),
+  image: z.string().optional(),
+});
+export type EvalConfig = z.output<typeof EvalConfig>;
+
+export const loadEvalConfig = (file: string): EvalConfig => EvalConfig.parse(JSON.parse(readFileSync(file, 'utf8')));
+
+/** Every task folder under eval/tasks, by name. */
+export const allTasks = () => readdirSync(join(EVAL_ROOT, 'tasks'), { withFileTypes: true }).filter((d) => d.isDirectory() && existsSync(join(EVAL_ROOT, 'tasks', d.name, 'check.sh'))).map((d) => d.name);
+
+const sh = (cmd: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env) =>
+  spawnSync(cmd, args, { cwd, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] });
+
+/** A stand-in msb that runs every exec on the host, so the real harnesses' command lines are used without a VM. */
+export function standInMsb(dir: string): string {
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'msb');
+  writeFileSync(file, `#!/bin/bash
+[ "$1" = exec ] || exit 0
+shift
+while [ "$1" != -- ]; do case "$1" in
+  -w) cd "$2"; shift 2;; -e) export "\${2/host.microsandbox.internal/127.0.0.1}"; shift 2;; *) shift;; esac; done
+shift; exec "$@"
+`);
+  chmodSync(file, 0o755);
+  return dir;
+}
+
+async function freePort() {
+  const probe = createServer();
+  probe.listen(0, '127.0.0.1');
+  await new Promise((r) => probe.once('listening', r));
+  const { port } = probe.address() as AddressInfo;
+  probe.close();
+  return port;
+}
+
+/** The spec an agent gets for a task: its text, with the name (and part, for multi-part tasks) the solver keys on. */
+export function taskSpec(task: string, part?: { name: string; text: string }): string {
+  const text = readFileSync(join(EVAL_ROOT, 'tasks', task, 'task.md'), 'utf8').trim();
+  return `Eval task: ${task}${part ? `\nEval part: ${part.name}\n\nDo this part only: ${part.text}\n\nThe whole task, for context:\n` : '\n'}${text}\n\nWork in the current directory, commit to the current branch, and call finish_task with the commit hash.`;
+}
+
+/** Multi-part tasks: the parts a second agent should take, cut from the task text between "Part A" and "Part B". */
+export function partsOf(task: string): { name: string; text: string }[] {
+  const text = readFileSync(join(EVAL_ROOT, 'tasks', task, 'task.md'), 'utf8');
+  const a = /Part A:([^]*?)Part B:([^]*?)(?:\n\n|$)/.exec(text);
+  if (!a) return [];
+  return [{ name: 'part-a', text: a[1]!.trim() }, { name: 'part-b', text: a[2]!.trim() }];
+}
+
+/** The agents of a configuration, and the harnesses they come from. A lead is an orchestrator made from its harness. */
+export function evalRoster(c: EvalConfig, command?: string[]): { agents: AgentConfig[]; harnesses: Record<string, Record<string, unknown>>; orchestrator?: string } {
+  const base = (role: string) => {
+    const r = c.roles[role];
+    if (!r) throw new Error(`The configuration names no harness for the role "${role}".`);
+    return { kind: r.harness as AgentConfig['kind'], runner: 'msb' as const, ...(r.model ? { model: r.model } : {}), ...(command ? { command } : {}),
+      ...(c.secrets[role] ? { secrets: c.secrets[role]! } : {}), ...(c.coordination.routing === 'claim' ? { routing: 'claim' as const } : {}),
+      ...(c.coordination.pattern === 'pair' && role === 'coder' ? { coordination: 'pair' as never } : {}) };
+  };
+  const harnesses: Record<string, Record<string, unknown>> = {};
+  const agent = (role: string, n: number): AgentConfig => {
+    const h = `eval-${role}`;
+    harnesses[h] = base(role);
+    return { ...base(role), name: `${role}-${n}`, role, ports: [], orchestrator: false, harness: h } as unknown as AgentConfig;
+  };
+  const n = c.coordination.pattern === 'solo' ? 1 : c.coordination.pattern === 'pair' ? 2 : c.coordination.workers;
+  const agents = c.coordination.pattern === 'pair'
+    ? [agent('coder', 1), agent('reviewer', 1)]
+    : Array.from({ length: n }, (_, i) => agent('coder', i + 1));
+  // merge: lead -> an orchestrator of the lead role's harness merges (the reviewer's done opens a PR).
+  if (c.merge !== 'lead') return { agents, harnesses };
+  if (!c.roles.lead) throw new Error('merge "lead" needs a harness for the role "lead".');
+  harnesses['eval-lead'] = base('lead');
+  return { agents, harnesses, orchestrator: 'eval-lead' };
+}
+
+export type RunResult = {
+  config: string; repetition: number; dir: string;
+  success: number; tasks: { task: string; ok: boolean; status: string; ms: number | null }[];
+  wall_ms: number; turns: Record<string, number>; turns_mean: number; tokens_in: number; tokens_out: number; cost_usd: number | null;
+  messages: number; reassignments: number; interventions: number;
+};
+
+/** One run: a fresh hub, the task set once, the metrics from its records. */
+export async function runOnce(c: EvalConfig, tasks: string[], repetition: number, dir: string, opts: { command?: string[]; solverWork?: string }): Promise<RunResult> {
+  const real = !opts.command; // real harnesses need the keys and the image of a real hub; the smoke test passes a command
+  const work = mkdtempSync(join(tmpdir(), `eval-${c.name}-`));
+  const src = join(work, 'src'), mirror = join(work, 'repo.git');
+  execFileSync('git', ['init', '-q', '-b', 'main', src]);
+  execFileSync('git', ['-C', src, '-c', 'user.name=eval', '-c', 'user.email=eval@eval', 'commit', '-q', '--allow-empty', '-m', 'init']);
+  const { agents: roster, harnesses, orchestrator } = evalRoster(c, opts.command);
+  const agents = roster;
+  // Each agent works in a checkout of the project, as in a real VM; the stand-in msb runs it on the host.
+  for (const a of agents) {
+    const w = join(work, `w-${a.name}`);
+    execFileSync('git', ['clone', '-q', src, w]);
+    (a as { cwd?: string }).cwd = real ? '/work' : w;
+    execFileSync('git', ['-C', w, 'config', 'user.name', 'a'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', w, 'config', 'user.email', 'a@a'], { stdio: 'ignore' });
+  }
+  const cfg: HubConfig = parseConfig({
+    port: await freePort(), db: join(dir, `hub-${repetition}.db`), tickMs: 50, maxAttempts: 1,
+    turnTimeoutMs: 10 * 60_000, idleStopMs: 0, stallMs: 5 * 60_000, harnesses, ...(orchestrator ? { orchestrator } : {}),
+    ...(real ? { repo: { path: src, mirror, branch: 'main' } } : {}),
+    ...(c.merge === 'lead' ? { github: { autoPrAfter: 'reviewer' } } : {}),
+    limits: { turns: c.budget.turns, minutes: c.budget.minutes },
+    ...(c.image ? { vm: { image: c.image } } : {}),
+    agents,
+  } as Record<string, unknown>);
+  const store = new Store(cfg.db);
+  const tokens = new Tokens(cfg.agents.map((a) => a.name));
+  const bots = new Bots();
+  const repo = cfg.repo && new (await import('../hub/repo.ts')).Repo(cfg.repo, store);
+  const scheduler = new Scheduler(cfg, store, tokens, repo);
+  const fleet = new Fleet(cfg, store, tokens, scheduler);
+  const closers: { closeAllConnections(): void; close(): void }[] = [];
+  const startedAt = Date.now();
+  try {
+    closers.push(await startServer({ cfg, store, tokens, scheduler, fleet, repo, bots }));
+    closers.push(await startBotServer({ cfg, store, bots }));
+    scheduler.start();
+    // The task set, in order; a multi-part task is two tasks when the pattern has more than one worker.
+    const multi = agents.length > 1;
+    const ids: { task: string; id: number }[] = [];
+    for (const task of tasks) {
+      const parts = multi ? partsOf(task) : [];
+      if (parts.length) for (const p of parts) ids.push({ task, id: store.createTask({ title: `${task}: ${p.name}`, spec: taskSpec(task, p), role: 'coder', createdBy: 'human' }) });
+      else ids.push({ task, id: store.createTask({ title: task, spec: taskSpec(task), role: 'coder', createdBy: 'human' }) });
+    }
+    // Setup runs in every checkout before any turn; on a real VM it runs through msb.
+    for (const task of tasks) for (const a of agents) {
+      const cwd = (a as { cwd?: string }).cwd!;
+      const script = join(EVAL_ROOT, 'tasks', task, 'setup.sh');
+      if (real) spawnSync('msb', ['exec', '--no-stdin', '-q', a.name, '--', 'sh', '-c', 'cat > /tmp/setup.sh && sh /tmp/setup.sh'], { input: readFileSync(script), stdio: ['pipe', 'ignore', 'pipe'] });
+      else spawnSync('sh', [script], { cwd });
+    }
+    const deadline = Date.now() + c.budget.minutes * 60_000 + 60_000;
+    const open = () => ids.filter((x) => !['done', 'failed'].includes(store.task(x.id)!.status));
+    while (open().length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+    const unfinished = open().map((x) => x.id);
+    for (const id of unfinished) store.finish(id, 'failed', 'eval: still open when the budget ended', null, 'gave_up');
+    // check.sh on each worker's tree that ran the task: the collected work is the agent's committed tree.
+    const results = tasks.map((task) => {
+      const mine = ids.filter((x) => x.task === task);
+      const owners = mine.map((x) => store.task(x.id)!.owner).filter((o): o is string => !!o);
+      const where = owners[0] ? (agents.find((a) => a.name === owners[0]) as { cwd?: string }).cwd! : null;
+      let ok = false;
+      for (const o of owners.slice(0, 1)) {
+        const cwd = (agents.find((a) => a.name === o) as { cwd?: string }).cwd!;
+        const check = real ? sh('msb', ['exec', '--no-stdin', '-q', o, '--', 'sh', '-c', 'cat > /tmp/check.sh && sh /tmp/check.sh'], cwd!, { input: undefined } as never) : sh('sh', [join(EVAL_ROOT, 'tasks', task, 'check.sh')], cwd);
+        ok = check.status === 0;
+      }
+      void where;
+      const ms = mine.map((x) => store.taskMetrics().find((m) => m.task_id === x.id)?.wall_ms ?? null)[0] ?? null;
+      return { task, ok, status: mine.map((x) => store.task(x.id)!.status).join(','), ms };
+    });
+    const metrics = store.taskMetrics();
+    const turns: Record<string, number> = {};
+    for (const a of cfg.agents) turns[a.name] = store.turnsLastHour(a.name);
+    const calls = store.calls();
+    const cost = calls.length && calls.every((x) => x.priced) ? calls.reduce((t, x) => t + (x.cost_usd ?? 0), 0) : null;
+    const log = store.eventsAfter(0, 100_000);
+    return {
+      config: c.name, repetition, dir, success: results.filter((r) => r.ok).length, tasks: results,
+      wall_ms: Date.now() - startedAt, turns, turns_mean: metrics.reduce((n, m) => n + m.turns, 0) / Math.max(1, cfg.agents.length),
+      tokens_in: calls.reduce((t, x) => t + x.tokens_in, 0), tokens_out: calls.reduce((t, x) => t + x.tokens_out, 0), cost_usd: cost,
+      messages: store.recentMessages(100_000).length,
+      reassignments: (() => { const per = new Map<number, number>(); for (const e of log) if (e.kind === 'dispatch' && e.task_id !== null) per.set(e.task_id, (per.get(e.task_id) ?? 0) + 1); return [...per.values()].reduce((n, c) => n + Math.max(0, c - 1), 0); })(), // claims beyond the first, per task
+      interventions: log.filter((e) => e.kind === 'decision' || e.kind === 'operator').length,
+      ...({ timeline: store.timeline(), log } as object),
+    } as RunResult;
+  } finally {
+    await scheduler.stop().catch(() => {});
+    for (const s of closers) { s.closeAllConnections(); s.close(); }
+    store.close();
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+const spread = (xs: number[]) => Math.sqrt(mean(xs.map((x) => (x - mean(xs)) ** 2)));
+const fmt = (xs: (number | null)[]) => (xs.every((x) => x === null) ? '-' : `${mean(xs.map((x) => x ?? 0)).toFixed(1)} ± ${spread(xs.map((x) => x ?? 0)).toFixed(1)}`);
+
+/** The summary table of a results directory: one row per configuration. */
+export function summaryTable(rows: { config: string; results: RunResult[] }[]): string {
+  const head = '| configuration | runs | success (of tasks) | wall s | turns per agent | tokens in | tokens out | cost usd | messages | reassignments | interventions |\n|---|---|---|---|---|---|---|---|---|---|---|';
+  return [head, ...rows.map(({ config, results }) => {
+    const per = results.map((r) => r.success / Math.max(1, r.tasks.length));
+    return `| ${config} | ${results.length} | ${(mean(per) * 100).toFixed(0)}% | ${fmt(results.map((r) => r.wall_ms / 1000))} | ${fmt(results.map((r) => r.turns_mean))} | ${fmt(results.map((r) => r.tokens_in))} | ${fmt(results.map((r) => r.tokens_out))} | ${fmt(results.map((r) => r.cost_usd))} | ${fmt(results.map((r) => r.messages))} | ${fmt(results.map((r) => r.reassignments))} | ${fmt(results.map((r) => r.interventions))} |`;
+  })].join('\n');
+}
+
+export type EvalOptions = { tasks?: string[]; repetitions?: number; resultsRoot?: string; command?: string[]; configs?: string[] };
+
+/** Runs every configuration N times; writes events, metrics and summary.md under eval/results/<timestamp>/. */
+export async function runEval(configs0: EvalConfig[], opts: EvalOptions = {}): Promise<{ dir: string; summary: string; results: RunResult[] }> {
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, '');
+  const dir = join(opts.resultsRoot ?? join(EVAL_ROOT, 'results'), stamp);
+  mkdirSync(dir, { recursive: true });
+  const all = allTasks();
+  const tasks = opts.tasks ?? (configs0.some((c) => c.tasks !== 'all') ? configs0[0]!.tasks.split(',').map((s) => s.trim()) : all);
+  for (const t of tasks) if (!all.includes(t)) throw new Error(`No eval task "${t}". Have: ${all.join(', ')}`);
+  const results: RunResult[] = [];
+  for (const c of configs0) {
+    mkdirSync(join(dir, c.name), { recursive: true });
+    writeFileSync(join(dir, c.name, 'config.json'), JSON.stringify(c, null, 2));
+    for (let r = 1; r <= (opts.repetitions ?? c.repetitions); r++) {
+      const run = await runOnce(c, tasks, r, join(dir, c.name), { command: opts.command });
+      const { timeline, log, ...metrics } = run as RunResult & { timeline: unknown; log: unknown };
+      writeFileSync(join(dir, c.name, `run-${r}.events.json`), JSON.stringify({ timeline, log }, null, 2));
+      writeFileSync(join(dir, c.name, `run-${r}.metrics.json`), JSON.stringify(metrics, null, 2));
+      results.push(run);
+      console.log(`${c.name} run ${r}: ${run.success}/${run.tasks.length} tasks, ${Math.round(run.wall_ms / 1000)} s`);
+    }
+  }
+  const summary = `# Eval results ${stamp}\n\nTasks: ${tasks.join(', ')}. Each cell: mean ± spread over the repetitions.\n\n${summaryTable(configs0.map((c) => ({ config: c.name, results: results.filter((r) => r.config === c.name) })))}\n`;
+  writeFileSync(join(dir, 'summary.md'), summary);
+  return { dir, summary, results };
+}
