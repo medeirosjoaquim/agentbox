@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { canSteer } from './agents.ts';
+import { nextCron, parseAt, parseCron, parseDuration } from './cron.ts';
 import { Verify } from './verify.ts';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -31,6 +32,8 @@ export type HubDeps = { cfg: HubConfig; store: Store; tokens: Tokens; scheduler:
 
 /** The tools one agent sees. `me` comes from its token, never from tool input. */
 const OPERATION_ID = z.string().min(1).max(200).regex(/^[^\p{C}]*$/u, 'must be plain text');
+/** What the chat kit leaves an agent: conversation, no work. */
+export const CHAT_TOOLS = new Set(['list_agents', 'list_profiles', 'note_add', 'note_list', 'room_open', 'room_post', 'room_history', 'room_join', 'room_leave', 'room_list', 'inbox', 'send_message', 'message_status', 'finding_promote', 'finding_search']);
 type Result = ReturnType<typeof ok> | ReturnType<typeof fail>;
 const value = (r: Result) => { const t = r.content[0]!.text; try { return JSON.parse(t); } catch { return t; } };
 
@@ -40,6 +43,10 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   const register = mcp.registerTool.bind(mcp) as unknown as (name: string, config: object, cb: (args: never, extra: never) => unknown) => unknown;
   mcp.registerTool = ((name: string, config: object, cb: (args: never, extra: never) => unknown) =>
     register(name, config, (args: never, extra: never) => { scheduler.tooled(me.name, name); return cb(args, extra); })) as unknown as McpServer['registerTool'];
+  // A kit limits what an agent gets: chat is rooms and mail only.
+  const full = register;
+  if (me.kit === 'chat') mcp.registerTool = ((name: string, config: object, cb: (args: never, extra: never) => unknown) =>
+    CHAT_TOOLS.has(name) ? full(name, config, cb) : undefined) as unknown as McpServer['registerTool'];
   const once = operationOnce(store, tokens, me.name);
 
   mcp.registerTool('list_agents', { description: 'List the agents and bots you can message, with their roles.' }, async () =>
@@ -243,6 +250,46 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     const reached = m.delivered_ms !== null || m.read_at !== null;
     return ok({ id, state: reached ? 'delivered' : 'queued', sent_ms: m.sent_ms, delivered_ms: m.delivered_ms,
       latency_ms: reached && m.sent_ms !== null && m.delivered_ms !== null ? m.delivered_ms - m.sent_ms : null });
+  });
+
+  mcp.registerTool('clock', {
+    description: 'Set an alarm for yourself, and the hub wakes you with its reason as your next input. ' +
+      'action "set": once, in <time> (such as "10m", "1h", "30s") or at <time> ("HH:MM" local time, or a date); ' +
+      'action "every": a recurring schedule, cron with five fields (minute hour day-of-month month day-of-week), such as "0 * * * *" for hourly; ' +
+      'action "list": your clocks; action "cancel": by id. Use for "wake me in 10 minutes", "check the release every hour", ' +
+      '"retry in 5 minutes". A clock is a turn like any other: it waits while you are busy or paused.',
+    inputSchema: {
+      action: z.enum(['set', 'every', 'list', 'cancel']),
+      in: z.string().optional(), at: z.string().optional(), cron: z.string().optional(),
+      reason: z.string().min(1).max(2000).optional(), id: z.number().int().optional(),
+    },
+  }, ({ action, in: within, at, cron, reason, id }) => {
+    const mine = () => store.clocksOf(me.name);
+    if (action === 'list') {
+      const now = Date.now();
+      return ok(mine().length ? mine().map((c) => ({ id: c.id, reason: c.reason, kind: c.kind, cron: c.cron ?? undefined,
+        next: new Date(c.at).toISOString(), in_seconds: Math.max(0, Math.round((c.at - now) / 1000)) })) : 'No clocks.');
+    }
+    if (action === 'cancel') {
+      if (id === undefined) return fail('cancel needs the id of a clock from clock list.');
+      return store.cancelClock(id, me.name) ? ok(`Clock ${id} cancelled.`) : fail(`No clock ${id} of yours.`);
+    }
+    if (!reason) return fail('A clock needs a reason: it becomes your next input when the clock fires.');
+    if (store.clockCount() >= cfg.clocks.globalMax) return fail(`The hub holds ${cfg.clocks.globalMax} clocks already. Cancel one first.`);
+    if (store.clockCount(me.name) >= cfg.clocks.max) return fail(`You hold ${cfg.clocks.max} clocks already, the most one agent may. Cancel one first.`);
+    if (action === 'every') {
+      if (!cron) return fail('every needs cron with five fields: minute hour day-of-month month day-of-week.');
+      let next: number | null;
+      try { next = nextCron(parseCron(cron), Date.now()); } catch (e) { return fail((e as Error).message); }
+      if (next === null) return fail('That cron line matches no time within a year.');
+      return ok({ id: store.addClock({ agent: me.name, kind: 'every', at: next, cron, reason }), next: new Date(next).toISOString(), cron, reason });
+    }
+    if (!within && !at) return fail('set needs either in <time> ("10m", "1h", "30s") or at <time> ("HH:MM").');
+    if (within && at) return fail('Give either in or at, not both.');
+    const ms = within ? Date.now() + parseDuration(within)! : parseAt(at!, Date.now());
+    if (ms === null || Number.isNaN(ms)) return fail(within ? `Not a duration: "${within}". Use "30s", "10m", "1h" or "2d".` : `Not a time: "${at}". Use "HH:MM" or a full date.`);
+    if (ms < Date.now() + 1000) return fail('That time is already past. Give a time in the future.');
+    return ok({ id: store.addClock({ agent: me.name, kind: within ? 'in' : 'at', at: ms!, reason }), next: new Date(ms!).toISOString(), reason });
   });
 
   mcp.registerTool('inbox', {

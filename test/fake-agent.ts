@@ -82,6 +82,14 @@ async function act(prompt: string) {
     const r = await fetch(url, { method: 'POST', headers: { ...Object.fromEntries(hub.headers.map((h) => [h.name, h.value])), 'content-type': 'application/json' },
       body: JSON.stringify({ model: meter[1], tokens_in: Number(meter[2]), tokens_out: Number(meter[3]), latency_ms: 5 }) });
     appendFileSync(join(tmpdir(), `agentbox-meter-${url.port}`), `${r.status} ${await r.text()}\n`);
+  const clock = /^Clock (\d+) fired: (.*)$/m.exec(prompt);
+  if (clock) return void await call('send_message', { to: 'human', body: `clock ${clock[1]} fired: ${clock[2]}` });
+  if (prompt.includes('CLOCKSET')) { // sets a clock with the reason the spec gives after it, and reports what the hub answered
+    const reason = prompt.split('CLOCKSET ')[1]!.split('\n')[0]!;
+    const every = /CLOCKEVERY (\S+ \S+ \S+ \S+ \S+)/.exec(prompt)?.[1];
+    const r = await call('clock', every ? { action: 'every', cron: every, reason } : { action: 'set', in: '2s', reason });
+    await call('send_message', { to: 'human', body: `clock set: ${(r.content as { text: string }[])[0]!.text}` });
+    return void await call('finish_task', { status: 'done', summary: 'clock set' });
   }
   // Records how many unread messages each mail prompt says are still waiting, for the paging test (#95).
   const more = /\((\d+) more unread messages?: call inbox/.exec(prompt);

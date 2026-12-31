@@ -56,6 +56,8 @@ const Agent = z.object({
    * off by a crash continues from there. Needs `command`, as no built-in kind has a durable worker yet (AGENTS.md).
    */
   durable: z.boolean().default(false),
+  /** A named preset of tools and pattern for a live run (hub/lifecycle.ts): team, chat or review. */
+  kit: z.enum(['team', 'chat', 'review']).optional(),
   /** push: the hub gives an idle agent its next task itself (default). claim: the agent claims work with task claim; an idle agent is told to. */
   routing: z.enum(['push', 'claim']).default('push'),
   /** msb: inside the microVM called `name`. local: straight on the host, NO isolation. */
@@ -122,6 +124,12 @@ const Config = z.object({
   /** On Ctrl-C, how long to wait for turns and VM creations before ending them and stopping the VMs. */
   shutdownTimeoutMs: z.number().default(30_000),
   idleStopMs: z.number().default(5 * 60_000),
+  /** A live run (`npm run cli -- run --stop-when-idle`): once everything is parked for this long, the run ends and its summary is written to `runDir`. */
+  stopWhenIdleMs: z.number().optional(),
+  /** Where a live run writes its summary; set by `npm run cli -- run`. */
+  runDir: z.string().optional(),
+  /** A live run's hard limit in seconds, from --seconds. */
+  runSeconds: z.number().optional(),
   /** Resume a task if another agent has not replied by then. Waiting on the human never times out. */
   replyTimeoutMs: z.number().default(15 * 60_000),
   maxAttempts: z.number().int().default(3),
@@ -147,6 +155,8 @@ const Config = z.object({
   /** Which harness leads. It plans, spawns agents, hands out tasks and reports to you. */
   orchestrator: z.string().optional(),
   maxSpawned: z.number().int().default(4),
+  /** Clocks an agent sets for itself (the `clock` tool): how many each agent may hold, and all agents together. */
+  clocks: z.object({ max: z.number().int().min(1).default(20), globalMax: z.number().int().min(1).default(200) }).prefault({}),
   /** How long a finding stays in the prompts. After that the hub archives it; it stays searchable. 0 keeps them all. */
   findingsRetentionDays: z.number().int().min(0).default(30),
   /** Current findings at most. Archived ones are not counted: they take no room in a prompt. */
