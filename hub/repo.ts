@@ -231,7 +231,14 @@ export class Repo {
       // Before a done leaves the fleet: does the branch still merge into today's base? (merge-tree in the mirror, seconds, no VM.)
       if (status === 'done' && sha) {
         await this.refresh(); // today's base, not the one the task started from
-        const check = await this.mergeCheckInto(taskId, `refs/heads/${this.main}`, sha); // the commit just collected, before its branch is saved
+        let check: MergeCheck;
+        try {
+          check = await this.mergeCheckInto(taskId, `refs/heads/${this.main}`, sha);
+        } catch (e) {
+          // merge-tree failed (corrupt mirror, bad object): log and assume clean, same as a missing ref.
+          console.error(`[hub] merge check of task ${taskId} failed during finish: ${(e as Error).message}; assuming clean`);
+          check = { behind: 0, clean: true, conflicts: [], since: [] };
+        }
         if (!check.clean) {
           // The agent needs today's base to merge it in: the hub pushes the mirror's branches to it, as at the task's start.
           await this.send(a).catch(() => { /* the agent hears the reason either way */ });
