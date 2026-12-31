@@ -299,13 +299,38 @@ mcp.registerResource('notes', 'hub://notes', { title: 'newest notes', mimeType: 
 
 mcp.registerResource('findings', 'hub://findings', { title: 'newest findings', mimeType: 'application/json' },
   (uri) => {
-    const findings = store.findingsFor(-1, 20); // -1 means all tasks
+    const findings = store.openFindings().slice(-20);
     return { contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(findings, null, 2) }] };
   });
 
 // Prompts: hub-written templates for coordination tasks. Parameters filled in by the harness.
-// These are the prompt-pack files referenced in the issue.
-const promptPackDir = 'tools/autosaddler/agentbox_scenario/prompt_pack';
+// Templates are read from files in tools/autosaddler/agentbox_scenario/prompt_pack/.
+import { readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const promptPackDir = join(__dirname, '../tools/autosaddler/agentbox_scenario/prompt_pack');
+
+function loadPromptTemplate(name: string): string {
+  const path = join(promptPackDir, `${name}.md`);
+  return readFileSync(path, 'utf-8');
+}
+
+function fillTemplate(template: string, args: Record<string, string | undefined>): string {
+  let result = template;
+  for (const [key, value] of Object.entries(args)) {
+    if (value !== undefined) {
+      result = result.replace(new RegExp(`\\{\\{${key}\\}\\}`, 'g'), value);
+    }
+  }
+  // Handle conditional blocks: {{#if key}}...{{/if}}
+  result = result.replace(/\{\{#if (\w+)\}\}([\s\S]*?)\{\{\/if\}\}/g, (_, key, content) => {
+    const val = args[key];
+    return val ? content : '';
+  });
+  return result.trim();
+}
 
 mcp.registerPrompt('ask-for-help', {
   description: 'Ask for help on a task: what was tried, what is needed, which skill.',
@@ -314,9 +339,10 @@ mcp.registerPrompt('ask-for-help', {
     what: z.string().describe('What is needed'),
     tried: z.string().optional().describe('What was tried'),
   },
-}, ({ task, what, tried }) => {
-  const template = `${task ? `Task: ${task}\n` : ''}What is needed: ${what}\n${tried ? `Already tried: ${tried}` : ''}`;
-  return { messages: [{ role: 'user' as const, content: { type: 'text' as const, text: template } }] };
+}, (args) => {
+  const template = loadPromptTemplate('ask-for-help');
+  const text = fillTemplate(template, args);
+  return { messages: [{ role: 'user' as const, content: { type: 'text' as const, text } }] };
 });
 
 mcp.registerPrompt('offer-help', {
@@ -325,9 +351,10 @@ mcp.registerPrompt('offer-help', {
     task: z.string().describe('Task ID or description'),
     skill: z.string().describe('Skill to offer'),
   },
-}, ({ task, skill }) => {
-  const template = `Offering help on ${task} with skill: ${skill}`;
-  return { messages: [{ role: 'user' as const, content: { type: 'text' as const, text: template } }] };
+}, (args) => {
+  const template = loadPromptTemplate('offer-help');
+  const text = fillTemplate(template, args);
+  return { messages: [{ role: 'user' as const, content: { type: 'text' as const, text } }] };
 });
 
 mcp.registerPrompt('check-in', {
@@ -335,9 +362,10 @@ mcp.registerPrompt('check-in', {
   argsSchema: {
     task: z.string().describe('Task ID or description'),
   },
-}, ({ task }) => {
-  const template = `Status update on ${task}`;
-  return { messages: [{ role: 'user' as const, content: { type: 'text' as const, text: template } }] };
+}, (args) => {
+  const template = loadPromptTemplate('check-in');
+  const text = fillTemplate(template, args);
+  return { messages: [{ role: 'user' as const, content: { type: 'text' as const, text } }] };
 });
 
 mcp.registerPrompt('handoff', {
@@ -347,9 +375,10 @@ mcp.registerPrompt('handoff', {
     to: z.string().describe('Agent to hand off to'),
     reason: z.string().optional().describe('Reason for handoff'),
   },
-}, ({ task, to, reason }) => {
-  const template = `Handing off ${task} to ${to}${reason ? `: ${reason}` : ''}`;
-  return { messages: [{ role: 'user' as const, content: { type: 'text' as const, text: template } }] };
+}, (args) => {
+  const template = loadPromptTemplate('handoff');
+  const text = fillTemplate(template, args);
+  return { messages: [{ role: 'user' as const, content: { type: 'text' as const, text } }] };
 });
 
 await mcp.connect(new StdioServerTransport());
