@@ -7484,13 +7484,16 @@ test('offer and request_help are kept by the hub, one per agent and task, and sh
   const offer = await run('coder', `OFFER ${open} I know this code`);
   assert.equal(offer.status, 'done');
   assert.deepEqual(store.offers().map((o) => [o.task_id, o.agent, o.capability, o.note]), [[open, 'coder', null, 'I know this code']]);
+  // Part 2: the offer takes the open request (nobody announced a skill, so any offer but the requester's will do).
+  assert.equal(store.helpRequests()[0]!.taken_by, 'coder');
   const text = boardText(boardFrom(store, { ...parseConfig({ agents: [agent('coder')] }), harnesses: {}, turnTimeoutMs: 1000 }));
-  assert.match(text, /OFFERS AND HELP \(2\)\n {2}#\d+: offer by coder: I know this code\n {2}#\d+: help request 1 by reviewer: a second pair of eyes on the login/);
+  assert.match(text, /OFFERS AND HELP \(1\)\n {2}#\d+: offer by coder: I know this code/); // the request is taken, so it is off the board
   // Read back through the tool, as an agent does.
   const planner = await client(cfg.port, tokens.of('planner'));
   const listed = JSON.parse(((await planner.callTool({ name: 'help_list', arguments: {} })).content as { text: string }[])[0]!.text);
   await planner.close();
   assert.equal(listed.help.length, 1);
+  assert.equal(listed.help[0].taken_by, 'coder');
   assert.equal(listed.offers[0].agent, 'coder');
   // Nothing to offer for once the task is over, and no help needed for a finished one.
   const done = store.createTask({ title: 'quick', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
@@ -7501,5 +7504,61 @@ test('offer and request_help are kept by the hub, one per agent and task, and sh
   store.offer(open, 'coder', null, 'again');
   assert.equal(store.offers().filter((o) => o.agent === 'coder').length, 1);
   store.finish(open, 'failed', 'cancelled', null);
+  assert.deepEqual(store.offers(), []);
+});
+
+// --- Self-organization, part 2: matching by skill and load, wake-ups (#354) ---
+
+test('a help request wakes the agents whose announced skill matches, at most a few; an offer takes it and the requester is told', async () => {
+  const { store } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner'), agent('planner2', { role: 'planner' })] });
+  const run = async (role: string, spec: string) => {
+    const id = store.createTask({ title: spec.split(' ')[0]!, spec, role, createdBy: 'human' });
+    await until(() => ['done', 'failed'].includes(store.task(id)!.status));
+    return store.task(id)!;
+  };
+  await run('coder', 'ANNOUNCE ts');
+  await run('reviewer', 'ANNOUNCE git');
+  const open = store.createTask({ title: 'slow', spec: 'SLOW 2500 LEAD-', role: 'planner', createdBy: 'human' });
+  await until(() => store.task(open)!.status === 'running');
+  const before = [store.turnsLastHour('coder'), store.turnsLastHour('reviewer')];
+  // Asked by the other planner, so the task is still running when the request is made.
+  const help = await run('planner', `HELP ${open} need ts skills for the tests`);
+  assert.equal(help.status, 'done');
+  assert.match(help.summary!, /"suggested": \[\n\s+"coder"\n\s+\]/); // git is not in the request: reviewer is not woken
+  await until(() => store.helpRequests()[0]!.taken_by !== null);
+  await pause(300);
+  assert.equal(store.helpRequests()[0]!.taken_by, 'coder'); // woken by the event, it offered, and its offer took the request
+  assert.equal(store.turnsLastHour('coder'), before[0]! + 1); // one wake-up: the offer's reply says it takes it, so no second one
+  assert.equal(store.turnsLastHour('reviewer'), before[1]); // the non-matching agent had no turn for it
+  const [request] = store.helpRequests();
+  assert.ok(store.recentMessages().some((m) => m.recipient === request.by && m.sender === 'hub' && m.body === `coder takes request 1: help ${request.by} with task ${open}: need ts skills for the tests`)); // the requester is told
+  assert.match(store.history('coordination', 'coder').at(-1)!.body, /^coder takes request 1/);
+});
+
+test('offers for an unowned task are held until one names a skill the task asks for; that one is assigned and woken to claim', async () => {
+  const { store } = await hub({ agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('reviewer')] });
+  const run = async (who: string, spec: string) => { // pinned to `who`: an offer is whose it says it is
+    const id = store.createTask({ title: spec.split(' ')[0]!, spec, role: who.replace(/\d$/, ''), assignee: who, createdBy: 'human' });
+    await until(() => ['done', 'failed'].includes(store.task(id)!.status));
+    assert.equal(store.task(id)!.owner, who);
+    return store.task(id)!;
+  };
+  await run('coder', 'ANNOUNCE ts'); // coder2 announces nothing
+  // Unclaimable while the offers come in: it waits for a slow task, so nobody simply claims it first.
+  const dep = store.createTask({ title: 'slow', spec: 'SLOW 3000 LEAD-', role: 'reviewer', createdBy: 'human' });
+  const open = store.createTask({ title: 'ts cleanup', spec: 'LEAD-', role: 'coder', createdBy: 'human', dependsOn: [dep] });
+  const held = await run('coder2', `OFFER ${open} I will take it`);
+  assert.equal(held.status, 'done');
+  assert.doesNotMatch(held.summary!, /assigned/); // no skill for it: held, whoever came first
+  assert.equal(store.task(open)!.assignee, null);
+  assert.deepEqual(store.offers().map((o) => o.agent), ['coder2']);
+  const won = await run('coder', `OFFER ${open} with the skill for it`);
+  assert.match(won.summary!, /Task \d+ is yours/);
+  assert.equal(store.task(open)!.assignee, 'coder');
+  assert.equal(store.task(open)!.status, 'ready'); // still behind its dependency
+  await until(() => store.task(open)!.status === 'running');
+  assert.equal(store.task(open)!.owner, 'coder'); // woken by task.assigned, it claimed
+  assert.deepEqual(store.offers().map((o) => o.agent), ['coder2', 'coder']); // the board keeps both until the task ends
+  await until(() => store.task(open)!.status === 'done');
   assert.deepEqual(store.offers(), []);
 });

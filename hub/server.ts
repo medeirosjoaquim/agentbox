@@ -193,7 +193,9 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     store.offer(task, me.name, can[0] ?? null, note);
     const t = store.task(task)!;
     const text = `${me.name} offers to take task ${task} ("${t.title}")${note ? `: ${note}` : ''}.`;
-    return { said: text, posted: store.coordinationPost(me.name, text, `offer:${me.name}:${task}`) };
+    store.coordinationPost(me.name, text, `offer:${me.name}:${task}`);
+    const settled = scheduler.settleOffers(task, me.name);
+    return { said: text, ...settled, ...(settled.accepted ? { outcome: `You take the help request: go to task ${task}.` } : settled.assigned ? { outcome: `Task ${task} is yours: claim it now.` } : {}) };
   }));
   mcp.registerTool('request_help', {
     description: 'Ask the group for help with a task you are on: say what is needed, in one line. Matching agents are woken with it; '
@@ -202,7 +204,11 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   }, ({ task, what }) => inRoom(() => {
     const id = store.requestHelp(task, me.name, what);
     const text = `${me.name} needs help with task ${task}: ${what} (request ${id}).`;
-    return { request: id, said: text, posted: store.coordinationPost(me.name, text, `help:${id}`) };
+    store.coordinationPost(me.name, text, `help:${id}`);
+    // Matching agents are woken, at most a few, by announced skill; the rest see the board.
+    const suggested = scheduler.matchHelpers(what, me.name);
+    for (const name of suggested) scheduler.fire({ class: 'help.requested', by: me.name, text, only: name });
+    return { request: id, said: text, suggested };
   }));
   mcp.registerTool('help_list', { description: 'Open help requests and offers, newest last.' }, () => inRoom(() => ({
     help: store.helpRequests(), offers: store.offers(),

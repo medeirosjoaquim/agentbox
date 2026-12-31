@@ -889,6 +889,8 @@ export class Store {
   offers(): { task_id: number; agent: string; capability: string | null; note: string; at: number }[] {
     return this.all('SELECT o.* FROM offers o JOIN tasks t ON t.id = o.task_id WHERE t.status NOT IN (\'done\', \'failed\') ORDER BY o.at, o.task_id');
   }
+  /** Pins an open task to one agent: only it may claim it (#279's assignee), as when an offer wins. */
+  assign(id: number, agent: string) { this.run('UPDATE tasks SET assignee = ? WHERE id = ?', agent, id); }
   /** A working agent asks the group for help with a task. Open until someone takes it. */
   requestHelp(taskId: number, by: string, what: string): number {
     const t = this.task(taskId);

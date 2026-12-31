@@ -10,7 +10,8 @@
 // An event never wakes the agent that caused it, and a busy or paused agent is left alone: it will read the board or
 // its mail on its next turn, as a pull agent does. No event is fired from inside an event turn's own delivery.
 
-export const EVENT_CLASSES = ['task.claimable', 'task.verdict', 'mail.arrived', 'lead.stalled', 'verify.finished'] as const;
+export const EVENT_CLASSES = ['task.claimable', 'task.verdict', 'mail.arrived', 'lead.stalled', 'verify.finished',
+  'help.requested', 'task.assigned', 'help.accepted'] as const;
 export type EventClass = (typeof EVENT_CLASSES)[number];
 
 export type HubEvent = {

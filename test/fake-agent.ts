@@ -97,6 +97,14 @@ async function act(prompt: string) {
   if (more) appendFileSync(join(tmpdir(), `agentbox-pages-${new URL(hub.url).port}`), `${more[1]} `);
   if (prompt.includes('STEPS')) return void await steps();
   // Push wake-ups (#314): an event turn notes what woke it and ends; SUBSCRIBE <classes> asks the hub for them.
+  const EV = /^Event (help\.requested|task\.assigned|help\.accepted): (.+)$/m.exec(prompt); // part 2: act on a wake-up
+  if (EV) {
+    const [, what, text] = EV as unknown as [string, string, string];
+    const task = Number(/task (\d+)/.exec(text)![1]);
+    if (what === 'help.requested') { await call('offer', { task, note: 'from the event' }); return void await call('finish_task', { status: 'done', summary: 'offered' }); }
+    if (what === 'task.assigned') { await call('task_claim'); return void await call('finish_task', { status: 'done', summary: 'claimed' }); }
+    return; // help.accepted: nothing to do in this script
+  }
   if (prompt.startsWith('Event ')) {
     await call('note_add', { title: `event ${/^Event ([\w.]+):/.exec(prompt)![1]}`, body: prompt.split('\n')[0]!.slice(0, 120) });
     return;
@@ -351,6 +359,7 @@ async function act(prompt: string) {
     const [words, ...rest] = AN[1]!.trim().split(/\s+/);
     const busy = rest[0] === 'busy';
     const free = rest[0] === 'free';
+    await call('events_subscribe', { classes: ['help.requested', 'task.assigned', 'help.accepted'] }); // a swarm agent wants to be woken
     await call('announce', { can: words!.split(','), free: !busy, note: (busy || free ? rest.slice(1) : rest).join(' ') });
     return void await call('finish_task', { status: 'done', summary: 'announced' });
   }
