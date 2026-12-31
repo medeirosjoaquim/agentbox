@@ -16,7 +16,7 @@ export type BoardOptions = {
   lead?: LeadStatus;
   /** #319: each agent's delivery mode (as `modeOf` names it) and the open runs with their topology. Omitted: the section is left out. */
   communication?: { agents: { name: string; mode: string }[]; runs: { id: number; goal: string; topology: string }[] };
-  /** #398: a human wait older than this is listed as stalled, nudged, whatever the claim limit. */
+  /** #398: when given, a human wait the scheduler nudged is listed as stalled, whatever the claim limit (the nudge event, read from the log, is what counts). */
   humanNudgeMs?: number;
 };
 /** How a delivery mode is named on the board: the task's coordination block wins over the profile; none means mail as before. */
@@ -87,7 +87,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
     if (t.owner) {
       const slow = at !== null && now - at > opts.stalledMs;
       const waits = t.status === 'waiting' ? `, waiting for ${t.waiting_on}${t.waiting_since ? ` since ${age(t.waiting_since, now)} ago` : ''}` : '';
-      const nudged = t.status === 'waiting' && t.waiting_on === 'human' && opts.humanNudgeMs !== undefined && t.waiting_since !== null && now - t.waiting_since > opts.humanNudgeMs;
+      const nudged = t.status === 'waiting' && t.waiting_on === 'human' && opts.humanNudgeMs !== undefined && t.waiting_since !== null && store.eventSince('nudge', t.id, t.waiting_since); // said by the scheduler, on its boundary
       if (nudged) stalled.push(`#${t.id} "${t.title}" (${t.role}): ${t.owner} has waited ${age(t.waiting_since!, now)} for the human's answer (nudged). Reply: npm run cli -- send ${t.owner} --reply ${t.waiting_for} <text>`);
       else if (slow || (t.status === 'waiting' && t.waiting_since !== null && now - t.waiting_since > opts.stalledMs)) {
         stalled.push(`#${t.id} "${t.title}" (${t.role}): ${t.owner} has held it for ${age(at, now)}${waits}, past the limit of ${age(opts.stalledMs, 0)}. Ask ${t.owner}, or cancel and requeue.`);

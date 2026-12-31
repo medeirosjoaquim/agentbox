@@ -72,7 +72,7 @@ BUDGET
 MAINTAIN
   login [provider...]      sign in and store the token or key; shows a menu without a name
   login status                          which providers are recorded as stored, or signed in with Pi
-  doctor                                one preflight: git, repo.path, keys, msb, the image, /dev/kvm, gh, git push; each red line with its fix
+  doctor                                one preflight: git, repo.path, keys, msb, msb doctor, the image, /dev/kvm, the msb home and secret store, gh, git push; each red line with its fix
   secret set <name>                     store or replace a key (asks for it, or reads stdin)
   secret rm <name>                      delete a stored key
   secret ls                             which agents use which key

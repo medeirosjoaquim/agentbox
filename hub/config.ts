@@ -60,8 +60,8 @@ const Agent = z.object({
   durable: z.boolean().default(false),
   /** A named preset of tools and pattern for a live run (hub/lifecycle.ts): team, chat or review. */
   kit: z.enum(['team', 'chat', 'review']).optional(),
-  /** push: the hub gives an idle agent its next task itself (default). claim: the agent claims work with task claim; an idle agent is told to. */
-  routing: z.enum(['push', 'claim']).default('push'),
+  /** push: the hub gives an idle agent its next task itself. claim: the agent claims work with task claim; an idle agent is told to. Unset: `coordination.routing` of the hub. */
+  routing: z.enum(['push', 'claim']).optional(),
   /** msb: inside the microVM called `name`. local: straight on the host, NO isolation. */
   runner: z.enum(['msb', 'local']),
   cwd: z.string().regex(/^\/[\w./-]*$/, 'must be an absolute path without spaces').default('/work'),
@@ -180,7 +180,9 @@ const Config = z.object({
   findingsRetentionDays: z.number().int().min(0).default(30),
   /** Current findings at most. Archived ones are not counted: they take no room in a prompt. */
   maxFindings: z.number().int().min(1).default(200),
-  /** The lead (orchestrator) is watched: with work unowned and no lead turn for this long, the human is told once. */
+  /** How work reaches agents: push (the hub hands each task to a free agent), claim (agents claim for themselves), or auto (default): claim for a team of three or more, push below that. An agent's own `routing` wins. */
+  coordination: z.object({ routing: z.enum(['push', 'claim', 'auto']).default('auto') }).prefault({}),
+
   lead: z.object({
     stallMinutes: z.number().int().min(1).default(15),
     /** On a stall, idle agents are told to claim the unowned work themselves; what they claim stays theirs when the lead is back. */
@@ -190,6 +192,8 @@ const Config = z.object({
   humanNudgeMs: z.number().int().min(1000).default(15 * 60_000),
   /** Wake the orchestrator if work is open and nothing has happened for this long. */
   checkInMs: z.number().default(20 * 60_000),
+  /** A help request still open after this long is told to the lead once (ms; 0 never). */
+  helpEscalateMs: z.number().int().min(0).default(15 * 60_000),
   /** Operators may define personality profiles here. Each agent may reference one by id. */
   profiles: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]*$/), Profile).default({}),
   /** Agents that always exist, besides the orchestrator. */
@@ -233,6 +237,14 @@ export const profileSummaries = (cfg: HubConfig) =>
 
 export const agentFromHarness = (cfg: HubConfig, harness: string, name: string, role: string, profile?: string): AgentConfig =>
   ({ ...cfg.harnesses[harness]!, name, role, ports: [], orchestrator: false, harness, ...(profile ? { profile } : {}) });
+
+/** The hub's routing as used: `auto` is claim with three or more agents besides the lead, push below that. */
+export function routingOf(cfg: HubConfig): 'push' | 'claim' {
+  const r = cfg.coordination.routing;
+  return r === 'auto' ? (cfg.agents.filter((a) => !a.orchestrator).length >= 3 ? 'claim' : 'push') : r;
+}
+/** One agent's routing: its own if set, else the hub's. */
+export const routingFor = (cfg: HubConfig, a: { routing?: 'push' | 'claim' }): 'push' | 'claim' => a.routing ?? routingOf(cfg);
 
 export function parseConfig(raw: unknown): HubConfig {
   let cfg: HubConfig;
