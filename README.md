@@ -389,6 +389,20 @@ hub records who claimed what, so two agents asking at once get different tasks; 
 finished task and the next claim. `status` shows each claim, and `stalled` for one that has had no turn for `stallMs`.
 A claim ends with its task, or when the agent is gone. The CLI has `claim <agent> [--label x] [--lane n]` too.
 
+## Live runs
+
+One call makes a run: `npm run cli -- live --goal "fix the login form\nadd a test" --agents codex:gpt-5=2,claude --kit team --stop-when-idle`
+creates `runs/<id>/` with a hub of its own, provisions the agents of the roster (`harness`, `harness:model` or
+`harness:model=count`; each becomes `<harness>-<n>`), posts every line of the goal as a task and prints the run id. A kit is
+a named preset: `team` (board, git and claim: every agent claims work for itself), `chat` (rooms and mail only, no tasks, no
+repository) and `review` (team, and finished work is reviewed in pairs). `--budget-usd` is recorded with the run (the hub
+cannot measure dollars), `--seconds` ends the run at that age. With `--stop-when-idle` the run ends by itself once every
+agent is parked with no open task, no unread mail and no open goal run for ten seconds; `summary.json` in the run directory
+lists the outcomes, the open tasks and the spend in turns. Over your MCP client or the CLI: `run_inspect` (agents, tasks with
+claims, the board, notes), `run_steer <agent> <text>`, `run_agent add|restart|remove` (a restarted agent gets a new VM and
+keeps its claims and notes), `run_stop`. Verified with the scripted agents; the real harnesses were not run here.
+
+
 **Push wake-ups.** An agent that calls `events_subscribe` with any of `task.claimable`, `task.verdict`, `mail.arrived`,
 `lead.stalled`, `verify.finished` is woken at once when one fires for it: a new turn whose prompt is one short line
 with the id to act on (`Event task.verdict: Task 12 "review" (reviewer) ended done by reviewer. …`). An agent without a

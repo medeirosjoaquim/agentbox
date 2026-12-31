@@ -2,16 +2,19 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AcpAgent, type AgentChannel } from './acp.ts';
 import { DurableAgent } from './durable.ts';
-import { canSteer, hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
+import { canSteer, ensureVm, hubLabel, hubUrl, launchSpec, listVms, removeVm, startVm, stopVm, vmsToStop } from './agents.ts';
 import { age, leadStatus, type LeadStatus } from './board.ts';
 import { eventPrompt, type HubEvent } from './events.ts';
 import { budgetLimits, type AgentConfig, type HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
 import { checkBlockers } from './blockers.ts';
 import { pollSources } from './sources.ts';
+import { runSummary } from './lifecycle.ts';
 import { deliverEvents, notify } from './notify.ts';
 import type { Repo } from './repo.ts';
 import { advanceRuns } from './runs.ts';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, type Budget, type Delivery, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 import { nextCron, parseCron } from './cron.ts';
@@ -156,6 +159,12 @@ export class Scheduler {
   private cfg: HubConfig;
   private store: Store;
   private repo: Repo | undefined;
+  /** A live run: when everything was first parked, and how it ends. */
+  private parkedSince: number | null = null;
+  private startedAt = Date.now();
+  runFinished = false;
+  /** Called with the summary when a live run ends by itself or by run_stop. */
+  onRunFinished: ((summary: ReturnType<typeof runSummary>) => void) | undefined;
   /** The time the heartbeat works with. Tests pass a clock of their own. */
   private now: () => number;
 
@@ -410,6 +419,44 @@ export class Scheduler {
   }
 
   /** Kill the agent and everything it left running. Its files and saved session stay for the next turn. */
+  /** Ends a wedged agent's processes and VM and makes it a new one. Its claims, notes and mail are the hub's, so they stay. */
+  async restart(name: string): Promise<void> {
+    const w = this.workers.find((x) => x.cfg.name === name);
+    if (!w) throw new Error(`No agent "${name}".`);
+    if (w.busy) { w.cancelled = true; w.acp?.kill(); }
+    await this.halt(w);
+    if (w.cfg.runner === 'msb') await removeVm(name).catch((e: Error) => this.log(w, `old VM not removed: ${e.message}`));
+    if (this.stopped) return;
+    await ensureVm(w.cfg, this.cfg, this.store, this.abort.signal);
+    this.log(w, 'restarted with a new VM');
+  }
+
+  /** --stop-when-idle: every agent parked, nothing open, nothing waiting to wake one; or the run's time limit. */
+  private checkRunEnd() {
+    if (this.runFinished || (!this.cfg.stopWhenIdleMs && !this.cfg.runSeconds)) return;
+    const now = Date.now();
+    if (this.cfg.runSeconds && now - this.startedAt >= this.cfg.runSeconds * 1000) return this.finishRun('time limit');
+    if (!this.cfg.stopWhenIdleMs) return;
+    const open = this.store.tasks().some((t) => ['ready', 'running', 'waiting'].includes(t.status));
+    const busy = this.workers.some((w) => w.busy || w.prompting || this.store.hasUnread(w.cfg.name));
+    const runs = this.store.openRuns().length;
+    if (open || busy || runs > 0) { this.parkedSince = null; return; }
+    if (this.parkedSince === null) { this.parkedSince = now; return; }
+    if (now - this.parkedSince < this.cfg.stopWhenIdleMs) return;
+    this.finishRun('everything parked');
+  }
+
+  /** Writes the summary of a live run where the run directory is, then hands it to the hub, which stops. */
+  finishRun(reason: string): ReturnType<typeof runSummary> {
+    if (this.runFinished) throw new Error('The run already ended.');
+    this.runFinished = true;
+    const summary = runSummary(this.store, reason, this.startedAt);
+    console.log(`[hub] run ended: ${reason}; ${summary.outcomes.done} done, ${summary.outcomes.failed} failed, ${summary.outcomes.open} open`);
+    if (this.cfg.runDir) writeFileSync(join(this.cfg.runDir, 'summary.json'), JSON.stringify(summary, null, 2) + '\n');
+    this.onRunFinished?.(summary);
+    return summary;
+  }
+
   private halt(w: Worker): Promise<void> {
     w.acp?.kill();
     w.acp = null;
@@ -489,6 +536,7 @@ export class Scheduler {
     try { checkBlockers(this.cfg, this.store); } catch (e) { console.log(`[hub] blockers not checked: ${(e as Error).message}`); }
     try { advanceRuns(this.cfg, this.store); } catch (e) { console.log(`[hub] runs not advanced: ${(e as Error).message}`); }
     try { this.checkLeadStall(); } catch (e) { console.log(`[hub] lead stall not checked: ${(e as Error).message}`); }
+    try { this.checkRunEnd(); } catch (e) { console.log(`[hub] run end not checked: ${(e as Error).message}`); }
     try { this.takeoverStale(); } catch (e) { console.log(`[hub] stale claims not checked: ${(e as Error).message}`); }
     // Event sources: one poll per monitor per interval, by the hub. Slow reads never hold the tick.
     void pollSources(this.cfg, this.store).catch((e) => console.log(`[hub] sources not polled: ${(e as Error).message}`));

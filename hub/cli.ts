@@ -1,5 +1,8 @@
 import { ensureVm, listVms, removeVm } from './agents.ts';
 import { CONFIG_PATH, budgetLimits, loadConfig, profileSummaries } from './config.ts';
+import { KITS, startLiveRun } from './lifecycle.ts';
+import { createServer, type AddressInfo } from 'node:net';
+import { join, resolve } from 'node:path';
 import { duration, oneLine } from './format.ts';
 import { fileURLToPath } from 'node:url';
 import { writeFileSync } from 'node:fs';
@@ -42,6 +45,9 @@ const USAGE = `usage:
   send <agent> <text>                   message an agent; it reads this before its next step
   cancel <id> <reason>                  stop an open task; what was committed is kept
   claim <agent> [--label x] [--lane n]   claim a task for an agent, as its task_claim does
+  live --goal <text> --agents <harness[:model[=n]],...> [--kit team|chat|review] [--budget-usd X] [--seconds Y]
+         [--stop-when-idle] [--runs-root DIR] [--port N]
+                                         one call, one run: a directory with a hub in it, the agents of the kit, the goal as the first task
   monitor add <source> <repo> [--branch b] [--tag-pattern p] [--interval-ms n]
                                          an event source the hub polls: github-release, github-check, fake-ci
   monitor list | rm <id>
@@ -310,6 +316,22 @@ switch (cmd) {
     if (!args[0]) die(USAGE);
     console.log(stateOf(await through('drain', { name: args[0] }) as { name: string; state: string }));
     break;
+  case 'live': {
+    // One call, one run: a directory, a hub in it, the agents of a kit, and the goal as the first task.
+    const opt = (flag: string) => { const i = args.indexOf(flag); return i === -1 ? undefined : args[i + 1]; };
+    const goal = opt('--goal'), roster = opt('--agents'), kit = (opt('--kit') ?? 'team') as 'team' | 'chat' | 'review';
+    if (!goal || !roster) { die(USAGE); throw new Error(); } // die never returns; this is for the types
+    if (!(kit in KITS)) die(`Choose a kit from: ${Object.keys(KITS).join(', ')}`);
+    const runsRoot = resolve(opt('--runs-root') ?? 'runs');
+    const r = await startLiveRun({ goal, agents: roster, kit, budgetUsd: opt('--budget-usd') ? Number(opt('--budget-usd')) : undefined,
+      seconds: opt('--seconds') ? Number(opt('--seconds')) : undefined, stopWhenIdle: args.includes('--stop-when-idle'),
+      base: cfg, runsRoot, port: Number(opt('--port') ?? 0) || await (async () => {
+        const probe = createServer(); probe.listen(0, '127.0.0.1'); await new Promise((r) => probe.once('listening', r));
+        const { port } = probe.address() as AddressInfo; probe.close(); return port;
+      })() });
+    console.log(`${r.id}\n  directory: ${r.dir}\n  hub pid:   ${r.pid}\n  summary:   ${join(r.dir, 'summary.json')} once the run ends\n  stop it:   npm run cli -- run-stop` + (args.includes('--stop-when-idle') ? '' : ' (or wait: it does not stop by itself)'));
+    break;
+  }
   case 'monitor': {
     const [action, ...rest] = args;
     if (action === 'list') { console.table(await through('monitor_list', {})); break; }
