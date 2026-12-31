@@ -119,7 +119,9 @@ export async function runOnce(c: EvalConfig, tasks: string[], repetition: number
   const real = !opts.command; // real harnesses need the keys and the image of a real hub; the smoke test passes a command
   const work = mkdtempSync(join(tmpdir(), `eval-${c.name}-`));
   const src = join(work, 'src'), mirror = join(work, 'repo.git');
-  execFileSync('git', ['init', '-q', '-b', 'main', src]);
+  // git 2.25 has no `init -b`: the first branch is set by hand.
+  execFileSync('git', ['init', '-q', src]);
+  execFileSync('git', ['-C', src, 'symbolic-ref', 'HEAD', 'refs/heads/main']);
   execFileSync('git', ['-C', src, '-c', 'user.name=eval', '-c', 'user.email=eval@eval', 'commit', '-q', '--allow-empty', '-m', 'init']);
   const { agents: roster, harnesses, orchestrator } = evalRoster(c, opts.command);
   const agents = roster;

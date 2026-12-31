@@ -7298,7 +7298,7 @@ test('a wrong repo.path: npm start and up exit with the path and the reason, bef
   const dir = mkdtempSync(join(tmpdir(), 'repo-path-'));
   const work = join(dir, 'w');
   const sh = (c: string) => execSync(c, { cwd: dir, encoding: 'utf8', stdio: 'pipe' });
-  sh('mkdir plain w && git init -q -b other src && cd src && echo hi > f && git add f && git -c user.name=t -c user.email=t@t commit -qm init');
+  sh('mkdir plain w && git init -q src && git -C src symbolic-ref HEAD refs/heads/other && cd src && echo hi > f && git add f && git -c user.name=t -c user.email=t@t commit -qm init');
   const cases: [string, RegExp][] = [
     [join(dir, 'nope'), /repo\.path does not exist: .*\/nope/],
     [join(dir, 'plain'), /repo\.path is not a git checkout: .*\/plain/],
@@ -7328,7 +7328,7 @@ test('a wrong repo.path: npm start and up exit with the path and the reason, bef
 test('a repo that fails mid-run: the human is told once with the git error, turns go on from the stale mirror, and the fetch is retried after a pause', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'repo-mid-'));
   const sh = (c: string) => execSync(c, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
-  sh('git init -q -b main src && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
+  sh('git init -q src && git -C src symbolic-ref HEAD refs/heads/main && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
   sh('mkdir w && git -C w init -q'); // the agents' working directory, outside the source and outside this checkout
   const src = join(dir, 'src');
   const work = join(dir, 'w');
@@ -7418,7 +7418,7 @@ test('an agent whose cwd is the hub\'s own checkout: npm start refuses with the 
   const before = gitState();
   const dir = mkdtempSync(join(tmpdir(), 'own-cwd-'));
   const sh = (c: string) => execSync(c, { cwd: dir, encoding: 'utf8', stdio: 'pipe' });
-  sh('git init -q -b main src && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
+  sh('git init -q src && git -C src symbolic-ref HEAD refs/heads/main && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
   // With a repository: the agent at the checkout, as a default cwd would put it.
   writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ port: port++, agents: [agent('coder', { runner: 'msb', cwd: dir }), agent('planner', { cwd: here })], repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') } }));
   const start = hubProcess(dir, msb.PATH);
