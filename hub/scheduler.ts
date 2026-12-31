@@ -605,31 +605,26 @@ export class Scheduler {
     }
   }
 
-  /** Tasks whose human wait was already put before the human; a wait that ends leaves the set. */
-  private nudged = new Set<number>();
   /**
    * #398: a task waiting for the human for `humanNudgeMs` is put before the human once more, in the inbox with its
    * age and the reply command; on the board it counts as nudged from then on. Past an hour it is one human
-   * intervention in the run's metrics, once.
+   * intervention in the run's metrics, once. Both are read from the event log since this wait began, so a hub
+   * restart neither repeats the nudge nor counts the wait twice, and a later wait of the same task is nudged again.
    */
   private nudgeHumanWaits() {
     const now = this.now();
-    const waiting = this.store.tasks().filter((t) => t.status === 'waiting' && t.waiting_on === 'human' && t.waiting_since !== null);
-    const live = new Set(waiting.map((t) => t.id));
-    for (const id of this.nudged) if (!live.has(id)) this.nudged.delete(id);
-    for (const t of waiting) {
+    const waited = (t: Task) => Math.ceil((now - t.waiting_since!) / 60_000); // the nudge names the minute it was due
+    for (const t of this.store.tasks().filter((x) => x.status === 'waiting' && x.waiting_on === 'human' && x.waiting_since !== null)) {
       if (now - t.waiting_since! < this.cfg.humanNudgeMs) continue;
-      if (!this.nudged.has(t.id)) {
-        this.nudged.add(t.id);
-        notify(this.cfg, this.store, `Task ${t.id} "${t.title}": ${t.owner} has waited ${age(t.waiting_since!, now)} for your answer${t.waiting_for !== null ? ` to message ${t.waiting_for}` : ''}. Reply: npm run cli -- send ${t.owner} --reply ${t.waiting_for} <text>`, t.id, { alsoHuman: true });
+      if (!this.store.eventSince('nudge', t.id, t.waiting_since!)) {
+        this.store.event('nudge', t.owner, `task ${t.id} waited ${waited(t)}m for the human: nudged`, t.id);
+        notify(this.cfg, this.store, `Task ${t.id} "${t.title}": ${t.owner} has waited ${waited(t)}m for your answer${t.waiting_for !== null ? ` to message ${t.waiting_for}` : ''}. Reply: npm run cli -- send ${t.owner} --reply ${t.waiting_for} <text>`, t.id, { alsoHuman: true });
       }
-      if (now - t.waiting_since! >= 60 * 60_000 && !this.interventions.has(t.id)) {
-        this.interventions.add(t.id);
+      if (now - t.waiting_since! >= 60 * 60_000 && !this.store.eventSince('decision', t.id, t.waiting_since!, 'human intervention:')) {
         this.store.event('decision', t.owner, `human intervention: task ${t.id} waited ${age(t.waiting_since!, now)} for the human`, t.id);
       }
     }
   }
-  private interventions = new Set<number>();
 
   /**
    * Takeover (#317): a claim older than `turnTimeoutMs` whose agent disappeared (gone from the config, or here with no

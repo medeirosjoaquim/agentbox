@@ -90,10 +90,11 @@ export function appHtml(view: AppView): string {
     if (a.tool === 'cli') { $('state').textContent = a.command; return; }
     const args = { ...a.args };
     if (a.tool === 'send_message' && !args.body) { args.body = window.prompt(rowText + '\n\nYour reply:'); if (!args.body) return; }
-    call({}).catch(() => {}); // no host: nothing to do; the command is on the row
-    host && window.parent.postMessage({ jsonrpc: '2.0', id: nextId++, method: 'tools/call', params: { name: a.tool, arguments: args } }, '*');
-    $('state').textContent = a.label + ': ' + a.command + ' (sent)';
-    setTimeout(load, 1500);
+    if (!host) { $('state').textContent = 'No host to act through: ' + a.command; return; }
+    const id = nextId++;
+    waiting.set(id, { resolve: (r) => { $('state').textContent = a.label + ': ' + ((r && r.isError) ? 'refused: ' + text(r) : 'done'); setTimeout(load, 1500); },
+      reject: (e) => { $('state').textContent = a.label + ': ' + (e.message || e); } });
+    window.parent.postMessage({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: a.tool, arguments: args } }, '*');
   }
   function render(r) {
     const d = data(r);
