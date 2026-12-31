@@ -148,6 +148,13 @@ export class Store {
       && !this.all<{ name: string }>('PRAGMA table_info(runs)').some((c) => c.name === 'topology')) {
       this.db.exec("ALTER TABLE runs ADD COLUMN topology TEXT NOT NULL DEFAULT 'mesh'");
     }
+    // Teams from before #403 had no state: they were forming, and their created time is the one they already have.
+    // (unixepoch()) is not allowed as an ADD COLUMN default, so the column starts at 0 and is filled from formed_at.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'teams'")
+      && !this.all<{ name: string }>('PRAGMA table_info(teams)').some((c) => c.name === 'state')) {
+      this.db.exec("ALTER TABLE teams ADD COLUMN state TEXT NOT NULL DEFAULT 'forming'; ALTER TABLE teams ADD COLUMN created_by TEXT;"
+        + " ALTER TABLE teams ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0; UPDATE teams SET created_at = formed_at");
+    }
     // Calls from before the proxy (#393) have no status; a NULL is a call the agent reported itself.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'llm_calls'")
       && !this.all<{ name: string }>('PRAGMA table_info(llm_calls)').some((c) => c.name === 'status')) {
@@ -1512,7 +1519,8 @@ export class Store {
   // --- teams ---
   createTeam(name: string, aim: string, charter: string | null, lead: string | null, createdBy: string | null = null): number {
     if (!TEAM_NAME.test(name)) throw new Error(`bad team name ${name}: expected [a-z][a-z0-9-]{0,30}`);
-    const id = Number(this.run('INSERT INTO teams (name, aim, charter, lead, created_by) VALUES (?, ?, ?, ?, ?)', name, aim, charter, lead, createdBy).lastInsertRowid);
+    // created_at is written here, not left to the column default: on a database migrated in the constructor that default is 0.
+    const id = Number(this.run('INSERT INTO teams (name, aim, charter, lead, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)', name, aim, charter, lead, createdBy, now()).lastInsertRowid);
     this.event('team.created', createdBy, `team ${name}: ${aim}`, null);
     if (lead) this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, lead, 'lead', now());
     if (createdBy) this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, createdBy, createdBy === lead ? 'lead' : 'member', now());
