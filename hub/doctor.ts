@@ -2,7 +2,7 @@
 // what is already there: the `repo.path` check of #346, the key records of `login status`, msb and the image, /dev/kvm,
 // `gh` when `github` is on, and `git push` to the remote. `npm start` names the first red line when it refuses to start.
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants } from 'node:fs';
+import { accessSync, constants, statSync } from 'node:fs';
 import { keyUsers, missingKeys } from './secrets.ts';
 import type { HubConfig } from './config.ts';
 import { repoProblem } from './repo.ts';
@@ -53,16 +53,44 @@ export async function doctor(cfg: HubConfig, stored: Set<string>, opts: DoctorOp
     const msb = run('msb', ['--version']);
     checks.push(!msb ? { check: 'msb', status: 'red', detail: 'msb is not on PATH', fix: 'Install the microsandbox CLI (msb) and put it on PATH.' }
       : { check: 'msb', status: msb.code === 0 ? 'ok' : 'red', detail: line(msb.out || msb.err), fix: msb.code === 0 ? '' : 'msb itself failed: reinstall it, or read its error above.' });
+    // Run msb doctor to check KVM and other prerequisites.
+    const msbDoctor = msb?.code === 0 ? run('msb', ['doctor'], 30_000) : null;
+    if (msbDoctor?.code !== 0) {
+      checks.push({ check: 'msb doctor', status: 'red', detail: line(msbDoctor?.err || 'msb doctor failed'), fix: 'Run: msb doctor and fix the reported issues.' });
+    } else {
+      checks.push({ check: 'msb doctor', status: 'ok', detail: 'msb doctor passed', fix: '' });
+    }
     const images = msb?.code === 0 ? run('msb', ['image', 'list'], 30_000) : null;
-    const listed = images && images.code === 0 && images.out.split('\n').some((l) => l.includes(cfg.vm.image));
+    // Tolerant image match: log what was compared, and match case-insensitively.
+    const imageList = images?.code === 0 ? images.out.split('\n').map((l) => l.trim().toLowerCase()).filter(Boolean) : [];
+    const imageToCheck = cfg.vm.image.toLowerCase();
+    const listed = imageList.includes(imageToCheck);
+    const compared = images?.code === 0 ? `checked against: ${imageList.slice(0, 3).join(', ')}${imageList.length > 3 ? '...' : ''}` : 'msb image list failed';
     checks.push(!msb || msb.code !== 0 ? { check: 'image', status: 'red', detail: 'not checked: msb did not run', fix: 'Fix msb first.' }
-      : listed ? { check: 'image', status: 'ok', detail: `${cfg.vm.image} is loaded in msb`, fix: '' }
-        : { check: 'image', status: 'red', detail: images?.code === 0 ? `${cfg.vm.image} is not loaded in msb` : line(images?.err || 'msb image list failed'), fix: 'Run: npm run cli -- build' });
+      : listed ? { check: 'image', status: 'ok', detail: `${cfg.vm.image} is loaded in msb (${compared})`, fix: '' }
+        : { check: 'image', status: 'red', detail: images?.code === 0 ? `${cfg.vm.image} is not loaded in msb (${compared})` : line(images?.err || 'msb image list failed'), fix: 'Run: npm run cli -- build' });
     const kvm = opts.kvmPath ?? '/dev/kvm';
     let readable = true;
     try { accessSync(kvm, constants.R_OK | constants.W_OK); } catch { readable = false; }
     checks.push({ check: '/dev/kvm', status: readable ? 'ok' : 'red', detail: readable ? `${kvm} is readable and writable` : `${kvm} is not usable by this user`,
       fix: readable ? '' : 'Give this user access to /dev/kvm (the kvm group), or enable nested virtualization on the machine.' });
+    // The two rows of the setup failure table doctor did not check (#451): the msb home must not be writable by
+    // others (msb refuses a "catalog ancestor ... permits path substitution"), and the secret store must be
+    // reachable (a headless host has no keyring, so MSB_SECRET_STORE has to name a store).
+    const home = process.env.MSB_HOME ?? `${process.env.HOME ?? ''}/.microsandbox`;
+    let writableByOthers: string | null = null;
+    try {
+      const st = statSync(home);
+      if (st.mode & 0o022) writableByOthers = home;
+    } catch { /* no msb home yet: build will make it, nothing to check */ }
+    checks.push({ check: 'msb home', status: writableByOthers ? 'red' : 'ok',
+      detail: writableByOthers ? `${writableByOthers} is writable by group or others` : home ? `${home} is not writable by others` : 'no msb home to check',
+      fix: writableByOthers ? 'The folder is group- or world-writable, which msb refuses: chmod -R go-w ' + home : '' });
+    const storeKind = process.env.MSB_SECRET_STORE?.trim() || 'keyring';
+    const secretOk = storeKind !== 'keyring' || msbDoctor?.code === 0;
+    checks.push({ check: 'secret store', status: secretOk ? 'ok' : 'red',
+      detail: storeKind === 'keyring' ? 'MSB_SECRET_STORE is unset: msb uses the system keyring' : `MSB_SECRET_STORE=${storeKind}`,
+      fix: secretOk ? '' : 'This host has no keyring (a server): export MSB_SECRET_STORE=file for every msb and hub command.' });
   }
 
   // 4. What the hub does beside the VMs: GitHub, and pushing to the remote.
@@ -80,10 +108,20 @@ export async function doctor(cfg: HubConfig, stored: Set<string>, opts: DoctorOp
     if (!names.length) skip('git push', 'the checkout has no remote');
     else {
       const target = names.includes('origin') ? 'origin' : names[0]!;
+      // A branch with no upstream makes `git push --dry-run` fail for a reason that is not credentials (#451):
+      // name that separately and give the `push -u` fix instead of telling the user to sign in.
+      // Ask git whether the branch has an upstream rather than reading its error text: that text is localised.
+      const upstream = run('git', ['-C', cfg.repo.path, 'rev-parse', '--symbolic-full-name', '@{upstream}']);
       const push = run('git', ['-C', cfg.repo.path, 'push', '--dry-run', target], 30_000);
       const ok = push?.code === 0;
-      checks.push({ check: 'git push', status: ok ? 'ok' : 'red', detail: ok ? `a push to ${target} would be accepted` : line(push?.err || push?.out || `git push to ${target} failed`),
-        fix: ok ? '' : `Sign in to ${target}, or give this user its credentials: git push --dry-run ${target}` });
+      const why = push?.err || push?.out || `git push to ${target} failed`;
+      const noUpstream = !ok && upstream?.code !== 0;
+      checks.push({ check: 'git push', status: ok ? 'ok' : 'red',
+        detail: ok ? `a push to ${target} would be accepted` : noUpstream ? `this branch has no upstream on ${target}, so a push cannot be checked` : line(why),
+        fix: ok ? '' : noUpstream
+          ? `No upstream, push -u: git -C ${cfg.repo.path} push -u ${target} $(git -C ${cfg.repo.path} branch --show-current)`
+            + ' (after that a dry-run push checks the credentials as usual)'
+          : `Sign in to ${target}, or give this user its credentials: git push --dry-run ${target}` });
     }
   }
   return checks;
