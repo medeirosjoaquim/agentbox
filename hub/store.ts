@@ -1646,14 +1646,9 @@ export class Store {
     // created_at is written here, not left to the column default: on a database migrated in the constructor that default is 0.
     const id = Number(this.run('INSERT INTO teams (name, aim, charter, lead, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)', name, aim, charter, lead, createdBy, now()).lastInsertRowid);
     this.event('team.created', createdBy, `team ${name}: ${aim}`, null);
-<<<<<<< HEAD
-    if (lead) this.run('INSERT OR IGNORE INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, lead, 'lead', now());
-    if (createdBy && createdBy !== lead) this.run('INSERT OR IGNORE INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, createdBy, 'member', now());
-=======
     // The lead and the creator are members; when they are the same agent, one row, the lead's (#475: the pair is the primary key).
     if (lead) this.run('INSERT OR IGNORE INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, lead, 'lead', now());
     if (createdBy) this.run('INSERT OR IGNORE INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, createdBy, 'member', now());
->>>>>>> origin/dev
     return id;
   }
   team(id: number) { return this.get<{ id: number; name: string; aim: string; charter: string | null; lead: string | null; state: string; created_by: string | null; formed_at: number; created_at: number; dissolved_at: number | null }>('SELECT * FROM teams WHERE id = ?', id); }
