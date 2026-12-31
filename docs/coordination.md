@@ -19,7 +19,7 @@ patterns (#279), wake-up events (#314) and liveness (#281). State lives in the h
 ## The rules of politeness
 
 - One post per fact. The room never carries a repeat of an announcement, an offer or a request.
-- Nothing wakes anyone yet for these; agents read the board or the room between steps. (Matching and wake-ups: part 2.)
+- Help requests wake at most 3 matching agents (part 2); an offer wakes at most the one offerer who wins.
 - Urgent is for blockers only (`send_message` with `urgent`), never for an offer.
 
 ## A run, in order
@@ -29,5 +29,18 @@ patterns (#279), wake-up events (#314) and liveness (#281). State lives in the h
 3. Another agent calls `offer` for a task it could take.
 4. The board shows all three; the lead, or the matching that follows, assigns.
 
-Part 2 adds assignment by announced capability and load, part 3 re-announces what a disappeared or stalled agent
-left open, and tells idle agents when work runs out.
+## Matching and wake-ups (part 2)
+
+- `request_help` wakes the agents whose announced skill is named in `what`, the free ones first, then the least
+  loaded: never the requester, never more than `SWARM_LIMITS.woken` (3). The tool reply lists them as `suggested`.
+- An `offer` on a task with an open help request takes it: the best offer by skill, then free, then load; never
+  the requester's. The offerer is told in the offer's reply that it takes the request; the requester is told by
+  mail; the coordination room records it once.
+- An `offer` on an unowned task is **held** until an offer names a skill the task's title or spec asks for. That
+  offer wins whatever came first: the task is pinned to the offerer and it is woken by `task.assigned` to claim it.
+  Offers without a matching skill stay on the board for the fallback claim.
+- The wake-ups are events (#314): an agent is woken only if it subscribed to `help.requested`, `task.assigned` and
+  `help.accepted` with `events_subscribe`, and never while busy, paused or gone. A busy agent's wake-up is not
+  replayed: the board holds the same state.
+
+Part 3 re-announces what a disappeared or stalled agent left open, and tells idle agents when work runs out.
