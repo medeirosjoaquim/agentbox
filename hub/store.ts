@@ -15,6 +15,7 @@ export type Task = {
   reoffered_from: string | null; reoffered_at: number | null;
   coordination: Coordination | null;
 };
+export type Decision = { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null; accepted_by: string | null; rejected_by: string | null; applied_at: number | null; outcome: string | null; created_at: number };
 export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
 export type TaskMetrics = {
   task_id: number; harness: string | null; agents: string | null; turns: number; active_ms: number | null;
@@ -1422,8 +1423,8 @@ export class Store {
     this.run(`UPDATE decisions SET ${field} = ? WHERE id = ?`, JSON.stringify(tally), id);
   }
 
-  getDecision(id: number): { id: number; team: string; proposal: string; created_by: string; status: string; accepted_by: string | null; rejected_by: string | null } | null {
-    return this.get<{ id: number; team: string; proposal: string; created_by: string; status: string; accepted_by: string | null; rejected_by: string | null }>('SELECT * FROM decisions WHERE id = ?', id) ?? null;
+  getDecision(id: number): { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null; accepted_by: string | null; rejected_by: string | null; applied_at: number | null; outcome: string | null; created_at: number } | null {
+    return this.get<Decision>('SELECT * FROM decisions WHERE id = ?', id) ?? null;
   }
   /** Every decision, oldest first; one team's decisions with `team`. */
   decisionsFor(team?: string): { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null; accepted_by: string | null; rejected_by: string | null }[] {
