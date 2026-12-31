@@ -823,3 +823,71 @@ test('a pull request is refused while the branch does not merge into today\'s ba
 });
 
 finishFile();
+
+// --- mergeCheck leftovers of the #392 reviews (#450) ---
+
+test('mergeChecks refreshes the mirror once for many tasks and checks each read-only; mergeCheck is one of them', async (t) => {
+  const { sh, code, tip, dir } = collecting();
+  const a = await code('one');
+  const b = await code('two');
+  const c = await code('three');
+  sh('echo more > more && git add more && git -c user.name=t -c user.email=t@t commit -qm more', 'src');
+  const { repo, store } = await mirrorOf(dir);
+  for (const x of [a, b, c]) store.setCommit(x.id, x.sha);
+  const refresh = t.mock.method(repo as unknown as { refresh: () => Promise<void> }, 'refresh');
+  const all = await repo.mergeChecks([a.id, b.id, c.id, a.id]);
+  assert.equal(refresh.mock.callCount(), 1); // one fetch from the user's repository, not one per task
+  assert.deepEqual([...all.keys()].sort(), [a.id, b.id, c.id]); // the repeated id is checked once
+  assert.deepEqual(all.get(a.id), { behind: 1, clean: true, conflicts: [], since: [] });
+  const before = sh(`git --git-dir ${join(dir, 'repo.git')} for-each-ref '--format=%(refname) %(objectname)' refs/heads refs/base`);
+  await repo.mergeChecks([a.id, b.id, c.id]);
+  assert.equal(sh(`git --git-dir ${join(dir, 'repo.git')} for-each-ref '--format=%(refname) %(objectname)' refs/heads refs/base`), before); // read-only: no ref moved
+  await repo.mergeCheck(b.id);
+  assert.equal(refresh.mock.callCount(), 3); // a single check still refreshes, as before
+  void tip; void store; void sh;
+  store.close();
+});
+
+test('a missing branch or base is logged, where it used to pass as clean in silence', async (t) => {
+  const { dir } = collecting();
+  const { repo, store } = await mirrorOf(dir);
+  const error = t.mock.method(console, 'error', () => {});
+  const all = await repo.mergeChecks([99]);
+  assert.equal(all.get(99)!.clean, true); // nothing to merge: still clean, but now it is said
+  const said = () => error.mock.calls.map((c) => String(c.arguments[0]));
+  assert.ok(said().some((m) => /merge check of task 99: ref refs\/heads\/task\/99\^\{commit\} is missing in the mirror/.test(m)), 'the missing branch is logged');
+  // A missing base (a mirror that could not fetch) is logged too, by name.
+  const empty = new Repo({ path: join(dir, 'no-such-src'), mirror: join(dir, 'empty.git'), branch: 'main' }, store);
+  await empty.mergeChecks([1]);
+  assert.ok(said().some((m) => /merge check of task 1: ref refs\/heads\/main\^\{commit\} is missing in the mirror/.test(m)), 'the missing base is logged');
+  error.mock.restore();
+  store.close();
+});
+
+test('a merge-tree exit code other than 0 or 1 is an error naming it, never a conflict', async (t) => {
+  const { sh, code, dir } = collecting();
+  const a = await code('one');
+  const { repo, store } = await mirrorOf(dir);
+  // The base commit is there, but the tree it points at is gone from the mirror: git itself fails, not a conflict.
+  const git = `git --git-dir ${join(dir, 'repo.git')}`;
+  const tree = sh(`${git} rev-parse refs/heads/main^{tree}`);
+  sh(`${git} update-ref refs/heads/main refs/heads/task/${a.id}`); // the task's own commit stands in for the base
+  const treeFile = join(dir, 'repo.git', 'objects', tree.slice(0, 2), tree.slice(2));
+  rmSync(treeFile, { force: true });
+  const error = t.mock.method(console, 'error', () => {});
+  const lone = await repo.mergeChecks([a.id]);
+  assert.equal(lone.size, 0); // left out: neither clean nor in conflict
+  assert.ok(error.mock.calls.map((c) => String(c.arguments[0])).some((m) => /merge check of task \d+ failed: git merge-tree exited with 128:/.test(m)), 'the failure is logged with its exit code');
+  error.mock.restore();
+  store.close();
+});
+
+test('a refusal says "conflicts with the base" when nothing of others moved, and "behind" otherwise', () => {
+  const own = new BehindBase(7, { behind: 0, clean: false, conflicts: ['a', 'b'], since: [] });
+  assert.match(own.message, /does not merge into today's base: it conflicts with the base in these files: a, b\./);
+  assert.doesNotMatch(own.message, /behind by/);
+  const moved = new BehindBase(7, { behind: 0, clean: false, conflicts: ['a'], since: [{ task: 3, title: 'other' }] });
+  assert.match(moved.message, /it is behind by 0 commits, and these files conflict: a\. Tasks merged into the base since this task started: #3 "other"\./);
+  const behind = new BehindBase(7, { behind: 2, clean: false, conflicts: ['a'], since: [] });
+  assert.match(behind.message, /behind by 2 commits, and these files conflict: a\./);
+});
