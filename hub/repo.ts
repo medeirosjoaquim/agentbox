@@ -29,8 +29,10 @@ export class BehindBase extends Error {
   readonly check: MergeCheck;
   constructor(taskId: number, check: MergeCheck) {
     const moved = check.since.length ? ` Tasks merged into the base since this task started: ${check.since.map((t) => `#${t.task} "${t.title}"`).join(', ')}.` : '';
-    super(`Task ${taskId} does not merge into today's base: it is behind by ${check.behind} commit${check.behind === 1 ? '' : 's'}, `
-      + `and these files conflict: ${check.conflicts.join(', ')}.${moved}\n`
+    // Behind by 0 with nothing of others merged: the commits counted are the agent's own, so "behind" would mislead.
+    const how = check.behind === 0 && !check.since.length ? 'it conflicts with the base in these files'
+      : `it is behind by ${check.behind} commit${check.behind === 1 ? '' : 's'}, and these files conflict`;
+    super(`Task ${taskId} does not merge into today's base: ${how}: ${check.conflicts.join(', ')}.${moved}\n`
       + `Bring your branch up to date in your work directory: merge or rebase it onto the base (hub/main), resolve the conflicts, `
       + `run your check again, then call finish_task again with the new hash. The task stays yours.`);
     this.check = check;
@@ -268,14 +270,32 @@ export class Repo {
    * since it started (#392). Read-only: `git merge-tree` writes objects but no refs. Callers hold the serial queue.
    */
   mergeCheck(taskId: number): Promise<MergeCheck> {
+    return this.mergeChecks([taskId]).then((all) => all.get(taskId) ?? { behind: 0, clean: true, conflicts: [], since: [] });
+  }
+
+  /**
+   * The same for several tasks at once, for a status: one refresh of the mirror (a fetch from your repository), then
+   * one read-only check per task, so fifty tasks cost one fetch and fifty `merge-tree`, not fifty fetches on the
+   * serial queue. A task whose check fails is left out; it is not reported as clean.
+   */
+  mergeChecks(taskIds: number[]): Promise<Map<number, MergeCheck>> {
     return this.serial(async () => {
       await this.refresh();
-      return this.mergeCheckInto(taskId, `refs/heads/${this.main}`, `refs/heads/${branch(taskId)}`);
+      const out = new Map<number, MergeCheck>();
+      for (const taskId of new Set(taskIds)) {
+        try { out.set(taskId, await this.mergeCheckInto(taskId, `refs/heads/${this.main}`, `refs/heads/${branch(taskId)}`)); }
+        catch (e) { console.error(`[hub] merge check of task ${taskId} failed: ${(e as Error).message}`); }
+      }
+      return out;
     });
   }
 
   private async mergeCheckInto(taskId: number, base: string, task: string): Promise<MergeCheck> {
-    const exists = (ref: string) => this.git('rev-parse', '-q', '--verify', `${ref}^{commit}`).then(() => true, () => false);
+    const exists = async (ref: string) => {
+      const sha = await this.git('rev-parse', '-q', '--verify', `${ref}^{commit}`).then(() => true, () => false);
+      if (!sha) console.error(`[hub] merge check of task ${taskId}: ref ${ref} is missing in the mirror; nothing to merge, so it counts as clean`);
+      return sha;
+    };
     if (!(await exists(task)) || !(await exists(base))) return { behind: 0, clean: true, conflicts: [], since: [] };
     const behind = Number(await this.git('rev-list', '--count', `${task}..${base}`).catch(() => '0'));
     const since: { task: number; title: string }[] = [];
@@ -286,10 +306,14 @@ export class Repo {
     }
     // Output on a conflict: the tree, then the conflicted paths one per line, then an empty line, then messages in git's locale.
     const out = await run('git', ['--git-dir', this.dir, 'merge-tree', '--write-tree', '--name-only', base, task], { timeout: 60_000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } })
-      .then(({ stdout }) => ({ code: 0, stdout }), (e: { code?: number; stdout?: string }) => ({ code: e.code ?? 1, stdout: e.stdout ?? '' }));
+      .then(({ stdout }) => ({ code: 0, stdout, stderr: '' }), (e: { code?: number; stdout?: string; stderr?: string }) => ({ code: e.code ?? 1, stdout: e.stdout ?? '', stderr: String(e.stderr ?? '') }));
+    if (out.code !== 0 && out.code !== 1) {
+      // Only 1 means a conflict. Anything else is git failing (a bad object, a corrupt mirror): never read as one.
+      throw new Error(`git merge-tree exited with ${out.code}: ${(out.stderr || out.stdout).split('\n')[0]!.slice(0, 200) || 'no output'}`);
+    }
     if (out.code === 0) return { behind, clean: true, conflicts: [], since };
     const conflicts: string[] = [];
-    for (const line of out.stdout.split('\n').slice(1)) { const l = line.trim(); if (l === '') break; conflicts.push(l); }
+    for (const l of out.stdout.split('\n').slice(1).map((s) => s.trim())) { if (l === '') break; conflicts.push(l); }
     return { behind, clean: false, conflicts: [...new Set(conflicts)], since };
   }
 
