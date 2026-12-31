@@ -563,6 +563,31 @@ test('metering: a price list prices a call by its tokens; a model without one is
   rmSync(rawDir, { recursive: true, force: true });
 });
 
+test('a database made before teams had a state keeps working: the three columns are added on open (#460)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'teamsdb-'));
+  const db = join(dir, 'hub.db');
+  // A team as the schema at d8f5777 made it: no state, created_by or created_at.
+  const old = new DatabaseSync(db);
+  old.exec(`CREATE TABLE teams (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, aim TEXT NOT NULL, charter TEXT, lead TEXT, formed_at INTEGER NOT NULL DEFAULT (unixepoch()), dissolved_at INTEGER);
+    CREATE TABLE team_members (team_id INTEGER NOT NULL REFERENCES teams(id), agent TEXT NOT NULL, role TEXT NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY (team_id, agent));
+    INSERT INTO teams (name, aim, lead, formed_at) VALUES ('alpha', 'ship it', 'alice', 1700000000);`);
+  old.close();
+  const store = new Store(db);
+  const t = store.teamByName('alpha')!;
+  assert.deepEqual({ state: t.state, created_by: t.created_by, created_at: t.created_at }, { state: 'forming', created_by: null, created_at: 1700000000 });
+  const made = store.createTeam('beta', 'more', null, null, 'human');
+  assert.equal(store.team(made)!.state, 'forming');
+  assert.ok(store.team(made)!.created_at > 0);
+  assert.equal(store.teams().length, 2); // what the board's TEAMS section reads
+  // Opening it a second time adds nothing twice.
+  store.close();
+  const again = new Store(db);
+  assert.equal(again.teamByName('alpha')!.created_at, 1700000000);
+  assert.equal(again.teams().length, 2);
+  again.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test('teams: create, join, leave (auto-dissolve), dissolve, events, and restart (#403)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'teams-'));
   const db = join(dir, 'hub.db');

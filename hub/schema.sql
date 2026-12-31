@@ -94,6 +94,13 @@ CREATE TABLE IF NOT EXISTS budgets (
 
 -- Metering (#320): one row per model call an agent reports through the hub's metering endpoint. Cost is null and
 -- priced is 0 for a model with no price: unknown, never free. The raw exchange, when the project keeps it, is a file.
+-- The proxy key of an agent (#393): in its VM's base-URL variables, so it outlives a hub restart. Only with the
+-- agent's own provider key does it let anything through, and only to the hosts the agent may reach.
+CREATE TABLE IF NOT EXISTS proxy_keys (
+  agent TEXT PRIMARY KEY,
+  key TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS llm_calls (
   id INTEGER PRIMARY KEY,
   budget_id INTEGER NOT NULL REFERENCES budgets(id), -- the run it was made in
@@ -106,6 +113,7 @@ CREATE TABLE IF NOT EXISTS llm_calls (
   cost_usd REAL, -- null when the model has no price
   priced INTEGER NOT NULL DEFAULT 1, -- 0: no price list entry, so the cost is unknown
   raw_path TEXT,
+  status INTEGER, -- HTTP status of a call the hub forwarded (#393); null: reported by the agent itself
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX IF NOT EXISTS llm_calls_budget ON llm_calls(budget_id);

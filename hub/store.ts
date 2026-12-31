@@ -149,6 +149,18 @@ export class Store {
       && !this.all<{ name: string }>('PRAGMA table_info(runs)').some((c) => c.name === 'topology')) {
       this.db.exec("ALTER TABLE runs ADD COLUMN topology TEXT NOT NULL DEFAULT 'mesh'");
     }
+    // Teams from before #403 had no state: they were forming, and their created time is the one they already have.
+    // (unixepoch()) is not allowed as an ADD COLUMN default, so the column starts at 0 and is filled from formed_at.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'teams'")
+      && !this.all<{ name: string }>('PRAGMA table_info(teams)').some((c) => c.name === 'state')) {
+      this.db.exec("ALTER TABLE teams ADD COLUMN state TEXT NOT NULL DEFAULT 'forming'; ALTER TABLE teams ADD COLUMN created_by TEXT;"
+        + " ALTER TABLE teams ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0; UPDATE teams SET created_at = formed_at");
+    }
+    // Calls from before the proxy (#393) have no status; a NULL is a call the agent reported itself.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'llm_calls'")
+      && !this.all<{ name: string }>('PRAGMA table_info(llm_calls)').some((c) => c.name === 'status')) {
+      this.db.exec('ALTER TABLE llm_calls ADD COLUMN status INTEGER');
+    }
     // Tasks from before takeover (#317) get their two columns the same way.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'tasks'")) {
       const taskColumns = new Set(this.all<{ name: string }>('PRAGMA table_info(tasks)').map((c) => c.name));
@@ -677,6 +689,10 @@ export class Store {
       return this.task(id);
     });
   }
+  /** Work `agent` re-offered that is still waiting (#394: its harness was over quota and is back): `claim` may give it to the agent again. */
+  takeBack(agent: string) {
+    this.run("UPDATE tasks SET reoffered_from = NULL WHERE status = 'ready' AND reoffered_from = ? AND owner IS NULL", agent);
+  }
   /** The task `claim` refuses `agent` only because its claim was taken over: then the message that says so. */
   takeoverRefusal(agent: string, role: string, filter: { label?: string; lane?: number } = {}): Task | null {
     const t = this.get<Task & { coordination: string | null }>(`
@@ -836,10 +852,21 @@ export class Store {
   endTurn(runId: number, activeMs: number) { this.run('UPDATE budgets SET active_ms = active_ms + ? WHERE id = ?', activeMs, runId); }
   // --- metering (#320) ---
   /** One model call, added to its run's spend in the same transaction. */
+  /** The proxy key of an agent (#393), made on first use and kept: a VM's environment outlives a hub restart. */
+  proxyKey(agent: string): string {
+    const has = this.get<{ key: string }>('SELECT key FROM proxy_keys WHERE agent = ?', agent)?.key;
+    if (has) return has;
+    const key = randomBytes(16).toString('hex');
+    this.run('INSERT OR IGNORE INTO proxy_keys VALUES (?, ?)', agent, key);
+    return this.get<{ key: string }>('SELECT key FROM proxy_keys WHERE agent = ?', agent)!.key;
+  }
+  /** The agent a proxy key belongs to, or undefined. */
+  agentForProxyKey(key: string) { return this.get<{ agent: string }>('SELECT agent FROM proxy_keys WHERE key = ?', key)?.agent; }
+
   recordCall(c: Omit<import('./metering.ts').Call, 'id' | 'created_at'>): number {
     return this.tx(() => {
-      const id = Number(this.run('INSERT INTO llm_calls (budget_id, agent, task_id, model, tokens_in, tokens_out, latency_ms, cost_usd, priced, raw_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        c.budget_id, c.agent, c.task_id, c.model, c.tokens_in, c.tokens_out, c.latency_ms, c.cost_usd, c.priced, c.raw_path).lastInsertRowid);
+      const id = Number(this.run('INSERT INTO llm_calls (budget_id, agent, task_id, model, tokens_in, tokens_out, latency_ms, cost_usd, priced, raw_path, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        c.budget_id, c.agent, c.task_id, c.model, c.tokens_in, c.tokens_out, c.latency_ms, c.cost_usd, c.priced, c.raw_path, c.status).lastInsertRowid);
       if (c.priced && c.cost_usd !== null) this.run('UPDATE budgets SET cost_used = cost_used + ? WHERE id = ?', c.cost_usd, c.budget_id);
       return id;
     });
@@ -1548,7 +1575,8 @@ export class Store {
   // --- teams ---
   createTeam(name: string, aim: string, charter: string | null, lead: string | null, createdBy: string | null = null): number {
     if (!TEAM_NAME.test(name)) throw new Error(`bad team name ${name}: expected [a-z][a-z0-9-]{0,30}`);
-    const id = Number(this.run('INSERT INTO teams (name, aim, charter, lead, created_by) VALUES (?, ?, ?, ?, ?)', name, aim, charter, lead, createdBy).lastInsertRowid);
+    // created_at is written here, not left to the column default: on a database migrated in the constructor that default is 0.
+    const id = Number(this.run('INSERT INTO teams (name, aim, charter, lead, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)', name, aim, charter, lead, createdBy, now()).lastInsertRowid);
     this.event('team.created', createdBy, `team ${name}: ${aim}`, null);
     if (lead) this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, lead, 'lead', now());
     if (createdBy) this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, createdBy, createdBy === lead ? 'lead' : 'member', now());
