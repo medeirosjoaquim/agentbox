@@ -401,6 +401,7 @@ async function act(prompt: string) {
     const file = join(tmpdir(), `agentbox-giveup-${new URL(hub.url).port}`);
     const first = await call('finish_task', { status: 'failed', summary: 'stuck' });
     appendFileSync(file, `${first.isError ? 'REFUSED: ' : 'WENT THROUGH: '}${(first.content as { text: string }[])[0]!.text.slice(0, 300)}\n`);
+    appendFileSync(file, 'second sent\n'); // written first: the hub may stop this agent the moment the task ends
     const second = await call('finish_task', { status: 'failed', summary: 'stuck' });
     appendFileSync(file, `${second.isError ? 'REFUSED' : 'WENT THROUGH'}\n`);
     return;
@@ -497,7 +498,10 @@ async function act(prompt: string) {
     if (answered) await call('finish_task', { status: 'done', summary: 'answered' }); // only the answer does
     return;
   }
-  if (prompt.includes('ASKHUMAN')) return void await call('send_message', { to: 'human', body: 'which?', wait_for_reply: true });
+  if (prompt.includes('ASKHUMAN')) { // asks the human and waits; a taker of the re-offered task (#478) goes on instead
+    if (prompt.includes('left by') && prompt.includes('waits for the human')) return void await call('finish_task', { status: 'done', summary: 'went on without the answer' });
+    return void await call('send_message', { to: 'human', body: 'which?', wait_for_reply: true });
+  }
   if (prompt.includes('ASK')) return void await call('send_message', { to: 'reviewer', body: 'tabs or spaces?', wait_for_reply: true });
   if (prompt.includes('REVIEW-TO-LEAD')) {
     const sawCommit = prompt.includes('abc1234');

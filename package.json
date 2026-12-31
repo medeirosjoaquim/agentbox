@@ -14,11 +14,12 @@
     "cli": "node hub/cli.ts",
     "typecheck": "tsc --noEmit",
     "gate:isolation": "node scripts/gate-isolation.ts",
-    "test": "node --test test/codex-live.test.ts test/compare-runs.test.ts test/hub-llm.test.ts test/hub-mail.test.ts test/hub-rooms.test.ts test/metrics.test.ts test/traces.test.ts test/live-harness.test.ts test/hub-fleet.test.ts test/hub-repo.test.ts test/hub-notes.test.ts test/hub-profiles.test.ts test/hub-eval.test.ts test/hub-board.test.ts test/hub-cli.test.ts test/hub-bots.test.ts test/hub-runs.test.ts test/hub-swarm.test.ts test/hub-time.test.ts test/hub-teams.test.ts test/sweep-worktree.test.ts test/hub-core.test.ts test/hub-scratch.test.ts",
+    "test": "node --test test/codex-live.test.ts test/compare-runs.test.ts test/hub-llm.test.ts test/hub-mail.test.ts test/hub-rooms.test.ts test/metrics.test.ts test/traces.test.ts test/live-harness.test.ts test/hub-fleet.test.ts test/hub-repo.test.ts test/hub-notes.test.ts test/hub-profiles.test.ts test/hub-eval.test.ts test/hub-board.test.ts test/hub-cli.test.ts test/hub-bots.test.ts test/hub-runs.test.ts test/hub-swarm.test.ts test/hub-time.test.ts test/hub-teams.test.ts test/sweep-worktree.test.ts test/hub-core.test.ts test/hub-scratch.test.ts test/clean-tmp-cwd.test.ts",
     "test:claude-live": "node test/claude-live.ts",
     "test:kimi-live": "node test/kimi-live.ts",
     "compare:runs": "node scripts/compare-runs.ts",
     "eval": "node eval/cli.ts",
+    "eval:real": "node eval/real-cli.ts",
     "compare": "node scripts/compare-runs.ts",
     "test:codex-live": "node test/codex-live.ts",
     "test:cross-provider-live": "node test/cross-provider-live.ts",
@@ -32,6 +33,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261229.1",
     "@types/node": "^22.20.8",
     "typescript": "^7.1.2"
   }

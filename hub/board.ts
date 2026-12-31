@@ -4,6 +4,7 @@
 // and says so), the agent tool and the human's MCP client show the same text.
 import type { Store, Task, WorkerState } from './store.ts';
 import { describeCoordination } from './coordination.ts';
+import { prLabel } from './store.ts';
 
 export type BoardOptions = {
   /** A claim older than this, with the task still open, is stalled. The hub's turnTimeoutMs. */
@@ -18,6 +19,8 @@ export type BoardOptions = {
   communication?: { agents: { name: string; mode: string }[]; runs: { id: number; goal: string; topology: string }[] };
   /** #398: when given, a human wait the scheduler nudged is listed as stalled, whatever the claim limit (the nudge event, read from the log, is what counts). */
   humanNudgeMs?: number;
+  /** #481: the one-line diff summary of each finished task (files, +/−), from the mirror. Omitted: no diff shown. */
+  diffs?: Map<number, string>;
 };
 /** How a delivery mode is named on the board: the task's coordination block wins over the profile; none means mail as before. */
 export const DELIVERY_TEXT: Record<string, string> = { midturn: 'midturn', turn_boundary: 'turn_boundary', pull: 'pull' };
@@ -92,7 +95,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       if (nudged) stalled.push(`#${t.id} "${t.title}" (${t.role}): ${t.owner} has waited ${age(t.waiting_since!, now)} for the human's answer (nudged). Reply: npm run cli -- send ${t.owner} --reply ${t.waiting_for} <text>`);
       else if (slow || (t.status === 'waiting' && t.waiting_since !== null && now - t.waiting_since > opts.stalledMs)) {
         stalled.push(`#${t.id} "${t.title}" (${t.role}): ${t.owner} has held it for ${age(at, now)}${waits}, past the limit of ${age(opts.stalledMs, 0)}. Ask ${t.owner}, or cancel and requeue.`);
-      } else claimed.push(`#${t.id} "${t.title}" (${t.role})${t.coordination ? ` [${describeCoordination(t.coordination)}]` : ''}: ${t.owner}, ${t.status}${since}${waits}`);
+      } else claimed.push(`#${t.id} "${t.title}" (${t.role})${t.coordination ? ` [${describeCoordination(t.coordination)}]` : ''}: ${t.owner}, ${t.status}${since}${waits}${t.needs ? `; needs: ${t.needs}` : ''}`);
       continue;
     }
     if (depsNotDone.length) {
@@ -101,11 +104,24 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       stalled.push(`#${t.id} "${t.title}" (${t.role}) is pinned to ${t.assignee}, which is gone. Cancel it and queue it for the role.`);
     } else if (roleMissing) {
       stalled.push(`#${t.id} "${t.title}" (${t.role}): no agent has the role. Spawn one.`);
-    } else unowned.push(`#${t.id} "${t.title}" (${t.role})${t.coordination ? ` [${describeCoordination(t.coordination)}]` : ''}${t.assignee ? `, for ${t.assignee}` : ''}: ready to claim`);
+    } else unowned.push(`#${t.id} "${t.title}" (${t.role})${t.coordination ? ` [${describeCoordination(t.coordination)}]` : ''}${t.assignee ? `, for ${t.assignee}` : ''}${t.needs ? `; needs: ${t.needs}` : ''}: ready to claim`);
   }
   const findings = store.activeFindings();
   const notes = store.noteTitles(opts.notes);
   const decisions = store.decisions();
+  // #481: the three most recent finished tasks, each with title, agent, outcome, PR link, diff summary and link to the task.
+  const taskById = new Map(store.tasks().map((t) => [t.id, t]));
+  const lastResults = store.lastOutcomes(3).map((o) => {
+    const t = taskById.get(o.task_id);
+    const pr = store.prOf(o.task_id);
+    const diff = opts.diffs?.get(o.task_id);
+    return {
+      id: o.task_id, title: t?.title ?? `task ${o.task_id}`,
+      agent: t?.owner ?? t?.created_by ?? '?', outcome: o.outcome ?? 'done',
+      pr: pr?.url ? prLabel(pr.url) : pr?.branch ? `branch ${pr.branch}` : null,
+      diff: diff ?? null,
+    };
+  });
   // Who is woken by events (#314) and who reads on their next turn.
   const subs = store.eventSubs();
   const named = [...new Set([...workers.map((w) => w.name), ...subs.keys()])].sort();
@@ -128,9 +144,10 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       section('UNOWNED', unowned),
       section('OFFERS AND HELP', [
         ...store.offers().map((o) => `#${o.task_id}: offer by ${o.agent}${o.capability ? ` (${o.capability})` : ''}${o.note ? `: ${o.note}` : ''}`),
-        ...store.helpRequests().filter((h) => h.taken_by === null).map((h) => `#${h.task_id}: help request ${h.id} by ${h.by}: ${h.what}`),
+        ...store.helpRequests().filter((h) => h.taken_by === null && h.resolved_at === null).map((h) => `#${h.task_id}: help request ${h.id} by ${h.by}: ${h.what}`),
+      ...store.helpRequests().filter((h) => h.taken_by !== null && h.resolved_at === null).map((h) => `#${h.task_id}: help request ${h.id} by ${h.by} taken by ${h.taken_by}`),
       ]),
-      section('ROSTER', store.roster().map((r) => `${r.agent}: ${r.free ? 'free' : 'busy'}, can do ${r.can.join(', ')}${r.note ? `: ${r.note}` : ''}`)),
+      section('ROSTER', store.roster().map((r) => `${r.agent}: ${r.free ? 'free' : 'busy'}, can do ${r.can.join(', ')}${r.helped ? `, helped ${r.helped}` : ''}${r.note ? `: ${r.note}` : ''}`)),
       section('TEAMS', store.teams().filter((t) => t.state !== 'dissolved').map((t) => {
         const members = store.teamMembers(t.id).map((m) => `${m.agent} (${m.role})`).join(', ') || 'none';
         const teamTasks = open.filter((task) => task.owner === t.name);
@@ -143,6 +160,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       section('FINDINGS', findings.map((f) => `#${f.id} by ${f.author}${f.task_id ? ` (task ${f.task_id})` : ''}: ${f.topic}`)),
       section('NOTES', notes.map((n) => `#${n.id} by ${n.author}: ${n.title}`)),
       section('DECISIONS', decisions.map((d) => `${when(d.at)} ${d.by}: ${d.text}`)),
+      section('LAST RESULTS', lastResults.map((r) => `#${r.id} "${r.title}": ${r.agent}, ${r.outcome}${r.pr ? `, ${r.pr}` : ''}${r.diff ? ` — ${r.diff}` : ''}. Full diff: task ${r.id}.`)),
       ...(opts.communication ? [section('COMMUNICATION', [
         ...opts.communication.agents.map((a) => `${a.name}: delivery ${a.mode}`),
         ...opts.communication.runs.map((r) => `run ${r.id} "${r.goal}": topology ${r.topology}`),
