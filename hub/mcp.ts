@@ -14,6 +14,8 @@ import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
 import { exportRun } from './export.ts';
 import { boardFrom, boardText } from './board.ts';
+import { inspect, inspectText } from './inspect.ts';
+import { replayRun, replayText } from './replay.ts';
 import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
 import { heartbeatControlLine, heartbeatStatus } from './scheduler.ts';
 import { Store } from './store.ts';
@@ -186,6 +188,18 @@ mcp.registerTool('runs', { description: 'Every run of a goal: its current step, 
 
 mcp.registerTool('board', { description: 'One read of where everything is, from the database: open tasks as UNOWNED, CLAIMED and STALLED (with the reason), then active findings, the newest note titles and the decisions. '
     + 'The hub is not asked for agent states, so only a role nobody has counts as missing.' }, () => attempt(() => boardText(boardFrom(store, config()))));
+
+mcp.registerTool('inspect', { description: 'What happened after a sequence number of the append-only event log, oldest first, with the cursor for the next call: '
+    + 'two calls with that cursor return disjoint, complete ranges. wait_idle first lets the running hub finish its turns. The hub need not be running.',
+  inputSchema: { after_seq: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(1000).default(200), wait_idle: z.boolean().default(false) },
+}, ({ after_seq, limit, wait_idle }) => attempt(async () => {
+  const { events, next } = await inspect(config(), store, { afterSeq: after_seq, limit, waitIdle: wait_idle });
+  return { next, text: inspectText({ events, next }) };
+}));
+
+mcp.registerTool('replay', { description: 'The board as it was at a sequence number of a run: who owned what and what was open, folded from the event log. No agent runs.',
+  inputSchema: { run: z.string(), to_seq: z.number().int().min(1) },
+}, ({ run, to_seq }) => attempt(() => replayText(replayRun(store, run, to_seq))));
 
 mcp.registerTool('export_run', { description: 'A run as a redacted document to share: steps, tasks, a timeline, message counts and sizes, and turn time per agent and harness. '
     + 'No message bodies, specs, summaries or answers; the goal and titles are kept as one scrubbed line; usage and cost are marked unknown.',

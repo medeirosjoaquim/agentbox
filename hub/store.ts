@@ -47,6 +47,8 @@ export const ACTIVITY = { progress: 200, writeMs: 1000 };
 
 /** A timeline event. `summary` is the hub's own few words, never an agent's text. */
 export type TimelineEvent = { id: number; run: string; agent: string | null; kind: string; at: number; summary: string };
+/** One line of the append-only `event_log`. */
+export type LogEvent = { seq: number; run: string | null; at: number; kind: string; agent: string | null; task_id: number | null; summary: string };
 export type HubRun = { id: string; started_at: number; stopped_at: number | null };
 /** Bounds a timeline summary. */
 export const EVENT_SUMMARY = 200;
@@ -144,13 +146,21 @@ export class Store {
   }
   get currentRun() { return this.runId; }
   /**
-   * Record what happened, in this run. Nothing is recorded outside a run. `summary` is one bounded line; the
-   * caller keeps message bodies, prompts and secrets out of it.
+   * Append what happened to the log, in the current hub run or outside any. `summary` is one bounded line; the
+   * caller keeps message bodies, prompts and secrets out of it. Returns the sequence number, the cursor of `inspect`.
    */
-  event(kind: string, agent: string | null, summary: string) {
-    if (!this.runId) return;
-    this.run('INSERT INTO timeline (run, agent, kind, at, summary) VALUES (?, ?, ?, ?, ?)', this.runId, agent, kind, Date.now(), oneLine(summary).slice(0, EVENT_SUMMARY));
+  event(kind: string, agent: string | null, summary: string, taskId: number | null = null): number {
+    return Number(this.run('INSERT INTO event_log (run, at, kind, agent, task_id, summary) VALUES (?, ?, ?, ?, ?, ?)',
+      this.runId, Date.now(), kind, agent, taskId, oneLine(summary).slice(0, EVENT_SUMMARY)).lastInsertRowid);
   }
+  /** The newest sequence number: what `inspect --after-seq` starts from to see only what comes next. */
+  lastSeq(): number { return this.get<{ seq: number }>('SELECT coalesce(max(seq), 0) seq FROM event_log')!.seq; }
+  /** Everything after `seq`, oldest first, at most `limit`; `run` keeps one run only. */
+  eventsAfter(seq: number, limit = 200, run?: string): LogEvent[] {
+    return this.all<LogEvent>(`SELECT * FROM event_log WHERE seq > ?${run ? ' AND run = ?' : ''} ORDER BY seq LIMIT ?`, seq, ...(run ? [run] : []), limit);
+  }
+  /** Everything of `run` up to `seq`, oldest first: what `replay` folds. */
+  eventsUpTo(run: string, seq: number): LogEvent[] { return this.all<LogEvent>('SELECT * FROM event_log WHERE run = ? AND seq <= ? ORDER BY seq', run, seq); }
   /** The events of `run`, or the newest run, in order. */
   /** The timeline of `run`, or the newest hub run, in order. */
   timeline(run?: string): TimelineEvent[] {
@@ -403,6 +413,7 @@ export class Store {
         if (d === id || !this.task(d)) throw new Error(`Unknown dependency: task ${d}`);
         this.run('INSERT INTO task_deps VALUES (?, ?)', id, d);
       }
+      this.event('task', null, `task ${id} "${t.title}" (${t.role}) queued by ${t.createdBy}${t.dependsOn?.length ? `, after ${t.dependsOn.join(', ')}` : ''}`, id);
       return id;
     });
   }
@@ -494,7 +505,7 @@ export class Store {
           AND (? OR t.reoffered_from IS NULL OR t.reoffered_from <> ?)
         ORDER BY t.id LIMIT 1)
       RETURNING *`, agent, agent, Date.now(), role, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? []), filter.byLead ? 1 : 0, agent);
-    if (task) this.event('dispatch', agent, `task ${task.id} (${role})${task.claimed_by === agent ? ' claimed' : ''}`);
+    if (task) this.event(task.claimed_by === agent ? 'claim' : 'dispatch', agent, `task ${task.id} (${role})${task.claimed_by === agent ? ' claimed' : ' resumed'}`, task.id);
     return task && this.withCoordination(task as unknown as Omit<Task, 'coordination'> & { coordination: string | null });
   }
   /** Tasks an agent with `role` could claim now, newest last: open, dependencies done, nobody's claim. */
@@ -587,7 +598,7 @@ export class Store {
       this.run("UPDATE tasks SET status = ?, summary = ?, commit_sha = ?, claimed_by = NULL, claimed_at = NULL WHERE id = ?", status, summary, commit, id);
       this.run('INSERT OR REPLACE INTO task_outcomes VALUES (?, ?, ?)', id, outcome, Date.now());
       this.event('result', this.get<{ owner: string | null }>('SELECT owner FROM tasks WHERE id = ?', id)?.owner ?? null,
-        `task ${id} ${status}${outcome !== status ? ` (${outcome})` : ''}${commit ? ` commit ${commit.slice(0, 7)}` : ''}`);
+        `task ${id} ${status}${outcome !== status ? ` (${outcome})` : ''}${commit ? ` commit ${commit.slice(0, 7)}` : ''}`, id);
       if (event) this.run('INSERT INTO events (body, task_id, also_human) VALUES (?, ?, ?)', event.body, id, event.alsoHuman ? 1 : 0);
       this.run('DELETE FROM uncommitted_refused WHERE task_id = ?', id);
     });
@@ -614,7 +625,10 @@ export class Store {
     this.run("UPDATE tasks SET status = 'waiting', waiting_on = ?, waiting_for = NULL, waiting_since = ?, commit_sha = ? WHERE id = ?", `review ${reviewId}`, Date.now(), commit, id);
   }
   /** The branch a PR was asked for, before gh is called: a retry looks for that PR first. */
-  recordPrAttempt(id: number, branch: string) { this.run('INSERT OR REPLACE INTO pr_attempts VALUES (?, ?, unixepoch())', id, branch); }
+  recordPrAttempt(id: number, branch: string) {
+    this.run('INSERT OR REPLACE INTO pr_attempts VALUES (?, ?, unixepoch())', id, branch);
+    this.event('merge', null, `task ${id}: pull request attempt on ${branch}`, id);
+  }
   prAttempt(id: number) { return this.get<{ branch: string }>('SELECT branch FROM pr_attempts WHERE task_id = ?', id)?.branch ?? null; }
   /** Turns already spent stay counted; only the outcome is cleared. */
   retry(id: number) {
@@ -915,7 +929,7 @@ export class Store {
    * A message from the human to an agent ends a reply loop that was stopped between them. */
   send(m: { from: string; to: string; body: string; taskId: number | null; replyTo?: number | null; urgent?: boolean }): number {
     // Who wrote to whom is the timeline's business; what was written is not.
-    this.event('delivery', m.from, `to ${m.to}${m.taskId ? ` about task ${m.taskId}` : ''}${m.replyTo ? ` (reply ${m.replyTo})` : ''}`);
+    this.event('delivery', m.from, `to ${m.to}${m.urgent ? ' (urgent)' : ''}${m.taskId ? ` about task ${m.taskId}` : ''}${m.replyTo ? ` (reply ${m.replyTo})` : ''}`, m.taskId);
     if (m.from === 'human') this.run('DELETE FROM reply_stops WHERE a = ? OR b = ?', m.to, m.to);
     return Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to, urgent, sent_ms) VALUES (?, ?, ?, ?, ?, ?, ?)',
       m.from, m.to, m.taskId, m.body, m.replyTo ?? null, m.urgent ? 1 : 0, m.urgent ? Date.now() : null).lastInsertRowid);

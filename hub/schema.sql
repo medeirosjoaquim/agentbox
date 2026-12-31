@@ -225,17 +225,22 @@ CREATE TABLE IF NOT EXISTS hub_runs (
   stopped_at INTEGER -- ms, null while the hub runs or after a crash
 );
 
--- What happened, in order: dispatch, waits, delivery, retries, decisions, results and turns. Never a message body,
--- a prompt or anything secret: `summary` is a few words by the hub itself, with names and task ids.
-CREATE TABLE IF NOT EXISTS timeline (
-  id INTEGER PRIMARY KEY,
-  run TEXT NOT NULL REFERENCES hub_runs(id),
-  agent TEXT, -- null for the hub itself
-  kind TEXT NOT NULL,
+-- What happened, in order, append-only: tasks made, claimed, ended; mail; turns; merges; decisions. Never a message
+-- body, a prompt or anything secret: `summary` is a few words by the hub itself, with names and task ids.
+-- `seq` is the cursor of `inspect --after-seq`: nothing is updated or deleted, so two reads with it never overlap.
+CREATE TABLE IF NOT EXISTS event_log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  run TEXT REFERENCES hub_runs(id), -- null: outside a hub run, as when the CLI queues a task
   at INTEGER NOT NULL, -- ms
+  kind TEXT NOT NULL,
+  agent TEXT, -- null for the hub itself
+  task_id INTEGER REFERENCES tasks(id),
   summary TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS timeline_run ON timeline(run, id);
+-- The timeline of the newest design is the log, read per run. (An older database has a `timeline` table: delete hub.db*.)
+DROP TABLE IF EXISTS timeline;
+CREATE VIEW timeline AS SELECT seq AS id, run, agent, kind, at, summary FROM event_log;
+CREATE INDEX IF NOT EXISTS event_log_run ON event_log (run, seq);
 
 CREATE TABLE IF NOT EXISTS turns (
   id INTEGER PRIMARY KEY,
