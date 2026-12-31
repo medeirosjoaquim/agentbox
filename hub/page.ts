@@ -33,16 +33,17 @@ export function humanPage(deps: HubDeps, boardOpts?: Partial<BoardOptions>, now 
 
   // 1. Waiting on you: every task that waits for the human's answer.
   const waiting: Row[] = [];
-  for (const t of tasks.filter((t) => t.status === 'waiting' && t.waiting_on === 'human')) {
+  const asked = tasks.filter((t) => t.status === 'waiting' && t.waiting_on === 'human').sort((a, b) => (a.waiting_since ?? 0) - (b.waiting_since ?? 0)); // the oldest question first
+  for (const t of asked) {
     const q = t.waiting_for !== null ? store.message(t.waiting_for) : null;
     const question = q ? oneLine(q.body).slice(0, 160) : '(no question recorded)';
     const reply = `${CLI} send ${t.owner} --reply ${t.waiting_for} <text>`;
     waiting.push({
-      text: `${t.owner}: task ${t.id} "${t.title}" waits ${age(t.waiting_since, now)} for your answer to: ${question}`,
+      text: `${t.owner}: task ${t.id} "${t.title}" waits ${age(t.waiting_since, now)} for your answer to: ${question}`
+        + (cfg.humanNudgeMs !== undefined && t.waiting_since !== null && now - t.waiting_since > cfg.humanNudgeMs ? ' (nudged; the board lists it under STALLED)' : ''),
       action: { tool: 'send_message', label: 'Reply', args: { to: t.owner, reply_to: t.waiting_for, body: '' }, command: reply },
     });
   }
-  waiting.sort((a, b) => a.text.localeCompare(b.text));
 
   // 2. Stuck or over quota: suspect agents, paused ones, stalled claims.
   const stuck: Row[] = [];
@@ -86,7 +87,7 @@ export function humanPage(deps: HubDeps, boardOpts?: Partial<BoardOptions>, now 
     return { name: p.name, turns: own.reduce((n, m) => n + m.turns, 0), ms: own.reduce((n, m) => n + (m.active_ms ?? 0), 0) };
   });
   const inflight: Row[] = [
-    ...claimed.slice(0, 6).map((t): Row => ({ text: `task ${t.id} "${t.title}": ${t.owner}, ${t.status}${t.status === 'waiting' ? ` for ${t.waiting_on}` : ''}`,
+    ...claimed.sort((a, b) => (a.claimed_at ?? 0) - (b.claimed_at ?? 0)).map((t): Row => ({ text: `task ${t.id} "${t.title}": ${t.owner}, ${t.status}${t.status === 'waiting' ? ` for ${t.waiting_on}` : ''}`,
       action: { tool: 'cancel_task', label: 'Cancel', args: { id: t.id, reason: 'cancelled from the page' }, command: `${CLI} cancel ${t.id} 'cancelled from the page'` } })),
     ...results,
     { text: `Spend: ${spend.map((s) => `${s.name} ${s.turns} turns, ${age(now - s.ms, now)}`).join('; ')}`, action: null },
@@ -95,7 +96,9 @@ export function humanPage(deps: HubDeps, boardOpts?: Partial<BoardOptions>, now 
     `Run ${run?.id ?? 'not started'}${run?.stopped_at ? ' (stopped)' : ''}, ${run ? age(run.started_at, now) : '0s'}${budget ? `, ${budget.turns_used}${budget.turns_limit !== null ? `/${budget.turns_limit}` : ''} turns` : ''}`
       + `${budget?.paused_reason ? `, paused: ${budget.paused_reason}. Go on: ${CLI} budget resume` : ''}. Goal runs open: ${store.openRuns().length}.`,
     `Tasks: ${b.counts.open} open (${b.counts.unowned} unowned, ${b.counts.claimed} claimed, ${b.counts.stalled} stalled).`,
+    `Goal: ${store.openRuns().map((r) => `${r.id}: ${r.goal}`).join('; ') || 'no goal run open'}.`,
   ];
+  // The count is what the text lists too: the claimed tasks (every one; the text shows the first few and says how many more).
   return { header, counts: { waiting: waiting.length, stuck: stuck.length, inflight: claimed.length }, waiting, stuck, inflight };
 }
 

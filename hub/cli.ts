@@ -195,6 +195,9 @@ if (cmd === undefined) {
 }
 
 switch (cmd) {
+  case 'help':
+    console.log(USAGE);
+    break;
   case 'chat': {
     if (!lead) die('Set "orchestrator" in the config first');
     console.log(`Talking to ${lead}. The hub must be running. Ctrl+C to leave.`);
