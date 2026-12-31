@@ -443,6 +443,11 @@ configuration. Real harnesses need the image and stored keys of a real hub; `--s
 (`eval/solver.ts`) on the stand-in msb instead, which checks the harness and nothing about a model. The normal suite has a
 smoke test of the harness with one task and one repetition.
 
+The communication metrics of epic #370 are in `eval/metrics.ts`: from a run's event log alone, time to first claim, idle
+fraction, lead turns per completed task, messages per task by kind, stalls, wasted work and rework rate, combined into a
+`communication` score (0 to 100) with the weights in `eval/rubric.md`. Every run's `run-N.communication.json` holds them
+and the summary table shows the score; `npm run eval -- --run <run-N.events.json>` scores a recorded run.
+
 ## Event sources
 
 The hub itself polls GitHub and turns a change into an event; no agent polls. `npm run cli -- monitor add github-release OWNER/REPO [--tag-pattern v.*]`

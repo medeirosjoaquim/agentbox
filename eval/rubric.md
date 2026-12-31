@@ -22,3 +22,24 @@ configuration, and the success count over tasks. Nothing here grades the quality
 stricter `check.sh` to a task rather than a score.
 
 The scripted solver (`eval/solver.ts`) solves the tasks by name on the stand-in msb; it checks the harness, not a model.
+
+## Communication metrics (#371, epic #370)
+
+`eval/metrics.ts` computes these from the event log alone (`run-N.events.json`, or `Store.eventsAfter(0)`), so a run can be
+scored long after its database is gone: `npm run eval -- --run eval/results/<stamp>/<config>/run-1.events.json` prints the
+table and writes `run-1.metrics.json` next to the log; the harness writes it for every run and puts the score in the summary.
+
+| Metric | Definition |
+|---|---|
+| time to first claim | per task, from its `queued by` event to its first claim or dispatch; median and p90 over the tasks claimed at all |
+| idle fraction | per agent (only who takes turns): the share of its life, from its first to its last event, that is neither a turn (turn started to turn ended or failed) nor pending input (a delivery to it until its next turn starts); the mean and the max over agents |
+| lead turns per completed task | the lead is the agent named, or the one that never took a task and turned the most; its turns started over completed tasks |
+| messages per completed task | delivery events by what they are: to the lead (assignment), from an agent to the lead or the human about a task (report), a reply to a report (verdict), from the hub to an agent (nudge), from anyone to the human with no task or from the hub (escalation), the rest (other) |
+| stalls | tasks whose unowned time (queued to claimed) overlaps an agent's idle time by more than five seconds; reports that got a verdict after a wait (an agent waiting on a verdict); tasks unowned while the lead itself was idle |
+| wasted work | tasks claimed by two agents; tasks retried (still open after a turn, or requeued) |
+| rework rate | completed tasks that needed a retry, over completed tasks |
+
+The **communication score** is 100 minus the weighted parts, each scaled 0 to 1 by a bound and clamped at that bound:
+time to first claim (a minute) 0.15, idle fraction 0.10, lead turns per task (two) 0.25, messages per task (ten) 0.15,
+stalls (every task once) 0.20, wasted work (every task once) 0.10, rework rate 0.05. The weights and bounds are
+`SCORE` in `eval/metrics.ts`. A one-second hand-off is not a stall; the threshold is five seconds.
