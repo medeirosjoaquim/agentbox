@@ -10,7 +10,11 @@
     "cli": "node hub/cli.ts",
     "typecheck": "tsc --noEmit",
     "gate:isolation": "node scripts/gate-isolation.ts",
+<<<<<<< HEAD
+    "test": "node --test test/codex-live.test.ts test/compare-runs.test.ts test/hub.test.ts test/hub-mail.test.ts test/hub-rooms.test.ts test/hub-fleet.test.ts test/hub-repo.test.ts test/metrics.test.ts test/live-harness.test.ts test/vm-lifecycle.test.ts",
+=======
     "test": "node --test test/codex-live.test.ts test/compare-runs.test.ts test/hub.test.ts test/hub-mail.test.ts test/hub-rooms.test.ts test/metrics.test.ts test/traces.test.ts test/live-harness.test.ts test/vm-lifecycle.test.ts",
+>>>>>>> origin/dev
     "test:claude-live": "node test/claude-live.ts",
     "test:kimi-live": "node test/kimi-live.ts",
     "compare:runs": "node scripts/compare-runs.ts",
