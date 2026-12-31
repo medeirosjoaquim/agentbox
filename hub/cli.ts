@@ -14,6 +14,8 @@ import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
 import { boardFrom, boardText } from './board.ts';
 import { NOT_RUNNING, operator, type OperatorCommand } from './operator.ts';
+import { inspect, inspectText } from './inspect.ts';
+import { replayRun, replayText } from './replay.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
 import { exportRunJson } from './export.ts';
@@ -62,6 +64,8 @@ const USAGE = `usage:
   profiles                              the profiles an agent can be given: id, name, mission
 
   timeline [run]                        what happened, in order: the newest run, or one by its id
+  inspect [--after-seq n] [--limit k] [--wait-idle]   the append-only event log after a sequence number; next: is the cursor
+  replay <run> --to-seq <n>              the board as it was at a sequence number
   heartbeat <agent> disable             no scheduled heartbeat turns for the agent
   heartbeat <agent> enable              scheduled heartbeat turns again
   heartbeat <agent> pause <minutes>     none until then; it resumes on its own
@@ -445,6 +449,24 @@ switch (cmd) {
     const shown = run!;
     console.log(`run ${shown.id}: ${clock(shown.started_at)}${shown.stopped_at ? ` to ${clock(shown.stopped_at)}` : ' (still open, or the hub crashed)'}`);
     for (const { at, agent, kind, summary } of store.timeline(shown.id)) console.log(`${clock(at)}  ${(agent ?? 'hub').padEnd(20)} ${kind.padEnd(9)} ${printable(summary)}`);
+    break;
+  }
+  case 'inspect': {
+    const flag = (name: string) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
+    const afterSeq = flag('--after-seq');
+    if (afterSeq !== undefined && !/^\d+$/.test(afterSeq ?? '')) die('--after-seq takes a sequence number');
+    const limit = flag('--limit');
+    if (limit !== undefined && !/^\d+$/.test(limit ?? '')) die('--limit takes a number');
+    const { events, next } = await inspect(cfg, store, { afterSeq: afterSeq === undefined ? undefined : Number(afterSeq), limit: limit === undefined ? undefined : Number(limit), waitIdle: args.includes('--wait-idle') });
+    console.log(inspectText({ events, next }));
+    break;
+  }
+  case 'replay': {
+    const runArg = args[0], to = args.indexOf('--to-seq');
+    if (!runArg || to < 0 || !/^\d+$/.test(args[to + 1] ?? '')) die(USAGE);
+    const runs = store.hubRuns();
+    const run = runs.find((r) => r.id === runArg || r.id.startsWith(runArg))?.id ?? runArg;
+    console.log(replayText(replayRun(store, run, Number(args[to + 1]))));
     break;
   }
   case 'profiles':

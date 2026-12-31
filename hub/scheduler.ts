@@ -202,7 +202,7 @@ export class Scheduler {
   cancel(taskId: number, reason: string): Promise<void> {
     const task = this.store.task(taskId);
     if (!task || task.status === 'done' || task.status === 'failed') throw new Error(`Task ${taskId} is not open.`);
-    this.store.event('decision', task.owner, `task ${taskId} cancelled: ${reason}`);
+    this.store.event('decision', task.owner, `task ${taskId} cancelled: ${reason}`, taskId);
     this.store.finish(taskId, 'failed', `Cancelled: ${reason}`, null, 'cancelled');
     const w = this.workers.find((x) => x.cfg.name === task.owner);
     if (!w) return Promise.resolve();
@@ -986,7 +986,7 @@ export class Scheduler {
   private async turn(w: Worker, job: Job) {
     if (job.task) w.lastTask = job.task.id;
     w.turnId = job.turn ?? this.store.recordTurn(w.cfg.name);
-    this.store.event('turn', w.cfg.name, `turn started: ${job.task ? `task ${job.task.id}` : job.mail ? 'new messages' : 'no task'}`);
+    this.store.event('turn', w.cfg.name, `turn started: ${job.task ? `task ${job.task.id}` : job.mail ? 'new messages' : 'no task'}`, job.task?.id ?? null);
     const { acp, started } = await this.connect(w, job.task);
     w.output = '';
     let gap = false;
@@ -1082,7 +1082,7 @@ export class Scheduler {
 
   private giveUp(w: Worker, task: Task, why: string) {
     this.log(w, `task ${task.id} failed: ${why}`);
-    this.store.event('decision', w.cfg.name, `task ${task.id} given up: ${why}`);
+    this.store.event('decision', w.cfg.name, `task ${task.id} given up: ${why}`, task.id);
     this.store.finish(task.id, 'failed', why, null, 'gave_up');
     notify(this.cfg, this.store, `Task ${task.id} "${task.title}" failed: ${why}`, task.id);
     this.store.endRequest(w.cfg.name);

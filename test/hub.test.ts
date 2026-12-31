@@ -29,6 +29,7 @@ import { deliverEvents } from '../hub/notify.ts';
 import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
 import { board, boardFrom, boardText, leadLine } from '../hub/board.ts';
+import { replayRun, replayText } from '../hub/replay.ts';
 import { costOf, Meter } from '../hub/metering.ts';
 import { parseCoordination } from '../hub/coordination.ts';
 import { exportRun, scrub } from '../hub/export.ts';
@@ -4438,6 +4439,76 @@ test('reading unrelated messages cannot make the scheduler retry or give up the 
   assert.equal(store.turnsLastHour('coder'), 4); // the question, then one turn per delivery
 });
 
+test('the event log is append-only with a cursor: two inspect calls with it return disjoint, complete ranges', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'log-'));
+  const store = new Store(join(dir, 'hub.db'));
+  const run = store.startHubRun();
+  const a = store.createTask({ title: 'fix', spec: 'x', role: 'coder', createdBy: 'human' });
+  store.claim('coder', 'coder');
+  store.startTaskTurn(a, 'coder', 'fake');
+  store.finish(a, 'done', 'ok', 'abc1234');
+  store.recordPrAttempt(a, 'task/1');
+  const all = store.eventsAfter(0, 1000, run);
+  assert.deepEqual(all.map((e) => e.kind), ['task', 'claim', 'result', 'merge']);
+  assert.deepEqual(all.map((e) => e.task_id), [a, a, a, a]);
+  assert.deepEqual(all.map((e) => e.seq), [...all.keys()].map((n) => n + 1)); // one sequence, gaps nowhere
+  // Pages with the cursor: what the first page ends at is where the next begins, after it.
+  const page1 = store.eventsAfter(0, 2), cursor = page1.at(-1)!.seq, page2 = store.eventsAfter(cursor, 2);
+  assert.deepEqual(page1.map((e) => e.seq), [1, 2]);
+  assert.deepEqual(page2.map((e) => e.seq), [3, 4]);
+  assert.deepEqual([...page1, ...page2].map((e) => e.seq), all.map((e) => e.seq));
+  assert.deepEqual(store.eventsAfter(store.lastSeq()), []); // nothing new
+  // The timeline of the run is a view of the log.
+  assert.deepEqual(store.timeline(run).map((e) => e.summary), all.map((e) => e.summary));
+  // Outside a run (the CLI queuing a task) the log still grows; the run timeline does not show it.
+  store.endHubRun();
+  store.createTask({ title: 'later', spec: 'x', role: 'coder', createdBy: 'human' });
+  assert.equal(store.lastSeq(), 5);
+  assert.equal(store.timeline(run).length, 4);
+  assert.equal(store.eventsAfter(0).length, 5);
+  // Replay: just before the task ended it was claimed; at the result it is done.
+  const resultSeq = all.find((e) => e.kind === 'result')!.seq;
+  const before = replayRun(store, run, resultSeq - 1), after = replayRun(store, run, resultSeq);
+  assert.deepEqual(before.tasks.map((t) => [t.id, t.owner, t.status]), [[a, 'coder', 'open']]);
+  assert.match(replayText(before), /1 task, 1 open \(1 claimed, 0 unowned\), 0 done, 0 failed\./);
+  assert.match(replayText(before), /#1 "fix" \(coder\): CLAIMED by coder/);
+  assert.deepEqual(after.tasks.map((t) => [t.id, t.owner, t.status]), [[a, 'coder', 'done']]);
+  assert.match(replayText(after), /#1 "fix" \(coder\): done by coder at seq 3/);
+  // The CLI and the human's MCP client read the same log.
+  store.close();
+  const file = join(dir, 'c.json');
+  writeFileSync(file, JSON.stringify({ db: 'hub.db', agents: [agent('coder')] }));
+  const out = (args: string[]) => execFileSync(process.execPath, [CLI, ...args], { env: { ...process.env as Record<string, string>, HUB_CONFIG: file }, encoding: 'utf8' });
+  assert.match(out(['inspect']), /^\s+1  \d\d:\d\d:\d\d  hub\s+task\s+task 1 "fix" \(coder\) queued by human\n/);
+  assert.match(out(['inspect']).trim().split('\n').at(-1)!, /^next: 5$/);
+  assert.match(out(['inspect', '--after-seq', '4', '--limit', '10']), /^\s+5  .*task      task 2 "later"/);
+  assert.match(out(['inspect', '--after-seq', '5']), /^Nothing new\. next: 5\n?$/);
+  assert.match(out(['replay', run.slice(0, 16), '--to-seq', String(resultSeq - 1)]), /CLAIMED by coder/);
+  const human = await humanClient(file);
+  const first = await human.call('inspect', { after_seq: 0, limit: 3 });
+  assert.equal(first.error, false);
+  const parsed = JSON.parse(first.text) as { next: number; text: string };
+  assert.equal(parsed.next, 3);
+  assert.match(first.text, /"next": 3,/);
+  const second = await human.call('inspect', { after_seq: 3 });
+  assert.equal((JSON.parse(second.text) as { next: number }).next, 5);
+  assert.match((await human.call('replay', { run, to_seq: resultSeq })).text, /done by coder at seq 3/);
+  await human.close();
+});
+
+test('inspect --wait-idle returns once the fleet has nothing in hand, with everything up to then', async () => {
+  const { store, cli, file } = await filedHub({ ...solo, port: port++, tickMs: 20 });
+  // A turn that takes a while: the claim is in the log, the end is not yet.
+  const a = store.createTask({ title: 'slow', spec: 'STEPS', role: 'coder', createdBy: 'human' });
+  const cursor = store.lastSeq();
+  const out = await cli('inspect', '--after-seq', String(cursor), '--wait-idle', '--limit', '1000');
+  assert.equal(out.code, 0, out.stderr);
+  assert.match(out.stdout, /turn ended\nnext: \d+\n?$/); // only once the turn was over
+  assert.ok(store.task(a)!.status === 'done' || store.task(a)!.status === 'failed');
+  // The same through the human's MCP client.
+  const human = await humanClient(file);
+  assert.match((await human.call('inspect', { after_seq: cursor, wait_idle: true })).text, /turn ended\\nnext: \d+/);
+  await human.close();
 test('the board and the activity feed are MCP Apps on the human client: same data as the text, and the feed follows a claim and a merge without a restart', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'app-'));
   const file = join(dir, 'c.json');
@@ -4560,7 +4631,8 @@ test('timeline: a scripted run is recorded in order by run and agent, with lead 
   // Dispatch, a wait, its delivery and answer, a result: coder asks reviewer, reviewer answers in a turn of its own.
   const a = store.createTask({ title: 'build', spec: 'ASK first', role: 'coder', createdBy: 'human' });
   await until(() => store.task(a)!.status === 'done');
-  assert.equal(find('dispatch', 'coder', `task ${a} (coder)`).length, 1);
+  // The first pickup of a task is a claim.
+  one('claim', 'coder', `task ${a} (coder) claimed`);
   one('wait', 'coder', `task ${a} waits for reviewer`);
   one('wait', 'coder', `task ${a} answered, resumed`);
   assert.ok(find('delivery', 'coder', 'to reviewer').length >= 1 && find('delivery', 'reviewer', 'to coder (reply').length >= 1);
@@ -4607,7 +4679,7 @@ test('timeline: a scripted run is recorded in order by run and agent, with lead 
     { env: { ...process.env, HUB_CONFIG: config }, encoding: 'utf8', input: '', timeout: 20_000 });
   const out = cli('timeline').stdout;
   assert.match(out, new RegExp(`run ${run[0]!.id}: \\d\\d:\\d\\d:\\d\\d to \\d\\d:\\d\\d:\\d\\d`));
-  for (const s of ['dispatch', 'wait', 'delivery', 'result', 'retry', 'decision', 'turn ended', 'orchestrator-fake', 'given up']) assert.ok(out.includes(s), `${s} in:\n${out}`);
+  for (const s of ['claim', 'wait', 'delivery', 'result', 'retry', 'decision', 'turn ended', 'orchestrator-fake', 'given up']) assert.ok(out.includes(s), `${s} in:\n${out}`);
   assert.ok(!out.includes('tabs or spaces?'));
   assert.ok(cli('timeline', run[0]!.id.slice(0, 7)).stdout.includes('turn started: new messages'));
   assert.equal(cli('timeline', 'nope').status, 1);
