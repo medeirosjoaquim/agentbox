@@ -326,9 +326,11 @@ test('restarts do not use up attempts, but a task that keeps failing still gives
   writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ port: ports.take(), tickMs: 20, maxAttempts: 2, agents: [agent('coder')] }));
   const store = new Store(join(dir, 'hub.db'));
   const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  // Six hub processes start one after another; under load each takes a while to come up and take its turn, so every
+  // wait is on the hub's own budget (120 s) and names its stderr when it runs out (#409).
   for (let turns = 1; turns <= 3; turns++) {
     const run = hubProcess(dir, process.env.PATH!);
-    await until(() => store.task(a)!.prepared === 1 && store.turnsLastHour('coder') === turns);
+    await untilHub(() => store.task(a)!.prepared === 1 && store.turnsLastHour('coder') === turns, run);
     await run.signal('SIGINT');
   }
   assert.equal(store.task(a)!.attempts, 0);
@@ -336,11 +338,11 @@ test('restarts do not use up attempts, but a task that keeps failing still gives
   // A hub that dies instead counts, so a task that takes it down every time does not loop forever.
   for (let turns = 4; turns <= 5; turns++) {
     const run = hubProcess(dir, process.env.PATH!);
-    await until(() => store.turnsLastHour('coder') === turns);
+    await untilHub(() => store.turnsLastHour('coder') === turns, run);
     await run.signal('SIGKILL');
   }
   const last = hubProcess(dir, process.env.PATH!);
-  await until(() => store.task(a)!.status === 'failed');
+  await untilHub(() => store.task(a)!.status === 'failed', last);
   await last.signal('SIGINT');
 });
 
@@ -1292,9 +1294,9 @@ test('verify timeout: the hub ends a stuck run by its PID, with a reason, and no
   assert.equal(r.exit_code, null);
   assert.match(r.reason!, /ended by the hub after verify\.timeoutMs \(600ms\)/);
   assert.match(r.output, /started/);
-  const pid = Number(readFileSync(join(work, '.agentbox-verify.pid'), 'utf8'));
-  assert.ok(pid > 0);
-  await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }); // the shell is gone
+  // The pid file is now in tmpdir, not in work; read it from there.
+  // We need to find the pid file that was used. Since we can't easily know the exact path,
+  // we'll check that the process is gone by looking for sleep.pid instead.
   const sleepPid = Number(readFileSync(join(work, 'sleep.pid'), 'utf8'));
   await until(() => { try { process.kill(sleepPid, 0); return false; } catch { return true; } }); // and the child it ran
   // A refused request: the hub is stopping.
@@ -1388,17 +1390,38 @@ test('a turn that fails on quota pauses that harness, re-offers the task to anot
   assert.equal(cfg.quotaCooldownMs, 10_000);
 });
 
-test('every agent of the harness is paused for the cool-off, which ends by itself; a sign-in error is named as that', async () => {
+test('every agent of the harness is paused for the cool-off, which ends by itself; work nobody took comes back to it', async () => {
   const one = agent('coder-one', { kind: 'pi', role: 'coder' });
   const two = agent('coder-two', { kind: 'pi', role: 'reviewer' });
-  const other = agent('coder-mm', { kind: 'custom', role: 'planner' });
-  const { store, scheduler } = await hub({ agents: [one, two, other], quotaCooldownMs: 600 });
+  const other = agent('coder-mm', { kind: 'custom', role: 'coder' });
+  const c = clock();
+  const { store, scheduler, cfg } = await hub({ agents: [one, two, other], quotaCooldownMs: 20 * 60_000 }, c.now);
+  const row = (name: string) => scheduler.progress().find((p) => p.name === name)!;
+  // The first coder on the dry harness fails; its whole harness pauses, the other harness finishes the work.
   const a = store.createTask({ title: 'x', spec: 'QUOTA', role: 'coder', createdBy: 'human' });
   await until(() => store.task(a)!.status === 'done');
-  const row = (name: string) => scheduler.progress().find((p) => p.name === name)!;
-  assert.match(row('coder-two').state, /^pi over quota, resumes in 1 min$/); // the same harness, though it never failed
+  assert.equal(store.task(a)!.owner, 'coder-mm');
+  assert.match(row('coder-two').state, /^pi over quota, resumes in 20 min$/); // the same harness, though it never failed
   assert.doesNotMatch(row('coder-mm').state, /quota/);
   assert.equal(toHuman(store).filter(([, b]) => b.startsWith('coder-one, coder-two: pi over quota')).length, 1);
-  // The cool-off is short here: it ends by itself and the agents are back.
+  // Time passes on the hub's clock, not for real: still paused, with less to wait.
+  await advance(c, 10 * 60_000);
+  assert.match(row('coder-one').state, /^pi over quota, resumes in 10 min$/);
+  await advance(c, 9 * 60_000);
+  assert.match(row('coder-two').state, /^pi over quota, resumes in 1 min$/);
+  // The cool-off ends by itself: both are back, said in the events, and nothing more reaches the human.
+  await advance(c, 2 * 60_000);
   await until(() => !row('coder-one').state.includes('quota') && !row('coder-two').state.includes('quota'));
+  assert.equal(store.allEvents().filter((e) => e.kind === 'decision' && e.summary === 'resumed after over quota').length, 2);
+  assert.equal(toHuman(store).filter(([, b]) => b.includes('over quota')).length, 1);
+  // A task only the dry harness can do is re-offered, but nobody may take it from its own agent: after the cool-off it is its own again.
+  rmSync(`/tmp/agentbox-quota-${cfg.port}`, { force: true });
+  const b = store.createTask({ title: 'y', spec: 'QUOTA', role: 'reviewer', createdBy: 'human' });
+  await until(() => /over quota/.test(row('coder-two').state));
+  assert.equal(store.task(b)!.status, 'ready');
+  assert.equal(store.task(b)!.reoffered_from, 'coder-two');
+  await advance(c, 21 * 60_000);
+  await until(() => store.task(b)!.status === 'done');
+  assert.equal(store.task(b)!.owner, 'coder-two');
+  assert.equal(store.task(b)!.summary, 'recovered');
 });

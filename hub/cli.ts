@@ -15,6 +15,7 @@ import { buildImage } from './image.ts';
 import { buildReport, reportHtml, reportMarkdown } from './report.ts';
 import { boardFrom, boardText } from './board.ts';
 import { NOT_RUNNING, operator, type OperatorCommand } from './operator.ts';
+import { pageText, type Page } from './page.ts';
 import { inspect, inspectText } from './inspect.ts';
 import { replayRun, replayText } from './replay.ts';
 import { tellLead } from './notify.ts';
@@ -28,50 +29,63 @@ import { Meter, usd } from './metering.ts';
 import { Store, prLabel, type WorkerState } from './store.ts';
 
 const USAGE = `usage:
+  agentbox <command> [options]
+
+RUN
+  live --goal <text> --agents <harness[:model[=n]],...> [--kit team|chat|review] [--budget-usd X] [--seconds Y]
+         [--stop-when-idle] [--runs-root DIR] [--port N]
+                                         one call, one run: a directory with a hub in it, the agents of the kit, the goal as the first task
+  add <role> <title> <spec> [dep,dep] [--agent name]   queue a task, for one agent only with --agent
+  spawn <harness> <role> [--wait]       create an agent from a harness; --wait until it is ready
+  build                                 build the VM template
+  up [agent...]                         create missing VMs
+  rm <agent...>                         delete VMs and any work not collected by the hub
+
+TALK
   chat                                  talk to the orchestrator
   ask <text>                            send it one message; replies go to your inbox
   ask --reply <id> <text>              answer its message <id>; only this resumes an agent waiting for you
+  send <agent> [--reply <id>] <text>   message an agent; --reply answers its message <id>
 
+SEE STATE
+  status                                list tasks, with what each one cost and why one is not running
+  board                                 one read: unowned, claimed and stalled tasks, findings, notes, decisions
+  agents                                the agents of the running hub: state, task, unread mail
+  report [run|latest|all] [--out DIR] [--live [--for MS]]
+                                         the run report from the event log: agents, task timeline, who talked to whom,
+                                         claims, stalls, cost and the rubric; --out writes report.md and report.html there,
+                                         --live prints it, then streams new events until Ctrl-C (or --for)
+  timeline [run]                        what happened, in order: the newest run, or one by its id
+  inspect [--after-seq n] [--limit k] [--wait-idle]   the append-only event log after a sequence number; next: is the cursor
+  replay <run> --to-seq <n>              the board as it was at a sequence number
+  runs                                  every goal run: current step, blockers, next action
+  run <id>                              one run in full
+  profiles                              the profiles an agent can be given: id, name, mission
+
+BUDGET
+  budget                                the budget of the run: turns and time used against the limits, cost, and whether it is paused
+  budget resume                            let a run paused at a limit go on
+  budget limits [--turns N] [--minutes N] [--cost X]   raise or lower the limits; what you leave out stays
+  budget new                               end this run; the next turn opens one with a fresh budget
+
+MAINTAIN
   login [provider...]      sign in and store the token or key; shows a menu without a name
   login status                          which providers are recorded as stored, or signed in with Pi
   secret set <name>                     store or replace a key (asks for it, or reads stdin)
   secret rm <name>                      delete a stored key
   secret ls                             which agents use which key
-  build                                 build the VM template
-  up [agent...]                         create missing VMs
-  rm <agent...>                         delete VMs and any work not collected by the hub
-
-  spawn <harness> <role> [--wait]       create an agent from a harness; --wait until it is ready
-  agents                                the agents of the running hub: state, task, unread mail
   pause <agent> [--now]                 no new turns; --now cuts off a running turn. Mail waits
   resume <agent>                        let a paused agent work again; its mail is delivered
   drain <agent>                         let it finish its turn, then pause it
   remove <agent>                        delete a spawned agent and its VM, when it is idle
-  send <agent> <text>                   message an agent; it reads this before its next step
   cancel <id> <reason>                  stop an open task; what was committed is kept
   claim <agent> [--label x] [--lane n]   claim a task for an agent, as its task_claim does
-  live --goal <text> --agents <harness[:model[=n]],...> [--kit team|chat|review] [--budget-usd X] [--seconds Y]
-         [--stop-when-idle] [--runs-root DIR] [--port N]
-                                         one call, one run: a directory with a hub in it, the agents of the kit, the goal as the first task
   monitor add <source> <repo> [--branch b] [--tag-pattern p] [--interval-ms n]
                                          an event source the hub polls: github-release, github-check, fake-ci
   monitor list | rm <id>
   rule add <event> task <role> <title> <spec> | rule add <event> wake|unblock <agent>
                                          what source.release, source.ci-red or source.ci-green does
   rule list | rm <id>
-
-  add <role> <title> <spec> [dep,dep] [--agent name]   queue a task, for one agent only with --agent
-  status                                list tasks, with what each one cost and why one is not running
-  board                                 one read: unowned, claimed and stalled tasks, findings, notes, decisions
-  report [run|latest|all] [--out DIR] [--live [--for MS]]
-                                         the run report from the event log: agents, task timeline, who talked to whom,
-                                         claims, stalls, cost and the rubric; --out writes report.md and report.html there,
-                                         --live prints it, then streams new events until Ctrl-C (or --for)
-  profiles                              the profiles an agent can be given: id, name, mission
-
-  timeline [run]                        what happened, in order: the newest run, or one by its id
-  inspect [--after-seq n] [--limit k] [--wait-idle]   the append-only event log after a sequence number; next: is the cursor
-  replay <run> --to-seq <n>              the board as it was at a sequence number
   heartbeat <agent> disable             no scheduled heartbeat turns for the agent
   heartbeat <agent> enable              scheduled heartbeat turns again
   heartbeat <agent> pause <minutes>     none until then; it resumes on its own
@@ -84,15 +98,19 @@ const USAGE = `usage:
   findings <task_id>                    active findings for a task
   finding promote <task_id> <topic> <body>  promote an observation into a finding
   finding search [--all] [--task <id>] [text]  findings, archived ones only with --all; the retention policy is shown
-  send <agent> [--reply <id>] <text>   message an agent; --reply answers its message <id>
   mcp                                   how to connect your own MCP client
+  team charter <name> [text]             the team's charter note, set or shown
+  team members <name> [agent ...]        the team's members, listed or set (role 'lead' with --lead <agent>)
+  team propose <name> <title> <spec> [--deadline <iso>]  propose a decision the team votes on
+  team vote <id> yes|no                  cast your vote on a proposal
+  team decisions [name]                  the team's decisions, or every team's
+  veto [reason]                          stop every team; with --team <name>, that team only
+  veto list                              the vetoes recorded
   budget                                the budget of the run: turns and time used against the limits, cost, and whether it is paused
   budget resume                            let a run paused at a limit go on
   budget limits [--turns N] [--minutes N] [--cost X]   raise or lower the limits; what you leave out stays
   budget new                               end this run; the next turn opens one with a fresh budget
   retry <id>                            requeue a failed task
-  runs                                  every goal run: current step, blockers, next action
-  run <id>                              one run in full
   run decide <id> <answer>              answer the step that waits for you
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
   run cancel <id>                       stop a run
@@ -163,7 +181,23 @@ const through = async (cmd: OperatorCommand, args: unknown) => {
 };
 const stateOf = (s: { name: string; state: string }) => `${s.name}: ${s.state}`;
 
+// No command: the human's page, the three sections with their actions (#398). The running hub knows the agents'
+// states; without it the board says what the database alone knows, and that the hub is down.
+if (cmd === undefined) {
+  try {
+    console.log(printable(pageText((await operator(cfg, 'page', {})) as unknown as Page)));
+  } catch (e) {
+    if (!(e as Error).message.startsWith(NOT_RUNNING)) die((e as Error).message);
+    console.log(printable(`The hub is not running: start it with npm start. ${boardText(boardFrom(store, cfg))}`));
+  }
+  store.close();
+  process.exit(0);
+}
+
 switch (cmd) {
+  case 'help':
+    console.log(USAGE);
+    break;
   case 'chat': {
     if (!lead) die('Set "orchestrator" in the config first');
     console.log(`Talking to ${lead}. The hub must be running. Ctrl+C to leave.`);
@@ -666,6 +700,78 @@ Pi            pi mcp add agentbox -- ${run}
 
 Kimi (~/.kimi-code/mcp.json), Cursor, Claude Desktop and others:
 ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [server] } } }, null, 2)}`);
+    break;
+  }
+  case 'team': {
+    const [action, name, ...rest] = args;
+    if (!action || !name || !['charter', 'members', 'propose', 'vote', 'decisions'].includes(action)) die(USAGE);
+    if (action === 'charter') {
+      if (!rest.length) {
+        const c = store.getTeamCharter(name);
+        if (!c) die(`No charter for team ${name}`);
+        console.log(c);
+        break;
+      }
+      store.setTeamCharter(name, printable(rest.join(' ')));
+      console.log(`Charter of ${name} set.`);
+      break;
+    }
+    if (action === 'members') {
+      const members = store.getTeamMembers(name);
+      if (!rest.length) {
+        if (!members.length) console.log(`No members in team ${name}.`);
+        else console.table(members.map(({ member, role }) => ({ member, role })));
+        break;
+      }
+      const leadFlag = rest.indexOf('--lead');
+      const lead = leadFlag >= 0 ? rest[leadFlag + 1] : undefined;
+      const others = rest.filter((a, i) => i !== leadFlag && a !== lead);
+      for (const m of others) store.addTeamMember(name, m, 'member');
+      if (lead) store.addTeamMember(name, lead, 'lead');
+      console.log(`Team ${name}: ${others.concat(lead ? [lead] : []).join(', ')}`);
+      break;
+    }
+    if (action === 'propose') {
+      const [title, ...spec] = rest;
+      if (!title || !spec.length) die(USAGE);
+      const deadlineFlag = spec.indexOf('--deadline');
+      const deadline = deadlineFlag >= 0 ? Date.parse(spec[deadlineFlag + 1]) : undefined;
+      if (deadline !== undefined && Number.isNaN(deadline)) die('--deadline needs a time like 2026-12-31T18:00');
+      const id = store.proposeDecision(name, `${title}: ${spec.filter((_, i) => i !== deadlineFlag - 1 && i !== deadlineFlag).join(' ')}`, 'human', deadline);
+      console.log(`Proposal ${id} on team ${name}. Vote with: npm run cli -- team vote ${id} yes|no`);
+      break;
+    }
+    if (action === 'vote') {
+      const id = Number(name);
+      const answer = rest[0];
+      if (!Number.isInteger(id) || !['yes', 'no'].includes(answer)) die(USAGE);
+      store.voteDecision(id, 'human', answer === 'yes');
+      const d = store.getDecision(id)!;
+      const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]).length : 0;
+      const no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]).length : 0;
+      console.log(`Vote recorded on ${id}: ${yes} yes, ${no} no.`);
+      break;
+    }
+    const list = name === 'all' ? store.decisionsFor() : store.decisionsFor(name);
+    if (!list.length) console.log(name === 'all' ? 'No decisions.' : `No decisions for team ${name}.`);
+    else console.table(list.map((d: { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null }) => ({ id: d.id, team: d.team, proposal: printable(d.proposal), by: d.created_by, status: d.status, deadline: d.deadline ? new Date(d.deadline).toISOString() : '' })));
+    break;
+  }
+  case 'veto': {
+    const [action, ...rest] = args;
+    if (action === 'list') {
+      const vetoes = store.getVetoes();
+      if (!vetoes.length) console.log('No vetoes.');
+      else console.table(vetoes.map((v) => ({ id: v.id, by: v.by, team: v.team ?? 'all', reason: v.reason ?? '' })));
+      break;
+    }
+    if (action === 'help') { console.log(USAGE); break; }
+    if (!action) die(USAGE);
+    const teamFlag = rest.indexOf('--team');
+    const team = teamFlag >= 0 ? rest[teamFlag + 1] : undefined;
+    const reason = rest.filter((_, i) => i !== teamFlag && i !== teamFlag + 1).join(' ') || undefined;
+    const id = store.addVeto('owner', team, reason);
+    console.log(`Veto ${id} recorded${team ? ` for team ${team}` : ' for every team'}.`);
     break;
   }
   case 'budget': {

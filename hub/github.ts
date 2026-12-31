@@ -42,6 +42,12 @@ export async function openPr(cfg: HubConfig, store: Store, repo: Repo, taskId: n
   if (task.status !== 'done') throw new Error(`Task ${taskId} is ${task.status}, not done`);
   // The task's pattern says who brings it in (#279): with merge: lead, only the lead's tool opens it.
   if (task.coordination?.merge === 'lead' && !opts.lead) throw new Error(`Task ${taskId} says merge: lead: the lead opens its pull request, not the human.`);
+  // Today's base first: a branch that no longer merges cleanly is not pushed for a pull request (#392).
+  if (task.commit_sha) {
+    const check = await repo.mergeCheck(taskId);
+    if (!check.clean) throw new Error(`Task ${taskId} does not merge into today's base (${check.behind} commit${check.behind === 1 ? '' : 's'} behind; conflicts in ${check.conflicts.join(', ')}). `
+      + `Ask ${task.owner ?? 'its agent'} to bring hub/task/${taskId} up to date, then open the pull request again.`);
+  }
   const deps = store.dependencies(taskId);
   // A review has no commit of its own. Name the PR after the work it approved.
   const subject = !task.commit_sha && deps.length === 1 ? deps[0]! : task;

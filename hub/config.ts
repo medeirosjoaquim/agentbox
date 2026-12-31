@@ -178,6 +178,8 @@ const Config = z.object({
     /** On a stall, idle agents are told to claim the unowned work themselves; what they claim stays theirs when the lead is back. */
     autoReassign: z.boolean().default(false),
   }).default({ stallMinutes: 15, autoReassign: false }),
+  /** A task waiting for the human longer than this is put before the human once more, in the inbox and on the board (#398). */
+  humanNudgeMs: z.number().int().min(1000).default(15 * 60_000),
   /** Wake the orchestrator if work is open and nothing has happened for this long. */
   checkInMs: z.number().default(20 * 60_000),
   /** Operators may define personality profiles here. Each agent may reference one by id. */
