@@ -7,6 +7,7 @@ import { age, leadStatus, type LeadStatus } from './board.ts';
 import { budgetLimits, type AgentConfig, type HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
 import { checkBlockers } from './blockers.ts';
+import { pollSources } from './sources.ts';
 import { deliverEvents, notify } from './notify.ts';
 import type { Repo } from './repo.ts';
 import { advanceRuns } from './runs.ts';
@@ -466,6 +467,8 @@ export class Scheduler {
     try { checkBlockers(this.cfg, this.store); } catch (e) { console.log(`[hub] blockers not checked: ${(e as Error).message}`); }
     try { advanceRuns(this.cfg, this.store); } catch (e) { console.log(`[hub] runs not advanced: ${(e as Error).message}`); }
     try { this.checkLeadStall(); } catch (e) { console.log(`[hub] lead stall not checked: ${(e as Error).message}`); }
+    // Event sources: one poll per monitor per interval, by the hub. Slow reads never hold the tick.
+    void pollSources(this.cfg, this.store).catch((e) => console.log(`[hub] sources not polled: ${(e as Error).message}`));
     for (const w of this.workers) {
       this.checkStall(w);
       // A heartbeat that falls due mid-turn is rescheduled, not queued: one turn at a time.
