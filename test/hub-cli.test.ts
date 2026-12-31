@@ -379,7 +379,7 @@ test('doctor: every check runs once, each red line names its fix, and nothing is
   // Fixed one by one: the path, then the image; the key and gh remain, each with its fix.
   const repo = join(dir, 'repo');
   mkdirSync(repo);
-  execSync('git init -q -b main . && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init', { cwd: repo });
+  execSync('git init -q . && git symbolic-ref HEAD refs/heads/main && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init', { cwd: repo });
   write(repo);
   writeFileSync(join(msb.dir, 'images'), 'agentbox-base\nagentbox:latest\n');
   const second = cli();
