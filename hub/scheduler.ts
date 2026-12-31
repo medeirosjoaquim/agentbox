@@ -16,7 +16,7 @@ import type { Tokens } from './tokens.ts';
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
 type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number;
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
-    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
+    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
 
 /** A duration for a message to the human: seconds to a tenth, minutes from 90 s. */
 const lasted = (ms: number) => (ms >= 90_000 ? `${(ms / 60_000).toFixed(1)}min` : `${(ms / 1000).toFixed(1)}s`);
@@ -166,7 +166,7 @@ export class Scheduler {
     this.store.registerAgent(a.name);
     this.workers.push({
       cfg: a, token: this.tokens.of(a.name), acp: null, busy: false, idleSince: Date.now(), retryAt: 0, limited: false, output: '', lastError: null, mail: [],
-      lastActivity: 0, turnStarted: 0, prompting: false, stalled: false, claimableSeen: -1, lastTool: null, up: a.runner === 'msb', // just created, or left running by an earlier run
+      lastActivity: 0, turnStarted: 0, prompting: false, stalled: false, claimableSeen: -1, lastTask: null, lastTool: null, up: a.runner === 'msb', // just created, or left running by an earlier run
       dueAt: 0, heartbeatDue: nextHeartbeat(a, this.now()) ?? undefined, heartbeats: 0, // in memory: the store keeps only the orchestrator's
       paused: this.store.isPaused(a.name),
     });
@@ -754,7 +754,9 @@ export class Scheduler {
       this.store.resume(name);
       return { task, prompt: `${task.waiting_on} has not replied. Continue task ${task.id} without an answer, or ask "human".` };
     }
-    if (task && !task.prepared) return { task, prompt: this.taskPrompt(task, w) }; // claimed for itself: its first turn
+    // A task the agent has not had a turn on yet (claimed for itself) starts as a first turn; one that failed before its
+    // branch was prepared is retried below, and counted, like any other failed turn.
+    if (task && !task.prepared && w.lastTask !== task.id) return { task, prompt: this.taskPrompt(task, w) };
     if (task) { // the last turn ended, or the hub died, without finish_task
       const attempt = cutOff ? 0 : this.store.addAttempt(task.id);
       if (attempt >= this.cfg.maxAttempts) {
@@ -850,6 +852,7 @@ export class Scheduler {
   }
 
   private async turn(w: Worker, job: Job) {
+    if (job.task) w.lastTask = job.task.id;
     w.turnId = job.turn ?? this.store.recordTurn(w.cfg.name);
     this.store.event('turn', w.cfg.name, `turn started: ${job.task ? `task ${job.task.id}` : job.mail ? 'new messages' : 'no task'}`);
     const { acp, started } = await this.connect(w, job.task);
