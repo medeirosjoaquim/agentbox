@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { canSteer } from './agents.ts';
+import { Verify } from './verify.ts';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
@@ -24,14 +25,14 @@ const ok = (data: unknown) => ({
 });
 const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
 
-export type HubDeps = { cfg: HubConfig; store: Store; tokens: Tokens; scheduler: Scheduler; fleet: Fleet; repo?: Repo; bots: Bots };
+export type HubDeps = { cfg: HubConfig; store: Store; tokens: Tokens; scheduler: Scheduler; fleet: Fleet; repo?: Repo; bots: Bots; verify?: Verify };
 
 /** The tools one agent sees. `me` comes from its token, never from tool input. */
 const OPERATION_ID = z.string().min(1).max(200).regex(/^[^\p{C}]*$/u, 'must be plain text');
 type Result = ReturnType<typeof ok> | ReturnType<typeof fail>;
 const value = (r: Result) => { const t = r.content[0]!.text; try { return JSON.parse(t); } catch { return t; } };
 
-function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo, bots }: HubDeps) {
+function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo, bots, verify }: HubDeps) {
   const mcp = new McpServer({ name: 'hub', version: '0.1.0' });
   // Every tool call is a sign of life, saved before the tool runs.
   const register = mcp.registerTool.bind(mcp) as unknown as (name: string, config: object, cb: (args: never, extra: never) => unknown) => unknown;
@@ -70,7 +71,16 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
 
   mcp.registerTool('board', { description: 'One read of where everything is: open tasks as UNOWNED (claim one), CLAIMED (by whom, for how long) and STALLED (why), then active findings, '
     + 'the newest note titles and the decisions so far. Newest first in each section. The counts in the first line match the sections.' }, async () =>
-    ok(boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20 }))));
+    ok(boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, ...(verify ? { verify: verify.counts() } : {}) }))));
+  if (verify) mcp.registerTool('verify', {
+    description: 'Run a verification command (tests, a linter, a build) in your own work directory, under the fleet\'s verify budget: '
+      + 'the hub runs so many at once on the host and holds the rest in a queue. Every request ends: with the exit code and output, '
+      + 'or ended by the hub after its timeout. This is the only way to run a test suite through the hub; nothing else runs commands for you.',
+    inputSchema: { command: z.string().min(1).max(1000) },
+  }, async ({ command }) => {
+    const r = await verify.run(me, command, (line) => console.log(`[${me.name}] ${line}`));
+    return ok(r);
+  });
 
   mcp.registerTool('note_list', {
     description: 'Read the shared notes board. Omit id to list all titles; give an id to read that note. ' +

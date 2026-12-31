@@ -2,6 +2,7 @@ import { ensureVm, sweepSecretDirs } from './agents.ts';
 import { Bots, startBotServer } from './bots.ts';
 import { CONFIG_PATH, loadConfig } from './config.ts';
 import { Fleet, forgetMissing, restoreSpawned } from './fleet.ts';
+import { Verify } from './verify.ts';
 import { Repo } from './repo.ts';
 import { Scheduler } from './scheduler.ts';
 import { keyUsers, missingKeys } from './secrets.ts';
@@ -33,9 +34,11 @@ bots.writeTokens(dirname(cfg.db));
 const repo = cfg.repo && new Repo(cfg.repo, store);
 const scheduler = new Scheduler(cfg, store, tokens, repo);
 const fleet = new Fleet(cfg, store, tokens, scheduler);
+// Verification runs wait here for a token of the fleet's budget (#280).
+const verify = new Verify(cfg);
 
 // Listens before any VM work, so a port in use ends the hub with nothing to clean up. No agent has a turn yet.
-const http = await startServer({ cfg, store, tokens, scheduler, fleet, repo, bots }).catch((e: NodeJS.ErrnoException) => {
+const http = await startServer({ cfg, store, tokens, scheduler, fleet, repo, bots, verify }).catch((e: NodeJS.ErrnoException) => {
   console.error(e.code === 'EADDRINUSE'
     ? `Port ${cfg.port} is in use. Is a hub already running? If not, set another "port" in the config.`
     : `Could not listen on port ${cfg.port}: ${e.message}`);
@@ -64,6 +67,7 @@ if (process.env.AGENTBOX_INTERRUPT_MARK) {
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => {
     stopping = true;
+    verify.stop(); // what waits for a verify token is refused; a running verify ends by its timeout
     http.closeAllConnections();
     http.close();
     botHttp.closeAllConnections();

@@ -4,7 +4,7 @@ import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
+import { cpus, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test as nodeTest, type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
@@ -34,6 +34,7 @@ import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { gateConfig } from '../scripts/gate-isolation.ts';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
+import { Verify } from '../hub/verify.ts';
 import { livePlan, redact } from './kimi-live.ts';
 
 const fake = [process.execPath, fileURLToPath(new URL('./fake-agent.ts', import.meta.url))];
@@ -94,7 +95,8 @@ async function hub(overrides = {}, now?: () => number) {
   for (const b of cfg.bots) bots.register(b.name, b.role);
   const orch = new Scheduler(cfg, store, tokens, repo, now);
   const fleet = new Fleet(cfg, store, tokens, orch);
-  const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet, repo, bots });
+  const verify = new Verify(cfg);
+  const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet, repo, bots, verify });
   const botHttp = await startBotServer({ cfg, store, bots });
   orch.start();
   // Awaited, so a stop that fails fails its test instead of leaving an unhandled rejection that only sets the exit code.
@@ -103,7 +105,7 @@ async function hub(overrides = {}, now?: () => number) {
     await orch.stop().catch((e: Error) => { if (!/database is not open/.test(e.message)) throw e; });
     http.closeAllConnections(); http.close(); botHttp.closeAllConnections(); botHttp.close();
   });
-  return { cfg, store, tokens, repo, scheduler: orch, fleet, bots, botHttp };
+  return { cfg, store, tokens, repo, scheduler: orch, fleet, bots, botHttp, verify };
 }
 async function until(cond: () => boolean, ms = 20_000, detail: () => string = () => '') {
   const end = Date.now() + ms;
@@ -6159,7 +6161,7 @@ test('label and lane filters narrow a claim; status shows claims and a stalled o
 // --- One board read (hub/board.ts, #278): every open task once, and why what is stalled is stalled ---
 
 test('board: every open task is listed once under UNOWNED, CLAIMED or STALLED, the header counts match, and a stalled one says why', async () => {
-  const { cfg, store, tokens, scheduler } = await hub(); // coder, reviewer, planner
+  const { cfg, store, tokens, scheduler, verify } = await hub(); // coder, reviewer, planner
   const hold = (role: string) => store.createTask({ title: `hold ${role}`, spec: 'HANG', role, createdBy: 'human' });
   const held = [hold('coder'), hold('reviewer'), hold('planner')];
   await until(() => held.every((id) => store.task(id)!.status === 'running')); // all three are busy: nothing else gets claimed
@@ -6173,7 +6175,7 @@ test('board: every open task is listed once under UNOWNED, CLAIMED or STALLED, t
   store.addNote('planner', 'build tip', 'run make first');
   store.addFinding({ author: 'reviewer', taskId: null, topic: 'login breaks', body: 'on an empty email' });
 
-  const text = boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20 }));
+  const text = boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, verify: verify.counts() }));
   const lines = text.split('\n');
   const sectionOf = (id: number) => { const hit = lines.findIndex((l) => l.includes(`#${id} "`)); assert.ok(hit > 0, `#${id} is on the board`); return lines.slice(0, hit).filter((l) => /^[A-Z]+ \(/.test(l)).at(-1)!; };
   // Eight open tasks (three held, five added), each in exactly one section; the finished one is not listed.
@@ -6212,3 +6214,85 @@ test('board: every open task is listed once under UNOWNED, CLAIMED or STALLED, t
   assert.match(cli.stdout, /no agent has the role\. Spawn one\./);
 });
 
+
+// --- Verify budget (#280): test runs are a resource of the fleet, run by the hub inside the agent's VM under a budget ---
+
+test('verify budget: 40 agents asking at once run at most the budget concurrently, and every request ends', async () => {
+  const work = mkdtempSync(join(tmpdir(), 'verify-'));
+  const cfg = parseConfig({ verify: { concurrency: 2, timeoutMs: 20_000 }, agents: [agent('coder', { cwd: work })] });
+  const verify = new Verify(cfg);
+  const log = join(work, 'runs.log');
+  const agents = Array.from({ length: 40 }, (_, i) => ({ ...cfg.agents[0]!, name: `a${i}` }));
+  const results = await Promise.all(agents.map((a) => verify.run(a, `echo s >> "${log}"; sleep 0.15; echo e >> "${log}"; echo done ${a.name}`)));
+  // From the order of starts and ends in the log: never more than the budget at once.
+  let live = 0, most = 0;
+  for (const line of readFileSync(log, 'utf8').split('\n').filter(Boolean)) { live += line === 's' ? 1 : -1; most = Math.max(most, live); }
+  assert.equal(most, 2); // the budget is used, and never exceeded
+  assert.equal(live, 0);
+  assert.ok(results.every((r) => r.status === 'done' && r.exit_code === 0 && r.output.trim().startsWith('done ')));
+  assert.ok(results.some((r) => r.waited_ms > 0), 'later requests waited for a token');
+  assert.deepEqual(results.map((r) => r.queue_position).sort((x, y) => x - y), [0, 0, ...Array.from({ length: 38 }, (_, i) => i + 1)]); // two at once, then 1..38 in the order asked
+  assert.deepEqual(verify.counts(), { running: 0, waiting: 0, budget: 2 });
+});
+
+test('verify timeout: the hub ends a stuck run by its PID, with a reason, and nothing of it keeps running', async () => {
+  const work = mkdtempSync(join(tmpdir(), 'verify-'));
+  const cfg = parseConfig({ verify: { concurrency: 1, timeoutMs: 600 }, agents: [agent('coder', { cwd: work })] });
+  const verify = new Verify(cfg);
+  const a = cfg.agents[0]!;
+  const r = await verify.run(a, 'echo started; sleep 30 & echo $! > sleep.pid; wait');
+  assert.equal(r.status, 'timeout');
+  assert.equal(r.exit_code, null);
+  assert.match(r.reason!, /ended by the hub after verify\.timeoutMs \(600ms\)/);
+  assert.match(r.output, /started/);
+  assert.ok(r.duration_ms < 10_000, `ended late: ${r.duration_ms}ms`);
+  const pid = Number(readFileSync(join(work, '.agentbox-verify.pid'), 'utf8'));
+  assert.ok(pid > 0);
+  await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }); // the shell is gone
+  const sleepPid = Number(readFileSync(join(work, 'sleep.pid'), 'utf8'));
+  await until(() => { try { process.kill(sleepPid, 0); return false; } catch { return true; } }); // and the child it ran
+  // A refused request: the hub is stopping.
+  verify.stop();
+  await assert.rejects(verify.run(a, 'echo never'), /shutting down/);
+});
+
+test('verify tool: runs in the agent\'s work directory under the budget, the board shows it, and nothing else runs commands', async () => {
+  const work = mkdtempSync(join(tmpdir(), 'verify-'));
+  const { cfg, store, tokens, verify } = await hub({ ...led, agents: [agent('coder', { cwd: work })], verify: { concurrency: 1, timeoutMs: 20_000 } });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const tools = (await coder.listTools()).tools.map((t) => t.name);
+  assert.ok(tools.includes('verify'));
+  // No other tool takes a command: verify is the only way to run a test suite through the hub.
+  for (const t of (await coder.listTools()).tools.filter((t) => t.name !== 'verify')) {
+    const props = Object.keys((t.inputSchema as { properties?: Record<string, unknown> }).properties ?? {});
+    assert.ok(!props.some((p) => /^(command|cmd|script|shell)$/.test(p)), `${t.name} takes a command`);
+  }
+  const r = JSON.parse(((await coder.callTool({ name: 'verify', arguments: { command: 'pwd > where.txt && echo "$(cat where.txt) ok"' } })).content as { text: string }[])[0]!.text) as { status: string; exit_code: number; output: string };
+  assert.equal(r.status, 'done');
+  assert.equal(r.exit_code, 0);
+  assert.ok(r.output.startsWith(work), r.output); // its own work directory
+  assert.ok(r.output.trim().endsWith('ok'), r.output);
+  const boardText = ((await coder.callTool({ name: 'board', arguments: {} })).content as { text: string }[])[0]!.text;
+  assert.match(boardText, /VERIFY RUNS: 0 running, 0 waiting \(budget 1\)\./);
+  // Waiting is visible: a second request queues behind a running one.
+  const slow = coder.callTool({ name: 'verify', arguments: { command: 'sleep 1; echo slow' } });
+  await until(() => verify.counts().running === 1);
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  assert.match(((await lead.callTool({ name: 'board', arguments: {} })).content as { text: string }[])[0]!.text, /VERIFY RUNS: 1 running, 0 waiting \(budget 1\)\./);
+  const queued = verify.run(cfg.agents[0]!, 'echo queued');
+  assert.equal(verify.counts().waiting, 1);
+  const [slowR, queuedR] = await Promise.all([slow, queued]);
+  assert.match(((slowR.content as { text: string }[])[0]!.text), /"status": "done"/);
+  assert.equal(queuedR.queue_position, 1);
+  assert.ok(queuedR.waited_ms > 0);
+  await coder.close(); await lead.close();
+});
+
+test('verify config: the budget defaults to half the host\'s cores (at least one) and can be set', () => {
+  const d = parseConfig({ agents: [agent('coder')] });
+  assert.equal(d.verify.concurrency, Math.max(1, Math.floor(cpus().length / 2)));
+  assert.equal(d.verify.timeoutMs, 10 * 60_000);
+  const set = parseConfig({ agents: [agent('coder')], verify: { concurrency: 3, timeoutMs: 1000 } });
+  assert.deepEqual(set.verify, { concurrency: 3, timeoutMs: 1000 });
+  assert.throws(() => parseConfig({ agents: [agent('coder')], verify: { concurrency: 0 } }));
+});

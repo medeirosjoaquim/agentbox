@@ -28,9 +28,10 @@ export type OperatorCommand = keyof typeof OPERATOR;
 type Parsed<C extends OperatorCommand> = z.output<(typeof OPERATOR)[C]>;
 
 const commands = {
-  status: async ({ cfg, store, scheduler, fleet }: HubDeps) => {
+  status: async ({ cfg, store, scheduler, fleet, verify }: HubDeps) => {
     return {
       agents: scheduler.progress(),
+      verify: verify?.counts() ?? null,
       creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
       capacity: fleet.capacity(),
       harnesses: Object.entries(cfg.harnesses).map(([n, h]) => ({ name: n, kind: h.kind })),

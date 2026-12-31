@@ -128,6 +128,19 @@ Checked in real VMs with Pi 1.12.0 and msb 0.8.7: `zai/glm-5.4` answers, and run
 host. `minimax/MiniMax-M4` contacts only `api.minimax.io`, but the test account had used up its MiniMax Token Plan
 (HTTP 429), so no MiniMax answer has been seen yet. The Claude subscription sign-in is not verified either.
 
+## Verify budget
+
+Test runs are a resource of the fleet, not of one agent. An agent asks with the `verify` tool (`command`), and the hub runs
+it in the agent's own work directory, inside its VM, only while a token of the budget is free; the other requests wait
+their turn and every request ends, with the exit code and output or ended by the hub after its timeout. `verify` is the
+only tool that runs a command: nothing else in the hub starts a test suite for an agent.
+
+    "verify": { "concurrency": 2, "timeoutMs": 600000 }
+
+`concurrency` is how many runs the whole host allows at once (default: half the host's cores, at least 1) and `timeoutMs`
+how long one run may take (default 10 minutes) before the hub ends it, by the PID it recorded, never by a process name.
+`board` and `status` show `VERIFY RUNS: running / waiting (budget)`.
+
 ## Heartbeat
 
 An agent with a `heartbeat` block in its config gets turns of its own between tasks. The block requires

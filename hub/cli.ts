@@ -325,9 +325,12 @@ switch (cmd) {
     console.log(await through('claim', { agent: who ?? '', ...filter }));
     break;
   }
-  case 'board':
-    console.log(printable(boardText(boardFrom(store, cfg))));
+  case 'board': {
+    // Verification runs are known to the running hub only; without it, the board says so.
+    const live = await operator(cfg, 'status', {}).then((s) => (s as { verify?: { running: number; waiting: number; budget: number } | null }).verify ?? undefined, () => undefined);
+    console.log(printable(boardText(boardFrom(store, cfg, live ? { verify: live } : {}))));
     break;
+  }
   case 'status': {
     const metrics = new Map(store.taskMetrics().map((m) => [m.task_id, m]));
     console.table(store.tasks().map(({ id, status, role, owner, title, commit_sha, claimed_by }) => {
