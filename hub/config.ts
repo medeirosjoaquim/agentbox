@@ -145,6 +145,8 @@ const Config = z.object({
   orchestratorMaxTurnsPerHour: z.number().int().default(120),
   /** How many times in a row a turn may fail with the same error before the agent is paused and the human told once. */
   maxErrorRetries: z.number().int().default(3),
+  /** How long the agents of a harness are paused after one of them fails on a rate limit or quota (#394). */
+  quotaCooldownMs: z.number().default(20 * 60_000),
   /** What one run may spend, counted over every agent, lead included. Omitted means no limit. `cost` is spent by the
    * model calls recorded in the meter (#320); a call with no price is unknown, never free. */
   limits: z.object({
