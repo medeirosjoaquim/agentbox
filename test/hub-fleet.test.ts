@@ -43,13 +43,13 @@ import { gateConfig } from '../scripts/gate-isolation.ts';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 import { Verify } from '../hub/verify.ts';
-import { WAIT_MS, PROCESS_WAIT_MS, SETTLE_MS, fake, agent, led, clock, test, finishFile, freePort, hub, until, settle, client, toHuman, toLead, ports, pause, after, hubProcess, MSB, fakeMsb, untilHub, ownTmp, exitsSoon, withPath, assertInterrupted, collecting, gitProject, gitHub, stateOf, resting, cliWith, humanClient, filedHub, solo, failedTask, CLI, MCP, advance, ticks } from './hub-helpers.ts';
+import {
+  CLI, MCP, MSB, PROCESS_WAIT_MS, SETTLE_MS, WAIT_MS, advance, after, agent, assertInterrupted, cliWith, client, clock, collecting, exitsSoon, failedTask, fake, fakeMsb, filedHub, finishFile, freePort, gitHub, gitProject, hub, hubProcess, humanClient, led, ownTmp, pause, ports, resting, scratch, settle, solo, stateOf, test, ticks, toHuman, toLead, until, untilHub, withPath,
+} from './hub-helpers.ts';
 
 /** The ports of hubs this file starts as their own process: above the counter's start, so parallel area files never share one. */
 ports.next += 1000;
 
-/** A fresh empty directory for an agent to work in (never the checkout, see #347). */
-const scratch = () => mkdtempSync(join(tmpdir(), 'agentbox-cwd-'));
 
 test('VMs get a deny-by-default network and only references to secrets', () => {
   const secrets = (store: string) => ({ OPENAI_API_KEY: { store, hosts: ['api.openai.com'] } });
