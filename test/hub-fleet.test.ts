@@ -15,7 +15,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { agentFromHarness, parseConfig, budgetLimits, profileHash } from '../hub/config.ts';
 import { nextCron, parseAt, parseCron, parseDuration } from '../hub/cron.ts';
-import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
+import { heartbeatStatus, nextHeartbeat, providerFault, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
 import { buildImage } from '../hub/image.ts';
@@ -1344,3 +1344,61 @@ test('verify config: the budget defaults to half the host\'s cores (at least one
 });
 
 finishFile();
+
+// --- Quota failover (#394): a provider over quota pauses its harness and hands the work to another ---
+
+test('provider faults are told from the error text: quota and rate limits, sign-in failures, and nothing else', () => {
+  assert.equal(providerFault('agent exited (1): Error: 429 {"error":{"type":"rate_limit_error"}}'), 'over quota');
+  assert.equal(providerFault('429 Token Plan usage limit reached'), 'over quota');
+  assert.equal(providerFault('Rate limit reached for gpt-5, please retry later'), 'over quota');
+  assert.equal(providerFault('insufficient_user_quota: balance exhausted'), 'over quota');
+  assert.equal(providerFault('Error: 401 Incorrect API key provided'), 'sign-in error');
+  assert.equal(providerFault('Authentication required: run kimi login'), 'sign-in error');
+  assert.equal(providerFault('agent exited (3)'), null);
+  assert.equal(providerFault('session/prompt timed out'), null);
+  assert.equal(providerFault('VM coder does not start: error: incomplete creation'), null);
+});
+
+test('a turn that fails on quota pauses that harness, re-offers the task to another harness, and tells the human once', async () => {
+  const zai = agent('coder-zai', { kind: 'pi', role: 'coder' }); // a harness label of its own, through its kind
+  const mm = agent('coder-mm', { kind: 'custom', role: 'coder' });
+  const { store, scheduler, cfg } = await hub({ agents: [zai, mm], quotaCooldownMs: 10_000 });
+  const a = store.createTask({ title: 'x', spec: 'QUOTA', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  // The work finished on the other harness, and the failing attempt cost the task nothing.
+  assert.equal(store.task(a)!.summary, 'recovered');
+  assert.equal(store.task(a)!.owner, 'coder-mm');
+  assert.equal(store.task(a)!.reoffered_from, 'coder-zai');
+  assert.equal(store.task(a)!.attempts, 0);
+  const row = (name: string) => scheduler.progress().find((p) => p.name === name)!;
+  assert.match(row('coder-zai').state, /^pi over quota, resumes in \d+ min$/);
+  assert.doesNotMatch(row('coder-mm').state, /quota/);
+  // The human hears of it once, with the way to resume; more time passes, no more attempts and no more notices.
+  const notices = () => toHuman(store).filter(([, b]) => b.includes('coder-zai: pi over quota'));
+  assert.equal(notices().length, 1);
+  assert.match(notices()[0]![1]!, /resumes about \d\d:\d\d; open work is re-offered to another harness\.\nThe error: .*429.*usage limit/s);
+  assert.match(notices()[0]![1]!, /To resume now: npm run cli -- resume coder-zai/);
+  const turns = store.turnsLastHour('coder-zai');
+  await pause(400);
+  assert.equal(store.turnsLastHour('coder-zai'), turns); // paused: no retry on the dry provider
+  assert.equal(notices().length, 1);
+  // Resume ends the cool-off at once.
+  scheduler.resume('coder-zai');
+  assert.doesNotMatch(row('coder-zai').state, /quota/);
+  assert.equal(cfg.quotaCooldownMs, 10_000);
+});
+
+test('every agent of the harness is paused for the cool-off, which ends by itself; a sign-in error is named as that', async () => {
+  const one = agent('coder-one', { kind: 'pi', role: 'coder' });
+  const two = agent('coder-two', { kind: 'pi', role: 'reviewer' });
+  const other = agent('coder-mm', { kind: 'custom', role: 'planner' });
+  const { store, scheduler } = await hub({ agents: [one, two, other], quotaCooldownMs: 600 });
+  const a = store.createTask({ title: 'x', spec: 'QUOTA', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  const row = (name: string) => scheduler.progress().find((p) => p.name === name)!;
+  assert.match(row('coder-two').state, /^pi over quota, resumes in 1 min$/); // the same harness, though it never failed
+  assert.doesNotMatch(row('coder-mm').state, /quota/);
+  assert.equal(toHuman(store).filter(([, b]) => b.startsWith('coder-one, coder-two: pi over quota')).length, 1);
+  // The cool-off is short here: it ends by itself and the agents are back.
+  await until(() => !row('coder-one').state.includes('quota') && !row('coder-two').state.includes('quota'));
+});

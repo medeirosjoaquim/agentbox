@@ -198,6 +198,11 @@ async function act(prompt: string) {
     const marker = `/tmp/agentbox-crashed-${new URL(hub.url).port}`;
     if (!existsSync(marker)) { writeFileSync(marker, ''); process.exit(3); }
   } else if (prompt.includes('CRASH')) process.exit(3);
+  if (prompt.includes('QUOTA')) { // the first run dies on a 429 as a real agent on a dry provider does; a later one succeeds
+    const marker = `/tmp/agentbox-quota-${new URL(hub.url).port}`;
+    if (!existsSync(marker)) { writeFileSync(marker, ''); console.error('Error: 429 {"error":{"message":"Token Plan usage limit reached, quota exceeded","type":"rate_limit_error"}}'); process.exit(1); }
+    return void await call('finish_task', { status: 'done', summary: 'recovered' });
+  }
   if (prompt.includes('FAIL-ONCE')) { // fails, and passes the next time, marked by a file
     const once = join(tmpdir(), 'agentbox-fail-once');
     if (existsSync(once)) return void await call('finish_task', { status: 'done', summary: 'ok now' });
