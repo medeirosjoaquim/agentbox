@@ -168,7 +168,8 @@ export class Scheduler {
   /** Called with the summary when a live run ends by itself or by run_stop. */
   onRunFinished: ((summary: ReturnType<typeof runSummary>) => void) | undefined;
   /** The time the heartbeat works with. Tests pass a clock of their own. */
-  private now: () => number;
+  /** The hub's clock: real time, or a test's. Everything the hub times reads this. */
+  readonly now: () => number;
   /** The meter (#320): prices and records the model calls agents report. */
   readonly meter: Meter;
 
@@ -591,7 +592,7 @@ export class Scheduler {
     for (const t of this.store.staleClaims(this.cfg.turnTimeoutMs, this.now())) {
       const w = this.workers.find((x) => x.cfg.name === t.owner);
       const gone = !w;
-      const silent = !!w && !w.paused && !w.acp && !w.busy && this.store.claimState(t, 0) === 'stalled'; // a paused agent keeps its task // no live session, no turn since the claim
+      const silent = !!w && !w.paused && !w.acp && !w.busy && this.store.claimState(t, 0, this.now) === 'stalled'; // a paused agent keeps its task // no live session, no turn since the claim
       if (!gone && !silent) continue;
       const why = gone ? `${t.owner} is gone` : `${t.owner} has no live session and no turn since its claim ${age(t.claimed_at!, this.now())} ago`;
       if (this.store.reoffer(t.id, why, this.now())) notify(this.cfg, this.store, `Task ${t.id} "${t.title}" is re-offered: ${why}. Branch hub/task/${t.id}, commit ${t.commit_sha ?? 'none'}.`, t.id, { alsoHuman: true });

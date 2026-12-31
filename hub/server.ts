@@ -549,7 +549,7 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
       return all.map((t) => ({
         id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
         depends_on: store.dependencies(t.id).map((d) => d.id), label: t.label ?? null, lane: t.lane ?? null,
-        claim: t.claimed_by ? { by: t.claimed_by, at: t.claimed_at, state: store.claimState(t, cfg.stallMs) ?? 'held' } : null,
+        claim: t.claimed_by ? { by: t.claimed_by, at: t.claimed_at, state: store.claimState(t, cfg.stallMs, scheduler.now) ?? 'held' } : null,
         pr: (() => { const p = store.prOf(t.id); return p ? (p.url ? prLabel(p.url) : 'branch pushed') : null; })(),
         blocked_by: ctx && (t.status === 'ready' || t.status === 'waiting') ? store.blockers(t, ctx) : null,
       }));
