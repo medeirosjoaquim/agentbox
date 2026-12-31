@@ -6862,7 +6862,7 @@ test('a pair with merge: lead: the verdict tells the lead to open the PR, the le
 test('a pair whose review fails: the task fails with the verdict, and the human is told', async () => {
   const { store } = await hub({ agents: [agent('coder'), agent('reviewer')] });
   const a = store.createTask({ title: 'login', spec: pairSpec('LEAD- REVIEW-FAIL'), role: 'coder', createdBy: 'human' });
-  try { await until(() => store.task(a)!.status === 'failed'); } catch (e) { console.error("DBG-TASKS", JSON.stringify(store.tasks().map((x) => [x.id, x.role, x.owner, x.status, x.waiting_on, x.summary, x.coordination])), JSON.stringify(store.recentMessages(20).map((m) => [m.sender, m.recipient, m.body.slice(0, 80)]))); throw e; }
+  await until(() => store.task(a)!.status === 'failed');
   assert.match(store.task(a)!.summary!, /^ok — reviewed by reviewer, may not go in: tests are missing$/);
   assert.equal(store.reviewOf(a)!.status, 'failed');
   assert.ok(toHuman(store).some(([, body]) => /failed its review by reviewer: tests are missing/.test(body!)));
@@ -7594,8 +7594,8 @@ test('a help request wakes the agents whose announced skill matches, at most a f
     await until(() => ['done', 'failed'].includes(store.task(id)!.status));
     return store.task(id)!;
   };
-  await run('coder', 'ANNOUNCE ts');
-  await run('reviewer', 'ANNOUNCE git');
+  await run('coder', 'ANNOUNCE ts busy'); // busy, so the out-of-work notice (part 3) stays out of the turn count
+  await run('reviewer', 'ANNOUNCE git busy');
   const open = store.createTask({ title: 'slow', spec: 'SLOW 2500 LEAD-', role: 'planner', createdBy: 'human' });
   await until(() => store.task(open)!.status === 'running');
   const before = [store.turnsLastHour('coder'), store.turnsLastHour('reviewer')];
@@ -7639,4 +7639,83 @@ test('offers for an unowned task are held until one names a skill the task asks 
   assert.deepEqual(store.offers().map((o) => o.agent), ['coder2', 'coder']); // the board keeps both until the task ends
   await until(() => store.task(open)!.status === 'done');
   assert.deepEqual(store.offers(), []);
+});
+
+// --- Self-organization, part 3: re-announcement, out of work, and no message storm (#354) ---
+
+const roomSize = (store: Store) => store.roomSize('coordination');
+
+test('when an agent disappears, its offers are withdrawn and said to be open again and its help request is said again, each once', async () => {
+  const { store, scheduler } = await hub({ agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('reviewer')] });
+  const run = async (who: string, spec: string) => {
+    const id = store.createTask({ title: spec.split(' ')[0]!, spec, role: who.replace(/\d$/, ''), assignee: who, createdBy: 'human' });
+    await until(() => ['done', 'failed'].includes(store.task(id)!.status));
+    return store.task(id)!;
+  };
+  await run('coder', 'ANNOUNCE ts');
+  const dep = store.createTask({ title: 'slow', spec: 'SLOW 3000 LEAD-', role: 'reviewer', createdBy: 'human' });
+  const open = store.createTask({ title: 'ts cleanup', spec: 'LEAD-', role: 'coder', createdBy: 'human', dependsOn: [dep] });
+  const other = store.createTask({ title: 'other', spec: 'LEAD-', role: 'coder', createdBy: 'human', dependsOn: [dep] });
+  await run('coder2', `OFFER ${other} I will take it`); // held: coder2 has no announced skill
+  await run('coder2', `HELP ${open} rust skills`); // open: nobody announced rust
+  assert.deepEqual(store.offers().map((o) => o.agent), ['coder2']);
+  const before = roomSize(store);
+  scheduler.remove('coder2');
+  assert.deepEqual(store.offers(), []); // withdrawn
+  assert.deepEqual(store.roster().map((r) => r.agent), ['coder']); // and its announcement forgotten
+  assert.equal(roomSize(store), before + 2); // said again, once each
+  const again = store.history('coordination', 'coder').slice(-2).map((m) => m.body);
+  assert.match(again[0]!, /^Task \d+ \("other"\) is open again: coder2, which offered for it, is gone\.$/);
+  assert.match(again[1]!, /^Help request 1 stands though coder2, which asked, is gone: task \d+ needs rust skills\.$/);
+  assert.equal(store.helpRequests()[0]!.taken_by, null); // still open for whoever matches
+  assert.equal(scheduler.reannounce('coder2', 'is gone'), 0); // nothing left to say: no second post
+  assert.equal(roomSize(store), before + 2);
+});
+
+test('an agent that announced itself free is told once when there is no work, and the human once per role', async () => {
+  const { store } = await hub({ agents: [agent('coder'), agent('reviewer')] });
+  const id = store.createTask({ title: 'ANNOUNCE', spec: 'ANNOUNCE ts', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(id)!.status === 'done');
+  await until(() => store.recentMessages(100).some((m) => m.recipient === 'coder' && m.sender === 'hub' && /No work for role "coder" now/.test(m.body)));
+  await pause(400); // many ticks
+  const toCoder = store.recentMessages(100).filter((m) => m.recipient === 'coder' && m.sender === 'hub');
+  assert.equal(toCoder.length, 1);
+  assert.match(toCoder[0]!.body, /If you have other skills, announce them; otherwise ask the human for a goal, or end your turn\./);
+  const toHuman = store.recentMessages(100).filter((m) => m.recipient === 'human' && /coder has no work for role "coder"/.test(m.body));
+  assert.equal(toHuman.length, 1);
+  assert.match(toHuman[0]!.body, /Give a goal, or pause it: npm run cli -- pause coder\.$/);
+  // Work comes: the notice is not repeated until it has had a turn again.
+  const work = store.createTask({ title: 'x', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(work)!.status === 'done');
+  await until(() => store.recentMessages(100).filter((m) => m.recipient === 'coder' && m.sender === 'hub' && /No work/.test(m.body)).length === 2);
+});
+
+test('no message storm: with N agents announcing, requesting, offering and repeating it all, the room grows by one post per fact', async () => {
+  const { store } = await hub({ agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('reviewer'), agent('planner'), agent('planner2', { role: 'planner' })] });
+  const run = async (who: string, spec: string) => {
+    const id = store.createTask({ title: spec.split(' ')[0]!, spec, role: who.replace(/\d$/, ''), assignee: who, createdBy: 'human' });
+    await until(() => ['done', 'failed'].includes(store.task(id)!.status));
+    return store.task(id)!;
+  };
+  // Unclaimable until the test ends: it waits for a task that hangs (ended by the hub's stop).
+  const dep = store.createTask({ title: 'hang', spec: 'HANG', role: 'planner', assignee: 'planner2', createdBy: 'human' });
+  await until(() => store.task(dep)!.status === 'running');
+  const open = store.createTask({ title: 'ts cleanup', spec: 'LEAD-', role: 'coder', createdBy: 'human', dependsOn: [dep] });
+  for (const [who, can] of [['coder', 'ts'], ['coder2', 'ts'], ['reviewer', 'git'], ['planner', 'rust']] as const) {
+    await run(who, `ANNOUNCE ${can}`);
+    await run(who, `ANNOUNCE ${can}`); // repeated: the same fact
+    await run(who, `ANNOUNCE ${can}`); // and again
+  }
+  assert.equal(roomSize(store), 4); // one per agent, however often repeated
+  await run('planner', `HELP ${open} need ts skills`); // wakes two agents, both offer, the first offer takes it
+  await until(() => store.helpRequests()[0]!.taken_by !== null);
+  await pause(300);
+  await run('reviewer', `OFFER ${open} me too`);
+  // Bound: one post per agent, per request, per offer, per taking. Repeats and wake-ups add nothing beyond it.
+  // The second skilled offer also assigns the still-unowned task: one more fact, one more post.
+  const agents = 4, requests = 1, offers = 3, takings = 1, assignments = 1;
+  assert.equal(roomSize(store), agents + requests + offers + takings + assignments);
+  assert.ok(roomSize(store) >= agents + requests + 1);
+  const seen = new Set(store.history('coordination', 'coder').map((m) => m.body));
+  assert.equal(seen.size, roomSize(store)); // nothing twice
 });

@@ -22,7 +22,7 @@ import type { Tokens } from './tokens.ts';
 import { nextCron, parseCron } from './cron.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
-type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number; /** Consecutive turns that failed with the same error (#339); 0 after a turn that did not. */ sameError: number; turnTask?: number;
+type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number; /** Consecutive turns that failed with the same error (#339); 0 after a turn that did not. */ sameError: number; turnTask?: number; /** Said once that there is no work for it; again only after it had work (#354). */ noWorkTold?: boolean;
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
     lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** The event that wakes an idle agent on its next tick (#314). */ wake?: HubEvent; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; /** Under turn_boundary and pull: the last message id before the prompt started; inbox in the turn reads nothing newer (#319). */ mailCutoff?: number; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
 
@@ -195,6 +195,8 @@ export class Scheduler {
 
   remove(name: string) {
     this.workers.find((w) => w.cfg.name === name)?.acp?.kill();
+    // What it left in the group's hands is said again before it is forgotten (#354).
+    try { this.reannounce(name, 'is gone'); this.store.forgetAnnouncement(name); } catch (e) { console.log(`[hub] ${name}: nothing re-announced: ${(e as Error).message}`); }
     this.workers = this.workers.filter((w) => w.cfg.name !== name);
     this.store.removeHeartbeatDue(name); // no due time outlives the agent
   }
@@ -593,8 +595,52 @@ export class Scheduler {
       if (!gone && !silent) continue;
       const why = gone ? `${t.owner} is gone` : `${t.owner} has no live session and no turn since its claim ${age(t.claimed_at!, this.now())} ago`;
       if (this.store.reoffer(t.id, why, this.now())) notify(this.cfg, this.store, `Task ${t.id} "${t.title}" is re-offered: ${why}. Branch hub/task/${t.id}, commit ${t.commit_sha ?? 'none'}.`, t.id, { alsoHuman: true });
+      // Its other offers and its help requests are said again too, so the group picks them up (#354).
+      if (gone) this.reannounce(t.owner!, why);
     }
   }
+
+  /**
+   * Re-announcement (#354, part 3): an agent that is gone or stalled leaves offers and help requests open. Its offers
+   * are withdrawn and the tasks said to be open again; its open help requests are said again and matching agents woken.
+   * Each is one post, whatever it was before, and never more than `SWARM_LIMITS.woken` wakes per request.
+   */
+  private saidAgain = new Set<string>();
+  reannounce(agent: string, why: string) {
+    const posts: string[] = [];
+    for (const o of this.store.offers().filter((x) => x.agent === agent)) {
+      const t = this.store.task(o.task_id);
+      if (!t || t.status === 'done' || t.status === 'failed') continue;
+      posts.push(`Task ${o.task_id} ("${t.title}") is open again: ${agent}, which offered for it, ${why}.`);
+      this.fire({ class: 'task.claimable', by: agent, text: `Task ${o.task_id} ("${t.title}") is open again: its offerer ${agent} ${why}. Offer or claim it.` });
+    }
+    this.store.withdrawOffers(agent);
+    for (const h of this.store.helpRequests().filter((x) => x.by === agent && x.taken_by === null)) {
+      if (this.saidAgain.has(`${agent}:${h.id}`)) continue; // said again once; the board carries it from there
+      this.saidAgain.add(`${agent}:${h.id}`);
+      posts.push(`Help request ${h.id} stands though ${agent}, which asked, ${why}: task ${h.task_id} needs ${h.what}.`);
+      for (const name of this.matchHelpers(h.what, agent)) this.fire({ class: 'help.requested', by: agent, text: `Help request ${h.id}: task ${h.task_id} needs ${h.what}. Its requester ${agent} ${why}; offer to take it.`, only: name });
+    }
+    posts.forEach((text, i) => this.store.coordinationPost('hub', text, `again:${agent}:${i}:${text}`));
+    return posts.length;
+  }
+
+  /**
+   * Out of work (#354): an agent that announced itself free, with nothing to claim and no request it matches, is told
+   * once, and the human once per role. Told again only after it had work in between.
+   */
+  private tellNoWork(w: Worker) {
+    const mine = this.store.roster().find((r) => r.agent === w.cfg.name);
+    if (!mine?.free || w.noWorkTold || this.store.claimableCount(w.cfg.role) || this.store.tasks().some((t) => t.assignee === w.cfg.name && t.status === 'ready')) return;
+    w.noWorkTold = true;
+    const line = `No work for role "${w.cfg.role}" now: nothing to claim and no request that matches "${mine.can.join(', ')}".`;
+    this.store.send({ from: 'hub', to: w.cfg.name, taskId: null, body: `${line} If you have other skills, announce them; otherwise ask the human for a goal, or end your turn.` });
+    if (!this.noWorkToldRoles.has(w.cfg.role)) {
+      this.noWorkToldRoles.add(w.cfg.role);
+      this.store.send({ from: 'hub', to: 'human', taskId: null, body: `${w.cfg.name} has ${line.toLowerCase()} Give a goal, or pause it: npm run cli -- pause ${w.cfg.name}.` });
+    }
+  }
+  private noWorkToldRoles = new Set<string>();
 
   private tick() {
     const budget = this.store.currentBudget() ?? this.store.openBudget(budgetLimits(this.cfg));
@@ -623,6 +669,7 @@ export class Scheduler {
       // Over its hourly limit is decided, and said, by nextJob: it takes nothing from the run.
       const over = this.store.countedTurnsLastHour(w.cfg.name) >= this.limit(w);
       if (!over && !this.hasWork(w)) {
+        try { this.tellNoWork(w); } catch (e) { console.log(`[hub] out-of-work notice not sent: ${(e as Error).message}`); }
         // A manual wake from the operator runs one heartbeat turn now, even while the heartbeat is paused or disabled.
         const wake = this.wakeDue(w);
         if (wake === 'turn') {
@@ -1062,6 +1109,7 @@ export class Scheduler {
     if (job.task) w.lastTask = job.task.id;
     w.turnId = job.turn ?? this.store.recordTurn(w.cfg.name);
     w.turnTask = job.task?.id; // a task turn is bounded by its attempts; the error budget (#339) is for the others
+    if (job.task) w.noWorkTold = false; // it had work: the out-of-work notice may be said again later. A turn on the notice itself is not work.
     this.store.event('turn', w.cfg.name, `turn started: ${job.task ? `task ${job.task.id}` : job.mail ? 'new messages' : 'no task'}`, job.task?.id ?? null);
     const { acp, started } = await this.connect(w, job.task);
     w.output = '';
