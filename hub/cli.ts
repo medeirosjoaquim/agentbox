@@ -41,6 +41,7 @@ const USAGE = `usage:
   remove <agent>                        delete a spawned agent and its VM, when it is idle
   send <agent> <text>                   message an agent; it reads this before its next step
   cancel <id> <reason>                  stop an open task; what was committed is kept
+  claim <agent> [--label x] [--lane n]   claim a task for an agent, as its task_claim does
 
   add <role> <title> <spec> [dep,dep] [--agent name]   queue a task, for one agent only with --agent
   status                                list tasks, with what each one cost and why one is not running
@@ -313,16 +314,28 @@ switch (cmd) {
     console.log(await through('cancel', { id: Number(raw), reason: why.join(' ') }));
     break;
   }
+  case 'claim': {
+    const [who, ...rest] = args;
+    const filter: { label?: string; lane?: number } = {};
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--label' && rest[i + 1]) filter.label = rest[++i];
+      else if (rest[i] === '--lane' && rest[i + 1]) filter.lane = Number(rest[++i]);
+      else die(USAGE);
+    }
+    console.log(await through('claim', { agent: who ?? '', ...filter }));
+    break;
+  }
   case 'board':
     console.log(printable(boardText(boardFrom(store, cfg))));
     break;
   case 'status': {
     const metrics = new Map(store.taskMetrics().map((m) => [m.task_id, m]));
-    console.table(store.tasks().map(({ id, status, role, owner, title, commit_sha }) => {
+    console.table(store.tasks().map(({ id, status, role, owner, title, commit_sha, claimed_by }) => {
       // A task created after the metrics were read has no row yet.
       const m = metrics.get(id) ?? { harness: null, agents: null, turns: 0, active_ms: null, wall_ms: null, outcome: null };
       return { id, status, role, owner, title: printable(title), commit: commit_sha, agents: m.agents,
-        harness: m.harness, turns: m.turns, time: duration(m.active_ms), wall: duration(m.wall_ms), outcome: m.outcome };
+        harness: m.harness, turns: m.turns, time: duration(m.active_ms), wall: duration(m.wall_ms), outcome: m.outcome,
+        claim: claimed_by ? `${claimed_by}${store.claimState(store.task(id)!, cfg.stallMs) === 'stalled' ? ' (stalled)' : ''}` : '-' };
     }));
     // What each agent is doing lives in the running hub, which the CLI does not ask; the VM record is all it can see.
     // Spawned agents whose harness left the config are not restored into it, but may still be named by a task.

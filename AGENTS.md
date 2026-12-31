@@ -74,6 +74,9 @@ pull request and on every push to `main`.
 
 ## Behaviour to preserve
 
+- A claim (`claimed_by`, `claimed_at`) is one statement: two agents claiming at once get different tasks. It ends
+  with the task or with the agent; a claimed task with no turn for `stallMs` shows as stalled.
+
 - A burst of messages to one agent is a single delivery, every body kept in order and within `maxMessagesPerTask`; the rest wait for
   the next turn. Peer messages and operator commands (human, hub) are separate sections of the prompt. Verified with the fake agent only:
   no real harness has been shown to handle a long coalesced prompt or `session/steer` with it (see `canSteer` for which claim to).

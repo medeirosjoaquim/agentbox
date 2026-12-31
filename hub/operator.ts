@@ -20,6 +20,7 @@ export const OPERATOR = {
   resume: z.strictObject({ name }),
   send: z.strictObject({ to: name, body: z.string().min(1).max(8000) }),
   cancel: z.strictObject({ id: z.number().int(), reason: z.string().min(1).max(500) }),
+  claim: z.strictObject({ agent: name, label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional() }),
   drain: z.strictObject({ name }),
   remove: z.strictObject({ name }),
 };
@@ -62,6 +63,13 @@ const commands = {
     store.send({ from: 'human', to, body, taskId: store.currentTask(to)?.id ?? null });
     const w = cfg.agents.some((a) => a.name === to) ? scheduler.worker(to) : null;
     return `Sent to ${to}.` + (fleet.isCreating(to) ? ' It reads it once its VM is ready.' : w?.paused ? ' It is paused and reads it once resumed.' : '');
+  },
+
+  claim: ({ cfg, store }: HubDeps, { agent, label, lane }: Parsed<'claim'>) => {
+    const a = cfg.agents.find((x) => x.name === agent);
+    if (!a || a.orchestrator) throw new Error(`No agent "${agent}" that takes tasks.`);
+    const t = store.claim(agent, a.role, { label, lane });
+    return t ? `Task ${t.id} "${t.title}" claimed for ${agent}.` : 'No task to claim.';
   },
 
   cancel: async ({ scheduler }: HubDeps, { id, reason }: Parsed<'cancel'>) => {
@@ -161,6 +169,8 @@ export function operatorTools(mcp: McpServer, cfg: () => HubConfig) {
     description: 'Stop an open task and mark it failed; what its agent committed is kept as far as possible. ' + link,
     inputSchema: OPERATOR.cancel.shape,
   }, (args) => run('cancel', args));
+  mcp.registerTool('claim', { description: 'Claim a task for an agent, as its own task_claim does: the oldest open task of its role with all dependencies done and no claim. Optional label and lane filters.', inputSchema: OPERATOR.claim.shape },
+    (args) => run('claim', args));
   mcp.registerTool('drain_agent', { description: 'Let an agent finish its current turn, then pause it: it takes no new work until resumed. ' + link, inputSchema: OPERATOR.drain.shape },
     ({ name }) => run('drain', { name }));
   mcp.registerTool('remove_agent', {

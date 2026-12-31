@@ -15,7 +15,7 @@ import type { Tokens } from './tokens.ts';
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
 type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number;
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
-    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
+    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
 
 /** A duration for a message to the human: seconds to a tenth, minutes from 90 s. */
 const lasted = (ms: number) => (ms >= 90_000 ? `${(ms / 60_000).toFixed(1)}min` : `${(ms / 1000).toFixed(1)}s`);
@@ -45,6 +45,9 @@ const RULES = `You are one of several agents on the same project. Use the "hub" 
 - Share code by commit hash. Commit to your current branch; never push.
 - When the task is finished, call finish_task. If you need an answer first, use send_message with wait_for_reply.
 - To answer a message, send_message with reply_to set to its id (inbox shows ids). Only such a reply resumes whoever waits for it.`;
+
+/** The turn an idle agent gets when work it could claim is waiting: it claims for itself, no lead needed. */
+const IDLE_PROMPT = `${RULES}\n\nYou are idle: run task claim.`;
 
 const LEAD_RULES = `You are the orchestrator of a team of coding agents. You lead through the "hub" MCP tools; you do not write code yourself.
 The project's main branch is checked out here for reading. Task branches are available as hub/task/<id>.
@@ -162,7 +165,7 @@ export class Scheduler {
     this.store.registerAgent(a.name);
     this.workers.push({
       cfg: a, token: this.tokens.of(a.name), acp: null, busy: false, idleSince: Date.now(), retryAt: 0, limited: false, output: '', lastError: null, mail: [],
-      lastActivity: 0, turnStarted: 0, prompting: false, stalled: false, lastTool: null, up: a.runner === 'msb', // just created, or left running by an earlier run
+      lastActivity: 0, turnStarted: 0, prompting: false, stalled: false, claimableSeen: -1, lastTool: null, up: a.runner === 'msb', // just created, or left running by an earlier run
       dueAt: 0, heartbeatDue: nextHeartbeat(a, this.now()) ?? undefined, heartbeats: 0, // in memory: the store keeps only the orchestrator's
       paused: this.store.isPaused(a.name),
     });
@@ -339,6 +342,7 @@ export class Scheduler {
     if (!w) return;
     w.mail = [];
     if (w.turnId !== undefined) this.store.settle(name, w.turnId);
+    w.claimableSeen = -1; // a finished task: the next tick may give it a turn to claim another
   }
   /** The turn the agent is in now, which mail it reads with `inbox` is claimed under; undefined between turns. */
   turnOf(name: string) { return this.workers.find((w) => w.cfg.name === name)?.turnId; }
@@ -704,7 +708,7 @@ export class Scheduler {
           now ? (now.status === 'waiting'
             ? this.profileText(w, now) + `Task ${now.id}: "${now.title}" still waits for ${now.waiting_on} to answer message ${now.waiting_for}. End your turn unless you no longer need that answer.`
             : now.prepared ? this.profileText(w, now) + `Continue task ${now.id}: ${now.title}` : this.taskPrompt(now, w))
-            : `${RULES}\n\nYou have no task. Reply with send_message if a reply is needed, then end your turn.`),
+            : `${RULES}\n\nYou have no task. Reply with send_message if a reply is needed, then end your turn.\nYou are idle: run task claim.`),
       };
     }
     if (w.cfg.orchestrator) return null; // led by messages, not tasks
@@ -713,6 +717,7 @@ export class Scheduler {
       this.store.resume(name);
       return { task, prompt: `${task.waiting_on} has not replied. Continue task ${task.id} without an answer, or ask "human".` };
     }
+    if (task && !task.prepared) return { task, prompt: this.taskPrompt(task, w) }; // claimed for itself: its first turn
     if (task) { // the last turn ended, or the hub died, without finish_task
       const attempt = cutOff ? 0 : this.store.addAttempt(task.id);
       if (attempt >= this.cfg.maxAttempts) {
@@ -722,8 +727,11 @@ export class Scheduler {
       this.store.event('retry', name, `task ${task.id} still open, attempt ${attempt + 1}`);
       return { task, prompt: `Task ${task.id} is still open.\n\n${this.taskPrompt(task, w)}` };
     }
-    const claimed = this.store.claim(name, role);
-    if (claimed) return { task: claimed, prompt: this.taskPrompt(claimed, w) };
+    const claimed = w.cfg.routing === 'claim' ? undefined : this.store.claim(name, role); // push, or the agent claims for itself
+    if (claimed) { w.claimableSeen = this.store.claimableCount(role); return { task: claimed, prompt: this.taskPrompt(claimed, w) }; }
+    // Idle, and work it could claim has appeared (or it just finished a task): one turn to claim for itself, without a lead.
+    const open = this.store.claimableCount(role);
+    if (open > w.claimableSeen) { w.claimableSeen = open; return { prompt: IDLE_PROMPT }; }
     // No task work: check opt-in heartbeat.
     return this.heartbeatJob(w);
   }

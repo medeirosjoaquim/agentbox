@@ -29,6 +29,7 @@ import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
 import { board, boardText } from '../hub/board.ts';
 import { exportRun, scrub } from '../hub/export.ts';
+import { operator } from '../hub/operator.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { gateConfig } from '../scripts/gate-isolation.ts';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
@@ -6072,6 +6073,87 @@ test('heartbeat control: status shows on, paused until and disabled, with the ne
   assert.match(await call('status'), /"heartbeat": "heartbeat disabled"/); // the human's MCP client agrees
   assert.match(cli('status').stdout, /heartbeat disabled/); // and the CLI
   await close();
+});
+
+// --- Task claim (#277): an idle agent claims work for itself; the hub records who claimed what ---
+const claimsOf = (store: Store) => store.noteTitles().filter((n) => n.title === 'claim').map((n) => [n.author, store.note(n.id)!.body] as [string, string]);
+
+test('ten idle agents claim ten open tasks in a row, each a different one, with no lead involved', async () => {
+  const idle = Array.from({ length: 10 }, (_, i) => agent(`coder-${i + 1}`, { role: 'coder', routing: 'claim' }));
+  const { store, scheduler } = await hub({ agents: idle });
+  const tasks = Array.from({ length: 10 }, (_, i) => store.createTask({ title: `t${i + 1}`, spec: 'LEAD-ok', role: 'coder', createdBy: 'human' }));
+  // Watch the claims as they happen: a claim is released when its task ends.
+  const claimedBy = new Map<number, string>();
+  await until(() => {
+    for (const id of tasks) { const by = store.task(id)!.claimed_by; if (by) claimedBy.set(id, by); }
+    return tasks.every((id) => store.task(id)!.status === 'done');
+  });
+  // Ten claims in a row gave ten distinct tasks: no two agents got the same one, whoever was first to ask again.
+  assert.deepEqual([...claimedBy.keys()].sort((x, y) => x - y), tasks);
+  assert.ok([...claimedBy.values()].every((by) => by.startsWith('coder-')));
+  assert.deepEqual(tasks.map((id) => store.task(id)!.owner), tasks.map((id) => claimedBy.get(id) ?? null)); // each ran under its claim
+  assert.equal(tasks.reduce((n, id) => n + store.task(id)!.attempts, 0), 0); // each ran as a first turn, not as a retry
+  // Idle turns stop once nothing is left: at most one "none" note per agent, and no more after that.
+  await new Promise((r) => setTimeout(r, 300));
+  const none = claimsOf(store).filter(([, b]) => b === 'none').length;
+  assert.ok(none <= 10);
+  assert.ok(scheduler.progress().every((p) => p.state !== 'working'));
+});
+
+test('a task whose dependency is open is never claimed, by push or by task_claim', async () => {
+  const { cfg, store, tokens } = await hub({ agents: [agent('coder'), agent('reviewer')] });
+  const a = store.createTask({ title: 'a', spec: 'LEAD-ok', role: 'reviewer', createdBy: 'human' });
+  const b = store.createTask({ title: 'b', spec: 'LEAD-ok', role: 'coder', createdBy: 'human', dependsOn: [a] });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const claim = async (args: Record<string, unknown> = {}) => (await coder.callTool({ name: 'task_claim', arguments: args })).content as { text: string }[];
+  assert.equal((await claim())[0]!.text, 'No task to claim.'); // b waits for a
+  assert.ok(!store.claim('coder', 'coder')); // the push path agrees
+  store.claim('reviewer', 'reviewer');
+  assert.equal(store.task(a)!.claimed_by, 'reviewer'); // a push claim is recorded too
+  store.finish(a, 'done', 'ok', null, 'done');
+  // With a done, b is claimable. The hub's own push may win the race with the agent's claim: either way one coder gets it, once.
+  const got = (await claim())[0]!.text;
+  await until(() => store.task(b)!.owner === 'coder');
+  assert.ok(got === 'No task to claim.' || JSON.parse(got).id === b);
+  assert.ok(!store.claim('coder', 'coder')); // nobody claims it twice
+  await coder.close();
+});
+
+test('label and lane filters narrow a claim; status shows claims and a stalled one; a claim is released when the task ends or the agent is gone', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder', { routing: 'claim' }), agent('other', { role: 'coder', routing: 'claim' })], stallMs: 1000 });
+  const x = store.createTask({ title: 'x', spec: 'LEAD-ok', role: 'coder', createdBy: 'human', label: 'docs', lane: 0 });
+  const y = store.createTask({ title: 'y', spec: 'LEAD-ok', role: 'coder', createdBy: 'human', label: 'api', lane: 1 });
+  const z = store.createTask({ title: 'z', spec: 'LEAD-ok', role: 'coder', createdBy: 'human', label: 'docs', lane: 1 });
+  assert.equal(store.claimableCount('coder'), 3);
+  assert.equal(store.claimableCount('coder', { label: 'docs' }), 2);
+  assert.equal(store.claimableCount('coder', { lane: 1 }), 2);
+  // Paused, so no turn starts on a claim: that is what a stalled claim looks like.
+  for (const name of ['coder', 'other']) void operator(cfg, 'pause', { name, now: true });
+  assert.equal(store.claim('coder', 'coder', { label: 'docs', lane: 1 })!.id, z);
+  // The human claims for an agent through the operator, as the CLI and the human's MCP client do.
+  assert.match(await operator(cfg, 'claim', { agent: 'other', lane: 1 }), /^Task \d+ "y" claimed for other\.$/);
+  await assert.rejects(operator(cfg, 'claim', { agent: 'nobody' }), /No agent "nobody"/);
+  assert.match(await operator(cfg, 'claim', { agent: 'other' }), /^Task \d+ "x" claimed for other\.$/); // no filter: x is open
+  assert.equal(await operator(cfg, 'claim', { agent: 'other' }), 'No task to claim.'); // y is taken, z is held
+
+  // The lead's status shows the claims; one without a turn for longer than stallMs is stalled.
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const status = async () => JSON.parse(((await lead.callTool({ name: 'status', arguments: {} })).content as { text: string }[])[0]!.text) as { tasks: { id: number; claim: { by: string; at: number; state: string } | null; label: string; lane: number }[] };
+  const shown = (await status()).tasks.filter((t) => [x, y, z].includes(t.id));
+  assert.deepEqual(shown.map((t) => [t.id, t.claim!.by, t.claim!.state, t.label, t.lane]), [
+    [x, 'other', 'held', 'docs', 0], [y, 'other', 'held', 'api', 1], [z, 'coder', 'held', 'docs', 1]]);
+  await new Promise((r) => setTimeout(r, 1100));
+  assert.equal((await status()).tasks.find((t) => t.id === z)!.claim!.state, 'stalled'); // claimed, never turned
+  await lead.close();
+
+  // A claim is released when the task ends, and when the agent is gone for good.
+  store.releaseClaims('coder');
+  assert.equal(store.task(z)!.claimed_by, null);
+  store.finish(y, 'done', 'ok', null, 'done');
+  assert.equal(store.task(y)!.claimed_by, null);
+  store.forget('other');
+  assert.equal(store.task(x)!.claimed_by, null);
+  assert.equal(store.task(x)!.status, 'ready');
 });
 
 // --- One board read (hub/board.ts, #278): every open task once, and why what is stalled is stalled ---
