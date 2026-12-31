@@ -130,6 +130,13 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
         ...store.helpRequests().filter((h) => h.taken_by === null).map((h) => `#${h.task_id}: help request ${h.id} by ${h.by}: ${h.what}`),
       ]),
       section('ROSTER', store.roster().map((r) => `${r.agent}: ${r.free ? 'free' : 'busy'}, can do ${r.can.join(', ')}${r.note ? `: ${r.note}` : ''}`)),
+      section('TEAMS', store.teams().filter((t) => t.state !== 'dissolved').map((t) => {
+        const members = store.teamMembers(t.id).map((m) => `${m.agent} (${m.role})`).join(', ') || 'none';
+        const teamTasks = open.filter((task) => task.owner === t.name);
+        const teamOpen = teamTasks.length;
+        const stalledCount = teamTasks.filter((task) => { const at = claimedAt(store, task); return at !== null && now - at > opts.stalledMs; }).length;
+        return `${t.name} [${t.state}]${t.lead ? ` lead ${t.lead}` : ''}: ${t.aim} — members: ${members}; ${teamOpen} open${stalledCount ? `, ${stalledCount} stalled` : ''}`;
+      })),
       section('CLAIMED', claimed),
       section('STALLED', stalled),
       section('FINDINGS', findings.map((f) => `#${f.id} by ${f.author}${f.task_id ? ` (task ${f.task_id})` : ''}: ${f.topic}`)),

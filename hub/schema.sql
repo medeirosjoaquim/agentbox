@@ -538,7 +538,10 @@ CREATE TABLE IF NOT EXISTS teams (
   aim TEXT NOT NULL,
   charter TEXT, -- JSON, the team's rules and structure
   lead TEXT, -- who leads it, NULL if leadless or not elected yet
+  state TEXT NOT NULL DEFAULT 'forming', -- forming | active | done | dissolved (#403)
+  created_by TEXT, -- who created the team; NULL when unknown (#403)
   formed_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()), -- (#403)
   dissolved_at INTEGER -- when the team closed; NULL while active
 );
 

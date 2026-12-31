@@ -5,7 +5,7 @@ import { createServer, type AddressInfo } from 'node:net';
 import { join, resolve } from 'node:path';
 import { duration, oneLine } from './format.ts';
 import { fileURLToPath } from 'node:url';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { restoreSpawned } from './fleet.ts';
@@ -477,6 +477,18 @@ switch (cmd) {
     console.log(printable(boardText(boardFrom(store, cfg, live ? { verify: live } : {}))));
     break;
   }
+  case 'teams': {
+    const teams = store.teams();
+    if (!teams.length) { console.log('No teams.'); break; }
+    const all = store.tasks();
+    console.table(teams.map((t) => {
+      const owned = all.filter((task) => task.owner === t.name && task.status !== 'done' && task.status !== 'failed');
+      const stalled = owned.filter((task) => store.claimState(task, cfg.stallMs) === 'stalled').length;
+      const members = store.teamMembers(t.id).map((m) => m.agent).join(', ') || 'none';
+      return { id: t.id, name: t.name, state: t.state, lead: t.lead ?? '', aim: printable(t.aim), members, open: owned.length, stalled };
+    }));
+    break;
+  }
   case 'status': {
     const metrics = new Map(store.taskMetrics().map((m) => [m.task_id, m]));
     console.table(store.tasks().map(({ id, status, role, owner, title, commit_sha, claimed_by }) => {
@@ -716,7 +728,44 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
   }
   case 'team': {
     const [action, name, ...rest] = args;
-    if (!action || !name || !['charter', 'members', 'propose', 'vote', 'decisions'].includes(action)) die(USAGE);
+    if (!action || !name || !['create', 'join', 'leave', 'dissolve', 'charter', 'members', 'propose', 'vote', 'decisions'].includes(action)) die(USAGE);
+    if (action === 'create') {
+      const charterFlag = rest.indexOf('--charter-file');
+      const charter = charterFlag >= 0 ? readFileSync(rest[charterFlag + 1]!, 'utf8') : null;
+      const leadFlag = rest.indexOf('--lead');
+      const leadRaw = leadFlag >= 0 ? rest[leadFlag + 1] : undefined;
+      const lead = leadRaw === 'none' ? null : leadRaw ?? null;
+      const skip = new Set<number>();
+      if (charterFlag >= 0) { skip.add(charterFlag); skip.add(charterFlag + 1); }
+      if (leadFlag >= 0) { skip.add(leadFlag); skip.add(leadFlag + 1); }
+      const aim = printable(rest.filter((_, i) => !skip.has(i)).join(' '));
+      const id = store.createTeam(name, aim, charter, lead, 'human');
+      console.log(`Team ${name} created (#${id}).`);
+      break;
+    }
+    if (action === 'join') {
+      const roleFlag = rest.indexOf('--role');
+      const role = roleFlag >= 0 ? rest[roleFlag + 1]! : 'coder';
+      const t = store.teamByName(name);
+      if (!t) die(`No team ${name}`);
+      store.joinTeam(t!.id, 'human', role);
+      console.log(`human joined ${name} as ${role}.`);
+      break;
+    }
+    if (action === 'leave') {
+      const t = store.teamByName(name);
+      if (!t) die(`No team ${name}`);
+      store.leaveTeam(t!.id, 'human');
+      console.log(`human left ${name}.`);
+      break;
+    }
+    if (action === 'dissolve') {
+      const t = store.teamByName(name);
+      if (!t) die(`No team ${name}`);
+      store.dissolveTeam(t!.id);
+      console.log(`Team ${name} dissolved; its records remain readable.`);
+      break;
+    }
     if (action === 'charter') {
       if (!rest.length) {
         const c = store.getTeamCharter(name);
