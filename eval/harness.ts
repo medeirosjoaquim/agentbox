@@ -4,7 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { canSteer } from '../hub/agents.ts';
@@ -24,7 +24,7 @@ export const EvalConfig = z.object({
   repetitions: z.number().int().min(1).max(20).default(3),
   /** "all", "train", "dev", or task names separated by commas. The splits are fixed in eval/tasks/manifest.json. */
   tasks: z.string().default('all'),
-  coordination: z.object({ pattern: z.enum(['solo', 'pair', 'swarm']), routing: z.enum(['push', 'claim']).default('push'), workers: z.number().int().min(2).max(8).default(3) }),
+  coordination: z.object({ pattern: z.enum(['solo', 'pair', 'swarm', 'message-swarm']), routing: z.enum(['push', 'claim']).default('push'), workers: z.number().int().min(2).max(8).default(3) }),
   /** lead: the orchestrator merges (autoPrAfter the reviewer); human: nobody merges, work stays on task branches. */
   merge: z.enum(['lead', 'human']),
   /** Harness and model per role. The lead role is used when merge is lead. */
@@ -79,9 +79,13 @@ async function freePort() {
 }
 
 /** The spec an agent gets for a task: its text, with the name (and part, for multi-part tasks) the solver keys on. */
-export function taskSpec(task: string, part?: { name: string; text: string }): string {
+export function taskSpec(task: string, part?: { name: string; text: string }, coordination?: { pattern: EvalConfig['coordination']['pattern']; workers: number; merge?: 'lead' | 'human' }): string {
   const text = readFileSync(join(EVAL_ROOT, 'tasks', task, 'task.md'), 'utf8').trim();
-  return `Eval task: ${task}${part ? `\nEval part: ${part.name}\n\nDo this part only: ${part.text}\n\nThe whole task, for context:\n` : '\n'}${text}\n\nWork in the current directory, commit to the current branch, and call finish_task with the commit hash.`;
+  // The coordination block (#279) makes the pattern a property of the task, enforced by the hub rather than by a prompt.
+  const block = !coordination || coordination.pattern === 'solo' ? '\ncoordination:\n  pattern: solo\n'
+    : coordination.pattern === 'pair' ? `\ncoordination:\n  pattern: pair\n  reviewer: reviewer${coordination.merge === 'lead' ? '\n  merge: lead' : ''}\n`
+    : `\ncoordination:\n  pattern: swarm\n  max_concurrency: ${coordination.workers}\n`;
+  return `Eval task: ${task}${part ? `\nEval part: ${part.name}\n\nDo this part only: ${part.text}\n\nThe whole task, for context:\n` : '\n'}${text}\n\nWork in the current directory, commit to the current branch, and call finish_task with the commit hash.${block}`;
 }
 
 /** Multi-part tasks: the parts a second agent should take, cut from the task text between "Part A" and "Part B". */
@@ -99,7 +103,7 @@ export function evalRoster(c: EvalConfig, command?: string[]): { agents: AgentCo
     if (!r) throw new Error(`The configuration names no harness for the role "${role}".`);
     return { kind: r.harness as AgentConfig['kind'], runner: 'msb' as const, ...(r.model ? { model: r.model } : {}), ...(command ? { command } : {}),
       ...(c.secrets[role] ? { secrets: c.secrets[role]! } : {}), ...(c.coordination.routing === 'claim' ? { routing: 'claim' as const } : {}),
-      ...(c.coordination.pattern === 'pair' && role === 'coder' ? { coordination: 'pair' as never } : {}) };
+      env: { EVAL_STYLE: c.coordination.pattern } }; // the scripted solver reads it to know how to find work; a real harness ignores it
   };
   const harnesses: Record<string, Record<string, unknown>> = {};
   const agent = (role: string, n: number): AgentConfig => {
@@ -124,7 +128,7 @@ export type RunResult = {
   /** The coordination setting the set ran under, so the same tasks can be compared across settings. */
   coordination: EvalConfig['coordination']; merge: EvalConfig['merge'];
   wall_ms: number; turns: Record<string, number>; turns_mean: number; tokens_in: number; tokens_out: number; cost_usd: number | null;
-  messages: number; reassignments: number; interventions: number;
+  messages: number; room_posts: number; reassignments: number; interventions: number;
   /** 0 to 100, from the event log; eval/metrics.ts says how. */
   communication: number;
 };
@@ -132,6 +136,9 @@ export type RunResult = {
 /** One run: a fresh hub, the task set once, the metrics from its records. */
 export async function runOnce(c: EvalConfig, tasks: string[], repetition: number, dir: string, opts: { command?: string[]; solverWork?: string }): Promise<RunResult> {
   const real = !opts.command; // real harnesses need the keys and the image of a real hub; the smoke test passes a command
+  // The stand-in msb has no `msb create`, so an agent's env never reaches it: the style goes into this process instead.
+  const styleBefore = process.env.EVAL_STYLE;
+  if (!real) process.env.EVAL_STYLE = c.coordination.pattern;
   const work = mkdtempSync(join(tmpdir(), `eval-${c.name}-`));
   const src = join(work, 'src'), mirror = join(work, 'repo.git');
   // git 2.25 has no `init -b`: the first branch is set by hand.
@@ -150,7 +157,8 @@ export async function runOnce(c: EvalConfig, tasks: string[], repetition: number
   }
   const cfg: HubConfig = parseConfig({
     port: await freePort(), db: join(dir, `hub-${repetition}.db`), tickMs: 50, maxAttempts: 1,
-    turnTimeoutMs: 10 * 60_000, idleStopMs: 0, stallMs: 5 * 60_000, harnesses, ...(orchestrator ? { orchestrator } : {}),
+    // The run's budget bounds the turns; the per-agent hourly limit of a long-lived hub would stop a solo agent at 30 tasks.
+    turnTimeoutMs: 10 * 60_000, idleStopMs: 0, stallMs: 5 * 60_000, maxTurnsPerHour: 10_000, harnesses, ...(orchestrator ? { orchestrator } : {}),
     ...(real ? { repo: { path: src, mirror, branch: 'main' } } : {}),
     ...(c.merge === 'lead' ? { github: { autoPrAfter: 'reviewer' } } : {}),
     limits: { turns: c.budget.turns, minutes: c.budget.minutes },
@@ -174,8 +182,8 @@ export async function runOnce(c: EvalConfig, tasks: string[], repetition: number
     const ids: { task: string; id: number }[] = [];
     for (const task of tasks) {
       const parts = multi ? partsOf(task) : [];
-      if (parts.length) for (const p of parts) ids.push({ task, id: store.createTask({ title: `${task}: ${p.name}`, spec: taskSpec(task, p), role: 'coder', createdBy: 'human' }) });
-      else ids.push({ task, id: store.createTask({ title: task, spec: taskSpec(task), role: 'coder', createdBy: 'human' }) });
+      if (parts.length) for (const p of parts) ids.push({ task, id: store.createTask({ title: `${task}: ${p.name}`, spec: taskSpec(task, p, { ...c.coordination, merge: c.merge }), role: 'coder', createdBy: 'human' }) });
+      else ids.push({ task, id: store.createTask({ title: task, spec: taskSpec(task, undefined, { ...c.coordination, merge: c.merge }), role: 'coder', createdBy: 'human' }) });
     }
     // Setup runs in every checkout before any turn; on a real VM it runs through msb.
     for (const task of tasks) for (const a of agents) {
@@ -192,15 +200,27 @@ export async function runOnce(c: EvalConfig, tasks: string[], repetition: number
     // check.sh on each worker's tree that ran the task: the collected work is the agent's committed tree.
     const results = tasks.map((task) => {
       const mine = ids.filter((x) => x.task === task);
-      const owners = mine.map((x) => store.task(x.id)!.owner).filter((o): o is string => !!o);
-      const where = owners[0] ? (agents.find((a) => a.name === owners[0]) as { cwd?: string }).cwd! : null;
+      const owners = [...new Set(mine.map((x) => store.task(x.id)!.owner).filter((o): o is string => !!o))];
       let ok = false;
-      for (const o of owners.slice(0, 1)) {
-        const cwd = (agents.find((a) => a.name === o) as { cwd?: string }).cwd!;
-        const check = real ? sh('msb', ['exec', '--no-stdin', '-q', o, '--', 'sh', '-c', 'cat > /tmp/check.sh && sh /tmp/check.sh'], cwd!, { input: undefined } as never) : sh('sh', [join(EVAL_ROOT, 'tasks', task, 'check.sh')], cwd);
+      if (owners.length) {
+        // One owner: its tree is the work. Several (a two-part task on the stand-in, where each worker has its own
+        // tree and nothing collects the commits): a scratch tree with every owner's committed changes, as a merge would give.
+        const treeOf = (o: string) => (agents.find((a) => a.name === o) as { cwd?: string }).cwd!;
+        let cwd = treeOf(owners[0]!);
+        if (owners.length > 1) {
+          cwd = mkdtempSync(join(tmpdir(), 'eval-tree-'));
+          for (const f of readdirSync(src)) if (f !== '.git') copyFileSync(join(src, f), join(cwd, f));
+          for (const o of owners) {
+            // Everything the owner committed since its clone began (origin/main stays at the start): several tasks may be one owner's.
+            const changed = sh('git', ['-C', treeOf(o), 'diff', '--name-only', 'origin/main'], treeOf(o)).stdout.split('\n').filter(Boolean);
+            for (const f of changed) { mkdirSync(dirname(join(cwd, f)), { recursive: true }); copyFileSync(join(treeOf(o), f), join(cwd, f)); }
+          }
+        }
+        const check = real
+          ? sh('msb', ['exec', '--no-stdin', '-q', owners[0]!, '--', 'sh', '-c', 'cat > /tmp/check.sh && sh /tmp/check.sh'], cwd, { input: readFileSync(join(EVAL_ROOT, 'tasks', task, 'check.sh')) } as never)
+          : sh('sh', [join(EVAL_ROOT, 'tasks', task, 'check.sh')], cwd);
         ok = check.status === 0;
       }
-      void where;
       const ms = mine.map((x) => store.taskMetrics().find((m) => m.task_id === x.id)?.wall_ms ?? null)[0] ?? null;
       return { task, split: splitOf(task), ok, status: mine.map((x) => store.task(x.id)!.status).join(','), ms };
     });
@@ -216,12 +236,13 @@ export async function runOnce(c: EvalConfig, tasks: string[], repetition: number
       coordination: c.coordination, merge: c.merge,
       wall_ms: Date.now() - startedAt, turns, turns_mean: metrics.reduce((n, m) => n + m.turns, 0) / Math.max(1, cfg.agents.length),
       tokens_in: calls.reduce((t, x) => t + x.tokens_in, 0), tokens_out: calls.reduce((t, x) => t + x.tokens_out, 0), cost_usd: cost,
-      messages: store.recentMessages(100_000).length, communication,
+      messages: store.recentMessages(100_000).length, room_posts: store.roomSize('coordination'), communication,
       reassignments: (() => { const per = new Map<number, number>(); for (const e of log) if (e.kind === 'dispatch' && e.task_id !== null) per.set(e.task_id, (per.get(e.task_id) ?? 0) + 1); return [...per.values()].reduce((n, c) => n + Math.max(0, c - 1), 0); })(), // claims beyond the first, per task
       interventions: log.filter((e) => e.kind === 'decision' || e.kind === 'operator').length,
       ...({ timeline: store.timeline(), log } as object),
     } as RunResult;
   } finally {
+    if (!real) { if (styleBefore === undefined) delete process.env.EVAL_STYLE; else process.env.EVAL_STYLE = styleBefore; }
     await scheduler.stop().catch(() => {});
     for (const s of closers) { s.closeAllConnections(); s.close(); }
     store.close();
