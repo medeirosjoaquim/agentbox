@@ -141,6 +141,15 @@ only tool that runs a command: nothing else in the hub starts a test suite for a
 how long one run may take (default 10 minutes) before the hub ends it, by the PID it recorded, never by a process name.
 `board` and `status` show `VERIFY RUNS: running / waiting (budget)`.
 
+## Board and activity as apps
+
+In an MCP client that supports MCP Apps, `board` and `activity` on your own MCP client also show a small page:
+the board with its counts, the lead line, verify runs and the unowned, claimed and stalled tasks; the activity
+feed with the newest 50 events, claims, merges and escalations, filterable by agent and lane. The page calls
+the same tool for its data, so it shows what the text shows, and it asks again every 10 seconds or on Refresh:
+a claim or a pull request shows up without restarting anything. Clients without MCP Apps get the text, as before.
+`activity` takes `agent`, `lane` and `limit` (at most 200) and works while the hub is down.
+
 ## Heartbeat
 
 An agent with a `heartbeat` block in its config gets turns of its own between tasks. The block requires

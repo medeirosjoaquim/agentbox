@@ -4296,6 +4296,64 @@ test('reading unrelated messages cannot make the scheduler retry or give up the 
   assert.equal(store.turnsLastHour('coder'), 4); // the question, then one turn per delivery
 });
 
+test('the board and the activity feed are MCP Apps on the human client: same data as the text, and the feed follows a claim and a merge without a restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'app-'));
+  const file = join(dir, 'c.json');
+  writeFileSync(file, JSON.stringify({ db: 'hub.db', agents: [agent('coder'), agent('reviewer')] }));
+  const store = new Store(join(dir, 'hub.db'));
+  const a = store.createTask({ title: 'fix login', spec: 'x', role: 'coder', createdBy: 'human', lane: 1 });
+  const b = store.createTask({ title: 'review it', spec: 'x', role: 'reviewer', createdBy: 'human' });
+  store.claim('coder', 'coder', { lane: 1 });
+  store.startTaskTurn(a, 'coder', 'fake'); // the claim is the first turn on the task
+  store.finish(a, 'done', 'ok', 'abc1234');
+  store.recordPrAttempt(a, 'task/1');
+  store.send({ from: 'hub', to: 'human', body: 'lead stalled', taskId: null });
+
+  const c = new Client({ name: 'human', version: '0' });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [MCP], stderr: 'ignore', env: { ...process.env as Record<string, string>, HUB_CONFIG: file } }));
+  // Both tools point at a `ui` resource, and the resources are the page for each.
+  const tools = (await c.listTools()).tools;
+  assert.deepEqual(tools.filter((t) => t.name === 'board' || t.name === 'activity').map((t) => [t.name, (t._meta as { ui?: { resourceUri?: string } })?.ui?.resourceUri]),
+    [['board', 'ui://agentbox/board'], ['activity', 'ui://agentbox/activity']]);
+  const resources = (await c.listResources()).resources.map((r) => r.uri).sort();
+  assert.deepEqual(resources, ['ui://agentbox/activity', 'ui://agentbox/board']);
+  const page = await c.readResource({ uri: 'ui://agentbox/board' });
+  const html = (page.contents[0] as { text: string }).text;
+  assert.match(html, /tools\/call/);
+  assert.match(html, /ui\/initialize/);
+  assert.match((await c.readResource({ uri: 'ui://agentbox/activity' })).contents[0]!.mimeType ?? 'text/html', /text\/html/);
+  // The structured data is what the page renders; the text is what every other client reads.
+  const board = await c.callTool({ name: 'board', arguments: {} });
+  const structured = board.structuredContent as { counts: { open: number; stalled: number }; sections: { title: string; lines: string[] }[] };
+  assert.equal(structured.counts.open, 1);
+  assert.ok((board.content as { text: string }[])[0]!.text.startsWith('BOARD: 1 open task'));
+  assert.deepEqual(structured.sections.map((sec) => sec.lines.length), [1, 0, 0, 0, 0, 0]); // the review is UNOWNED: ready to claim
+  // The feed, newest first, before and after more happened, with the same client (no restart).
+  const feed = async (args: Record<string, unknown> = {}) => {
+    const r = await c.callTool({ name: 'activity', arguments: args });
+    return { items: (r.structuredContent as { items: { kind: string; at: number; agent: string | null; lane: number | null; task: number | null; text: string }[] }).items,
+      text: (r.content as { text: string }[])[0]!.text };
+  };
+  const first = await feed();
+  assert.deepEqual(first.items.map((i) => [i.kind, i.task]).sort(), [['claim', 1], ['escalation', null], ['merge', 1]].sort());
+  assert.match(first.items.find((i) => i.kind === 'escalation')!.text, /told the human/);
+  assert.ok(first.items.every((i, n) => n === 0 || first.items[n - 1]!.at >= i.at)); // newest first
+  assert.match(first.text, /^ACTIVITY: 3 items, newest first\.\n/);
+  const late = store.createTask({ title: 'more', spec: 'x', role: 'coder', createdBy: 'human', lane: 2 });
+  store.claim('coder', 'coder', { lane: 2 });
+  store.startTaskTurn(late, 'coder', 'fake');
+  store.finish(late, 'done', 'ok', 'def5678');
+  store.recordPrAttempt(late, 'task/3');
+  const second = await feed();
+  assert.deepEqual(second.items.map((i) => [i.kind, i.task]), [['merge', late], ['claim', late], ...first.items.map((i) => [i.kind, i.task])]);
+  assert.deepEqual((await feed({ lane: 2 })).items.map((i) => [i.kind, i.task]), [['merge', late], ['claim', late]]);
+  assert.deepEqual((await feed({ lane: 1 })).items.length, 2);
+  assert.deepEqual((await feed({ agent: 'coder' })).items.map((i) => i.kind), ['merge', 'claim', 'merge', 'claim']);
+  assert.equal((await feed({ limit: 1 })).items.length, 1);
+  await c.close();
+  store.close();
+});
+
 test('the human answers by message id from the CLI and the MCP client; without it the wait stays and the hint says how', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'reply-cli-'));
   const file = join(dir, 'c.json');
