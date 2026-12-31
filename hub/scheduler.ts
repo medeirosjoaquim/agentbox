@@ -4,6 +4,7 @@ import { AcpAgent, type AgentChannel } from './acp.ts';
 import { DurableAgent } from './durable.ts';
 import { canSteer, hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
 import { age, leadStatus, type LeadStatus } from './board.ts';
+import { eventPrompt, type HubEvent } from './events.ts';
 import { budgetLimits, type AgentConfig, type HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
 import { checkBlockers } from './blockers.ts';
@@ -17,7 +18,7 @@ import type { Tokens } from './tokens.ts';
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
 type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number;
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
-    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
+    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** The event that wakes an idle agent on its next tick (#314). */ wake?: HubEvent; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
 
 /** A duration for a message to the human: seconds to a tenth, minutes from 90 s. */
 const lasted = (ms: number) => (ms >= 90_000 ? `${(ms / 60_000).toFixed(1)}min` : `${(ms / 1000).toFixed(1)}s`);
@@ -452,6 +453,7 @@ export class Scheduler {
       + `${l.pending} message${l.pending === 1 ? '' : 's'} wait for the lead. npm run cli -- board shows all.`;
     this.store.send({ from: 'hub', to: 'human', body, taskId: null });
     this.store.event('decision', null, `lead ${lead.cfg.name} stalled ${age(0, l.idleMs!)}: told the human about ${open.length} unowned task(s)`);
+    this.fire({ class: 'lead.stalled', by: null, text: `The lead ${lead.cfg.name} has had no turn for ${age(0, l.idleMs!)}; ${open.length} task${open.length === 1 ? ' is' : 's are'} unowned: ${open.slice(0, 5).map((t) => `#${t.id} (${t.role})`).join(', ')}${open.length > 5 ? ', …' : ''}. The board lists them.` });
     this.log(lead, `stalled ${age(0, l.idleMs!)}: the human was told`);
     if (!this.cfg.lead.autoReassign) return;
     for (const w of this.workers) {
@@ -740,6 +742,22 @@ export class Scheduler {
     return { turn, prompt: `${RULES}\n\nHeartbeat turn: ${h.purpose}. Do what the purpose asks, then end your turn.` };
   }
 
+  /**
+   * Wake the agents that subscribed to this event class (#314). The agent that caused it is never woken, and a busy,
+   * paused or absent agent is left for its next turn, as a pull agent is. Mail to its own reader changes nothing: the
+   * mail turn already carries it.
+   */
+  fire(e: HubEvent) {
+    for (const name of this.store.eventSubscribers(e.class)) {
+      if (name === e.by || (e.only !== undefined && name !== e.only)) continue;
+      const w = this.workers.find((x) => x.cfg.name === name);
+      if (!w || w.paused || !w.acp || w.acp.exited) continue;
+      if (w.busy) { this.log(w, `event ${e.class} not delivered: busy; the next turn reads the board`); continue; }
+      if (e.only !== undefined && this.store.hasUnread(name)) continue; // its mail turn is the delivery
+      w.wake = e;
+    }
+  }
+
   private nextJob(w: Worker): Job | null {
     const { name, role } = w.cfg;
     const over = this.store.turnsLastHour(name) >= this.cfg.maxTurnsPerHour;
@@ -749,6 +767,13 @@ export class Scheduler {
     const task = this.store.currentTask(name);
     // Read for every job, so it cannot excuse a later turn.
     const cutOff = !!task && this.store.takeInterrupted(task.id);
+    if (w.wake && !this.store.hasUnread(name)) { // mail goes first and carries the wake-up
+      const e = w.wake;
+      w.wake = undefined;
+      this.log(w, `woken by event ${e.class}`);
+      return { turn: this.store.recordTurn(name), prompt: eventPrompt(e) };
+    }
+    w.wake = undefined;
     if (this.store.hasUnread(name)) {
       const turn = this.store.recordTurn(name); // before the claim, so the claim names this turn
       // Only the answer to what the task waits for resumes it; other mail leaves the wait and its deadline as they are.
@@ -799,6 +824,7 @@ export class Scheduler {
   /** Whether `nextJob` would hand this worker a turn, looked up without taking anything. */
   private hasWork(w: Worker): boolean {
     const { name, role } = w.cfg;
+    if (w.wake) return true; // an event is waiting to wake it (#314)
     if (this.store.hasUnread(name)) return true;
     if (w.cfg.orchestrator) return false; // led by messages, not tasks
     const task = this.store.currentTask(name);

@@ -13,6 +13,7 @@ import type { Fleet } from './fleet.ts';
 import { deliverEvents, notify } from './notify.ts';
 import { stripCoordination } from './coordination.ts';
 import { board, boardText } from './board.ts';
+import { EVENT_CLASSES, type EventClass } from './events.ts';
 import { accepts, newKey, OPERATOR_FILE, runOperator } from './operator.ts';
 import { UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
@@ -80,7 +81,19 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     inputSchema: { command: z.string().min(1).max(1000) },
   }, async ({ command }) => {
     const r = await verify.run(me, command, (line) => console.log(`[${me.name}] ${line}`));
+    scheduler.fire({ class: 'verify.finished', by: me.name, text: `${me.name} ran \"${command.slice(0, 80)}\" in its VM: exit ${'exitCode' in r ? r.exitCode : '?'} (${'durationMs' in r ? Math.round(Number(r.durationMs) / 1000) : '?'} s). Its task, if any, says the result.` });
     return ok(r);
+  });
+
+  mcp.registerTool('events_subscribe', {
+    description: 'Be woken at once, with a new turn, when an event of these classes fires for you: ' + EVENT_CLASSES.join(', ')
+      + '. Without a subscription you are a pull agent and see things on your next turn. An empty list takes it back. '
+      + 'You are never woken by an event you caused, nor while you are busy, paused or gone. The wake-up is one short line with the id to act on.',
+    inputSchema: { classes: z.array(z.enum(EVENT_CLASSES)).max(EVENT_CLASSES.length) },
+  }, ({ classes }) => {
+    const list = [...new Set(classes)];
+    store.subscribeEvents(me.name, list);
+    return ok(list.length ? `Subscribed to ${list.join(', ')}. The board shows you as push.` : 'Subscription removed: you are a pull agent again.');
   });
 
   mcp.registerTool('note_list', {
@@ -293,9 +306,12 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     }
     if (wait_for_reply && task) {
       const id = store.ask(task.id, to, body);
+      scheduler.fire({ class: 'mail.arrived', by: me.name, only: to, text: `Message ${id} from ${me.name} to you (task ${task.id}).` });
       return ok(`Sent as message ${id}. End your turn now; you will be resumed when a reply to it arrives.`);
     }
-    return ok(`Sent as message ${store.send({ from: me.name, to, body, taskId: task?.id ?? null, replyTo: reply_to ?? null })}.`);
+    const plain = store.send({ from: me.name, to, body, taskId: task?.id ?? null, replyTo: reply_to ?? null });
+    scheduler.fire({ class: 'mail.arrived', by: me.name, only: to, text: `Message ${plain} from ${me.name} to you${task ? ` (task ${task.id})` : ''}.` });
+    return ok(`Sent as message ${plain}.`);
   }));
 
   mcp.registerTool('finish_task', {
@@ -337,6 +353,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     }
     // Told in the same commit as the finish, so a crash in between cannot lose it or tell it twice (#58).
     // Not a pair's review: its verdict is the news, told below, once.
+    scheduler.fire({ class: 'task.verdict', by: me.name, text: `Task ${task.id} "${task.title}" (${task.role}) ended ${status} by ${me.name}${c?.review_of ? ` as the review of task ${c.review_of}` : ''}. Read it with get_task ${task.id}.` });
     store.finish(task.id, status, summary, sha, status, cfg.orchestrator && !c?.review_of ? { body: `Task ${task.id} "${task.title}" ${status} by ${me.name}: ${summary}` } : undefined);
     scheduler.settle(me.name);
     deliverEvents(cfg, store);
@@ -436,6 +453,7 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
   }, ({ title, spec, role, agent, depends_on, operationId, label, lane }) => once(operationId, 'create_task', { title, spec, role, agent, depends_on, label, lane }, async () => {
     if (agent && !cfg.agents.some((a) => a.name === agent && a.role === role)) throw new Error(`No agent "${agent}" with role "${role}".`);
     const task = store.createTask({ title, spec, role, assignee: agent, createdBy: me.name, dependsOn: depends_on, label, lane });
+    if (!depends_on.length) scheduler.fire({ class: 'task.claimable', by: me.name, text: `Task ${task} "${title}" (${role})${agent ? ` is for ${agent}` : ' is open to claim'}. Details: get_task ${task}.` });
     return ok({ id: task, ...(cfg.agents.some((a) => a.role === role) ? {} : { warning: `No agent has the role "${role}" yet. Spawn one.` }) });
   }));
 

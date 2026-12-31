@@ -389,6 +389,13 @@ hub records who claimed what, so two agents asking at once get different tasks; 
 finished task and the next claim. `status` shows each claim, and `stalled` for one that has had no turn for `stallMs`.
 A claim ends with its task, or when the agent is gone. The CLI has `claim <agent> [--label x] [--lane n]` too.
 
+**Push wake-ups.** An agent that calls `events_subscribe` with any of `task.claimable`, `task.verdict`, `mail.arrived`,
+`lead.stalled`, `verify.finished` is woken at once when one fires for it: a new turn whose prompt is one short line
+with the id to act on (`Event task.verdict: Task 12 "review" (reviewer) ended done by reviewer. …`). An agent without a
+subscription is a pull agent and sees things on its next turn, as before; `board` shows who is push and who is pull.
+You are never woken by an event you caused, nor while you are busy, paused or gone (the next turn reads the board).
+Mail to you is still one turn, the mail turn. The wake-up is a turn through ACP, not a message on a stream: idle agents
+have no open stream to the hub's MCP endpoint, and the installed MCP SDK has no Events extension.
 ## Event sources
 
 The hub itself polls GitHub and turns a change into an event; no agent polls. `npm run cli -- monitor add github-release OWNER/REPO [--tag-pattern v.*]`

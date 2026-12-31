@@ -6593,6 +6593,61 @@ test('a bad coordination block is refused when the task is made', () => {
   assert.throws(() => parseCoordination('x\ncoordination:\n  reviewer: reviewer'), /pattern:/);
 });
 
+// --- Push wake-ups (hub/events.ts, #314): a subscribed idle agent is woken at once; a pull agent is not ---
+
+test('events: a verdict wakes a subscribed idle agent within a second, a pull agent sees nothing, an agent is never woken by its own event, and mail is one turn', async () => {
+  const { cfg, store, tokens, scheduler } = await hub(); // coder, reviewer, planner
+  const turns = (who: string) => store.turnsLastHour(who);
+  const notes = () => store.noteTitles().map((n) => n.title);
+  const sub = store.createTask({ title: 'sub', spec: 'SUBSCRIBE task.verdict, mail.arrived', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(sub)!.status === 'done');
+  assert.equal(store.task(sub)!.summary, 'subscribed: ok'); // the token owner subscribed, from its own spec
+  assert.deepEqual([...store.eventSubs().keys()], ['coder']);
+  const base = { coder: turns('coder'), reviewer: turns('reviewer'), planner: turns('planner') };
+
+  // A verdict by the reviewer: the push agent starts a turn at once; the pull agents do not.
+  const verdict = store.createTask({ title: 'review', spec: 'LEAD-OK', role: 'reviewer', createdBy: 'human' });
+  const started = Date.now();
+  await until(() => notes().includes('event task.verdict'), 1500);
+  assert.ok(Date.now() - started < 1500, 'woken within a second or two of the verdict');
+  assert.equal(turns('coder'), base.coder + 1);
+  assert.equal(turns('reviewer'), base.reviewer + 1); // only its own task turn
+  assert.equal(turns('planner'), base.planner); // never subscribed: nothing extra
+  assert.match(store.note(store.noteTitles().find((n) => n.title === 'event task.verdict')!.id)!.body,
+    new RegExp(`^Event task\\.verdict: Task ${verdict} "review" \\(reviewer\\) ended done by reviewer\\.`));
+
+  // No loop: the coder's own verdict does not wake the coder, though it is subscribed and idle.
+  await until(() => !scheduler.progress().find((p) => p.name === 'coder')!.state.includes('working'));
+  const own = store.createTask({ title: 'own', spec: 'LEAD-OK', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(own)!.status === 'done');
+  await pause(1200);
+  assert.equal(turns('coder'), base.coder + 2); // its task turn, and no event turn after it
+  assert.equal(notes().filter((t) => t === 'event task.verdict').length, 1);
+
+  // Mail to the subscriber is one turn, the mail turn: the wake-up adds no second.
+  const before = turns('coder');
+  store.send({ from: 'human', to: 'coder', body: 'a note for you', taskId: null });
+  await until(() => turns('coder') === before + 1);
+  await pause(800);
+  assert.equal(turns('coder'), before + 1);
+  assert.equal(store.hasUnread('coder'), false);
+
+  // The board shows who is push and who is pull; an empty subscription makes the agent a pull agent again.
+  const boardNow = () => boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20 }));
+  assert.match(boardNow(), /Push \(woken by events\): coder \[task\.verdict, mail\.arrived\]\. Pull \(next turn\): planner, reviewer\./);
+  const c = await client(cfg.port, tokens.of('coder'));
+  const r = await c.callTool({ name: 'events_subscribe', arguments: { classes: [] } });
+  assert.match((r.content as { text: string }[])[0]!.text, /pull agent again/);
+  await c.close();
+  assert.equal(store.eventSubs().size, 0);
+  assert.match(boardNow(), /Push \(woken by events\): none\. Pull \(next turn\): coder, planner, reviewer\./);
+  // A class that does not exist is refused by the tool's schema.
+  const c2 = await client(cfg.port, tokens.of('coder'));
+  const bad = await c2.callTool({ name: 'events_subscribe', arguments: { classes: ['task.exploded'] } });
+  assert.equal(!!bad.isError, true);
+  await c2.close();
+});
+
 // --- Event sources (#316): the hub polls, a change is an event, a rule says what it does ---
 test('a fake CI source that turns red creates one task from the template with the link in its spec and wakes the lead; green emits one event and no second task', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sources-'));

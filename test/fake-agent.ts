@@ -78,6 +78,16 @@ async function act(prompt: string) {
   const more = /\((\d+) more unread messages?: call inbox/.exec(prompt);
   if (more) appendFileSync(join(tmpdir(), `agentbox-pages-${new URL(hub.url).port}`), `${more[1]} `);
   if (prompt.includes('STEPS')) return void await steps();
+  // Push wake-ups (#314): an event turn notes what woke it and ends; SUBSCRIBE <classes> asks the hub for them.
+  if (prompt.startsWith('Event ')) {
+    await call('note_add', { title: `event ${/^Event ([\w.]+):/.exec(prompt)![1]}`, body: prompt.split('\n')[0]!.slice(0, 120) });
+    return;
+  }
+  const SUBSCRIBE = /\bSUBSCRIBE ([\w.,\s-]+)/.exec(prompt);
+  if (SUBSCRIBE) {
+    const r = await call('events_subscribe', { classes: SUBSCRIBE[1]!.split(/[,\s]+/).filter(Boolean) });
+    return void await call('finish_task', { status: 'done', summary: `subscribed: ${(r as any).isError ? 'refused' : 'ok'}` });
+  }
   // The pages after a capped burst: mail turns without a task, each a whole delivery of the burst test's bodies.
   const pages = [...prompt.matchAll(/^From planner \([^)]*\):\n((?:first|second|third|fourth|fifth))$/gm)].map((m) => m[1]!);
   if (pages.length && !/^Task \d+:/m.test(prompt)) {
