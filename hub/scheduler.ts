@@ -63,10 +63,8 @@ const within = (p: Promise<unknown>, ms: number) => {
  */
 export function providerFault(text: string): 'over quota' | 'sign-in error' | null {
   const t = text.replace(/disk quota/gi, '');
-  const quotaWords = /rate.?limit|quota\b|usage limit|too many requests|insufficient[\w ]*(balance|credits|funds|quota)|tokens? per (day|minute)|out of (credits|balance)|billing/i;
+  const quotaWords = /rate.?limit|quota\b|usage limit|too many requests|insufficient[\w ]*(balance|credits|funds|quota)|tokens? per (day|minute)|out of (credits|balance)/i;
   if (quotaWords.test(t)) return 'over quota';
-  // An HTTP 429 counts only with a quota word near it: the provider's own message carries one.
-  if (/\b429\b/.test(t) && quotaWords.test(t.replace(/\b429\b/g, ''))) return 'over quota';
   if (/(?:status|http|error|code)\s*[:=]?\s*40[13]\b|\b40[13]\s+(?:unauthori[sz]ed|forbidden)|unauthori[sz]ed|authentication|invalid api key|not (logged|signed) in|sign[ -]in (required|failed|expired)|login (required|expired)|token (has )?expired/i.test(t)) return 'sign-in error';
   return null;
 }
@@ -229,6 +227,7 @@ export class Scheduler {
     try { this.reannounce(name, 'is gone'); this.store.forgetAnnouncement(name); } catch (e) { console.log(`[hub] ${name}: nothing re-announced: ${(e as Error).message}`); }
     this.workers = this.workers.filter((w) => w.cfg.name !== name);
     this.store.removeHeartbeatDue(name); // no due time outlives the agent
+    this.store.clearQuota(name); // nor a provider cool-off: an agent added again under that name starts unpaused (#475)
   }
 
   /** Stop a task for good. A running agent is interrupted. Resolves once what it committed is collected, as far as that is possible. */
@@ -770,7 +769,7 @@ export class Scheduler {
    */
   private tellNoWork(w: Worker) {
     const mine = this.store.roster().find((r) => r.agent === w.cfg.name);
-    if (!mine?.free || w.noWorkTold || this.store.claimableCount(w.cfg.role) || this.store.tasks().some((t) => t.assignee === w.cfg.name && t.status === 'ready')) return;
+    if (!mine?.free || w.noWorkTold || this.store.claimableCount(w.cfg.role, { agent: w.cfg.name }) || this.store.tasks().some((t) => t.assignee === w.cfg.name && t.status === 'ready')) return;
     w.noWorkTold = true;
     const line = `No work for role "${w.cfg.role}" now: nothing to claim and no request that matches "${mine.can.join(', ')}".`;
     this.store.send({ from: 'hub', to: w.cfg.name, taskId: null, body: `${line} If you have other skills, announce them; otherwise ask the human for a goal, or end your turn.` });
@@ -1161,9 +1160,9 @@ export class Scheduler {
     }
     const full = this.fullLanes();
     const claimed = routingFor(this.cfg, w.cfg) === 'claim' ? undefined : this.store.claim(name, role, { fullLanes: full }); // push, or the agent claims for itself
-    if (claimed) { w.claimableSeen = this.store.claimableCount(role, { fullLanes: full }); return { task: claimed, prompt: this.taskPrompt(claimed, w) }; }
+    if (claimed) { w.claimableSeen = this.store.claimableCount(role, { fullLanes: full, agent: name }); return { task: claimed, prompt: this.taskPrompt(claimed, w) }; }
     // Idle, and work it could claim has appeared (or it just finished a task): one turn to claim for itself, without a lead.
-    const open = this.store.claimableCount(role, { fullLanes: full });
+    const open = this.store.claimableCount(role, { fullLanes: full, agent: name });
     if (open > w.claimableSeen) { w.claimableSeen = open; return { prompt: IDLE_PROMPT }; }
     // No task work: check opt-in heartbeat.
     return this.heartbeatJob(w);
