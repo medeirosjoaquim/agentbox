@@ -259,4 +259,97 @@ mcp.registerTool('cancel_run', { description: 'Stop a run for good: its open tas
 // Run the team yourself: spawn, look, steer, pause, retire. Each tool says when the hub is down.
 operatorTools(mcp, config);
 
+// Resources: read-only views of the store, built on read, never cached. Only public board state.
+mcp.registerResource('roster', 'hub://roster', { title: 'agentbox roster', mimeType: 'application/json' },
+  (uri) => {
+    const roster = store.roster();
+    return { contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(roster, null, 2) }] };
+  });
+
+mcp.registerResource('help-requests', 'hub://help-requests', { title: 'open help requests', mimeType: 'application/json' },
+  (uri) => {
+    const requests = store.helpRequests();
+    return { contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(requests, null, 2) }] };
+  });
+
+mcp.registerResource('task', 'hub://task/:id', { title: 'task detail', mimeType: 'application/json' },
+  (uri) => {
+    const id = parseInt(new URL(uri.href).pathname.split('/').pop()!, 10);
+    const task = store.task(id);
+    if (!task) throw new Error(`No task ${id}`);
+    const findings = store.findingsFor(id, 20);
+    const notes = store.noteTitles(20);
+    return { contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify({ task, findings, notes, as_of: Date.now() }, null, 2) }] };
+  });
+
+mcp.registerResource('run', 'hub://run/:id', { title: 'run detail', mimeType: 'application/json' },
+  (uri) => {
+    const id = parseInt(new URL(uri.href).pathname.split('/').pop()!, 10);
+    const run = store.getRun(id);
+    if (!run) throw new Error(`No run ${id}`);
+    const view = runView(store, run);
+    return { contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(view, null, 2) }] };
+  });
+
+mcp.registerResource('notes', 'hub://notes', { title: 'newest notes', mimeType: 'application/json' },
+  (uri) => {
+    const notes = store.noteTitles(20);
+    return { contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(notes, null, 2) }] };
+  });
+
+mcp.registerResource('findings', 'hub://findings', { title: 'newest findings', mimeType: 'application/json' },
+  (uri) => {
+    const findings = store.findingsFor(-1, 20); // -1 means all tasks
+    return { contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(findings, null, 2) }] };
+  });
+
+// Prompts: hub-written templates for coordination tasks. Parameters filled in by the harness.
+// These are the prompt-pack files referenced in the issue.
+const promptPackDir = 'tools/autosaddler/agentbox_scenario/prompt_pack';
+
+mcp.registerPrompt('ask-for-help', {
+  description: 'Ask for help on a task: what was tried, what is needed, which skill.',
+  argsSchema: {
+    task: z.string().describe('Task ID or description'),
+    what: z.string().describe('What is needed'),
+    tried: z.string().optional().describe('What was tried'),
+  },
+}, ({ task, what, tried }) => {
+  const template = `${task ? `Task: ${task}\n` : ''}What is needed: ${what}\n${tried ? `Already tried: ${tried}` : ''}`;
+  return { messages: [{ role: 'user' as const, content: { type: 'text' as const, text: template } }] };
+});
+
+mcp.registerPrompt('offer-help', {
+  description: 'Offer help on a task: what the offerer brings, current load.',
+  argsSchema: {
+    task: z.string().describe('Task ID or description'),
+    skill: z.string().describe('Skill to offer'),
+  },
+}, ({ task, skill }) => {
+  const template = `Offering help on ${task} with skill: ${skill}`;
+  return { messages: [{ role: 'user' as const, content: { type: 'text' as const, text: template } }] };
+});
+
+mcp.registerPrompt('check-in', {
+  description: 'Post a one-line status update in the room.',
+  argsSchema: {
+    task: z.string().describe('Task ID or description'),
+  },
+}, ({ task }) => {
+  const template = `Status update on ${task}`;
+  return { messages: [{ role: 'user' as const, content: { type: 'text' as const, text: template } }] };
+});
+
+mcp.registerPrompt('handoff', {
+  description: 'Hand off a task to another agent.',
+  argsSchema: {
+    task: z.string().describe('Task ID or description'),
+    to: z.string().describe('Agent to hand off to'),
+    reason: z.string().optional().describe('Reason for handoff'),
+  },
+}, ({ task, to, reason }) => {
+  const template = `Handing off ${task} to ${to}${reason ? `: ${reason}` : ''}`;
+  return { messages: [{ role: 'user' as const, content: { type: 'text' as const, text: template } }] };
+});
+
 await mcp.connect(new StdioServerTransport());
