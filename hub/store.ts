@@ -1354,4 +1354,88 @@ export class Store {
       'ON CONFLICT(bot_name, task_id) DO UPDATE SET last_message_id = ?, updated_at = unixepoch()',
       botName, taskId, messageId, messageId);
   }
+
+  // Cooperative governance (#407)
+
+  setTeamCharter(team: string, charter: string): void {
+    this.run(
+      'INSERT INTO team_charter (team, charter, updated_at) VALUES (?, ?, unixepoch()) ' +
+      'ON CONFLICT(team) DO UPDATE SET charter = ?, updated_at = unixepoch()',
+      team, charter, charter);
+  }
+
+  getTeamCharter(team: string): string | null {
+    const row = this.get<{ charter: string }>('SELECT charter FROM team_charter WHERE team = ?', team);
+    return row?.charter ?? null;
+  }
+
+  addTeamMember(team: string, member: string, role: 'lead' | 'member' = 'member'): void {
+    this.run(
+      'INSERT INTO team_members (team, member, role, joined_at) VALUES (?, ?, ?, unixepoch()) ' +
+      'ON CONFLICT(team, member) DO UPDATE SET role = ?',
+      team, member, role, role);
+  }
+
+  removeTeamMember(team: string, member: string): void {
+    this.run('DELETE FROM team_members WHERE team = ? AND member = ?', team, member);
+  }
+
+  getTeamMembers(team: string): { member: string; role: string }[] {
+    return this.all<{ member: string; role: string }>('SELECT member, role FROM team_members WHERE team = ?', team);
+  }
+
+  proposeDecision(team: string, proposal: string, createdBy: string, deadline?: number): number {
+    const result = this.run(
+      'INSERT INTO decisions (team, proposal, deadline, created_by, status) VALUES (?, ?, ?, ?, \'proposed\')',
+      team, proposal, deadline ?? null, createdBy);
+    return Number(result.lastInsertRowid);
+  }
+
+  voteDecision(id: number, voter: string, accept: boolean): void {
+    const status = accept ? 'accepted' : 'rejected';
+    const field = accept ? 'accepted_by' : 'rejected_by';
+    this.run(
+      `UPDATE decisions SET ${field} = COALESCE(${field}, \'[]\'), status = ? WHERE id = ?`,
+      JSON.stringify([voter]), status, id);
+  }
+
+  getDecision(id: number): { id: number; team: string; proposal: string; created_by: string; status: string; accepted_by: string | null; rejected_by: string | null } | null {
+    return this.get<{ id: number; team: string; proposal: string; created_by: string; status: string; accepted_by: string | null; rejected_by: string | null }>('SELECT * FROM decisions WHERE id = ?', id) ?? null;
+  }
+
+  setTeamBudget(team: string, turnsLimit?: number, costLimit?: number): void {
+    this.run(
+      'INSERT INTO team_budgets (team, turns_limit, cost_limit) VALUES (?, ?, ?) ' +
+      'ON CONFLICT(team) DO UPDATE SET turns_limit = ?, cost_limit = ?',
+      team, turnsLimit ?? null, costLimit ?? null, turnsLimit ?? null, costLimit ?? null);
+  }
+
+  getTeamBudget(team: string): { turns_limit: number | null; cost_limit: number | null } | null {
+    return this.get<{ turns_limit: number | null; cost_limit: number | null }>('SELECT turns_limit, cost_limit FROM team_budgets WHERE team = ?', team) ?? null;
+  }
+
+  setMemberBudget(member: string, turnsLimit?: number, costLimit?: number): void {
+    this.run(
+      'INSERT INTO member_budgets (member, turns_limit, cost_limit) VALUES (?, ?, ?) ' +
+      'ON CONFLICT(member) DO UPDATE SET turns_limit = ?, cost_limit = ?',
+      member, turnsLimit ?? null, costLimit ?? null, turnsLimit ?? null, costLimit ?? null);
+  }
+
+  getMemberBudget(member: string): { turns_limit: number | null; cost_limit: number | null } | null {
+    return this.get<{ turns_limit: number | null; cost_limit: number | null }>('SELECT turns_limit, cost_limit FROM member_budgets WHERE member = ?', member) ?? null;
+  }
+
+  addVeto(by: string, team?: string, reason?: string): number {
+    const result = this.run(
+      'INSERT INTO vetoes (by, team, reason) VALUES (?, ?, ?)',
+      by, team ?? null, reason ?? null);
+    return Number(result.lastInsertRowid);
+  }
+
+  getVetoes(team?: string): { id: number; by: string; team: string | null; reason: string | null }[] {
+    if (team) {
+      return this.all('SELECT * FROM vetoes WHERE team = ? OR team IS NULL', team);
+    }
+    return this.all('SELECT * FROM vetoes');
+  }
 }

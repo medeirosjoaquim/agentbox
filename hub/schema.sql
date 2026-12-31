@@ -478,3 +478,55 @@ CREATE TABLE IF NOT EXISTS help_requests (
   taken_by TEXT,
   taken_at INTEGER
 );
+
+-- Cooperative governance (#407): team charter, decisions, budgets, and owner veto.
+CREATE TABLE IF NOT EXISTS team_charter (
+  team TEXT PRIMARY KEY,
+  charter TEXT NOT NULL,
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS team_members (
+  team TEXT NOT NULL,
+  member TEXT NOT NULL,
+  role TEXT NOT NULL, -- 'lead' or 'member'
+  joined_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  PRIMARY KEY (team, member)
+);
+
+CREATE TABLE IF NOT EXISTS decisions (
+  id INTEGER PRIMARY KEY,
+  team TEXT NOT NULL,
+  proposal TEXT NOT NULL,
+  deadline INTEGER, -- ms; null: no deadline
+  created_by TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('proposed', 'accepted', 'rejected', 'expired')),
+  accepted_by TEXT, -- JSON array of agent names who accepted
+  rejected_by TEXT, -- JSON array of agent names who rejected
+  applied_at INTEGER,
+  outcome TEXT, -- event id or note
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS team_budgets (
+  team TEXT PRIMARY KEY,
+  turns_limit INTEGER, -- null: no limit
+  cost_limit REAL, -- null: no limit
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS member_budgets (
+  member TEXT PRIMARY KEY,
+  turns_limit INTEGER,
+  cost_limit REAL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+-- Owner veto: an event that stops a team or cancels tasks.
+CREATE TABLE IF NOT EXISTS vetoes (
+  id INTEGER PRIMARY KEY,
+  by TEXT NOT NULL, -- 'owner' or agent name
+  team TEXT, -- null: all teams
+  reason TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
