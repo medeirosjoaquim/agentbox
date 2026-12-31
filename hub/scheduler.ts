@@ -679,35 +679,6 @@ export class Scheduler {
   }
 
 
-  /** An offer that loses is told why, once (#396): its offer is withdrawn with the reason. */
-  private losersTold(taskId: number, offers: { agent: string }[], winner: string, why: string) {
-    for (const o of offers) {
-      if (o.agent === winner) continue;
-      this.store.send({ from: 'hub', to: o.agent, taskId, body: `Your offer for task ${taskId} did not win: it ${why}.` });
-      this.store.withdrawOffer(taskId, o.agent);
-    }
-  }
-
-  /**
-   * The agent's running turn became a help turn (#396): its offer took a request in this very turn. The turn is booked
-   * on the helped task from when it started, and the request is resolved when it ends. Nothing to do for a task turn.
-   */
-  bookHelpTurn(agent: string, taskId: number) {
-    const w = this.workers.find((x) => x.cfg.name === agent);
-    if (!w || w.turnId === undefined || w.turnTask !== undefined || w.helpRow !== undefined || w.helpedJob === taskId) return false;
-    const row = this.store.startTaskTurnAt(taskId, agent, w.cfg.harness ?? w.cfg.kind, w.turnStarted);
-    w.helpRow = row;
-    w.helpedNow = taskId;
-    this.store.event('turn', agent, `help turn: ${agent}'s turn booked on task ${taskId}`, taskId);
-    return true;
-  }
-
-  /** The hub's own post in the coordination room: one post per fact, by its key, however often it is said. */
-  private hubPost(text: string, key: string): void {
-    try { this.store.coordinationPost('hub', text, key); } catch (e) { console.log(`[hub] status post not made: ${(e as Error).message}`); }
-  }
-  /** The hub's status fact about a task (#396), from outside the scheduler too. */
-  post(text: string, key: string) { this.hubPost(text, key); }
 
   private log(w: Worker, text: string) { console.log(`[${w.cfg.name}] ${oneLine(text)}`); }
 
