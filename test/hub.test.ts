@@ -4616,7 +4616,11 @@ test('the board and the activity feed are MCP Apps on the human client: same dat
   const structured = board.structuredContent as { counts: { open: number; stalled: number }; sections: { title: string; lines: string[] }[] };
   assert.equal(structured.counts.open, 1);
   assert.ok((board.content as { text: string }[])[0]!.text.startsWith('BOARD: 1 open task'));
-  assert.deepEqual(structured.sections.map((sec) => sec.lines.length), [1, 0, 0, 0, 0, 0, 2]); // the review is UNOWNED: ready to claim; COMMUNICATION lists the two agents
+  // UNOWNED, OFFERS AND HELP, ROSTER, CLAIMED, STALLED, FINDINGS, NOTES, DECISIONS, COMMUNICATION (#354 added offers and roster):
+  // the review is UNOWNED: ready to claim; COMMUNICATION lists the two agents.
+  assert.deepEqual(structured.sections.map((sec) => [sec.title.split(' (')[0], sec.lines.length]), [
+    ['UNOWNED', 1], ['OFFERS AND HELP', 0], ['ROSTER', 0], ['CLAIMED', 0], ['STALLED', 0], ['FINDINGS', 0], ['NOTES', 0], ['DECISIONS', 0], ['COMMUNICATION', 2],
+  ]);
   // The feed, newest first, before and after more happened, with the same client (no restart).
   const feed = async (args: Record<string, unknown> = {}) => {
     const r = await c.callTool({ name: 'activity', arguments: args });
