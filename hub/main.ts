@@ -9,6 +9,7 @@ import { keyUsers, missingKeys } from './secrets.ts';
 import { startServer } from './server.ts';
 import { Store } from './store.ts';
 import { Tokens } from './tokens.ts';
+import { doctor } from './doctor.ts';
 import { dirname } from 'node:path';
 
 const cfg = loadConfig(CONFIG_PATH);
@@ -17,30 +18,29 @@ const store = new Store(cfg.db);
 store.recoverClaims();
 restoreSpawned(cfg, store);
 forgetMissing(cfg, store);
-/** Ends the hub: `missing` is what `missingKeys` found. */
-const noKeys = (missing: string[]): never => {
-  console.error(`${missing.join('\n')}\nThe hub did not start.`);
+/** Ends the hub with `why`, then the first red line of the preflight, so the fix is named where the user stands (#395). */
+const refuse = async (why: string): Promise<never> => {
+  const first = (await doctor(cfg, store.storedSecrets(), { quick: true })).find((c) => c.status === 'red');
+  console.error(`${why}${first ? `\nnpm run cli -- doctor says: ${first.check}: ${first.detail.replace(/\n/g, ' | ')}\n  fix: ${first.fix}` : ''}\nThe hub did not start.`);
   process.exit(1);
 };
 // Before anything listens or a VM is made: a wrong repository path would otherwise fail on every turn of the orchestrator (#338).
 if (cfg.repo) {
   const problem = await repoProblem(cfg.repo);
   if (problem) {
-    console.error(`${problem}\nFix "repo.path" in the config (or remove "repo" to run without a mirror).\nThe hub did not start.`);
-    process.exit(1);
+    await refuse(`${problem}\nFix "repo.path" in the config (or remove "repo" to run without a mirror).`);
   }
 }
 // Before anything listens or a VM is made: a local agent working in the hub's own directories would check the mirror out over them (#347).
 {
   const problems = cfg.agents.map((a) => cwdProblem(a, cfg.repo)).filter((p): p is string => p !== null);
   if (problems.length) {
-    console.error(problems.join('\n') + '\nGive each of these agents its own "cwd" (an empty directory).\nThe hub did not start.');
-    process.exit(1);
+    await refuse(problems.join('\n') + '\nGive each of these agents its own "cwd" (an empty directory).');
   }
 }
 // Names only, and before anything listens or a VM is made: a missing key would otherwise fail inside the VM.
 const missing = missingKeys(keyUsers(cfg), store.storedSecrets());
-if (missing.length) noKeys(missing);
+if (missing.length) await refuse(missing.join('\n'));
 const tokens = new Tokens(cfg.agents.map((a) => a.name));
 const bots = new Bots();
 for (const b of cfg.bots) bots.register(b.name, b.role);
@@ -100,7 +100,7 @@ try {
   if (!stopping) {
     // A creation that found a key gone forgot its record (createVm), so the check from the start names it again.
     const missing = missingKeys(keyUsers(cfg), store.storedSecrets());
-    if (missing.length) noKeys(missing);
+    if (missing.length) await refuse(missing.join('\n'));
     const err = e as Error & { stderr?: string };
     console.error(`Could not create a VM: ${err.stderr?.trim() || err.message}`);
     process.exit(1);

@@ -226,6 +226,8 @@ export function hubProcess(dir: string, PATH: string, env = {}, script = ['main.
 export const MSB = `#!/bin/bash
 d=$(dirname "$0"); cmd=$1; shift; mkdir -p "$d/vms"
 case $cmd in
+  --version) echo 'msb 0.30.0';;
+  image) [ "$1" = list ] && cat "$d/images" 2>/dev/null; [ ! -e "$d/images-fail" ] || { echo 'msb: image list failed' >&2; exit 1; };;
   create) while [ $# -gt 0 ]; do case $1 in --name) n=$2; shift;; --label) l="$l$2 "; shift;; esac; shift; done
     mkdir "$d/vms/$n" && echo "$l" | tr ' ' '\\n' > "$d/vms/$n/labels" && : > "$d/vms/$n/up"
     [ ! -e "$d/hang" ] || exec sleep 60;;

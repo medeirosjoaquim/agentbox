@@ -26,6 +26,7 @@ import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from '.
 import { heartbeatControlLine, heartbeatStatus } from './scheduler.ts';
 import { isKeyed, missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
 import { Meter, usd } from './metering.ts';
+import { doctor, doctorText } from './doctor.ts';
 import { Store, prLabel, type WorkerState } from './store.ts';
 
 const USAGE = `usage:
@@ -71,6 +72,7 @@ BUDGET
 MAINTAIN
   login [provider...]      sign in and store the token or key; shows a menu without a name
   login status                          which providers are recorded as stored, or signed in with Pi
+  doctor                                one preflight: git, repo.path, keys, msb, the image, /dev/kvm, gh, git push; each red line with its fix
   secret set <name>                     store or replace a key (asks for it, or reads stdin)
   secret rm <name>                      delete a stored key
   secret ls                             which agents use which key
@@ -282,6 +284,16 @@ switch (cmd) {
     store.recordSecret(name!);
     const vms = (await listVms()).filter((vm) => users.includes(vm));
     if (vms.length) console.log(`These VMs keep the old key until restarted: msb restart ${vms.join(' ')}`);
+    break;
+  }
+  case 'doctor': {
+    // One table, one line per check; a red line carries its fix. Exit 1 when any is red, so a script can tell.
+    const checks = await doctor(cfg, store.storedSecrets());
+    const { rows, red } = doctorText(checks);
+    console.table(rows);
+    for (const c of checks.filter((x) => x.status === 'red')) console.log(`${c.check}: ${c.fix}`);
+    console.log(red ? `${red} red line${red === 1 ? '' : 's'}: fix the first, then run doctor again.` : 'All green.');
+    if (red) process.exitCode = 1;
     break;
   }
   case 'build':

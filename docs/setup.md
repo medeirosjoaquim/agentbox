@@ -74,6 +74,14 @@ call, `unknown` when never, also after a hub restart) and what that was (`last_p
 behind while its `time` keeps growing.
 ### If setup fails
 
+Run the preflight first; it checks, one line each, git, `repo.path`, the keys, msb and its image, `/dev/kvm`, `gh` when
+`github` is on, and a push to the remote, and prints the fix under every red line. Exit code 1 while any is red.
+
+    npm run cli -- doctor
+
+When `npm start` refuses to start, it names the first red line of that preflight and its fix. For a message it does
+not cover:
+
 | Message | Fix |
 |---|---|
 | `microsandbox: runtime not installed` | npm left the platform package out. On Linux x64: `npm install -g @superradcompany/microsandbox-linux-x64-gnu@<version of microsandbox>` |
