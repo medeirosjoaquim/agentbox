@@ -6122,7 +6122,7 @@ test('a task whose dependency is open is never claimed, by push or by task_claim
 });
 
 test('label and lane filters narrow a claim; status shows claims and a stalled one; a claim is released when the task ends or the agent is gone', async () => {
-  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder', { routing: 'claim' }), agent('other', { role: 'coder', routing: 'claim' })], stallMs: 1000 });
+  const { cfg, store, tokens, scheduler } = await hub({ ...led, agents: [agent('coder', { routing: 'claim' }), agent('other', { role: 'coder', routing: 'claim' })], stallMs: 1000 });
   const x = store.createTask({ title: 'x', spec: 'LEAD-ok', role: 'coder', createdBy: 'human', label: 'docs', lane: 0 });
   const y = store.createTask({ title: 'y', spec: 'LEAD-ok', role: 'coder', createdBy: 'human', label: 'api', lane: 1 });
   const z = store.createTask({ title: 'z', spec: 'LEAD-ok', role: 'coder', createdBy: 'human', label: 'docs', lane: 1 });
@@ -6130,7 +6130,7 @@ test('label and lane filters narrow a claim; status shows claims and a stalled o
   assert.equal(store.claimableCount('coder', { label: 'docs' }), 2);
   assert.equal(store.claimableCount('coder', { lane: 1 }), 2);
   // Paused, so no turn starts on a claim: that is what a stalled claim looks like.
-  for (const name of ['coder', 'other']) void operator(cfg, 'pause', { name, now: true });
+  for (const name of ['coder', 'other']) await scheduler.pause(name, true);
   assert.equal(store.claim('coder', 'coder', { label: 'docs', lane: 1 })!.id, z);
   // The human claims for an agent through the operator, as the CLI and the human's MCP client do.
   assert.match(await operator(cfg, 'claim', { agent: 'other', lane: 1 }), /^Task \d+ "y" claimed for other\.$/);
