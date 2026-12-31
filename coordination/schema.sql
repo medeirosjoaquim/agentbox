@@ -15,3 +15,8 @@ CREATE TABLE IF NOT EXISTS room_state (
   name TEXT PRIMARY KEY,
   state TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS turns (
+  id TEXT PRIMARY KEY,
+  state TEXT NOT NULL
+);
