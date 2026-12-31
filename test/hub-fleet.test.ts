@@ -326,9 +326,11 @@ test('restarts do not use up attempts, but a task that keeps failing still gives
   writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ port: ports.take(), tickMs: 20, maxAttempts: 2, agents: [agent('coder')] }));
   const store = new Store(join(dir, 'hub.db'));
   const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  // Six hub processes start one after another; under load each takes a while to come up and take its turn, so every
+  // wait is on the hub's own budget (120 s) and names its stderr when it runs out (#409).
   for (let turns = 1; turns <= 3; turns++) {
     const run = hubProcess(dir, process.env.PATH!);
-    await until(() => store.task(a)!.prepared === 1 && store.turnsLastHour('coder') === turns);
+    await untilHub(() => store.task(a)!.prepared === 1 && store.turnsLastHour('coder') === turns, run);
     await run.signal('SIGINT');
   }
   assert.equal(store.task(a)!.attempts, 0);
@@ -336,11 +338,11 @@ test('restarts do not use up attempts, but a task that keeps failing still gives
   // A hub that dies instead counts, so a task that takes it down every time does not loop forever.
   for (let turns = 4; turns <= 5; turns++) {
     const run = hubProcess(dir, process.env.PATH!);
-    await until(() => store.turnsLastHour('coder') === turns);
+    await untilHub(() => store.turnsLastHour('coder') === turns, run);
     await run.signal('SIGKILL');
   }
   const last = hubProcess(dir, process.env.PATH!);
-  await until(() => store.task(a)!.status === 'failed');
+  await untilHub(() => store.task(a)!.status === 'failed', last);
   await last.signal('SIGINT');
 });
 
