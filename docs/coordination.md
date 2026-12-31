@@ -82,8 +82,14 @@ A task spec may end with a `coordination` block. It is a property of the task, e
 The pattern is stored on the task and shown by `board` in brackets. A block that does not parse is refused when the task
 is made.
 
-By default the hub gives an idle agent its next task itself (`"routing": "push"` on an agent or harness). With
-`"routing": "claim"` the agent claims work for itself: when a task it could take is open, its next turn ends with
+How work reaches agents is the hub's `coordination.routing`: `"push"` (the hub gives an idle agent its next task
+itself), `"claim"` (each agent claims for itself), or `"auto"`, the default: claim for a team of three or more agents
+besides the lead, push for a smaller team. An agent or harness may set its own `"routing": "push"` or `"claim"`,
+which wins over the hub's. The lead's rules follow it: under claim it puts work on the board and ends its turn,
+never handing tasks out by mail; under push the hub assigns them. The run report prints `Routing: ...` and the eval
+summary has a routing column; `eval` configurations take `coordination.routing` too, with `auto` following the roster.
+
+With `"claim"` the agent claims work for itself: when a task it could take is open, its next turn ends with
 `You are idle: run task claim.`, and `task_claim` (optional `label` and `lane` filters; `create_task` takes the same
 `label` and `lane`) gives it the oldest open task of its role whose dependencies are done and that nobody holds. The
 hub records who claimed what, so two agents asking at once get different tasks; no lead turn is needed between a

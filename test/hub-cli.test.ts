@@ -379,7 +379,7 @@ test('doctor: every check runs once, each red line names its fix, and nothing is
   // Fixed one by one: the path, then the image; the key and gh remain, each with its fix.
   const repo = join(dir, 'repo');
   mkdirSync(repo);
-  execSync('git init -q -b main . && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init', { cwd: repo });
+  execSync('git init -q . && git symbolic-ref HEAD refs/heads/main && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init', { cwd: repo });
   write(repo);
   writeFileSync(join(msb.dir, 'images'), 'agentbox-base\nagentbox:latest\n');
   const second = cli();
@@ -414,6 +414,46 @@ test('doctor: npm start names the first red line of the preflight when it refuse
   assert.match(run.stderr(), /did not start/);
   assert.match(run.stderr(), /npm run cli -- doctor says: repo\.path: repo\.path does not exist/);
   assert.match(run.stderr(), /fix: Fix "repo\.path" in the config/);
+});
+
+// --- the failure-table rows and the push wording (#451) ---
+test('doctor: the catalog-ancestor and secret-service rows are checked, and a branch with no upstream is not a credential red', async () => {
+  const msb = fakeMsb();
+  const dir = mkdtempSync(join(tmpdir(), 'doctor-rows-'));
+  const file = join(dir, 'hub.config.json');
+  writeFileSync(file, JSON.stringify({ db: 'hub.db', harnesses: { codex: { kind: 'codex', secrets: {} } },
+    agents: [{ name: 'coder', kind: 'codex', harness: 'codex', role: 'coder', runner: 'msb', cwd: '/work', orchestrator: false, ports: [], secrets: {} }] }));
+  const repo = join(dir, 'repo');
+  mkdirSync(repo);
+  execSync('git init -q -b main . && git remote add origin https://example.invalid/x.git && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init', { cwd: repo });
+  writeFileSync(file, JSON.stringify({ db: 'hub.db', agents: [{ name: 'coder', kind: 'codex', harness: 'codex', role: 'coder', runner: 'msb', cwd: '/work', orchestrator: false, ports: [], secrets: {} }],
+    repo: { path: repo, mirror: join(dir, 'repo.git') } }));
+  writeFileSync(join(msb.dir, 'images'), 'agentbox:latest\n');
+
+  // A world-writable msb home is the `catalog ancestor ... permits path substitution` row of the failure table.
+  const home = join(dir, 'msbhome');
+  mkdirSync(home);
+  const cli = (env: Record<string, string>) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'doctor'],
+    { env: { ...process.env, PATH: msb.PATH, HUB_CONFIG: file, MSB_HOME: home, ...env }, encoding: 'utf8' });
+  chmodSync(home, 0o777);
+  const loose = cli({});
+  assert.match(loose.stdout, /msb home/);
+  assert.match(loose.stdout, /is writable by group or others/);
+  assert.match(loose.stdout, /chmod -R go-w/);
+
+  // Fixed: the row is green, and the secret store names what it uses.
+  chmodSync(home, 0o755);
+  const tight = cli({ MSB_SECRET_STORE: 'file' });
+  assert.match(tight.stdout, /'msb home *'.*'ok'/);
+  assert.match(tight.stdout, /secret store/);
+  assert.match(tight.stdout, /MSB_SECRET_STORE=file/);
+
+  // A branch with no upstream is not a credential problem: it says "push -u", not "sign in".
+  assert.match(tight.stdout, /git push/);
+  assert.match(tight.stdout, /no upstream/i);
+  assert.match(tight.stdout, /push -u/);
+  // The red line is not the credential one: it does not tell the user to sign in.
+  assert.doesNotMatch(tight.stdout, /Sign in to origin, or give this user its credentials/);
 });
 
 finishFile();

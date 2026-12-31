@@ -40,7 +40,7 @@ export function humanPage(deps: HubDeps, boardOpts?: Partial<BoardOptions>, now 
     const reply = `${CLI} send ${t.owner} --reply ${t.waiting_for} <text>`;
     waiting.push({
       text: `${t.owner}: task ${t.id} "${t.title}" waits ${age(t.waiting_since, now)} for your answer to: ${question}`
-        + (cfg.humanNudgeMs !== undefined && t.waiting_since !== null && now - t.waiting_since > cfg.humanNudgeMs ? ' (nudged; the board lists it under STALLED)' : ''),
+        + (t.waiting_since !== null && store.eventSince('nudge', t.id, t.waiting_since) ? ' (nudged; the board lists it under STALLED)' : ''), // what the scheduler said, on the same boundary
       action: { tool: 'send_message', label: 'Reply', args: { to: t.owner, reply_to: t.waiting_for, body: '' }, command: reply },
     });
   }

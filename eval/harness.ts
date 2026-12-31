@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { canSteer } from '../hub/agents.ts';
 import { Bots, startBotServer } from '../hub/bots.ts';
-import { parseConfig, type AgentConfig, type HubConfig } from '../hub/config.ts';
+import { parseConfig, routingOf, type AgentConfig, type HubConfig } from '../hub/config.ts';
 import { Fleet } from '../hub/fleet.ts';
 import { Scheduler } from '../hub/scheduler.ts';
 import { startServer } from '../hub/server.ts';
@@ -25,7 +25,7 @@ export const EvalConfig = z.object({
   repetitions: z.number().int().min(1).max(20).default(3),
   /** "all", "train", "dev", or task names separated by commas. The splits are fixed in eval/tasks/manifest.json. */
   tasks: z.string().default('all'),
-  coordination: z.object({ pattern: z.enum(['solo', 'pair', 'swarm', 'message-swarm']), routing: z.enum(['push', 'claim']).default('push'), workers: z.number().int().min(2).max(8).default(3) }),
+  coordination: z.object({ pattern: z.enum(['solo', 'pair', 'swarm', 'message-swarm']), routing: z.enum(['push', 'claim', 'auto']).default('auto'), workers: z.number().int().min(2).max(8).default(3) }),
   /** lead: the orchestrator merges (autoPrAfter the reviewer); human: nobody merges, work stays on task branches. */
   merge: z.enum(['lead', 'human']),
   /** Harness and model per role. The lead role is used when merge is lead. */
@@ -116,7 +116,7 @@ export function evalRoster(c: EvalConfig, command?: string[]): { agents: AgentCo
     const r = c.roles[role];
     if (!r) throw new Error(`The configuration names no harness for the role "${role}".`);
     return { kind: r.harness as AgentConfig['kind'], runner: 'msb' as const, ...(r.model ? { model: r.model } : {}), ...(command ? { command } : {}),
-      ...(c.secrets[role] ? { secrets: c.secrets[role]! } : {}), ...(c.coordination.routing === 'claim' ? { routing: 'claim' as const } : {}),
+      ...(c.secrets[role] ? { secrets: c.secrets[role]! } : {}), ...(c.coordination.routing === 'auto' ? {} : { routing: c.coordination.routing as 'push' | 'claim' }),
       env: { EVAL_STYLE: c.coordination.pattern } }; // the scripted solver reads it to know how to find work; a real harness ignores it
   };
   const harnesses: Record<string, Record<string, unknown>> = {};
@@ -141,6 +141,8 @@ export type RunResult = {
   success: number; tasks: { task: string; split: 'train' | 'dev' | null; ok: boolean; status: string; ms: number | null }[];
   /** The coordination setting the set ran under, so the same tasks can be compared across settings. */
   coordination: EvalConfig['coordination']; merge: EvalConfig['merge'];
+  /** How work reached the agents, as resolved from the configuration: push or claim. */
+  routing: 'push' | 'claim';
   wall_ms: number; turns: Record<string, number>; turns_mean: number; tokens_in: number; tokens_out: number; cost_usd: number | null;
   messages: number; room_posts: number; reassignments: number; interventions: number;
   /** 0 to 100, from the event log; eval/metrics.ts says how. */
@@ -173,6 +175,7 @@ export async function runOnce(c: EvalConfig, tasks: string[], repetition: number
     ...(real ? { repo: { path: src, mirror, branch: 'main' } } : {}),
     ...(c.merge === 'lead' ? { github: { autoPrAfter: 'reviewer' } } : {}),
     limits: { turns: c.budget.turns, minutes: c.budget.minutes },
+    coordination: { routing: c.coordination.routing }, // each configuration runs as it says; auto follows the roster size
     ...(c.image ? { vm: { image: c.image } } : {}),
     agents,
   } as Record<string, unknown>);
@@ -244,7 +247,7 @@ export async function runOnce(c: EvalConfig, tasks: string[], repetition: number
     const communication = computeMetrics(log).communication;
     return {
       config: c.name, repetition, dir, success: results.filter((r) => r.ok).length, tasks: results,
-      coordination: c.coordination, merge: c.merge,
+      coordination: c.coordination, merge: c.merge, routing: routingOf(cfg),
       wall_ms: Date.now() - startedAt, turns, turns_mean: metrics.reduce((n, m) => n + m.turns, 0) / Math.max(1, cfg.agents.length),
       tokens_in: calls.reduce((t, x) => t + x.tokens_in, 0), tokens_out: calls.reduce((t, x) => t + x.tokens_out, 0), cost_usd: cost,
       messages: store.recentMessages(100_000).length, room_posts: store.roomSize('coordination'), communication,
@@ -266,10 +269,10 @@ const fmt = (xs: (number | null)[]) => (xs.every((x) => x === null) ? '-' : `${m
 
 /** The summary table of a results directory: one row per configuration. */
 export function summaryTable(rows: { config: string; results: RunResult[] }[]): string {
-  const head = '| configuration | runs | success (of tasks) | communication | wall s | turns per agent | tokens in | tokens out | cost usd | messages | reassignments | interventions |\n|---|---|---|---|---|---|---|---|---|---|---|---|';
+  const head = '| configuration | routing | runs | success (of tasks) | communication | wall s | turns per agent | tokens in | tokens out | cost usd | messages | reassignments | interventions |\n|---|---|---|---|---|---|---|---|---|---|---|---|';
   return [head, ...rows.map(({ config, results }) => {
     const per = results.map((r) => r.success / Math.max(1, r.tasks.length));
-    return `| ${config} | ${results.length} | ${(mean(per) * 100).toFixed(0)}% | ${fmt(results.map((r) => r.communication))} | ${fmt(results.map((r) => r.wall_ms / 1000))} | ${fmt(results.map((r) => r.turns_mean))} | ${fmt(results.map((r) => r.tokens_in))} | ${fmt(results.map((r) => r.tokens_out))} | ${fmt(results.map((r) => r.cost_usd))} | ${fmt(results.map((r) => r.messages))} | ${fmt(results.map((r) => r.reassignments))} | ${fmt(results.map((r) => r.interventions))} |`;
+    return `| ${config} | ${[...new Set(results.map((r) => r.routing))].join('/')} | ${results.length} | ${(mean(per) * 100).toFixed(0)}% | ${fmt(results.map((r) => r.communication))} | ${fmt(results.map((r) => r.wall_ms / 1000))} | ${fmt(results.map((r) => r.turns_mean))} | ${fmt(results.map((r) => r.tokens_in))} | ${fmt(results.map((r) => r.tokens_out))} | ${fmt(results.map((r) => r.cost_usd))} | ${fmt(results.map((r) => r.messages))} | ${fmt(results.map((r) => r.reassignments))} | ${fmt(results.map((r) => r.interventions))} |`;
   })].join('\n');
 }
 

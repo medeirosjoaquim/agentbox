@@ -179,7 +179,7 @@ export async function botClient(p: number, token: string) {
 }
 export const toHuman = (store: Store) => store.recentMessages().filter((m) => m.recipient === 'human').map((m) => [m.sender, m.body] as [string, string]);
 export const toLead = (store: Store) => store.recentMessages().filter((m) => m.recipient === 'orchestrator-fake').map((m) => [m.sender, m.body] as [string, string]);
-export { assert };
+export { assert, parseConfig };
 
 // --- Helpers that moved with their tests ---
 
@@ -548,3 +548,8 @@ export const escalation = (store: Store) => store.recentMessages(500).filter((m)
 export const pairSpec = (work: string, merge?: string) => work + '\n\ncoordination:\n  pattern: pair\n  reviewer: reviewer' + (merge ? `\n  merge: ${merge}` : '');
 
 export const near = (a: number, b: number) => Math.abs(a - b) < 1e-9;
+
+// --- For the metering proxy tests (#393) ---
+export { createArgs, launchSpec } from '../hub/agents.ts';
+export { PROXY_ENV, proxyEnv, usageOf, allowedHosts, type ProxyAgent } from '../hub/llm.ts';
+export type { AgentConfig } from '../hub/config.ts';

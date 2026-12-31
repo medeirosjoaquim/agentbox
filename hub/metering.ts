@@ -13,9 +13,13 @@ export type Price = { input: number; output: number };
 export type Prices = Record<string, Price>;
 
 /** What one model call used. `agent` comes from the token that reported it, never from the body. */
-export type CallInput = { model: string; tokens_in: number; tokens_out: number; latency_ms?: number; raw?: { request?: unknown; response?: unknown } };
+export type CallInput = { model: string; tokens_in: number; tokens_out: number; latency_ms?: number; raw?: { request?: unknown; response?: unknown };
+  /** The HTTP status of a forwarded call (#393); null for one the agent reported itself. */
+  status?: number;
+  /** Record the cost as unknown whatever the price list says: a call whose reply said what it used not. */
+  unpriced?: boolean };
 export type Call = { id: number; budget_id: number; agent: string; task_id: number | null; model: string; tokens_in: number; tokens_out: number;
-  latency_ms: number | null; cost_usd: number | null; priced: 0 | 1; raw_path: string | null; created_at: number };
+  latency_ms: number | null; cost_usd: number | null; priced: 0 | 1; raw_path: string | null; created_at: number; status: number | null };
 
 /** The cost of a call, or null when the model has no price: then it is unpriced, never free. */
 export function costOf(prices: Prices, model: string, tokensIn: number, tokensOut: number): { usd: number | null; priced: boolean } {
@@ -44,9 +48,12 @@ export class Meter {
 
   record(agent: string, taskId: number | null, call: CallInput): Call {
     const budget = this.store.openBudget({ turns: null, timeMs: null, cost: null });
-    const { usd: cost, priced } = costOf(this.prices, call.model, call.tokens_in, call.tokens_out);
+    const { usd: listed } = costOf(this.prices, call.model, call.tokens_in, call.tokens_out);
+    const priced = call.unpriced ? false : listed !== null;
+    const cost = priced ? listed : null; // an unpriced call has no cost to add, whatever the price list says
+
     const id = this.store.recordCall({ budget_id: budget.id, agent, task_id: taskId, model: call.model, tokens_in: call.tokens_in, tokens_out: call.tokens_out,
-      latency_ms: call.latency_ms ?? null, cost_usd: cost, priced: priced ? 1 : 0, raw_path: null });
+      latency_ms: call.latency_ms ?? null, cost_usd: cost, priced: priced ? 1 : 0, raw_path: null, status: call.status ?? null });
     if (this.rawDir && call.raw) {
       // One file per call, named by its id, so nothing is overwritten; the index names every file, in order.
       mkdirSync(this.rawDir, { recursive: true });

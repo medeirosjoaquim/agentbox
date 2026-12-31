@@ -12,10 +12,10 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { agentFromHarness, parseConfig, budgetLimits, profileHash } from '../hub/config.ts';
+import { agentFromHarness, parseConfig, budgetLimits, profileHash, routingFor, routingOf } from '../hub/config.ts';
 import { nextCron, parseAt, parseCron, parseDuration } from '../hub/cron.ts';
 import { runLoginLive, skippedLogin } from './login-live.ts';
-import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
+import { heartbeatStatus, leadRules, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
 import { buildImage } from '../hub/image.ts';
@@ -563,6 +563,31 @@ test('metering: a price list prices a call by its tokens; a model without one is
   rmSync(rawDir, { recursive: true, force: true });
 });
 
+test('a database made before teams had a state keeps working: the three columns are added on open (#460)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'teamsdb-'));
+  const db = join(dir, 'hub.db');
+  // A team as the schema at d8f5777 made it: no state, created_by or created_at.
+  const old = new DatabaseSync(db);
+  old.exec(`CREATE TABLE teams (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, aim TEXT NOT NULL, charter TEXT, lead TEXT, formed_at INTEGER NOT NULL DEFAULT (unixepoch()), dissolved_at INTEGER);
+    CREATE TABLE team_members (team_id INTEGER NOT NULL REFERENCES teams(id), agent TEXT NOT NULL, role TEXT NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY (team_id, agent));
+    INSERT INTO teams (name, aim, lead, formed_at) VALUES ('alpha', 'ship it', 'alice', 1700000000);`);
+  old.close();
+  const store = new Store(db);
+  const t = store.teamByName('alpha')!;
+  assert.deepEqual({ state: t.state, created_by: t.created_by, created_at: t.created_at }, { state: 'forming', created_by: null, created_at: 1700000000 });
+  const made = store.createTeam('beta', 'more', null, null, 'human');
+  assert.equal(store.team(made)!.state, 'forming');
+  assert.ok(store.team(made)!.created_at > 0);
+  assert.equal(store.teams().length, 2); // what the board's TEAMS section reads
+  // Opening it a second time adds nothing twice.
+  store.close();
+  const again = new Store(db);
+  assert.equal(again.teamByName('alpha')!.created_at, 1700000000);
+  assert.equal(again.teams().length, 2);
+  again.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test('teams: create, join, leave (auto-dissolve), dissolve, events, and restart (#403)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'teams-'));
   const db = join(dir, 'hub.db');
@@ -615,3 +640,40 @@ test('teams: create, join, leave (auto-dissolve), dissolve, events, and restart 
 });
 
 finishFile();
+
+// --- Routing: claim for a team of three or more, push below that, as a config default (#453) ---
+test('routing: auto lets a team of three or more claim for itself and hands work to a team of two; an agent or the config can say otherwise', async () => {
+  const firstTurns = (store: Store, name: string) => store.allEvents().filter((e) => e.kind === 'turn' && e.agent === name).map((e) => e.summary);
+  /** A task for the coders; what the first coder's turns looked like until the task was done. */
+  const run = async (overrides: object) => {
+    const { cfg, store } = await hub(overrides);
+    const a = store.createTask({ title: 'x', spec: 'RULESCHECK', role: 'coder', createdBy: 'human' });
+    await until(() => store.task(a)!.status === 'done');
+    const w = cfg.agents.find((x) => x.name === store.task(a)!.owner!)!;
+    return { cfg, store, turns: firstTurns(store, w.name) };
+  };
+
+  // Three agents: the first turn is the idle turn, in which the agent claims for itself; no lead mail hands it out.
+  const three = await run({ agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  assert.equal(routingOf(three.cfg), 'claim');
+  assert.match(three.turns[0]!, /^turn started: no task$/); // claimed inside that turn, with task_claim
+  // Two agents: the hub gives the idle agent the task itself, so its first turn is the task.
+  const two = await run({ agents: [agent('coder'), agent('reviewer')] });
+  assert.equal(routingOf(two.cfg), 'push');
+  assert.match(two.turns[0]!, /^turn started: task 1$/);
+  // The config says push for three; one agent says claim for two. An agent's own word wins over the hub's.
+  const pushed = await run({ agents: [agent('coder'), agent('reviewer'), agent('planner')], coordination: { routing: 'push' } });
+  assert.equal(routingOf(pushed.cfg), 'push');
+  assert.match(pushed.turns[0]!, /^turn started: task 1$/);
+  const own = await run({ agents: [agent('coder', { routing: 'claim' }), agent('reviewer')] });
+  assert.equal(routingOf(own.cfg), 'push');
+  assert.equal(routingFor(own.cfg, own.cfg.agents[0]!), 'claim');
+  assert.match(own.turns[0]!, /^turn started: no task$/);
+
+  // The lead is told how work is handed out under the routing in force, and the report says which it was.
+  const claimRules = leadRules('claim'), pushRules = leadRules('push');
+  assert.match(claimRules, /let idle agents claim them for themselves/);
+  assert.match(pushRules, /the hub then gives each one to a free agent of the role itself/);
+  const report = buildReport(three.store, 'latest');
+  assert.equal(report.routing, 'routing: claim (coordination.routing: auto)');
+});

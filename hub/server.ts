@@ -16,6 +16,7 @@ import { stripCoordination } from './coordination.ts';
 import { board, boardText, modeName } from './board.ts';
 import { EVENT_CLASSES, type EventClass } from './events.ts';
 import { accepts, newKey, OPERATOR_FILE, runOperator } from './operator.ts';
+import { drain, llmRoute } from './llm.ts';
 import { BehindBase, UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
 import { cancelRun, retryRun, reviseRun, runView, runsSummary, startRun, StepInput } from './runs.ts';
@@ -705,6 +706,13 @@ export function startServer(deps: HubDeps): Promise<Server> {
     const reject = (code: number) => res.writeHead(code, { 'content-type': 'text/plain' }).end(code === 401 ? 'Unauthorized: unknown token' : '');
     try {
       if (req.url === '/operator') return await operatorRoute(req, res, deps, key);
+      // A model call on its way to the provider (#393): named by the agent's proxy key and the host, not by a bearer token.
+      const llm = /^\/llm\/([0-9a-f]{32})\/([^/]+)(\/.*)?$/.exec(new URL(req.url!, 'http://x').pathname);
+      if (llm) {
+        const me = cfg.agents.find((a) => deps.store.agentForProxyKey(llm[1]!) === a.name);
+        if (!me) { await drain(req); return reject(401); }
+        return await llmRoute(req, res, deps, me, decodeURIComponent(llm[2]!), llm[3] ?? '/');
+      }
       const name = tokens.agentFor(/^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '');
       const me = cfg.agents.find((a) => a.name === name);
       // The meter (#320): an agent reports a model call as it happens; its token names the agent, never the body.
