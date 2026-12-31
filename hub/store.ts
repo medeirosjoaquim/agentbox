@@ -148,6 +148,11 @@ export class Store {
       && !this.all<{ name: string }>('PRAGMA table_info(runs)').some((c) => c.name === 'topology')) {
       this.db.exec("ALTER TABLE runs ADD COLUMN topology TEXT NOT NULL DEFAULT 'mesh'");
     }
+    // Calls from before the proxy (#393) have no status; a NULL is a call the agent reported itself.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'llm_calls'")
+      && !this.all<{ name: string }>('PRAGMA table_info(llm_calls)').some((c) => c.name === 'status')) {
+      this.db.exec('ALTER TABLE llm_calls ADD COLUMN status INTEGER');
+    }
     // Tasks from before takeover (#317) get their two columns the same way.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'tasks'")) {
       const taskColumns = new Set(this.all<{ name: string }>('PRAGMA table_info(tasks)').map((c) => c.name));
@@ -824,10 +829,21 @@ export class Store {
   endTurn(runId: number, activeMs: number) { this.run('UPDATE budgets SET active_ms = active_ms + ? WHERE id = ?', activeMs, runId); }
   // --- metering (#320) ---
   /** One model call, added to its run's spend in the same transaction. */
+  /** The proxy key of an agent (#393), made on first use and kept: a VM's environment outlives a hub restart. */
+  proxyKey(agent: string): string {
+    const has = this.get<{ key: string }>('SELECT key FROM proxy_keys WHERE agent = ?', agent)?.key;
+    if (has) return has;
+    const key = randomBytes(16).toString('hex');
+    this.run('INSERT OR IGNORE INTO proxy_keys VALUES (?, ?)', agent, key);
+    return this.get<{ key: string }>('SELECT key FROM proxy_keys WHERE agent = ?', agent)!.key;
+  }
+  /** The agent a proxy key belongs to, or undefined. */
+  agentForProxyKey(key: string) { return this.get<{ agent: string }>('SELECT agent FROM proxy_keys WHERE key = ?', key)?.agent; }
+
   recordCall(c: Omit<import('./metering.ts').Call, 'id' | 'created_at'>): number {
     return this.tx(() => {
-      const id = Number(this.run('INSERT INTO llm_calls (budget_id, agent, task_id, model, tokens_in, tokens_out, latency_ms, cost_usd, priced, raw_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        c.budget_id, c.agent, c.task_id, c.model, c.tokens_in, c.tokens_out, c.latency_ms, c.cost_usd, c.priced, c.raw_path).lastInsertRowid);
+      const id = Number(this.run('INSERT INTO llm_calls (budget_id, agent, task_id, model, tokens_in, tokens_out, latency_ms, cost_usd, priced, raw_path, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        c.budget_id, c.agent, c.task_id, c.model, c.tokens_in, c.tokens_out, c.latency_ms, c.cost_usd, c.priced, c.raw_path, c.status).lastInsertRowid);
       if (c.priced && c.cost_usd !== null) this.run('UPDATE budgets SET cost_used = cost_used + ? WHERE id = ?', c.cost_usd, c.budget_id);
       return id;
     });

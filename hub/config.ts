@@ -73,6 +73,8 @@ const Agent = z.object({
   env: z.record(z.string(), z.string()).default({}),
   /** Extra hosts this agent may reach over HTTPS. */
   allow: z.array(z.string()).default([]),
+  /** Extra variables to point at the hub's metering proxy, besides those of the kind (#393). */
+  proxyEnv: z.array(z.string()).optional(),
   /** host:guest */
   ports: z.array(z.string()).default([]),
   cpus: z.number().int().optional(),
@@ -155,7 +157,13 @@ const Config = z.object({
   /** Prices per model for the meter (#320): USD per million tokens in and out. A model not listed is flagged as unpriced. */
   prices: z.record(z.string().min(1), z.object({ input: z.number().nonnegative(), output: z.number().nonnegative() }).strict()).default({}),
   /** The meter (#320). `rawDir`: a directory to keep every recorded call's raw request and response in; off (null) unless set. */
-  metering: z.object({ rawDir: z.string().min(1).nullable().default(null) }).strict().prefault({}),
+  metering: z.object({
+    rawDir: z.string().min(1).nullable().default(null),
+    /** Send the model calls of harnesses with a base-URL variable through the hub, so they are metered (#393). On by default. */
+    proxy: z.boolean().default(true),
+    /** Where the proxy really sends a call, instead of `https://<host>`. For a test or a recording stand-in. */
+    upstream: z.string().url().nullable().default(null),
+  }).strict().prefault({}),
   maxMessagesPerTask: z.number().int().default(30),
   /** At most this many messages, and this many bytes of their bodies, reach an agent in one turn or inbox call. The rest stay unread. */
   inboxPage: z.object({ messages: z.number().int().min(1).default(20), bytes: z.number().int().min(1).default(16_000) }).strict().prefault({}),
