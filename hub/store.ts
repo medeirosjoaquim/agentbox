@@ -1383,6 +1383,20 @@ export class Store {
   getTeamMembers(team: string): { member: string; role: string }[] {
     return this.all<{ member: string; role: string }>('SELECT member, role FROM team_members WHERE team = ?', team);
   }
+  /** The teams an agent is a member of, oldest membership first (#407). */
+  teamsOf(member: string): string[] {
+    return this.all<{ team: string }>('SELECT team FROM team_members WHERE member = ? ORDER BY joined_at', member).map((r) => r.team);
+  }
+
+  /** The newest veto that applies to a team: one naming that team, or one naming no team (every team). */
+  latestVeto(team?: string): { id: number; by: string; team: string | null; reason: string | null } | null {
+    if (team) {
+      return this.get<{ id: number; by: string; team: string | null; reason: string | null }>(
+        'SELECT * FROM vetoes WHERE team = ? OR team IS NULL ORDER BY id DESC LIMIT 1', team) ?? null;
+    }
+    return this.get<{ id: number; by: string; team: string | null; reason: string | null }>(
+      'SELECT * FROM vetoes ORDER BY id DESC LIMIT 1') ?? null;
+  }
 
   proposeDecision(team: string, proposal: string, createdBy: string, deadline?: number): number {
     const result = this.run(
@@ -1391,16 +1405,35 @@ export class Store {
     return Number(result.lastInsertRowid);
   }
 
+  /**
+   * One vote by one member. The tally is kept in the columns, as a list of who voted each way, and the status stays
+   * 'proposed': a vote does not decide the decision, the tally is read against the quorum when it is needed. A member
+   * may vote once per proposal, and only while it is proposed.
+   */
   voteDecision(id: number, voter: string, accept: boolean): void {
-    const status = accept ? 'accepted' : 'rejected';
+    const d = this.getDecision(id);
+    if (!d) throw new Error(`No decision ${id}`);
+    if (d.status !== 'proposed') throw new Error(`Decision ${id} is ${d.status}, not open for votes`);
+    const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]) : [];
+    const no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]) : [];
+    if (yes.includes(voter) || no.includes(voter)) throw new Error(`${voter} already voted on decision ${id}`);
     const field = accept ? 'accepted_by' : 'rejected_by';
-    this.run(
-      `UPDATE decisions SET ${field} = COALESCE(${field}, \'[]\'), status = ? WHERE id = ?`,
-      JSON.stringify([voter]), status, id);
+    const tally = [...(accept ? yes : no), voter];
+    this.run(`UPDATE decisions SET ${field} = ? WHERE id = ?`, JSON.stringify(tally), id);
   }
 
   getDecision(id: number): { id: number; team: string; proposal: string; created_by: string; status: string; accepted_by: string | null; rejected_by: string | null } | null {
     return this.get<{ id: number; team: string; proposal: string; created_by: string; status: string; accepted_by: string | null; rejected_by: string | null }>('SELECT * FROM decisions WHERE id = ?', id) ?? null;
+  }
+  /** Every decision, oldest first; one team's decisions with `team`. */
+  decisionsFor(team?: string): { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null; accepted_by: string | null; rejected_by: string | null }[] {
+    return team
+      ? this.all('SELECT * FROM decisions WHERE team = ? ORDER BY id', team)
+      : this.all('SELECT * FROM decisions ORDER BY id');
+  }
+  /** The open proposal of a team, or null. */
+  openDecision(team: string) {
+    return this.get<{ id: number; team: string; proposal: string; created_by: string; status: string }>("SELECT * FROM decisions WHERE team = ? AND status = 'proposed' ORDER BY id", team) ?? null;
   }
 
   setTeamBudget(team: string, turnsLimit?: number, costLimit?: number): void {
@@ -1425,11 +1458,11 @@ export class Store {
     return this.get<{ turns_limit: number | null; cost_limit: number | null }>('SELECT turns_limit, cost_limit FROM member_budgets WHERE member = ?', member) ?? null;
   }
 
+  /** An owner veto: stops a team (all tasks of its members, no new claims), or cancels tasks. Said to the log too. */
   addVeto(by: string, team?: string, reason?: string): number {
-    const result = this.run(
-      'INSERT INTO vetoes (by, team, reason) VALUES (?, ?, ?)',
-      by, team ?? null, reason ?? null);
-    return Number(result.lastInsertRowid);
+    const id = Number(this.run('INSERT INTO vetoes (by, team, reason) VALUES (?, ?, ?)', by, team ?? null, reason ?? null).lastInsertRowid);
+    this.event('decision', by, `veto: ${team ? `team ${team}` : 'all teams'}${reason ? `, reason: ${reason}` : ''}`);
+    return id;
   }
 
   getVetoes(team?: string): { id: number; by: string; team: string | null; reason: string | null }[] {

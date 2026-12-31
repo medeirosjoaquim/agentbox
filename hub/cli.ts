@@ -86,6 +86,13 @@ const USAGE = `usage:
   finding search [--all] [--task <id>] [text]  findings, archived ones only with --all; the retention policy is shown
   send <agent> [--reply <id>] <text>   message an agent; --reply answers its message <id>
   mcp                                   how to connect your own MCP client
+  team charter <name> [text]             the team's charter note, set or shown
+  team members <name> [agent ...]        the team's members, listed or set (role 'lead' with --lead <agent>)
+  team propose <name> <title> <spec> [--deadline <iso>]  propose a decision the team votes on
+  team vote <id> yes|no                  cast your vote on a proposal
+  team decisions [name]                  the team's decisions, or every team's
+  veto [reason]                          stop every team; with --team <name>, that team only
+  veto list                              the vetoes recorded
   budget                                the budget of the run: turns and time used against the limits, cost, and whether it is paused
   budget resume                            let a run paused at a limit go on
   budget limits [--turns N] [--minutes N] [--cost X]   raise or lower the limits; what you leave out stays
@@ -666,6 +673,78 @@ Pi            pi mcp add agentbox -- ${run}
 
 Kimi (~/.kimi-code/mcp.json), Cursor, Claude Desktop and others:
 ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [server] } } }, null, 2)}`);
+    break;
+  }
+  case 'team': {
+    const [action, name, ...rest] = args;
+    if (!action || !name || !['charter', 'members', 'propose', 'vote', 'decisions'].includes(action)) die(USAGE);
+    if (action === 'charter') {
+      if (!rest.length) {
+        const c = store.getTeamCharter(name);
+        if (!c) die(`No charter for team ${name}`);
+        console.log(c);
+        break;
+      }
+      store.setTeamCharter(name, printable(rest.join(' ')));
+      console.log(`Charter of ${name} set.`);
+      break;
+    }
+    if (action === 'members') {
+      const members = store.getTeamMembers(name);
+      if (!rest.length) {
+        if (!members.length) console.log(`No members in team ${name}.`);
+        else console.table(members.map(({ member, role }) => ({ member, role })));
+        break;
+      }
+      const leadFlag = rest.indexOf('--lead');
+      const lead = leadFlag >= 0 ? rest[leadFlag + 1] : undefined;
+      const others = rest.filter((a, i) => i !== leadFlag && a !== lead);
+      for (const m of others) store.addTeamMember(name, m, 'member');
+      if (lead) store.addTeamMember(name, lead, 'lead');
+      console.log(`Team ${name}: ${others.concat(lead ? [lead] : []).join(', ')}`);
+      break;
+    }
+    if (action === 'propose') {
+      const [title, ...spec] = rest;
+      if (!title || !spec.length) die(USAGE);
+      const deadlineFlag = spec.indexOf('--deadline');
+      const deadline = deadlineFlag >= 0 ? Date.parse(spec[deadlineFlag + 1]) : undefined;
+      if (deadline !== undefined && Number.isNaN(deadline)) die('--deadline needs a time like 2026-12-31T18:00');
+      const id = store.proposeDecision(name, `${title}: ${spec.filter((_, i) => i !== deadlineFlag - 1 && i !== deadlineFlag).join(' ')}`, 'human', deadline);
+      console.log(`Proposal ${id} on team ${name}. Vote with: npm run cli -- team vote ${id} yes|no`);
+      break;
+    }
+    if (action === 'vote') {
+      const id = Number(name);
+      const answer = rest[0];
+      if (!Number.isInteger(id) || !['yes', 'no'].includes(answer)) die(USAGE);
+      store.voteDecision(id, 'human', answer === 'yes');
+      const d = store.getDecision(id)!;
+      const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]).length : 0;
+      const no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]).length : 0;
+      console.log(`Vote recorded on ${id}: ${yes} yes, ${no} no.`);
+      break;
+    }
+    const list = name === 'all' ? store.decisionsFor() : store.decisionsFor(name);
+    if (!list.length) console.log(name === 'all' ? 'No decisions.' : `No decisions for team ${name}.`);
+    else console.table(list.map((d: { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null }) => ({ id: d.id, team: d.team, proposal: printable(d.proposal), by: d.created_by, status: d.status, deadline: d.deadline ? new Date(d.deadline).toISOString() : '' })));
+    break;
+  }
+  case 'veto': {
+    const [action, ...rest] = args;
+    if (action === 'list') {
+      const vetoes = store.getVetoes();
+      if (!vetoes.length) console.log('No vetoes.');
+      else console.table(vetoes.map((v) => ({ id: v.id, by: v.by, team: v.team ?? 'all', reason: v.reason ?? '' })));
+      break;
+    }
+    if (action === 'help') { console.log(USAGE); break; }
+    if (!action) die(USAGE);
+    const teamFlag = rest.indexOf('--team');
+    const team = teamFlag >= 0 ? rest[teamFlag + 1] : undefined;
+    const reason = rest.filter((_, i) => i !== teamFlag && i !== teamFlag + 1).join(' ') || undefined;
+    const id = store.addVeto('owner', team, reason);
+    console.log(`Veto ${id} recorded${team ? ` for team ${team}` : ' for every team'}.`);
     break;
   }
   case 'budget': {

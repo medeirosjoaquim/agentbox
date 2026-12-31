@@ -22,7 +22,7 @@ import type { Tokens } from './tokens.ts';
 import { nextCron, parseCron } from './cron.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
-type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number; /** Consecutive turns that failed with the same error (#339); 0 after a turn that did not. */ sameError: number; turnTask?: number; /** Said once that there is no work for it; again only after it had work (#354). */ noWorkTold?: boolean;
+type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number; /** Consecutive turns that failed with the same error (#339); 0 after a turn that did not. */ sameError: number; turnTask?: number; /** Said once that there is no work for it; again only after it had work (#354). */ noWorkTold?: boolean; /** Said once that an owner veto stopped this worker's team (#407). */ vetoTold?: boolean;
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
     lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** The event that wakes an idle agent on its next tick (#314). */ wake?: HubEvent; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; /** Under turn_boundary and pull: the last message id before the prompt started; inbox in the turn reads nothing newer (#319). */ mailCutoff?: number; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
 
@@ -642,6 +642,7 @@ export class Scheduler {
     }
   }
   private noWorkToldRoles = new Set<string>();
+  /** Whether this worker's veto stop was said once already. */
 
   private tick() {
     const budget = this.store.currentBudget() ?? this.store.openBudget(budgetLimits(this.cfg));
@@ -667,6 +668,8 @@ export class Scheduler {
       // before the turn starts, so two workers never share the last one.
       const paused = budget.paused_reason;
       if (paused) { w.runPaused = true; this.tellRunPaused(paused); this.maybeSleep(w); continue; }
+      // A veto by the human stops the team's turns (#407): no claim, no work, until the veto is lifted.
+      if (this.vetoed(w)) { if (!w.vetoTold) { w.vetoTold = true; this.log(w, 'stopped by an owner veto; no turns until it is lifted'); } this.maybeSleep(w); continue; }
       // Over its hourly limit is decided, and said, by nextJob: it takes nothing from the run.
       const over = this.store.countedTurnsLastHour(w.cfg.name) >= this.limit(w);
       if (!over && !this.hasWork(w)) {
@@ -1061,7 +1064,22 @@ export class Scheduler {
 
   /** An agent's hourly turn budget: the orchestrator has its own, higher one. */
   private limit(w: Worker): number {
-    return w.cfg.orchestrator ? this.cfg.orchestratorMaxTurnsPerHour : this.cfg.maxTurnsPerHour;
+    const base = w.cfg.orchestrator ? this.cfg.orchestratorMaxTurnsPerHour : this.cfg.maxTurnsPerHour;
+    // A team budget (#407) caps every member's hourly turns: the team's turns_limit is the lower of the two.
+    const team = this.teamOf(w);
+    const teamBudget = team ? this.store.getTeamBudget(team) : null;
+    return teamBudget?.turns_limit !== null && teamBudget?.turns_limit !== undefined ? Math.min(base, teamBudget.turns_limit) : base;
+  }
+  /**
+   * The team an agent belongs to, from the durable roster (#407): null when it is in no team. One team per agent,
+   * the one it joined last; membership is never guessed from anything ephemeral.
+   */
+  private teamOf(w: Worker): string | null {
+    return this.store.teamsOf(w.cfg.name)[0] ?? null;
+  }
+  /** Whether the human vetoed work for this agent's team, or for every team. */
+  private vetoed(w: Worker): boolean {
+    return this.store.latestVeto(this.teamOf(w) ?? undefined) !== null;
   }
   private overBudget(name: string): boolean {
     const w = this.workers.find((x) => x.cfg.name === name);
