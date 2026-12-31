@@ -5,9 +5,13 @@ import { Store } from '../hub/store.ts';
 
 test('ledger: counts tasks claimed from claim events', () => {
   const store = new Store(':memory:');
-  store.event('claim', 'alice', 'task 1 (coder) claimed', 1);
-  store.event('claim', 'alice', 'task 2 (coder) claimed', 2);
-  store.event('claim', 'bob', 'task 3 (reviewer) claimed', 3);
+  // Create tasks first to satisfy foreign key constraints
+  const task1 = store.createTask({ title: 'task 1', spec: 'spec', role: 'coder', createdBy: 'alice' });
+  const task2 = store.createTask({ title: 'task 2', spec: 'spec', role: 'coder', createdBy: 'alice' });
+  const task3 = store.createTask({ title: 'task 3', spec: 'spec', role: 'reviewer', createdBy: 'bob' });
+  store.event('claim', 'alice', 'task 1 (coder) claimed', task1);
+  store.event('claim', 'alice', 'task 2 (coder) claimed', task2);
+  store.event('claim', 'bob', 'task 3 (reviewer) claimed', task3);
   
   const ledger = buildLedger(store);
   
@@ -19,9 +23,13 @@ test('ledger: counts tasks claimed from claim events', () => {
 
 test('ledger: counts tasks completed from result events', () => {
   const store = new Store(':memory:');
-  store.event('result', 'alice', 'task 1 done', 1);
-  store.event('result', 'alice', 'task 2 done', 2);
-  store.event('result', 'bob', 'task 3 done', 3);
+  // Create tasks first to satisfy foreign key constraints
+  const task1 = store.createTask({ title: 'task 1', spec: 'spec', role: 'coder', createdBy: 'alice' });
+  const task2 = store.createTask({ title: 'task 2', spec: 'spec', role: 'coder', createdBy: 'alice' });
+  const task3 = store.createTask({ title: 'task 3', spec: 'spec', role: 'reviewer', createdBy: 'bob' });
+  store.event('result', 'alice', 'task 1 done', task1);
+  store.event('result', 'alice', 'task 2 done', task2);
+  store.event('result', 'bob', 'task 3 done', task3);
   
   const ledger = buildLedger(store);
   
@@ -33,9 +41,13 @@ test('ledger: counts tasks completed from result events', () => {
 
 test('ledger: counts reviews given', () => {
   const store = new Store(':memory:');
-  store.event('review', 'alice', 'task 1 APPROVE', 1);
-  store.event('review', 'bob', 'task 2 APPROVE', 2);
-  store.event('review', 'alice', 'task 3 APPROVE', 3);
+  // Create tasks first to satisfy foreign key constraints
+  const task1 = store.createTask({ title: 'task 1', spec: 'spec', role: 'coder', createdBy: 'alice' });
+  const task2 = store.createTask({ title: 'task 2', spec: 'spec', role: 'coder', createdBy: 'bob' });
+  const task3 = store.createTask({ title: 'task 3', spec: 'spec', role: 'coder', createdBy: 'alice' });
+  store.event('review', 'alice', 'task 1 APPROVE', task1);
+  store.event('review', 'bob', 'task 2 APPROVE', task2);
+  store.event('review', 'alice', 'task 3 APPROVE', task3);
   
   const ledger = buildLedger(store);
   
@@ -61,8 +73,10 @@ test('ledger: counts handoffs taken', () => {
 
 test('ledger: ignores hub events without agent', () => {
   const store = new Store(':memory:');
-  store.event('claim', null, 'task 1 claimed', 1);
-  store.event('result', null, 'task 1 done', 1);
+  // Create task first to satisfy foreign key constraints
+  const task1 = store.createTask({ title: 'task 1', spec: 'spec', role: 'coder', createdBy: 'alice' });
+  store.event('claim', null, 'task 1 claimed', task1);
+  store.event('result', null, 'task 1 done', task1);
   
   const ledger = buildLedger(store);
   
@@ -75,9 +89,16 @@ test('ledger: ignores hub events without agent', () => {
 test('ledger: bounded read processes events in batches', () => {
   const store = new Store(':memory:');
   
+  // Create tasks first to satisfy foreign key constraints
+  const tasks = [];
+  for (let i = 0; i < 600; i++) {
+    const taskId = store.createTask({ title: `task ${i}`, spec: 'spec', role: 'coder', createdBy: 'alice' });
+    tasks.push(taskId);
+  }
+  
   // Add 600 claim events (should trigger batching)
   for (let i = 0; i < 600; i++) {
-    store.event('claim', 'alice', `task ${i} claimed`, i);
+    store.event('claim', 'alice', `task ${i} claimed`, tasks[i]);
   }
   
   const ledger = buildLedger(store);
@@ -89,8 +110,10 @@ test('ledger: bounded read processes events in batches', () => {
 
 test('formatLedger: produces table with headers', () => {
   const store = new Store(':memory:');
-  store.event('claim', 'alice', 'task 1 claimed', 1);
-  store.event('result', 'alice', 'task 1 done', 1);
+  // Create task first to satisfy foreign key constraints
+  const task1 = store.createTask({ title: 'task 1', spec: 'spec', role: 'coder', createdBy: 'alice' });
+  store.event('claim', 'alice', 'task 1 claimed', task1);
+  store.event('result', 'alice', 'task 1 done', task1);
   
   const ledger = buildLedger(store);
   const output = formatLedger(ledger);
