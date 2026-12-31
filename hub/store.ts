@@ -26,6 +26,8 @@ export type Task = {
   coordination: Coordination | null;
   needs: string | null;
 };
+/** One row of `vetoes`: standing while `lifted_at` is null. */
+export type Veto = { id: number; by: string; team: string | null; reason: string | null; created_at: number; lifted_at: number | null; lifted_by: string | null };
 export type Decision = { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null; accepted_by: string | null; rejected_by: string | null; applied_at: number | null; outcome: string | null; created_at: number };
 export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
 export type TaskMetrics = {
@@ -133,6 +135,24 @@ export class Store {
     const have = new Set(this.all<{ name: string }>('PRAGMA table_info(messages)').map((c) => c.name));
     for (const [column, type] of ADDED) {
       if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
+    }
+    // The governance tables (#407) on a database from before them, or one whose schema file failed midway
+    // (#414 review): created one by one here, so each is there whatever the rest of the file did.
+    {
+      const blocks = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').split(/\n(?=CREATE TABLE IF NOT EXISTS )/);
+      for (const table of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes']) {
+        if (this.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table)) continue;
+        const block = blocks.find((b: string) => b.includes(` ${table} (`));
+        const make = block && /CREATE TABLE IF NOT EXISTS [\s\S]*?;/.exec(block);
+        if (make) this.db.exec(make[0]);
+      }
+    }
+    // A veto from before #440 stands until it is lifted; its lift columns are added here.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'vetoes'")) {
+      const cols = new Set(this.all<{ name: string }>('PRAGMA table_info(vetoes)').map((c) => c.name));
+      for (const [column, type] of [['lifted_at', 'INTEGER'], ['lifted_by', 'TEXT']]) {
+        if (!cols.has(column!)) this.db.exec(`ALTER TABLE vetoes ADD COLUMN ${column} ${type}`);
+      }
     }
     // A run from before metering (#320) gets what was spent, as nothing measured then.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'budgets'")
@@ -1518,19 +1538,32 @@ export class Store {
   getTeamMembers(team: string): { member: string; role: string }[] {
     return this.all<{ member: string; role: string }>('SELECT member, role FROM team_roster_407 WHERE team = ?', team);
   }
-  /** The teams an agent is a member of, oldest membership first (#407). */
+  /**
+   * The teams an agent is a member of, oldest membership first (#407): from the governance roster and from the
+   * `teams` of #403 by name, so a member joined with `team join` is governed too.
+   */
   teamsOf(member: string): string[] {
-    return this.all<{ team: string }>('SELECT team FROM team_roster_407 WHERE member = ? ORDER BY joined_at', member).map((r) => r.team);
+    const roster = this.all<{ team: string; at: number }>('SELECT team, joined_at at FROM team_roster_407 WHERE member = ?', member);
+    const teams = this.all<{ team: string; at: number }>('SELECT t.name team, m.joined_at at FROM team_members m JOIN teams t ON t.id = m.team_id WHERE m.agent = ? AND t.dissolved_at IS NULL', member);
+    return [...roster, ...teams].filter((r) => r.team).sort((a, b) => a.at - b.at).map((r) => r.team);
   }
 
-  /** The newest veto that applies to a team: one naming that team, or one naming no team (every team). */
-  latestVeto(team?: string): { id: number; by: string; team: string | null; reason: string | null } | null {
-    if (team) {
-      return this.get<{ id: number; by: string; team: string | null; reason: string | null }>(
-        'SELECT * FROM vetoes WHERE team = ? OR team IS NULL ORDER BY id DESC LIMIT 1', team) ?? null;
-    }
-    return this.get<{ id: number; by: string; team: string | null; reason: string | null }>(
-      'SELECT * FROM vetoes ORDER BY id DESC LIMIT 1') ?? null;
+  /**
+   * The newest veto that still stands for a team: one naming that team, or one naming no team (every team). An agent
+   * in no team (`team` undefined) is stopped by an all-teams veto only: a veto on one team never stops it (#440).
+   */
+  latestVeto(team?: string): Veto | null {
+    return team
+      ? this.get<Veto>('SELECT * FROM vetoes WHERE lifted_at IS NULL AND (team = ? OR team IS NULL) ORDER BY id DESC LIMIT 1', team) ?? null
+      : this.get<Veto>('SELECT * FROM vetoes WHERE lifted_at IS NULL AND team IS NULL ORDER BY id DESC LIMIT 1') ?? null;
+  }
+  /** The veto is lifted (#440): it stops nothing any more, and the event says who lifted it. */
+  liftVeto(id: number, by: string): boolean {
+    const v = this.get<Veto>('SELECT * FROM vetoes WHERE id = ?', id);
+    if (!v || v.lifted_at !== null) return false;
+    this.run('UPDATE vetoes SET lifted_at = ?, lifted_by = ? WHERE id = ?', Math.floor(Date.now() / 1000), by, id);
+    this.event('decision', by, `veto lifted: ${v.team ? `team ${v.team}` : 'all teams'}${v.reason ? `, was: ${v.reason}` : ''}`);
+    return true;
   }
 
   proposeDecision(team: string, proposal: string, createdBy: string, deadline?: number): number {
@@ -1600,7 +1633,7 @@ export class Store {
     return id;
   }
 
-  getVetoes(team?: string): { id: number; by: string; team: string | null; reason: string | null }[] {
+  getVetoes(team?: string): Veto[] {
     if (team) {
       return this.all('SELECT * FROM vetoes WHERE team = ? OR team IS NULL ORDER BY id', team);
     }

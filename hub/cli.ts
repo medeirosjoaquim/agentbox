@@ -107,7 +107,8 @@ MAINTAIN
   team vote <id> yes|no                  cast your vote on a proposal
   team decisions [name]                  the team's decisions, or every team's
   veto [reason]                          stop every team; with --team <name>, that team only
-  veto list                              the vetoes recorded
+  veto list                              the vetoes recorded, with which still stand
+  veto lift <id>                        lift a veto: the teams it stopped may work again
   retry <id>                            requeue a failed task
   run decide <id> <answer>              answer the step that waits for you
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
@@ -826,7 +827,7 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
     if (action === 'list') {
       const vetoes = store.getVetoes();
       if (!vetoes.length) console.log('No vetoes.');
-      else console.table(vetoes.map((v) => ({ id: v.id, by: v.by, team: v.team ?? 'all', reason: v.reason ?? '' })));
+      else console.table(vetoes.map((v) => ({ id: v.id, by: v.by, team: v.team ?? 'all', reason: v.reason ?? '', state: v.lifted_at ? `lifted by ${v.lifted_by}` : 'standing' })));
       break;
     }
     if (action === 'help') { console.log(USAGE); break; }
@@ -834,6 +835,13 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
     const teamFlag = rest.indexOf('--team');
     const team = teamFlag >= 0 ? rest[teamFlag + 1] : undefined;
     const reason = rest.filter((_, i) => i !== teamFlag && i !== teamFlag + 1).join(' ') || undefined;
+    if (args[0] === 'lift') {
+      const id = Number(args[1]);
+      if (!Number.isInteger(id)) die(USAGE);
+      if (!store.liftVeto(id, 'owner')) die(`No standing veto ${id}.`);
+      console.log(`Veto ${id} lifted.`);
+      break;
+    }
     const id = store.addVeto('owner', team, reason);
     console.log(`Veto ${id} recorded${team ? ` for team ${team}` : ' for every team'}.`);
     break;
