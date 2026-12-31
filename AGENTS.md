@@ -25,6 +25,7 @@ pull request and on every push to `main`.
 | `hub/board.ts` | One board read: every open task once as UNOWNED, CLAIMED or STALLED (with the reason), then findings, notes and decisions; CLI, agent tool and human MCP show the same text |
 | `hub/runs.ts` | Goal runs: a validated plan of steps, each one task; moved on from the database on every tick, so restarts resume |
 | `hub/fleet.ts` | Spawns and removes agents while the hub runs |
+| `hub/events.ts` | Push wake-ups: the event classes an agent can subscribe to, and the one-line prompt it is woken with |
 | `hub/notify.ts` | Sends hub events to the orchestrator, or to the human if there is none |
 | `hub/acp.ts` | ACP client: hub to agent, JSON-RPC over stdio |
 | `hub/server.ts` | MCP server: agent to hub, the tools agents call |

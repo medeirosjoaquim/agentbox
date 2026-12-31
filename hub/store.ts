@@ -332,6 +332,21 @@ export class Store {
       GROUP BY t.id ORDER BY t.id`, Date.now());
   }
 
+  // --- events (hub/events.ts): who asked to be woken ---
+  /** Records the classes an agent subscribes to; an empty list is a pull agent again. */
+  subscribeEvents(agent: string, classes: string[]) {
+    if (!classes.length) { this.run('DELETE FROM event_subs WHERE agent = ?', agent); return; }
+    this.run('INSERT OR REPLACE INTO event_subs VALUES (?, ?, ?)', agent, JSON.stringify(classes), Date.now());
+  }
+  /** The agents subscribed to a class. */
+  eventSubscribers(cls: string): string[] {
+    return this.all<{ agent: string; classes: string }>('SELECT agent, classes FROM event_subs').filter((r) => (JSON.parse(r.classes) as string[]).includes(cls)).map((r) => r.agent);
+  }
+  /** Every agent with a subscription and its classes; agents not in it are pull agents. */
+  eventSubs(): Map<string, string[]> {
+    return new Map(this.all<{ agent: string; classes: string }>('SELECT agent, classes FROM event_subs ORDER BY agent').map((r) => [r.agent, JSON.parse(r.classes) as string[]]));
+  }
+
   // --- board (hub/board.ts): one read of where everything is ---
   /** When the first turn on the task started, in ms; null before any turn. */
   firstTurnOf(taskId: number) {

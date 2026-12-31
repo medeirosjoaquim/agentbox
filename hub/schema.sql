@@ -251,6 +251,13 @@ CREATE TABLE IF NOT EXISTS task_turns (
   ended_at INTEGER NOT NULL -- ms, moved forward while the turn runs, so a hub crash keeps it
 );
 
+-- Which event classes an agent asked to be woken by (hub/events.ts). An agent without a row is a pull agent.
+CREATE TABLE IF NOT EXISTS event_subs (
+  agent TEXT PRIMARY KEY,
+  classes TEXT NOT NULL, -- JSON array of event classes
+  at INTEGER NOT NULL -- ms
+);
+
 -- Why a ready task cannot start, as long as it cannot: one notice when it is recorded, one when the row goes.
 CREATE TABLE IF NOT EXISTS task_blockers (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
