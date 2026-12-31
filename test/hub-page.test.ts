@@ -27,10 +27,11 @@ test('page: one agent waiting on the human, one paused by the hourly cap and one
   assert.match(page.stuck[0]!.text, /^reviewer: paused \(hourly limit\)$/);
   assert.deepEqual({ tool: page.stuck[0]!.action!.tool, args: page.stuck[0]!.action!.args }, { tool: 'resume_agent', args: { name: 'reviewer' } });
   assert.match(page.inflight[0]!.text, new RegExp(`^task ${ask} "decide": coder, waiting for human$`));
-  assert.match(page.inflight.find((r) => r.text.startsWith(`task ${done}`))!.text, new RegExp(`^task ${done} "sum": done: ok$`));
+  assert.match(page.inflight.find((r) => r.text.startsWith(`task ${done}`))!.text, /^task 1 "sum1": done: ok$/);
   assert.match(page.header[1]!, /^Tasks: 1 open \(0 unowned, 1 claimed, 0 stalled\)\.$/);
   // The page agrees with status and the board on every count: both come from the same progress and tasks.
-  const c = await client(cfg.port, tokens.of('coder'));
+  // `status` is the lead's tool on dev; the page is the human's. Both read the same progress and tasks.
+  const c = await client(cfg.port, tokens.of('orchestrator-fake'));
   const status = JSON.parse(((await c.callTool({ name: 'status', arguments: {} })).content as { text: string }[])[0]!.text) as { agents: { name: string; state: string; task: number | null }[] };
   assert.equal(status.agents.filter((a) => /^paused/.test(a.state)).length, page.counts.stuck);
   assert.equal(status.agents.filter((a) => a.task !== null).length, page.counts.inflight);
@@ -47,10 +48,11 @@ test('page: one agent waiting on the human, one paused by the hourly cap and one
   assert.ok(text.split('\n').length < 20, text);
   assert.match(text, /Waiting on you \(1\):\n {2}coder: task \d+ "decide" waits \d+s for your answer to: which\? {2}\[npm run cli -- send coder --reply \d+ <text>\]/);
   // Reply from the page: the same call a client makes for the row's action resumes the waiting agent.
+  const q = store.task(ask)!.waiting_for!; // read before the reply, which ends the wait and clears it
   const reply = await human.call('send_message', { ...page.waiting[0]!.action!.args, body: 'yes' }); // the row's action, with the human's words
   assert.ok(!reply.error, reply.text);
   await human.close();
-  assert.equal(store.recentMessages().filter((m) => m.recipient === 'coder' && m.reply_to === store.task(ask)!.waiting_for).length, 1); // sent through the real path
+  assert.equal(store.recentMessages().filter((m) => m.recipient === 'coder' && m.reply_to === q).length, 1); // sent through the real path
   await until(() => store.task(ask)!.status !== 'waiting');
   await until(() => store.task(ask)!.status === 'done');
   const after = (await operator(cfg, 'page', {})) as unknown as Page;
