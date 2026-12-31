@@ -69,8 +69,8 @@ const commands = {
   claim: ({ cfg, store }: HubDeps, { agent, label, lane }: Parsed<'claim'>) => {
     const a = cfg.agents.find((x) => x.name === agent);
     if (!a || a.orchestrator) throw new Error(`No agent "${agent}" that takes tasks.`);
-    const t = store.claim(agent, a.role, { label, lane });
-    return t ? `Task ${t.id} "${t.title}" claimed for ${agent}.` : 'No task to claim.';
+    const t = store.claim(agent, a.role, { label, lane, byLead: true });
+    return t ? `Task ${t.id} "${t.title}" claimed for ${agent}.` : `No task to claim.`;
   },
 
   cancel: async ({ scheduler }: HubDeps, { id, reason }: Parsed<'cancel'>) => {
