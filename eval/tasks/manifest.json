@@ -1,0 +1,172 @@
+{
+  "tasks": [
+    {
+      "id": 1,
+      "name": "docs-quickstart",
+      "kind": "docs",
+      "split": "train",
+      "parts": false
+    },
+    {
+      "id": 2,
+      "name": "docs-api-table",
+      "kind": "docs",
+      "split": "train",
+      "parts": false
+    },
+    {
+      "id": 3,
+      "name": "docs-changelog",
+      "kind": "docs",
+      "split": "dev",
+      "parts": true
+    },
+    {
+      "id": 4,
+      "name": "docs-glossary",
+      "kind": "docs",
+      "split": "train",
+      "parts": false
+    },
+    {
+      "id": 5,
+      "name": "test-math",
+      "kind": "test",
+      "split": "train",
+      "parts": false
+    },
+    {
+      "id": 6,
+      "name": "test-string",
+      "kind": "test",
+      "split": "dev",
+      "parts": false
+    },
+    {
+      "id": 7,
+      "name": "test-cli",
+      "kind": "test",
+      "split": "train",
+      "parts": true
+    },
+    {
+      "id": 8,
+      "name": "test-fixture",
+      "kind": "test",
+      "split": "train",
+      "parts": false
+    },
+    {
+      "id": 9,
+      "name": "fix-off-by-one",
+      "kind": "fix",
+      "split": "dev",
+      "parts": false
+    },
+    {
+      "id": 10,
+      "name": "fix-typo-readme",
+      "kind": "fix",
+      "split": "train",
+      "parts": false
+    },
+    {
+      "id": 11,
+      "name": "fix-case",
+      "kind": "fix",
+      "split": "train",
+      "parts": false
+    },
+    {
+      "id": 12,
+      "name": "fix-divide",
+      "kind": "fix",
+      "split": "dev",
+      "parts": false
+    },
+    {
+      "id": 13,
+      "name": "fix-sort",
+      "kind": "fix",
+      "split": "train",
+      "parts": true
+    },
+    {
+      "id": 14,
+      "name": "fix-exit-code",
+      "kind": "fix",
+      "split": "train",
+      "parts": false
+    },
+    {
+      "id": 15,
+      "name": "tools-describe",
+      "kind": "tools",
+      "split": "dev",
+      "parts": false
+    },
+    {
+      "id": 16,
+      "name": "tools-schema",
+      "kind": "tools",
+      "split": "train",
+      "parts": false
+    },
+    {
+      "id": 17,
+      "name": "tools-short",
+      "kind": "tools",
+      "split": "train",
+      "parts": true
+    },
+    {
+      "id": 18,
+      "name": "tools-order",
+      "kind": "tools",
+      "split": "dev",
+      "parts": false
+    },
+    {
+      "id": 19,
+      "name": "board-table",
+      "kind": "board",
+      "split": "train",
+      "parts": false
+    },
+    {
+      "id": 20,
+      "name": "board-truncate",
+      "kind": "board",
+      "split": "train",
+      "parts": false
+    },
+    {
+      "id": 21,
+      "name": "board-group",
+      "kind": "board",
+      "split": "dev",
+      "parts": false
+    },
+    {
+      "id": 22,
+      "name": "board-stats",
+      "kind": "board",
+      "split": "train",
+      "parts": true
+    },
+    {
+      "id": 23,
+      "name": "help-text",
+      "kind": "tools",
+      "split": "train",
+      "parts": false
+    },
+    {
+      "id": 24,
+      "name": "config-validate",
+      "kind": "fix",
+      "split": "dev",
+      "parts": false
+    }
+  ]
+}
