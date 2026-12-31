@@ -344,7 +344,9 @@ switch (cmd) {
     if (agent && team) die('A task is pinned to one agent or to a team, not both.');
     if (team) {
       if (!store.teamByName(team)) die(`No team ${team}`);
-      if (!cfg.agents.some((a) => a.role === role)) die(`No agent has the role "${role}"`);
+      // The team needs a member with the role, or the task would wait for nobody.
+      const members = store.teamMembers(store.teamByName(team)!.id).map((m) => m.agent);
+      if (!cfg.agents.some((a) => a.role === role && members.includes(a.name))) die(`No member of team ${team} has the role "${role}". Add one: npm run cli -- team join ${team} --agent <name>`);
     } else if (agent ? !cfg.agents.some((a) => a.name === agent && a.role === role) : !cfg.agents.some((a) => a.role === role)) {
       die(agent ? `No agent "${agent}" with role "${role}"` : `No agent has the role "${role}"`);
     }
@@ -757,6 +759,7 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
     if (action === 'leave') {
       const agentFlag = rest.indexOf('--agent');
       const who = agentFlag >= 0 ? rest[agentFlag + 1]! : 'human';
+      if (agentFlag >= 0 && !cfg.agents.some((a) => a.name === who)) die(`No agent "${who}" in the config. Known: ${cfg.agents.map((a) => a.name).join(', ')}`);
       const t = store.teamByName(name);
       if (!t) die(`No team ${name}`);
       store.leaveTeam(t!.id, who);
