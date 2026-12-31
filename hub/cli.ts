@@ -468,10 +468,12 @@ switch (cmd) {
   case 'teams': {
     const teams = store.teams();
     if (!teams.length) { console.log('No teams.'); break; }
+    const all = store.tasks();
     console.table(teams.map((t) => {
-      const open = store.tasks().filter((task) => task.owner === t.name && task.status !== 'done' && task.status !== 'failed').length;
+      const owned = all.filter((task) => task.owner === t.name && task.status !== 'done' && task.status !== 'failed');
+      const stalled = owned.filter((task) => store.claimState(task, cfg.stallMs) === 'stalled').length;
       const members = store.teamMembers(t.id).map((m) => m.agent).join(', ') || 'none';
-      return { id: t.id, name: t.name, state: t.state, lead: t.lead ?? '', aim: printable(t.aim), members, open };
+      return { id: t.id, name: t.name, state: t.state, lead: t.lead ?? '', aim: printable(t.aim), members, open: owned.length, stalled };
     }));
     break;
   }
