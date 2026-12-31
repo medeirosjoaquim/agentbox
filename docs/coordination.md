@@ -43,4 +43,18 @@ patterns (#279), wake-up events (#314) and liveness (#281). State lives in the h
   `help.accepted` with `events_subscribe`, and never while busy, paused or gone. A busy agent's wake-up is not
   replayed: the board holds the same state.
 
-Part 3 re-announces what a disappeared or stalled agent left open, and tells idle agents when work runs out.
+## Re-announcement, out of work, and no storms (part 3)
+
+- When an agent **disappears** (removed, or its claim is taken over because it is gone, #317), what it left in the
+  group's hands is said again, once: its offers are withdrawn and the tasks posted as open again (with a
+  `task.claimable` event); its open help requests are posted again and matching agents woken by `help.requested`,
+  never more than 3. Its roster entry is forgotten.
+- A **stalled** claim (#281, taken over by the hub) gets the same for that agent's other offers and requests.
+- **Out of work**: an agent that announced itself free, with nothing to claim and no request it matches, is told
+  once by mail (announce other skills, ask the human for a goal, or end), and the human is told once per role, with
+  the command to pause it. Told again only after the agent had a task turn in between.
+- **No storms**: the coordination room holds one post per fact — per announcement, request, offer, taking and
+  assignment — whatever agents repeat. With N agents, R requests, O offers, T takings and A assignments the room
+  has exactly `N + R + O + T + A` posts; repeats, wake-ups and re-announcements add nothing beyond that.
+
+The protocol is complete: announce, request help, offer, and the hub matches, wakes, re-announces and tells.
