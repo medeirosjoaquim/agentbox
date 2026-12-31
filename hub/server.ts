@@ -11,6 +11,7 @@ import { profileSummaries, type AgentConfig, type HubConfig } from './config.ts'
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
 import { deliverEvents, notify } from './notify.ts';
+import { stripCoordination } from './coordination.ts';
 import { board, boardText } from './board.ts';
 import { accepts, newKey, OPERATOR_FILE, runOperator } from './operator.ts';
 import { UncommittedChanges } from './repo.ts';
@@ -317,11 +318,46 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
       if (status === 'done') return fail(e instanceof UncommittedChanges ? e.message : `Could not collect your work: ${(e as Error).message}`);
     }
     if (store.currentTask(me.name)?.id !== task.id) return fail('This task was cancelled.');
+    const c = task.coordination;
+    // A pair (#279): a done is kept and waits. The hub makes the review task for the named reviewer; the task is
+    // complete only once that review gives its verdict. Nobody needs to relay it.
+    if (status === 'done' && c?.pattern === 'pair' && !c.review_of) {
+      const named = c.reviewer!;
+      const reviewer = cfg.agents.find((a) => a.name === named);
+      const review = store.createTask({
+        title: `Review: ${task.title}`,
+        spec: `Review the work of task ${task.id} ("${task.title}", branch hub/task/${task.id}${sha ? `, commit ${sha}` : ''}).\n\nWhat was asked:\n${stripCoordination(task.spec)}\n\nWhat ${me.name} reported:\n${summary}\n\nCheck that it does what was asked and breaks nothing. Finish as done with your verdict if it may go in, as failed with what is wrong otherwise.`,
+        role: reviewer ? reviewer.role : named, assignee: reviewer?.name, createdBy: me.name,
+        coordination: { pattern: 'pair', reviewer: named, merge: c.merge, review_of: task.id, work_summary: summary },
+      });
+      // Not told to anyone: the board shows the task waiting for its review, and the reviewer claims it from there.
+      store.waitForReview(task.id, sha, review);
+      scheduler.settle(me.name);
+      return ok(`Task ${task.id} is kept on hub/task/${task.id} and waits for its review, task ${review}. End your turn.`);
+    }
     // Told in the same commit as the finish, so a crash in between cannot lose it or tell it twice (#58).
-    store.finish(task.id, status, summary, sha, status, cfg.orchestrator ? { body: `Task ${task.id} "${task.title}" ${status} by ${me.name}: ${summary}` } : undefined);
+    // Not a pair's review: its verdict is the news, told below, once.
+    store.finish(task.id, status, summary, sha, status, cfg.orchestrator && !c?.review_of ? { body: `Task ${task.id} "${task.title}" ${status} by ${me.name}: ${summary}` } : undefined);
     scheduler.settle(me.name);
     deliverEvents(cfg, store);
-    if (repo && status === 'done' && task.role === cfg.github.autoPrAfter) {
+    // The verdict of a pair's review completes the reviewed task, and names who brings it in.
+    if (c?.review_of !== undefined) {
+      const reviewed = store.task(c.review_of)!;
+      if (reviewed && reviewed.status === 'waiting') {
+        const verdict = status === 'done' ? 'may go in' : 'may not go in';
+        store.finish(reviewed.id, status, `${c.work_summary ? `${c.work_summary} — ` : ''}reviewed by ${me.name}, ${verdict}: ${summary}`, reviewed.commit_sha, status);
+        if (status !== 'done') notify(cfg, store, `Task ${reviewed.id} "${reviewed.title}" failed its review by ${me.name}: ${summary}. Fix it and queue it again.`, reviewed.id, { alsoHuman: true });
+        else if (c.merge === 'lead') notify(cfg, store, `Task ${reviewed.id} "${reviewed.title}" is reviewed by ${me.name} and may go in${repo ? ': open its pull request' : ''} (merge: lead).`, reviewed.id);
+        else if (c.merge === 'human') notify(cfg, store, `Task ${reviewed.id} "${reviewed.title}" is reviewed by ${me.name} and may go in${repo ? `: npm run cli -- pr ${reviewed.id}` : ''} (merge: human).`, reviewed.id, { alsoHuman: true });
+        else if (!repo) notify(cfg, store, `Task ${reviewed.id} "${reviewed.title}" is reviewed by ${me.name} and done.`, reviewed.id);
+        else if (reviewed.role === cfg.github.autoPrAfter) {
+          void openPr(cfg, store, repo, reviewed.id).then(
+            (url) => { console.log(`[hub] PR for task ${reviewed.id}: ${url}`); notify(cfg, store, `PR ready: ${url}`, reviewed.id, { alsoHuman: true }); },
+            (e: Error) => { console.error(`[hub] no PR for task ${reviewed.id}: ${e.message}`); notify(cfg, store, `No PR for task ${reviewed.id}: ${e.message}`, reviewed.id, { alsoHuman: true }); });
+        }
+      }
+    }
+    if (repo && status === 'done' && task.role === cfg.github.autoPrAfter && !c?.review_of) {
       void openPr(cfg, store, repo, task.id).then(
         (url) => { console.log(`[hub] PR for task ${task.id}: ${url}`); tell(`PR ready: ${url}`); },
         (e: Error) => { console.error(`[hub] no PR for task ${task.id}: ${e.message}`); tell(`No PR for task ${task.id}: ${e.message}`); });
@@ -329,7 +365,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     return ok(`Task ${task.id} marked ${status}. End your turn.`);
   });
 
-  if (me.orchestrator) leadTools(mcp, me, { cfg, store, scheduler, fleet }, once);
+  if (me.orchestrator) leadTools(mcp, me, { cfg, store, scheduler, fleet, repo }, once);
   const claimFilter = { label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional() };
   mcp.registerTool('task_claim', {
     description: 'Claim the oldest task that is open, has all dependencies done, matches your role (or is pinned to you) and has no claim. '
@@ -337,7 +373,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     inputSchema: claimFilter,
   }, ({ label, lane }) => {
     try {
-      const t = store.claim(me.name, me.role, { label, lane });
+      const t = store.claim(me.name, me.role, { label, lane, fullLanes: scheduler.fullLanes() });
       return t ? ok({ id: t.id, title: t.title, claimed_at: t.claimed_at, said: `Task ${t.id} "${t.title}" is yours. End your turn; it starts next.` })
         : ok('No task to claim.');
     } catch (e) { return fail((e as Error).message); }
@@ -347,7 +383,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
 }
 
 /** Extra tools for the orchestrator. Limits are enforced here, not in its prompt. */
-function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fleet }: Omit<HubDeps, 'tokens' | 'repo' | 'bots'>, once: ReturnType<typeof operationOnce>) {
+function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fleet, repo }: Omit<HubDeps, 'tokens' | 'bots'>, once: ReturnType<typeof operationOnce>) {
   const attempt = async (fn: () => unknown): Promise<Result> => {
     try { return ok(await fn()); } catch (e) { return fail((e as Error).message); }
   };
@@ -421,6 +457,18 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
       const unpinned = await fleet.remove(name);
       return `${name} removed.` + (unpinned.length ? ` Tasks ${unpinned.join(', ')} were pinned to it; any agent with their role can now take them.` : '');
     }));
+
+  // The lead's PR tool (#279): for a reviewed task whose spec says merge: lead, and for nothing else.
+  mcp.registerTool('open_pr', {
+    description: 'Open the pull request of a reviewed task whose coordination says merge: lead. The hub names you when the review is in. Other tasks are the human\'s to open.',
+    inputSchema: { id },
+  }, ({ id }) => attempt(async () => {
+    const t = store.task(id);
+    if (!t) throw new Error(`No task ${id}`);
+    if (t.coordination?.merge !== 'lead') throw new Error(`Task ${id} does not say merge: lead: the human opens its pull request.`);
+    if (!repo) throw new Error('"repo" is not set in the config.');
+    return openPr(cfg, store, repo, id, { lead: true });
+  }));
 
   mcp.registerTool('agent_output', { description: 'The latest text an agent wrote in its current or last turn.', inputSchema: { name: z.string() } },
     ({ name }) => attempt(() => {

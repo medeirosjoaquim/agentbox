@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { parseCoordination, type Coordination } from './coordination.ts';
 import { oneLine } from './format.ts';
 
 export type Task = {
@@ -8,6 +9,7 @@ export type Task = {
   status: 'ready' | 'running' | 'waiting' | 'done' | 'failed';
   owner: string | null; waiting_on: string | null; waiting_for: number | null; waiting_since: number | null; attempts: number; prepared: 0 | 1; profile_text: string | null; created_by: string;
   summary: string | null; commit_sha: string | null; label: string | null; lane: number | null; claimed_by: string | null; claimed_at: number | null;
+  coordination: Coordination | null;
 };
 export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
 export type TaskMetrics = {
@@ -376,10 +378,14 @@ export class Store {
   }
 
   // --- tasks ---
-  createTask(t: { title: string; spec: string; role: string; assignee?: string; createdBy: string; dependsOn?: number[]; label?: string | null; lane?: number | null }): number {
+  createTask(t: { title: string; spec: string; role: string; assignee?: string; createdBy: string; dependsOn?: number[]; label?: string | null; lane?: number | null; coordination?: Coordination | null }): number {
+  // A block in the spec is refused here, when the task is made, if it is not valid.
+  const coordination = t.coordination === undefined ? parseCoordination(t.spec) : t.coordination;
+  // A swarm block names its lane: it is the task's lane for claiming too, unless the caller set one.
+  const lane = t.lane ?? coordination?.lane ?? null;
     return this.tx(() => {
-      const id = Number(this.run('INSERT INTO tasks (title, spec, role, assignee, created_by, label, lane) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        t.title, t.spec, t.role, t.assignee ?? null, t.createdBy, t.label ?? null, t.lane ?? null).lastInsertRowid);
+      const id = Number(this.run('INSERT INTO tasks (title, spec, role, assignee, created_by, label, lane, coordination) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        t.title, t.spec, t.role, t.assignee ?? null, t.createdBy, t.label ?? null, lane, coordination ? JSON.stringify(coordination) : null).lastInsertRowid);
       for (const d of new Set(t.dependsOn ?? [])) {
         if (d === id || !this.task(d)) throw new Error(`Unknown dependency: task ${d}`);
         this.run('INSERT INTO task_deps VALUES (?, ?)', id, d);
@@ -387,8 +393,19 @@ export class Store {
       return id;
     });
   }
-  task(id: number) { return this.get<Task>('SELECT * FROM tasks WHERE id = ?', id); }
-  tasks() { return this.all<Task>('SELECT * FROM tasks ORDER BY id'); }
+  /** A task row with its coordination pattern read back; the column holds JSON. */
+  private withCoordination<T extends { coordination: string | null }>({ coordination, ...row }: T): Omit<T, 'coordination'> & { coordination: Coordination | null } {
+    return { ...row, coordination: coordination ? (JSON.parse(coordination) as Coordination) : null };
+  }
+  task(id: number) {
+    const row = this.get<Omit<Task, 'coordination'> & { coordination: string | null }>('SELECT * FROM tasks WHERE id = ?', id);
+    return row && this.withCoordination(row);
+  }
+  tasks() {
+    return this.all<Omit<Task, 'coordination'> & { coordination: string | null }>('SELECT * FROM tasks ORDER BY id').map((r) => this.withCoordination(r));
+  }
+  /** The review task a pair made for `id`, if any. */
+  reviewOf(id: number) { return this.tasks().find((t) => t.coordination?.review_of === id); }
   dependencies(id: number) {
     return this.all<Task>('SELECT t.* FROM tasks t JOIN task_deps d ON d.depends_on = t.id WHERE d.task_id = ? ORDER BY t.id', id);
   }
@@ -448,10 +465,11 @@ export class Store {
   }
   /** The one unfinished task an agent owns, if any. */
   currentTask(agent: string) {
-    return this.get<Task>("SELECT * FROM tasks WHERE owner = ? AND status IN ('running', 'waiting')", agent);
+    const row = this.get<Omit<Task, 'coordination'> & { coordination: string | null }>("SELECT * FROM tasks WHERE owner = ? AND status IN ('running', 'waiting')", agent);
+    return row && this.withCoordination(row);
   }
   /** Atomically give the oldest unblocked task for this role to the agent. */
-  claim(agent: string, role: string, filter: { label?: string; lane?: number } = {}) {
+  claim(agent: string, role: string, filter: { label?: string; lane?: number; fullLanes?: number[] } = {}) {
     // One statement, so two agents claiming at once get different tasks: the second finds the first's task taken.
     const task = this.get<Task>(`
       UPDATE tasks SET status = 'running', owner = ?, claimed_by = ?, claimed_at = ? WHERE id = (
@@ -459,19 +477,21 @@ export class Store {
           SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on
           WHERE d.task_id = t.id AND p.status <> 'done')
           ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'}
+          ${!filter.fullLanes?.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${filter.fullLanes.map(() => '?').join(',')}))`}
         ORDER BY t.id LIMIT 1)
-      RETURNING *`, agent, agent, Date.now(), role, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]));
+      RETURNING *`, agent, agent, Date.now(), role, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? []));
     if (task) this.event('dispatch', agent, `task ${task.id} (${role})${task.claimed_by === agent ? ' claimed' : ''}`);
-    return task;
+    return task && this.withCoordination(task as unknown as Omit<Task, 'coordination'> & { coordination: string | null });
   }
   /** Tasks an agent with `role` could claim now, newest last: open, dependencies done, nobody's claim. */
-  claimableCount(role: string, filter: { label?: string; lane?: number } = {}) {
+  claimableCount(role: string, filter: { label?: string; lane?: number; fullLanes?: number[] } = {}) {
     return this.all<Pick<Task, 'id'>>(`
       SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND t.assignee IS NULL AND NOT EXISTS (
         SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on
         WHERE d.task_id = t.id AND p.status <> 'done')
-        ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'} ORDER BY t.id`,
-      role, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane])).length;
+        ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'}
+        ${!filter.fullLanes?.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${filter.fullLanes.map(() => '?').join(',')}))`} ORDER BY t.id`,
+      role, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? [])).length;
   }
   /** A claimed task with no turn since its claim for longer than `stallMs` is stalled; null otherwise. */
   claimState(t: Task, stallMs: number): 'stalled' | null {
@@ -483,9 +503,11 @@ export class Store {
     this.run("UPDATE tasks SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ? AND status IN ('running', 'waiting')", agent);
   }
   /** Whether `claim` would find a task for this agent now, without giving it one. */
-  claimable(role: string, agent: string) {
+  /** `fullLanes`: lanes at their swarm concurrency, which no claim may add to this pass. */
+  claimable(role: string, agent: string, fullLanes: number[] = []) {
     return !!this.get(`SELECT 1 FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
-      SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done') LIMIT 1`, role, agent, agent);
+      SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done')
+      ${!fullLanes.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${fullLanes.map(() => '?').join(',')}))`} LIMIT 1`, role, agent, agent, ...fullLanes);
   }
   /** `profileText` is kept with the task, so a profile changed later never reaches a session that is under way. */
   markPrepared(id: number, profileText: string | null = null) { this.run('UPDATE tasks SET prepared = 1, profile_text = ? WHERE id = ?', profileText, id); }
@@ -543,6 +565,13 @@ export class Store {
   }
   /** Work that was collected after `finish` ended a task: a cancelled or given-up task is collected afterwards. */
   setCommit(id: number, commit: string) { this.run('UPDATE tasks SET commit_sha = ? WHERE id = ?', commit, id); }
+  /**
+   * A pair (#279): the worker's work is collected, but the task is complete only once the review task `reviewId`
+   * has given its verdict. It waits for that review, never for a reply, so no timeout resumes it.
+   */
+  waitForReview(id: number, commit: string | null, reviewId: number) {
+    this.run("UPDATE tasks SET status = 'waiting', waiting_on = ?, waiting_for = NULL, waiting_since = ?, commit_sha = ? WHERE id = ?", `review ${reviewId}`, Date.now(), commit, id);
+  }
   /** The branch a PR was asked for, before gh is called: a retry looks for that PR first. */
   recordPrAttempt(id: number, branch: string) { this.run('INSERT OR REPLACE INTO pr_attempts VALUES (?, ?, unixepoch())', id, branch); }
   prAttempt(id: number) { return this.get<{ branch: string }>('SELECT branch FROM pr_attempts WHERE task_id = ?', id)?.branch ?? null; }

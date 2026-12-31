@@ -34,10 +34,12 @@ export function quote(text: string) {
 const section = (t: Task) => `**Task ${t.id}** (${t.role}, ${t.owner}): ${quote(t.title)}\n\n${quote(t.summary ?? '')}`;
 
 /** Push a finished task's branch and open a PR for it. Safe to run again: the attempt is recorded first, and a retry returns the PR that may already exist. */
-export async function openPr(cfg: HubConfig, store: Store, repo: Repo, taskId: number, opts: { allowWorkflows?: boolean } = {}): Promise<string> {
+export async function openPr(cfg: HubConfig, store: Store, repo: Repo, taskId: number, opts: { allowWorkflows?: boolean; lead?: boolean } = {}): Promise<string> {
   const task = store.task(taskId);
   if (!task) throw new Error(`No task ${taskId}`);
   if (task.status !== 'done') throw new Error(`Task ${taskId} is ${task.status}, not done`);
+  // The task's pattern says who brings it in (#279): with merge: lead, only the lead's tool opens it.
+  if (task.coordination?.merge === 'lead' && !opts.lead) throw new Error(`Task ${taskId} says merge: lead: the lead opens its pull request, not the human.`);
   const deps = store.dependencies(taskId);
   // A review has no commit of its own. Name the PR after the work it approved.
   const subject = !task.commit_sha && deps.length === 1 ? deps[0]! : task;
