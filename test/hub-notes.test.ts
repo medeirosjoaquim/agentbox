@@ -259,6 +259,16 @@ test('orchestrator rules cover harnesses, failing agents and the notes board', a
   assert.equal(store.takeUnread('human')[0]!.body, 'rules ok');
 });
 
+test('the lead hands work out on the board: its rules and create_task say that idle agents claim tasks (AutoSaddler cycle 1, #376)', async () => {
+  // The accepted patch of tools/autosaddler/OPTIMIZATION-REPORT-1.md, in the hub texts the prompt pack mirrors.
+  const { cfg, tokens } = await hub(led);
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const description = (await lead.listTools()).tools.find((t) => t.name === 'create_task')!.description ?? '';
+  for (const phrase of ['any free agent with the role claims it', 'picks the task up by claiming it', 'something that can be checked', 'what "done" means', 'Set agent only when the task must go to that one agent'])
+    assert.ok(description.includes(phrase), `create_task description lacks: ${phrase}`);
+  await lead.close();
+});
+
 test('finding_promote: an agent can promote a finding; author is the token owner, not from input', async () => {
   const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder')], maxTurnsPerHour: 0 });
   const coder = await client(cfg.port, tokens.of('coder'));

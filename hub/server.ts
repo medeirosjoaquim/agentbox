@@ -567,7 +567,9 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
   });
 
   mcp.registerTool('create_task', {
-    description: 'Queue a task for a role. It starts once every task in depends_on is done. Set agent to give it to one specific agent.',
+    description: 'Queue a task for a role: any free agent with the role claims it. It starts once every task in depends_on is done. '
+      + 'The spec is written for a worker who has no other context and picks the task up by claiming it: the files, the expected behaviour as something that can be checked, how to test it, and what "done" means. '
+      + 'Set agent only when the task must go to that one agent.',
     inputSchema: {
       title: z.string().min(1).max(200), spec: z.string().min(1).max(20_000), role,
       agent: z.string().optional(), depends_on: z.array(id).default([]), operationId: OPERATION_ID.optional(),
