@@ -32,6 +32,9 @@ import { restoreSpawned } from '../hub/fleet.ts';
 
 /** The one timeout knob: every wait in every area file gives up after this, unless the environment says otherwise. */
 export const WAIT_MS = Number(process.env.HUB_TEST_WAIT_MS ?? 20_000);
+/** For hubs and CLIs run as their own processes: their start-up is real time (TypeScript stripped, SQLite opened), and
+ *  with every area file in parallel it can take longer than a state wait. One knob, derived. */
+export const PROCESS_WAIT_MS = WAIT_MS * 5;
 /** How much real time a test gives the hub to *not* do something (a negative assertion). Small: ticks are 20 ms. */
 export const SETTLE_MS = Number(process.env.HUB_TEST_SETTLE_MS ?? 150);
 
@@ -100,8 +103,9 @@ export async function freePort() {
  * clock seam: pass `clock().now`, keep the clock, and `advance` it rather than sleeping.
  */
 export async function hub(overrides = {}, now?: () => number) {
+  const db = join(mkdtempSync(join(tmpdir(), 'hub-')), 'hub.db');
   const cfg = parseConfig({
-    port: await freePort(), db: join(mkdtempSync(join(tmpdir(), 'hub-')), 'hub.db'), tickMs: 20, maxAttempts: 2,
+    port: await freePort(), db, tickMs: 20, maxAttempts: 2,
     agents: [agent('coder'), agent('reviewer'), agent('planner')], ...overrides,
   });
   const store = new Store(cfg.db);
@@ -112,7 +116,8 @@ export async function hub(overrides = {}, now?: () => number) {
   const orch = new Scheduler(cfg, store, tokens, repo, now);
   const fleet = new Fleet(cfg, store, tokens, orch);
   const verify = new Verify(cfg);
-  const http = await startServer({ cfg, store, tokens, scheduler: orch, fleet, repo, bots, verify });
+  // The port was free when probed; with fourteen files in parallel another hub may take it before this one listens.
+  const http = await listen(() => startServer({ cfg, store, tokens, scheduler: orch, fleet, repo, bots, verify }), cfg);
   const botHttp = await startBotServer({ cfg, store, bots });
   orch.start();
   // Awaited, so a stop that fails fails its test instead of leaving an unhandled rejection that only sets the exit code.
@@ -122,6 +127,17 @@ export async function hub(overrides = {}, now?: () => number) {
     http.closeAllConnections(); http.close(); botHttp.closeAllConnections(); botHttp.close();
   });
   return { cfg, store, tokens, repo, scheduler: orch, fleet, bots, botHttp, verify };
+}
+
+/** Starts the hub's server, and once more on a fresh port if the probed one was taken in between (EADDRINUSE under parallel load). */
+async function listen(start: () => Promise<import('node:http').Server>, cfg: { port: number }): Promise<import('node:http').Server> {
+  for (let attempt = 0; ; attempt++) {
+    try { return await start(); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EADDRINUSE' || attempt >= 5) throw e;
+      cfg.port = await freePort();
+    }
+  }
 }
 
 /** Waits for a state, for at most WAIT_MS. Asserts on the state, never on how long it took. */

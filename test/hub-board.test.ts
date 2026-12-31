@@ -64,7 +64,11 @@ test('status shows what each task cost, across a hub restart', () => {
   store.close();
   const out = execFileSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'status'],
     { env: { ...process.env, HUB_CONFIG: file }, encoding: 'utf8' });
-  for (const text of ['agents', 'harness', 'turns', 'time', 'wall', 'outcome', 'claude,codex', '0.0s']) assert.ok(out.includes(text), text);
+  // Not a literal duration: the second turn was started and touched at once, and under load those are not the same millisecond.
+  for (const text of ['agents', 'harness', 'turns', 'time', 'wall', 'outcome', 'claude,codex']) assert.ok(out.includes(text), text);
+  // The time of the task's turns, as x.xs. console.table quotes a string cell, so the cell ends with a quote before the
+  // column edge; and the second turn was started and touched at once, which under load can be the same millisecond (0.0s).
+  assert.match(out, /'done'\s+│[^\n]*│\s+'\d+\.\ds'\s+│\s+'\d+\.\ds'\s+│\s+'done'/);
 });
 
 test('status says why a ready task cannot run: a failed diamond, a missing role, capacity', async () => {

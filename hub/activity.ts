@@ -39,7 +39,10 @@ export function activity(store: Store, filter: ActivityFilter = {}, now = Date.n
     text: m.sender === 'hub' ? `hub told the human${m.task_id ? ` about task ${m.task_id}` : ''}` : `${m.sender} wrote to the human${m.task_id ? ` about task ${m.task_id}` : ''}`,
   }));
 
-  return [...events, ...claims, ...merges, ...escalations].sort((a, b) => b.at - a.at).filter(want).slice(0, limit)
+  // Newest first. Two items in the same millisecond (a claim and the merge that ends it, written one call after the other)
+  // keep a fixed order: a task's merge is after its claim, so it comes first; then claims, events, escalations.
+  const rank: Record<ActivityKind, number> = { merge: 3, claim: 2, event: 1, escalation: 0 };
+  return [...events, ...claims, ...merges, ...escalations].sort((a, b) => b.at - a.at || rank[b.kind] - rank[a.kind]).filter(want).slice(0, limit)
     .map((item) => ({ ...item, text: `${item.text} (${age(item.at, now)} ago)` }));
 }
 
