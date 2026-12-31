@@ -44,6 +44,10 @@ export type Message = {
   urgent: 0 | 1; sent_ms: number | null; delivered_ms: number | null; acknowledged_ms: number | null;
   /** Set at the first delivery; the same whenever it is delivered again (null on a database from before it, until then). */
   delivery_id?: string | null;
+  /** Client-generated idempotency key for the send/claim/handoff (refs #512). */
+  msg_id?: string | null;
+  /** First 80 chars of body for envelope display; not the full body (refs #511). */
+  body_summary?: string | null;
 };
 export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms' | 'acknowledged_ms'>;
 
@@ -54,6 +58,18 @@ export type RunLimits = { turns: number | null; timeMs: number | null; cost: num
 export type Budget = { id: number; turns_limit: number | null; time_limit_ms: number | null; cost_limit: number | null; turns_used: number; active_ms: number; cost_used: number; paused_reason: string | null; started_at: number; ended_at: number | null };
 /** A message as delivered: the same delivery_id each time it is delivered again to the same recipient. */
 export type Delivery = Message & { delivery_id: string };
+
+/** Envelope for mail inbox display: sender, subject (msg_id or empty), and body summary. Full body fetched on demand. */
+export type Envelope = {
+  msg_id: string | null;
+  sender: string;
+  recipient: string;
+  task_id: number | null;
+  subject: string; // msg_id or empty string
+  body_summary: string; // first 80 chars
+  created_at: number;
+  urgent: 0 | 1;
+};
 
 type ClaimState = 'claimed' | 'settled' | 'released';
 export type Claim = { recipient: string; turn: number; message_id: number; delivery_id: string; claimed_at: number; state: ClaimState };
@@ -108,7 +124,7 @@ const STEP_FIELDS = new Set(['version', 'title', 'spec', 'kind', 'role', 'depend
 export const NOTE_LIMITS = { title: 100, body: 4000, count: 100, perAuthor: 20, promptTitles: 20 };
 
 /** Columns a later version added to `messages`, with their type as in schema.sql. */
-const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER'], ['acknowledged_ms', 'INTEGER'], ['delivery_id', 'TEXT']] as const;
+const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER'], ['acknowledged_ms', 'INTEGER'], ['delivery_id', 'TEXT'], ['msg_id', 'TEXT UNIQUE'], ['body_summary', 'TEXT']] as const;
 
 /** `PR #12` from a GitHub pull request url, else the url as it is (#340). */
 export const prLabel = (url: string | null | undefined) => (url ? (/pull\/(\d+)/.exec(url) ? `PR #${/pull\/(\d+)/.exec(url)![1]}` : url) : '');
@@ -1280,12 +1296,19 @@ export class Store {
   // --- messages ---
   /** Returns the new message's id. `urgent` asks for delivery during the recipient's turn, where its harness allows that.
    * A message from the human to an agent ends a reply loop that was stopped between them. */
-  send(m: { from: string; to: string; body: string; taskId: number | null; replyTo?: number | null; urgent?: boolean }): number {
+  send(m: { from: string; to: string; body: string; taskId: number | null; replyTo?: number | null; urgent?: boolean; msgId?: string | null }): number {
+    // Idempotency: replaying the same msgId returns the original message (refs #512).
+    if (m.msgId) {
+      const existing = this.get<Message>('SELECT * FROM messages WHERE msg_id = ?', m.msgId);
+      if (existing) return existing.id;
+    }
+    // Envelope: store body_summary with first 80 chars (refs #511).
+    const body_summary = m.body.slice(0, 80);
     // Who wrote to whom is the timeline's business; what was written is not.
     this.event('delivery', m.from, `to ${m.to}${m.urgent ? ' (urgent)' : ''}${m.taskId ? ` about task ${m.taskId}` : ''}${m.replyTo ? ` (reply ${m.replyTo})` : ''}`, m.taskId);
     if (m.from === 'human') this.run('DELETE FROM reply_stops WHERE a = ? OR b = ?', m.to, m.to);
-    return Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to, urgent, sent_ms) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      m.from, m.to, m.taskId, m.body, m.replyTo ?? null, m.urgent ? 1 : 0, m.urgent ? Date.now() : null).lastInsertRowid);
+    return Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to, urgent, sent_ms, msg_id, body_summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      m.from, m.to, m.taskId, m.body, m.replyTo ?? null, m.urgent ? 1 : 0, m.urgent ? Date.now() : null, m.msgId ?? null, body_summary).lastInsertRowid);
   }
   /** An urgent message reached the agent, steered into its turn or read between turns. */
   delivered(id: number) { this.run('UPDATE messages SET delivered_ms = ? WHERE id = ?', Date.now(), id); }
@@ -1454,6 +1477,29 @@ export class Store {
   }
   recentMessages(limit = 50) {
     return this.all<Message>('SELECT * FROM messages ORDER BY id DESC LIMIT ?', limit).reverse();
+  }
+
+  /** Envelope list for mail inbox: sender, subject (msg_id or empty), and body summary; full body fetched on demand (refs #511). */
+  envelopes(to: string, limit = 20): Envelope[] {
+    return this.all<Envelope>(
+      `SELECT msg_id, sender, recipient, task_id,
+        coalesce(msg_id, '') as subject,
+        coalesce(body_summary, substr(body, 1, 80)) as body_summary,
+        created_at, urgent
+      FROM messages
+      WHERE recipient = ? AND read_at IS NULL
+      ORDER BY id DESC LIMIT ?`,
+      to, limit
+    );
+  }
+
+  /** Fetch full body of one message by msg_id or id, mark it read (refs #511). */
+  mailRead(to: string, msgIdOrId: string | number): Message | null {
+    const clause = typeof msgIdOrId === 'number' ? 'id = ?' : 'msg_id = ?';
+    const message = this.get<Message>(`SELECT * FROM messages WHERE recipient = ? AND ${clause} AND read_at IS NULL`, to, msgIdOrId);
+    if (!message) return null;
+    this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', message.id);
+    return message;
   }
 
   // --- operations ---

@@ -144,8 +144,10 @@ const record = async (name: string, ok: boolean) => {
   await removeSecret(name);
 };
 const showInbox = () => {
-  for (const m of store.takeUnread('human')) {
-    console.log(`[${m.id}] ${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}${m.reply_to ? ` (re: ${m.reply_to})` : ''}: ${printable(m.body)}${howToReply(m)}`); // a question to the human says how to answer
+  // Envelope display: sender, subject (msg_id or empty), body summary; full body fetched on demand (refs #511).
+  const envelopes = store.envelopes('human', 20);
+  for (const env of envelopes) {
+    console.log(`[${env.msg_id ?? 'no-id'}] ${env.sender}${env.task_id ? ` (task ${env.task_id})` : ''}: ${printable(env.body_summary)}`);
   }
 };
 /** Sends for the human, as an answer to message `replyTo` if given. Only an answer resumes an agent that waits for the human. */
@@ -583,6 +585,27 @@ switch (cmd) {
   case 'inbox':
     showInbox();
     break;
+  case 'mail': {
+    // Envelope/body split for mail (refs #511): list envelopes or fetch full body.
+    const [action, msgIdOrId] = args;
+    if (action === 'tail') {
+      const n = msgIdOrId ? Number(msgIdOrId) : 20;
+      const envelopes = store.envelopes('human', n);
+      if (!envelopes.length) console.log('No unread mail.');
+      else for (const env of envelopes) {
+        console.log(`[${env.msg_id ?? 'no-id'}] ${env.sender}${env.task_id ? ` (task ${env.task_id})` : ''}: ${printable(env.body_summary)}`);
+      }
+    } else if (action === 'read' && msgIdOrId) {
+      // Try as number first, then as msg_id string.
+      const idOrMsgId = /^\d+$/.test(msgIdOrId) ? Number(msgIdOrId) : msgIdOrId;
+      const message = store.mailRead('human', idOrMsgId);
+      if (!message) die(`Message "${msgIdOrId}" not found or already read.`);
+      console.log(`[${message.id}] from ${message.sender}${message.task_id ? ` (task ${message.task_id})` : ''}:\n${printable(message.body)}`);
+    } else {
+      die(USAGE);
+    }
+    break;
+  }
   case 'notes': {
     const notes = store.noteTitles();
     if (!notes.length) console.log('No notes.');
