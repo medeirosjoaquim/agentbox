@@ -153,7 +153,11 @@ export class Store {
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'teams'")
       && !this.all<{ name: string }>('PRAGMA table_info(teams)').some((c) => c.name === 'state')) {
       this.db.exec("ALTER TABLE teams ADD COLUMN state TEXT NOT NULL DEFAULT 'forming'; ALTER TABLE teams ADD COLUMN created_by TEXT;"
-        + " ALTER TABLE teams ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0; UPDATE teams SET created_at = formed_at");
+        + " ALTER TABLE teams ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0; UPDATE teams SET created_at = formed_at, state = CASE WHEN dissolved_at IS NOT NULL THEN 'dissolved' ELSE 'forming' END");
+    }
+    // Repair databases already migrated by #463: a team dissolved before #403 came back as forming.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'teams'")) {
+      this.db.exec("UPDATE teams SET state = 'dissolved' WHERE state = 'forming' AND dissolved_at IS NOT NULL");
     }
     // Calls from before the proxy (#393) have no status; a NULL is a call the agent reported itself.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'llm_calls'")
