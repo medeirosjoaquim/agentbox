@@ -600,11 +600,14 @@ export class Scheduler {
     if (request) {
       // The skills the request names, each once; never one only the requester announced.
       const wanted = words(request.what);
-      const skilled = this.store.roster().filter((r) => r.agent !== request.by && r.can.some((c) => wanted.has(c.toLowerCase())));
+      // Only agents still in the config can be pinned; a roster entry of one that is gone (removed, or a bot) is skipped.
+      const known = new Set(this.cfg.agents.map((a) => a.name));
+      const skilled = this.store.roster().filter((r) => r.agent !== request.by && known.has(r.agent) && r.can.some((c) => wanted.has(c.toLowerCase())));
       const skills = [...new Set(skilled.flatMap((r) => r.can.filter((c) => wanted.has(c.toLowerCase()))))];
       if (skills.length >= 2) {
         const made = skills.slice(0, 2).map((skill) => {
-          const who = skilled.find((r) => r.can.includes(skill) && r.agent === by)?.agent ?? skilled.find((r) => r.can.includes(skill))!.agent;
+          const withSkill = skilled.filter((r) => r.can.includes(skill));
+          const who = (withSkill.find((r) => r.agent === by) ?? withSkill[0])!.agent;
           const id = this.store.createTask({ title: `${skill} for task ${taskId}: ${request.what}`.slice(0, 120), spec: `Part of the help ${request.by} asked for task ${taskId} (request ${request.id}): ${request.what}.\nThe task is done first; this part follows it.`, role: this.cfg.agents.find((a) => a.name === who)!.role, assignee: who, createdBy: 'hub', dependsOn: [taskId] });
           return { id, skill, who };
         });
@@ -622,6 +625,8 @@ export class Scheduler {
       this.fire({ class: 'help.accepted', by, text, only: by });
       return { outcome: 'accepted' };
     }
+    // Only an unowned, ready task can be re-pinned: one running under an owner stays with it, whatever was offered.
+    if (task.status !== 'ready' || task.owner !== null) return { outcome: 'dropped', reason: `task is ${task.status}${task.owner ? `, held by ${task.owner}` : ''}: only an unowned ready task can be re-pinned` };
     this.store.assign(taskId, by);
     const text = `${stated}: task ${taskId} ("${task.title}") is re-pinned from its offer to ${by}`;
     this.store.coordinationPost('hub', text, `assigned:${taskId}`);
