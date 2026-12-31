@@ -346,6 +346,24 @@ async function act(prompt: string) {
     const bad = prompt.includes("REVIEW-FAIL"); // the worker's spec says the work is not what was asked
     return void await call('finish_task', { status: bad ? 'failed' : 'done', summary: bad ? 'tests are missing' : 'looks right' });
   }
+  const AN = /^ANNOUNCE (.+)$/m.exec(prompt); // says what it can do: words, then optional "busy", then a note
+  if (AN) {
+    const [words, ...rest] = AN[1]!.trim().split(/\s+/);
+    const busy = rest[0] === 'busy';
+    const free = rest[0] === 'free';
+    await call('announce', { can: words!.split(','), free: !busy, note: (busy || free ? rest.slice(1) : rest).join(' ') });
+    return void await call('finish_task', { status: 'done', summary: 'announced' });
+  }
+  const OFFER = /^OFFER (\d+)(?: (.+))?$/m.exec(prompt);
+  if (OFFER) {
+    const r = await call('offer', { task: Number(OFFER[1]), note: OFFER[2] ?? '' });
+    return void await call('finish_task', { status: r.isError ? 'failed' : 'done', summary: (r.content as { text: string }[])[0]!.text.slice(0, 200) });
+  }
+  const HELP = /^HELP (\d+) (.+)$/m.exec(prompt);
+  if (HELP) {
+    const r = await call('request_help', { task: Number(HELP[1]), what: HELP[2]! });
+    return void await call('finish_task', { status: r.isError ? 'failed' : 'done', summary: (r.content as { text: string }[])[0]!.text.slice(0, 200) });
+  }
   if (prompt.includes('LEAD-')) return void await call('finish_task', { status: 'done', summary: 'ok' });
   if (/^SUMMARY (.+)$/m.test(prompt)) return void await call('finish_task', { status: 'done', summary: /^SUMMARY (.+)$/m.exec(prompt)![1]! });
   if (prompt.includes('REDELIVERED')) return void await call('finish_task', { status: 'done', summary: 'got the mail again' });

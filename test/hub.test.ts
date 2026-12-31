@@ -7446,3 +7446,60 @@ test('an agent whose cwd is the hub\'s own checkout: npm start refuses with the 
   assert.equal(gitState(), before);
 });
 
+
+// --- Message-based self-organization: announce, offer, request_help, the roster (#354) ---
+
+test('announce keeps a roster, the coordination room hears a fact once however often it is repeated, and the board shows it', async () => {
+  const { store } = await hub({ agents: [agent('coder'), agent('reviewer')] });
+  const run = async (role: string, spec: string) => {
+    const id = store.createTask({ title: spec.split(' ')[0]!, spec, role, createdBy: 'human' });
+    await until(() => store.task(id)!.status === 'done');
+  };
+  await run('coder', 'ANNOUNCE ts,git free likes tests');
+  assert.deepEqual(store.roster(), [{ agent: 'coder', can: ['ts', 'git'], free: true, note: 'likes tests', updated_at: store.roster()[0]!.updated_at }]);
+  const room = () => store.history('coordination', 'coder');
+  assert.deepEqual(room().map((m) => [m.author, m.body]), [['coder', 'coder is free and can do ts, git: likes tests.']]);
+  await run('coder', 'ANNOUNCE ts,git free likes tests'); // said again: the same fact
+  assert.equal(room().length, 1);
+  await run('reviewer', 'ANNOUNCE review busy until noon'); // another agent, another fact
+  assert.deepEqual(store.roster().map((r) => [r.agent, r.free, r.note]), [['coder', true, 'likes tests'], ['reviewer', false, 'until noon']]);
+  assert.equal(room().length, 2); // both agents are members, so coder reads both
+  const text = boardText(boardFrom(store, { ...parseConfig({ agents: [agent('coder')] }), harnesses: {}, turnTimeoutMs: 1000 }));
+  assert.match(text, /ROSTER \(\d+\)\n {2}coder: free, can do ts, git: likes tests\n {2}reviewer: busy, can do review: until noon/);
+  assert.match(text, /OFFERS AND HELP \(0\)\n {2}none/);
+});
+
+test('offer and request_help are kept by the hub, one per agent and task, and shown by the board', async () => {
+  const { store, tokens, cfg } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const open = store.createTask({ title: 'slow', spec: 'SLOW 2500 LEAD-', role: 'planner', createdBy: 'human' });
+  await until(() => store.task(open)!.status === 'running');
+  const run = async (role: string, spec: string) => {
+    const id = store.createTask({ title: spec.split(' ')[0]!, spec, role, createdBy: 'human' });
+    await until(() => ['done', 'failed'].includes(store.task(id)!.status));
+    return store.task(id)!;
+  };
+  const help = await run('reviewer', `HELP ${open} a second pair of eyes on the login`);
+  assert.equal(help.status, 'done');
+  assert.deepEqual(store.helpRequests().map((h) => [h.task_id, h.by, h.what, h.taken_by]), [[open, 'reviewer', 'a second pair of eyes on the login', null]]);
+  const offer = await run('coder', `OFFER ${open} I know this code`);
+  assert.equal(offer.status, 'done');
+  assert.deepEqual(store.offers().map((o) => [o.task_id, o.agent, o.capability, o.note]), [[open, 'coder', null, 'I know this code']]);
+  const text = boardText(boardFrom(store, { ...parseConfig({ agents: [agent('coder')] }), harnesses: {}, turnTimeoutMs: 1000 }));
+  assert.match(text, /OFFERS AND HELP \(2\)\n {2}#\d+: offer by coder: I know this code\n {2}#\d+: help request 1 by reviewer: a second pair of eyes on the login/);
+  // Read back through the tool, as an agent does.
+  const planner = await client(cfg.port, tokens.of('planner'));
+  const listed = JSON.parse(((await planner.callTool({ name: 'help_list', arguments: {} })).content as { text: string }[])[0]!.text);
+  await planner.close();
+  assert.equal(listed.help.length, 1);
+  assert.equal(listed.offers[0].agent, 'coder');
+  // Nothing to offer for once the task is over, and no help needed for a finished one.
+  const done = store.createTask({ title: 'quick', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(done)!.status === 'done');
+  assert.throws(() => store.offer(done, 'coder', null, ''), /is done: nothing to offer for/);
+  assert.throws(() => store.requestHelp(done, 'coder', 'x'), /is done: no help needed/);
+  // An offer is replaced, not multiplied, and gone with its task.
+  store.offer(open, 'coder', null, 'again');
+  assert.equal(store.offers().filter((o) => o.agent === 'coder').length, 1);
+  store.finish(open, 'failed', 'cancelled', null);
+  assert.deepEqual(store.offers(), []);
+});
