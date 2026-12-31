@@ -7,7 +7,7 @@ To watch a full run with no key and no VM first, see [Try it without a key](../R
 
 The example uses the shipped `zai` harness (Pi on Z.ai). Another provider works the same way with its own `login`
 name; [More than one model](../README.md#more-than-one-model) lists them. Every hub command below is in the CLI's
-usage (`npm run cli` without arguments prints it) or in the scripts of `package.json`.
+usage (`agentbox` without arguments prints it) or in the scripts of `package.json`.
 
 ## 1. Install
 
@@ -37,8 +37,8 @@ Edit `hub.config.json` (the shipped one is a starting point; keep the rest of it
 
 ## 3. Store a key
 
-    npm run cli -- login zai
-    npm run cli -- login status
+    agentbox login zai
+    agentbox login status
 
 `login` asks msb for the key: you paste it into msb's own prompt. Never put a key on the command line. If Pi on
 this machine is already signed in to Z.ai, the key is copied and there is nothing to paste.
@@ -47,26 +47,26 @@ this machine is already signed in to Z.ai, the key is copied and there is nothin
 ## 4. Build the image
 
     pgrep -af 'cli.ts build|docker build'   # if a build is already running, wait for it to finish
-    npm run cli -- build
+    agentbox build
 
 This is a Docker build followed by an `msb load`: the slowest step of the setup.
 
 ## 5. Start
 
-    npm run cli -- up      # creates the missing VMs, after checking that every key is recorded
+    agentbox up          # creates the missing VMs, after checking that every key is recorded
     npm start              # the hub, in its own terminal; creates the orchestrator's VM on first run
 
 ## 6. Two agents, one task
 
 In a second terminal, in the same folder:
 
-    npm run cli -- spawn zai coder --wait
-    npm run cli -- spawn zai reviewer --wait
-    npm run cli -- add coder "Add a health endpoint" "Add GET /health that returns 200, with a test for it." --agent coder-1
-    npm run cli -- add reviewer "Review the health endpoint" "Review the work of task 1 and report problems." 1 --agent reviewer-1
-    npm run cli -- agents
-    npm run cli -- status
-    npm run cli -- log
+    agentbox spawn zai coder --wait
+    agentbox spawn zai reviewer --wait
+    agentbox add coder "Add a health endpoint" "Add GET /health that returns 200, with a test for it." --agent coder-1
+    agentbox add reviewer "Review the health endpoint" "Review the work of task 1 and report problems." 1 --agent reviewer-1
+    agentbox agents
+    agentbox status
+    agentbox log
 
 - `spawn` names each agent after its role and a number: `coder-1`, `reviewer-1`. `--wait` returns once its VM is
   ready; if the VM cannot be created the command fails, and the hub says why in its log and in your inbox.
@@ -80,7 +80,7 @@ In a second terminal, in the same folder:
 - `log` prints recent messages as `sender -> recipient: text`.
 
 The orchestrator is told about each task you queue and may add work of its own; what you pinned stays with the
-agent you named. `npm run cli -- inbox` reads what it sends you.
+agent you named. `agentbox inbox` reads what it sends you.
 
 ## 7. Troubleshooting
 
@@ -88,11 +88,11 @@ agent you named. `npm run cli -- inbox` reads what it sends you.
 |---|---|
 | `/dev/kvm: Permission denied` (what `msb doctor` shows when KVM is not accessible) | `sudo usermod -aG kvm "$USER"`, then log out and back in |
 | `microsandbox: runtime not installed` | npm left the platform package out; see [If setup fails](../README.md#if-setup-fails) |
-| `catalog ancestor ~/.microsandbox permits path substitution` | `chmod -R go-w ~/.microsandbox`, then `npm run cli -- build` again |
+| `catalog ancestor ~/.microsandbox permits path substitution` | `chmod -R go-w ~/.microsandbox`, then `agentbox build` again |
 | msb cannot reach the secret service, e.g. `The name org.freedesktop.secrets was not provided by any .service files` | no keyring on this host: `export MSB_SECRET_STORE=file` for every `msb` and hub command |
-| `harness zai: key "zai" for ZAI_API_KEY is not stored by this hub. Run: npm run cli -- login zai` | `npm run cli -- login zai`, then `npm run cli -- login status` |
-| `harness codex: no key configured. codex reads OPENAI_API_KEY. Run: npm run cli -- login openai, then add the "secrets" it prints to harness codex` | run the `login` it names and add the `"secrets"` it prints to that harness, or remove the harness from the config |
-| `` `agentbox/zai` was not found `` | msb does not hold the key under that name: `npm run cli -- login zai` (see [Secrets](../README.md#secrets)) |
+| `harness zai: key "zai" for ZAI_API_KEY is not stored by this hub. Run: agentbox login zai` | `agentbox login zai`, then `agentbox login status` |
+| `harness codex: no key configured. codex reads OPENAI_API_KEY. Run: agentbox login openai, then add the "secrets" it prints to harness codex` | run the `login` it names and add the `"secrets"` it prints to that harness, or remove the harness from the config |
+| `` `agentbox/zai` was not found `` | msb does not hold the key under that name: `agentbox login zai` (see [Secrets](../README.md#secrets)) |
 | `Could not create a VM: ...` | the text after it comes from `msb`: run `msb doctor` and `msb image ls` (is `agentbox:latest` loaded?) |
 
 This page follows the README, the CLI's usage and `hub/secrets.ts`; it has not been walked through end to end on a

@@ -108,8 +108,24 @@ export async function sweepSecretDirs() {
     // and nothing in it the hub does not make (a secret conf, a saved image), or a test checkout such as
     // "agentbox-dev-<time>" in the temp dir would go with them (#258).
     if (pid ? alive(Number(pid)) : !(await oldTempFolder(name))) continue; // in use, or not the hub's
+    // #439: never remove a git worktree, even if it looks unused. Reviewers and gates work in /tmp/rev-*, /tmp/gate-*,
+    // /tmp/fix-* worktrees; a sweep must not delete them while they are in use.
+    const dir = join(tmpdir(), name);
+    if (await isGitWorktree(dir)) continue;
     // Another user's folder cannot be removed, and is not ours to report.
-    await rm(join(tmpdir(), name), { recursive: true, force: true }).catch(() => {});
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/** #439: checks whether a path is a git worktree (has a .git file pointing to a real repo). */
+async function isGitWorktree(path: string): Promise<boolean> {
+  try {
+    const gitPath = join(path, '.git');
+    const stats = await stat(gitPath);
+    // A worktree has .git as a file (not a directory) that points to the real repo.
+    return stats.isFile();
+  } catch {
+    return false;
   }
 }
 /** Whether a folder is one the hub made under its first naming, before the pid was in it. */

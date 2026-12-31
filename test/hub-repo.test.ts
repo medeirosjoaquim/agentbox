@@ -25,7 +25,7 @@ import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, r
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import type { AgentConfig } from '../hub/config.ts';
 import { deliverEvents } from '../hub/notify.ts';
-import { Repo, UncommittedChanges, cwdProblem } from '../hub/repo.ts';
+import { Repo, BehindBase, UncommittedChanges, cwdProblem } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
 import { prLabel } from '../hub/store.ts';
 import { board, boardFrom, boardText, leadLine, modeName } from '../hub/board.ts';
@@ -751,6 +751,75 @@ test('no git init -b anywhere: vps1 has git 2.25, where the flag does not exist'
   };
   walk('.');
   assert.deepEqual(offenders, []);
+});
+
+// --- A finished task is checked against today's base before it leaves the fleet (#392) ---
+
+/** A second view of the collecting() mirror, for mergeCheck, which collecting() does not expose. */
+async function mirrorOf(dir: string) {
+  const store = new Store(join(dir, 'hub.db'));
+  const repo = new Repo({ path: join(dir, 'src'), mirror: join(dir, 'repo.git'), branch: 'main' }, store);
+  return { store, repo };
+}
+
+test('a done whose branch no longer merges into today\'s base is refused with the conflicts, and passes once the agent merged the base in', async () => {
+  const { sh, commit, start, collect, tip, dir } = collecting();
+  const id = await start();
+  const mine = commit('a'); // the agent's work on a
+  sh('echo other > a && git add a && git -c user.name=t -c user.email=t@t commit -qm "main moved"', 'src'); // meanwhile the base moved
+  await assert.rejects(collect(id, mine), (e: Error) => e instanceof BehindBase && /behind by 1 commit, and these files conflict: a\./.test(e.message)
+    && /merge or rebase it onto the base \(hub\/main\)/.test(e.message) && /The task stays yours\./.test(e.message));
+  assert.equal(tip(id), '', 'nothing of the refused branch was saved');
+  // The agent brings its branch up to date: merge the base in (the hub pushed it as hub/main), take one side, finish again.
+  sh('git merge hub/main || true; echo merged > a && git add a && git -c user.name=t -c user.email=t@t commit -qm merged');
+  const merged = sh('git rev-parse HEAD');
+  assert.equal(await collect(id, merged), merged);
+  const { repo, store } = await mirrorOf(dir);
+  assert.equal((await repo.mergeCheck(id)).clean, true);
+  store.close();
+});
+
+test('mergeCheck: how far behind, clean or not, the files in conflict, and the tasks merged since the task started', async () => {
+  const { sh, commit, start, collect, code, dir } = collecting();
+  const a = await code('first'); // task 1, done and collected
+  const b = await code('second'); // task 2, done and collected
+  const { repo, store } = await mirrorOf(dir);
+  store.setCommit(a.id, a.sha); store.setCommit(b.id, b.sha); // as finish does in the hub
+  assert.deepEqual(await repo.mergeCheck(a.id), { behind: 0, clean: true, conflicts: [], since: [] }); // nothing moved
+  sh('echo other > other && git add other && git -c user.name=t -c user.email=t@t commit -qm other', 'src');
+  assert.deepEqual(await repo.mergeCheck(a.id), { behind: 1, clean: true, conflicts: [], since: [] }); // behind, but clean
+  const c = await start(); // task 3 starts now, before task 2 is brought into the base
+  sh('git fetch -q ../repo.git task/2 && git merge -q --no-edit FETCH_HEAD', 'src'); // task 2 is brought into the base
+  const afterMerge = await repo.mergeCheck(a.id);
+  assert.equal(afterMerge.clean, true);
+  assert.deepEqual(afterMerge.since, [{ task: b.id, title: 't' }]); // named as merged since task 1 started
+  sh('echo changed > first && git add first && git -c user.name=t -c user.email=t@t commit -qm "touch first"', 'src'); // now task 1 conflicts
+  const conflicted = await repo.mergeCheck(a.id);
+  assert.equal(conflicted.clean, false);
+  assert.deepEqual(conflicted.conflicts, ['first']);
+  assert.ok(conflicted.behind >= afterMerge.behind + 1);
+  // A done refused for it names what moved: task 2, merged after task 3 started. The refusal is the same on a second try.
+  commit('mine');
+  sh('echo changed > mine && git add mine && git -c user.name=t -c user.email=t@t commit -qm "touch mine"', 'src');
+  const head = sh('git rev-parse HEAD');
+  await assert.rejects(collect(c, head), BehindBase);
+  assert.match(String(await collect(c, head).catch((e: Error) => e.message)), /behind by \d+ commits?, and these files conflict: mine\. Tasks merged into the base since this task started: #\d+ "t"\./);
+  store.close();
+});
+
+test('a pull request is refused while the branch does not merge into today\'s base, before anything is pushed', async () => {
+  const { sh, commit, start, collect, dir } = collecting();
+  const id = await start();
+  const mine = commit('a');
+  await collect(id, mine); // done while the base was still the task's own
+  sh('echo other > a && git add a && git -c user.name=t -c user.email=t@t commit -qm "main moved"', 'src');
+  const { store } = await mirrorOf(dir);
+  assert.equal(store.claim('w', 'w')?.id, id); // as in the hub: the task has its agent
+  store.finish(id, 'done', 'ok', mine, 'done');
+  const cfg = parseConfig({ port: 17990, db: join(dir, 'hub.db'), repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git'), branch: 'main' }, github: { repo: 'owner/name' }, agents: [agent('x')] });
+  const repo = new Repo(cfg.repo!, store);
+  await assert.rejects(openPr(cfg, store, repo, id), /Task \d+ does not merge into today's base \(1 commit behind; conflicts in a\)\. Ask w to bring hub\/task\/\d+ up to date, then open the pull request again\./);
+  store.close();
 });
 
 finishFile();

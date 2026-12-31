@@ -16,6 +16,8 @@ export type BoardOptions = {
   lead?: LeadStatus;
   /** #319: each agent's delivery mode (as `modeOf` names it) and the open runs with their topology. Omitted: the section is left out. */
   communication?: { agents: { name: string; mode: string }[]; runs: { id: number; goal: string; topology: string }[] };
+  /** #398: a human wait older than this is listed as stalled, nudged, whatever the claim limit. */
+  humanNudgeMs?: number;
 };
 /** How a delivery mode is named on the board: the task's coordination block wins over the profile; none means mail as before. */
 export const DELIVERY_TEXT: Record<string, string> = { midturn: 'midturn', turn_boundary: 'turn_boundary', pull: 'pull' };
@@ -85,7 +87,9 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
     if (t.owner) {
       const slow = at !== null && now - at > opts.stalledMs;
       const waits = t.status === 'waiting' ? `, waiting for ${t.waiting_on}${t.waiting_since ? ` since ${age(t.waiting_since, now)} ago` : ''}` : '';
-      if (slow || (t.status === 'waiting' && t.waiting_since !== null && now - t.waiting_since > opts.stalledMs)) {
+      const nudged = t.status === 'waiting' && t.waiting_on === 'human' && opts.humanNudgeMs !== undefined && t.waiting_since !== null && now - t.waiting_since > opts.humanNudgeMs;
+      if (nudged) stalled.push(`#${t.id} "${t.title}" (${t.role}): ${t.owner} has waited ${age(t.waiting_since!, now)} for the human's answer (nudged). Reply: npm run cli -- send ${t.owner} --reply ${t.waiting_for} <text>`);
+      else if (slow || (t.status === 'waiting' && t.waiting_since !== null && now - t.waiting_since > opts.stalledMs)) {
         stalled.push(`#${t.id} "${t.title}" (${t.role}): ${t.owner} has held it for ${age(at, now)}${waits}, past the limit of ${age(opts.stalledMs, 0)}. Ask ${t.owner}, or cancel and requeue.`);
       } else claimed.push(`#${t.id} "${t.title}" (${t.role})${t.coordination ? ` [${describeCoordination(t.coordination)}]` : ''}: ${t.owner}, ${t.status}${since}${waits}`);
       continue;
@@ -126,6 +130,13 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
         ...store.helpRequests().filter((h) => h.taken_by === null).map((h) => `#${h.task_id}: help request ${h.id} by ${h.by}: ${h.what}`),
       ]),
       section('ROSTER', store.roster().map((r) => `${r.agent}: ${r.free ? 'free' : 'busy'}, can do ${r.can.join(', ')}${r.note ? `: ${r.note}` : ''}`)),
+      section('TEAMS', store.teams().filter((t) => t.state !== 'dissolved').map((t) => {
+        const members = store.teamMembers(t.id).map((m) => `${m.agent} (${m.role})`).join(', ') || 'none';
+        const teamTasks = open.filter((task) => task.owner === t.name);
+        const teamOpen = teamTasks.length;
+        const stalledCount = teamTasks.filter((task) => { const at = claimedAt(store, task); return at !== null && now - at > opts.stalledMs; }).length;
+        return `${t.name} [${t.state}]${t.lead ? ` lead ${t.lead}` : ''}: ${t.aim} — members: ${members}; ${teamOpen} open${stalledCount ? `, ${stalledCount} stalled` : ''}`;
+      })),
       section('CLAIMED', claimed),
       section('STALLED', stalled),
       section('FINDINGS', findings.map((f) => `#${f.id} by ${f.author}${f.task_id ? ` (task ${f.task_id})` : ''}: ${f.topic}`)),
@@ -152,5 +163,5 @@ export function boardFrom(store: Store, cfg: { agents: { name: string; role: str
     agents: cfg.agents.map((a) => ({ name: a.name, mode: modeName(store.currentTask(a.name), a.profile ? cfg.profiles?.[a.profile]?.delivery : undefined) })),
     runs: store.openRuns().map((r) => ({ id: r.id, goal: r.goal, topology: r.topology })),
   } : undefined;
-  return board(store, workers, Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, ...(lead ? { lead: leadStatus(store, lead.name, { stalledMs: (cfg.lead?.stallMinutes ?? 15) * 60_000 }) } : {}), ...(communication ? { communication } : {}), ...opts });
+  return board(store, workers, Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, humanNudgeMs: (cfg as { humanNudgeMs?: number }).humanNudgeMs, ...(lead ? { lead: leadStatus(store, lead.name, { stalledMs: (cfg.lead?.stallMinutes ?? 15) * 60_000 }) } : {}), ...(communication ? { communication } : {}), ...opts });
 }

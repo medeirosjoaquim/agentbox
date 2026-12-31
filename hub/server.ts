@@ -17,7 +17,7 @@ import { board, boardText, modeName } from './board.ts';
 import { EVENT_CLASSES, type EventClass } from './events.ts';
 import { accepts, newKey, OPERATOR_FILE, runOperator } from './operator.ts';
 import { drain, llmRoute } from './llm.ts';
-import { UncommittedChanges } from './repo.ts';
+import { BehindBase, UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
 import { cancelRun, retryRun, reviseRun, runView, runsSummary, startRun, StepInput } from './runs.ts';
 import type { Scheduler } from './scheduler.ts';
@@ -85,7 +85,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     // pull (#319): the board is where such an agent gets its mail, read at once as the human's is.
     const own = scheduler.deliveryOf(me.name) === 'pull' ? store.takeUnread(me.name, null) : [];
     const communication = { agents: cfg.agents.map((a) => ({ name: a.name, mode: modeName(store.currentTask(a.name), a.profile ? cfg.profiles[a.profile]?.delivery : undefined) })), runs: store.openRuns().map((r) => ({ id: r.id, goal: r.goal, topology: r.topology })) };
-    const text = boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, ...(verify ? { verify: verify.counts() } : {}), ...(() => { const lead = scheduler.leadStatus(); return lead ? { lead } : {}; })(), communication }));
+    const text = boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, humanNudgeMs: cfg.humanNudgeMs, ...(verify ? { verify: verify.counts() } : {}), ...(() => { const lead = scheduler.leadStatus(); return lead ? { lead } : {}; })(), communication }));
     if (own.length) return ok(text + '\n\nYOUR MAIL (pull: your mail arrives here, ' + own.length + ' message' + (own.length === 1 ? '' : 's') + '):\n'
       + own.map((m) => `  ${m.id} from ${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}: ${JSON.stringify(m.body.slice(0, 200))}${m.reply_to ? ` (reply_to ${m.reply_to})` : ''}`).join('\n'));
     return ok(text);
@@ -453,7 +453,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
       if (repo) sha = await repo.collect(me, task.id, commit ?? null, status, (changes) =>
         tell(`Task ${task.id} "${task.title}" is done by ${me.name}, but it left uncommitted changes, which are not collected:\n${changes}\nThey stay in ${me.name}'s working tree.`));
     } catch (e) {
-      if (status === 'done') return fail(e instanceof UncommittedChanges ? e.message : `Could not collect your work: ${(e as Error).message}`);
+      if (status === 'done') return fail(e instanceof UncommittedChanges || e instanceof BehindBase ? e.message : `Could not collect your work: ${(e as Error).message}`);
     }
     if (store.currentTask(me.name)?.id !== task.id) return fail('This task was cancelled.');
     const c = task.coordination;
@@ -505,6 +505,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   });
 
   if (me.orchestrator) leadTools(mcp, me, { cfg, store, scheduler, fleet, repo }, once);
+  teamTools(mcp, me, { cfg, store, scheduler, fleet }, once);
   const claimFilter = { label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional() };
   mcp.registerTool('task_claim', {
     description: 'Claim the oldest task that is open, has all dependencies done, matches your role (or is pinned to you) and has no claim. '
@@ -544,16 +545,24 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     profiles: profileSummaries(cfg), // id, name and mission; the rest is for the prompt
     // Urgent messages of the last hour: queued, or delivered with the time from sending to arriving.
     urgent: store.urgent(Date.now() - 3_600_000),
-    tasks: (() => {
+    tasks: await (async () => {
       const all = store.tasks().slice(-50);
       const ctx = all.some((t) => t.status === 'ready' || t.status === 'waiting') ? store.blockerContext(scheduler.progress(), Object.keys(cfg.harnesses)) : undefined;
-      return all.map((t) => ({
-        id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
-        depends_on: store.dependencies(t.id).map((d) => d.id), label: t.label ?? null, lane: t.lane ?? null,
-        claim: t.claimed_by ? { by: t.claimed_by, at: t.claimed_at, state: store.claimState(t, cfg.stallMs, scheduler.now) ?? 'held' } : null,
-        pr: (() => { const p = store.prOf(t.id); return p ? (p.url ? prLabel(p.url) : 'branch pushed') : null; })(),
-        blocked_by: ctx && (t.status === 'ready' || t.status === 'waiting') ? store.blockers(t, ctx) : null,
-      }));
+      const out = [];
+      for (const t of all) {
+        const pr = store.prOf(t.id);
+        // Behind today's base, for a finished branch that is not brought in yet (#392); one git call each, so only those.
+        const behind = repo && t.commit_sha && !pr ? await repo.mergeCheck(t.id).then((c) => c.behind).catch(() => null) : null;
+        out.push({
+          id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
+          depends_on: store.dependencies(t.id).map((d) => d.id), label: t.label ?? null, lane: t.lane ?? null,
+          claim: t.claimed_by ? { by: t.claimed_by, at: t.claimed_at, state: store.claimState(t, cfg.stallMs, scheduler.now) ?? 'held' } : null,
+          pr: pr ? (pr.url ? prLabel(pr.url) : 'branch pushed') : null,
+          behind_base: behind,
+          blocked_by: ctx && (t.status === 'ready' || t.status === 'waiting') ? store.blockers(t, ctx) : null,
+        });
+      }
+      return out;
     })(),
     findings: {
       current: store.openFindingCount(), archived: store.searchFindings().length - store.openFindingCount(),
@@ -568,7 +577,9 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
   });
 
   mcp.registerTool('create_task', {
-    description: 'Queue a task for a role. It starts once every task in depends_on is done. Set agent to give it to one specific agent.',
+    description: 'Queue a task for a role: any free agent with the role claims it. It starts once every task in depends_on is done. '
+      + 'The spec is written for a worker who has no other context and picks the task up by claiming it: the files, the expected behaviour as something that can be checked, how to test it, and what "done" means. '
+      + 'Set agent only when the task must go to that one agent.',
     inputSchema: {
       title: z.string().min(1).max(200), spec: z.string().min(1).max(20_000), role,
       agent: z.string().optional(), depends_on: z.array(id).default([]), operationId: OPERATION_ID.optional(),
@@ -777,4 +788,51 @@ function operationOnce(store: Store, tokens: Tokens, caller: string) {
     if (!('isError' in result && result.isError)) store.recordOperation(hash, operationId, action, input, JSON.stringify(value(result)));
     return result;
   };
+}
+
+// Team formation tools (#404).
+function teamTools(mcp: McpServer, me: { name: string }, deps: { cfg: HubConfig; store: Store; scheduler: Scheduler; fleet: Fleet }, once: ReturnType<typeof operationOnce>) {
+  mcp.registerTool('team_call', {
+    description: 'Post an aim and the roles it needs into a coordination room. The hub keeps the call open until filled or withdrawn.',
+    inputSchema: { name: z.string(), aim: z.string(), roles: z.array(z.string()) },
+  }, async ({ name, aim, roles }: { name: string; aim: string; roles: string[] }) => {
+    const teamId = deps.store.createTeam(name, aim, null, null);
+    const callId = deps.store.createTeamCall(teamId, me.name, aim, roles);
+    return ok({ team_id: teamId, call_id: callId, aim, roles });
+  });
+
+  mcp.registerTool('join_team', {
+    description: 'Join a team by answering its open call with your announced capability for a role.',
+    inputSchema: { call_id: z.number(), role: z.string() },
+  }, async ({ call_id, role }: { call_id: number; role: string }) => {
+    const call = deps.store.teamCall(call_id);
+    if (!call) return fail(`Call ${call_id} not found.`);
+    if (call.status !== 'open') return fail(`Call ${call_id} is ${call.status}, not open.`);
+    deps.store.joinTeam(call.team_id, me.name, role);
+    // The caller hears about the join on its next turn (#404: "the hub records the join and wakes the caller").
+    deps.store.send({ from: 'hub', to: call.caller, taskId: null,
+      body: `${me.name} joined your team call ${call_id} as ${role}.` });
+    return ok({ team_id: call.team_id, joined: me.name, role });
+  });
+
+  mcp.registerTool('team_roster', {
+    description: 'List a team: its members, their roles, and who leads it.',
+    inputSchema: { team_id: z.number() },
+  }, async ({ team_id }: { team_id: number }) => {
+    const team = deps.store.team(team_id);
+    if (!team) return fail(`Team ${team_id} not found.`);
+    const members = deps.store.teamMembers(team_id);
+    return ok({ team, members });
+  });
+
+  mcp.registerTool('team_dissolve', {
+    description: 'Close the team: when all tasks are done and the aim is met, the lead (or any member, if leadless) closes it.',
+    inputSchema: { team_id: z.number() },
+  }, async ({ team_id }: { team_id: number }) => {
+    const team = deps.store.team(team_id);
+    if (!team) return fail(`Team ${team_id} not found.`);
+    if (team.dissolved_at) return fail(`Team ${team_id} is already dissolved.`);
+    deps.store.dissolveTeam(team_id);
+    return ok({ dissolved: team_id });
+  });
 }
