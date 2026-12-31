@@ -7,7 +7,7 @@ const question = (store: Store, id: number) => store.task(id)!.waiting_for!;
 
 test('after an hour without the human the task is re-offered to another agent of the role, once, with the question kept on it', async () => {
   const c = clock();
-  const { store, cfg } = await hub({ ...led, agents: [agent('coder'), agent('coder-2')] }, c.now);
+  const { store, cfg } = await hub({ ...led, agents: [agent('coder'), agent('coder-2', { role: 'coder' })] }, c.now);
   assert.equal(cfg.humanEscalateMs, 4 * cfg.humanNudgeMs);
   const ask = store.createTask({ title: 'decide', spec: 'ASKHUMAN', role: 'coder', createdBy: 'human' });
   await until(() => store.task(ask)!.status === 'waiting');
@@ -23,10 +23,10 @@ test('after an hour without the human the task is re-offered to another agent of
   assert.equal(store.task(ask)!.summary, 'went on without the answer');
   assert.equal(store.task(ask)!.attempts, 0); // the question cost the task nothing
   // One notice to the human and the lead, naming the question and the way to answer; more time, no second one.
-  const said = () => toHuman(store).filter(([, b]) => b.includes('has waited 61m for your answer to message'));
+  const said = () => toHuman(store).filter(([, b]) => b.includes('has waited 1h00m for your answer to message'));
   assert.equal(said().length, 1);
-  assert.equal(said()[0]![1], `Task ${ask} "decide": coder has waited 61m for your answer to message ${q}: which?\nThe task is handed to another agent; its answer is still welcome: npm run cli -- send coder --reply ${q} <text>`);
-  assert.equal(toLead(store).filter(([, b]) => b.includes('has waited 61m for your answer')).length, 1);
+  assert.equal(said()[0]![1], `Task ${ask} "decide": coder has waited 1h00m for your answer to message ${q}: which?\nThe task is handed to another agent; its answer is still welcome: npm run cli -- send coder --reply ${q} <text>`);
+  assert.equal(toLead(store).filter(([, b]) => b.includes('has waited 1h00m for your answer')).length, 1);
   assert.equal(store.allEvents().filter((e) => e.kind === 'escalate' && e.task_id === ask).length, 1);
   await advance(c, 20 * 60_000);
   assert.equal(said().length, 1);
@@ -66,7 +66,7 @@ test('with nobody else who can take it, the task stays parked and the human is t
   assert.equal(store.task(ask)!.reoffered_from, null);
   const said = () => toHuman(store).filter(([, b]) => b.includes('No other agent can take it'));
   assert.equal(said().length, 1);
-  assert.equal(said()[0]![1], `Task ${ask} "decide": coder has waited 61m for your answer to message ${q}: which?\nNo other agent can take it (the role "coder" has nobody else free). It stays parked until you answer: npm run cli -- send coder --reply ${q} <text>`);
+  assert.equal(said()[0]![1], `Task ${ask} "decide": coder has waited 1h00m for your answer to message ${q}: which?\nNo other agent can take it (the role "coder" has nobody else free). It stays parked until you answer: npm run cli -- send coder --reply ${q} <text>`);
   await advance(c, 45 * 60_000);
   assert.equal(said().length, 1); // once, however long it waits
   assert.equal(store.allEvents().filter((e) => e.kind === 'escalate' && e.task_id === ask).length, 1);

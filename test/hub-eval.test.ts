@@ -240,7 +240,7 @@ test('eval: the harness runs one configuration on one task once, checks the work
     assert.equal(run.cost_usd, null); // no metering proxy: unpriced
     for (const f of ['config.json', 'run-1.events.json', 'run-1.metrics.json']) assert.ok(existsSync(join(out.dir, config.name, f)), f);
     assert.ok(existsSync(join(out.dir, 'summary.md')));
-    assert.match(out.summary, /\| solo-codex \| 1 \| 100% \|/);
+    assert.match(out.summary, /\| solo-codex \| push \| 1 \| 100% \|/);
     const events = JSON.parse(readFileSync(join(out.dir, config.name, 'run-1.events.json'), 'utf8')) as { timeline: { kind: string }[] };
     assert.ok(events.timeline.some((e) => e.kind === 'turn'));
     // The parts of a multi-part task are cut from its text, and the roster follows the pattern.
