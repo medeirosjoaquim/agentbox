@@ -104,6 +104,7 @@ MAINTAIN
   team members <name> [agent ...]        the team's members, listed or set (role 'lead' with --lead <agent>)
   team propose <name> <title> <spec> [--deadline <iso>]  propose a decision the team votes on
   team vote <id> yes|no                  cast your vote on a proposal
+  team budget <name> [--turns N] [--cost X]  show or set the team's hourly budget
   team decisions [name]                  the team's decisions, or every team's
   veto [reason]                          stop every team; with --team <name>, that team only
   veto list                              the vetoes recorded, with which still stand
@@ -857,6 +858,19 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
       break;
     }
     if (action === 'budget') {
+      const flag = (name: string) => {
+        const i = rest.indexOf(name);
+        if (i < 0) return undefined;
+        const n = Number(rest[i + 1]);
+        if (!rest[i + 1] || !Number.isFinite(n) || n < 0) die(`${name} needs a number of 0 or more`);
+        return n;
+      };
+      const turns = flag('--turns');
+      const cost = flag('--cost');
+      if (turns !== undefined || cost !== undefined) {
+        const now = store.getTeamBudget(name);
+        store.setTeamBudget(name, turns ?? now?.turns_limit ?? undefined, cost ?? now?.cost_limit ?? undefined);
+      }
       const teamBudget = store.getTeamBudget(name);
       if (!teamBudget) { die(`No budget set for team ${name}.`); break; }
       console.log(`Team ${name} budget:`);

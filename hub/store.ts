@@ -1698,33 +1698,39 @@ export class Store {
     return this.get<{ id: number; team: string; proposal: string; created_by: string; status: string }>("SELECT * FROM decisions WHERE team = ? AND status = 'proposed' ORDER BY id", team) ?? null;
   }
 
-  /** Resolve a decision: tally votes, check deadline, set status to accepted/rejected/expired. Returns the new status. */
-  resolveDecision(id: number): { status: string; accepted: number; rejected: number } {
+  /**
+   * Resolve a proposed decision (#440). The lead's vote, or the human's, decides alone. Otherwise two thirds of the
+   * members (rounded up) accept it; it is rejected once that is out of reach, or when its deadline (ms) has passed.
+   * The outcome is an event and a note.
+   */
+  resolveDecision(id: number): { status: string; accepted: number; rejected: number; members: string[] } {
     const d = this.getDecision(id);
     if (!d) throw new Error(`No decision ${id}`);
-    if (d.status !== 'proposed') return { status: d.status, accepted: 0, rejected: 0 };
-    const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]).length : 0;
-    const no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]).length : 0;
-    const now = Math.floor(Date.now() / 1000);
-    let status: string;
-    if (d.deadline !== null && d.deadline !== undefined && now >= d.deadline) {
-      status = 'expired';
-    } else if (yes > no) {
-      status = 'accepted';
-    } else if (no > yes) {
-      status = 'rejected';
-    } else {
-      // Tie: no winner, check deadline
-      if (d.deadline !== null && d.deadline !== undefined && now >= d.deadline) {
-        status = 'expired';
-      } else {
-        status = 'proposed'; // still open, not resolved
-        return { status, accepted: yes, rejected: no };
-      }
-    }
-    this.run('UPDATE decisions SET status = ? WHERE id = ?', status, id);
-    this.event('decision', 'hub', `decision ${id}: ${status} (${yes} yes, ${no} no)`);
-    return { status, accepted: yes, rejected: no };
+    const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]) : [];
+    const no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]) : [];
+    const roster = this.getTeamMembers(d.team);
+    const team = this.teamByName(d.team);
+    const lead = team?.lead ?? roster.find((m) => m.role === 'lead')?.member ?? null;
+    const members = [...new Set([...roster.map((m) => m.member), ...this.teamMembersByName(d.team).map((m) => m.agent), ...(lead ? [lead] : [])])];
+    const inFavour = yes.filter((v) => members.includes(v)).length;
+    const against = no.filter((v) => members.includes(v)).length;
+    const result = (status: string) => ({ status, accepted: yes.length, rejected: no.length, members });
+    if (d.status !== 'proposed') return result(d.status);
+    const decider = [lead, 'human'].find((v) => v !== null && (yes.includes(v) || no.includes(v)));
+    const need = Math.ceil((members.length * 2) / 3);
+    let status: 'accepted' | 'rejected';
+    let why: string;
+    if (decider) [status, why] = [yes.includes(decider) ? 'accepted' : 'rejected', `decided by ${decider}`];
+    else if (members.length && inFavour >= need) [status, why] = ['accepted', 'two thirds in favour'];
+    else if (members.length && against > members.length - need) [status, why] = ['rejected', 'two thirds out of reach'];
+    else if (d.deadline !== null && Date.now() >= d.deadline) [status, why] = ['rejected', 'expired'];
+    else return result('proposed');
+    const outcome = `${status}, ${why} (${yes.length} yes, ${no.length} no)`;
+    this.run('UPDATE decisions SET status = ?, outcome = ?, applied_at = ? WHERE id = ?', status, outcome, Date.now(), id);
+    this.event('decision', 'hub', `decision ${id} of team ${d.team}: ${outcome}`);
+    try { this.addNote('hub', `Decision ${id} (${d.team}): ${status}`, `${d.proposal}\n\n${outcome}`); }
+    catch (e) { console.log(`[hub] decision ${id}: no note, ${(e as Error).message}`); }
+    return result(status);
   }
 
   setTeamBudget(team: string, turnsLimit?: number, costLimit?: number): void {

@@ -800,18 +800,15 @@ export class Scheduler {
     }
   }
 
-  /** Resolve all open team decisions: tally votes and enforce deadlines (#440). */
+  /** Resolve every open team decision and tell the members the outcome (#440). */
   private resolveDecisions() {
-    const allTeams = this.store.teams();
-    for (const t of allTeams) {
-      if (t.state === 'dissolved') continue;
-      const d = this.store.openDecision(t.name);
-      if (!d) continue;
+    for (const d of this.store.decisionsFor().filter((x) => x.status === 'proposed')) {
       const result = this.store.resolveDecision(d.id);
-      if (result.status !== 'proposed') {
+      if (result.status === 'proposed') continue;
+      for (const member of result.members) {
         this.store.send({
           from: 'hub',
-          to: t.name,
+          to: member,
           taskId: null,
           body: `Decision ${d.id} "${d.proposal}" resolved: ${result.status} (${result.accepted} yes, ${result.rejected} no).`
         });
@@ -1345,14 +1342,14 @@ export class Scheduler {
     if (!w) return false;
     // Check turns limit
     if (this.store.countedTurnsLastHour(name) >= this.limit(w)) return true;
-    // Check cost limit: team cost_limit or member cost_limit
+    // A team budget is for the team as a whole (#440): what all its members used counts.
     const team = this.teamOf(w);
     if (team) {
       const teamBudget = this.store.getTeamBudget(team);
-      if (teamBudget?.cost_limit !== null && teamBudget?.cost_limit !== undefined) {
-        const spend = this.store.agentCostLastHour(name);
-        if (spend >= teamBudget.cost_limit) return true;
-      }
+      const members = this.workers.filter((x) => this.teamOf(x) === team).map((x) => x.cfg.name);
+      const total = (of: (agent: string) => number) => members.reduce((sum, agent) => sum + of(agent), 0);
+      if (teamBudget?.turns_limit != null && total((a) => this.store.countedTurnsLastHour(a)) >= teamBudget.turns_limit) return true;
+      if (teamBudget?.cost_limit != null && total((a) => this.store.agentCostLastHour(a)) >= teamBudget.cost_limit) return true;
     }
     const memberBudget = this.store.getMemberBudget(w.cfg.name);
     if (memberBudget?.cost_limit !== null && memberBudget?.cost_limit !== undefined) {
