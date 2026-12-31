@@ -14,6 +14,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { agentFromHarness, parseConfig, budgetLimits, profileHash } from '../hub/config.ts';
+import { nextCron, parseAt, parseCron, parseDuration } from '../hub/cron.ts';
 import { runLoginLive, skippedLogin } from './login-live.ts';
 import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
@@ -1138,6 +1139,144 @@ test('a profile chosen with spawn_agent is prompt text only, shown as id, name a
   assert.throws(() => parseConfig({ profiles: { p: { name: 'p', mission: 'm', command: ['sh'] } } }), /command/);
   assert.throws(() => parseConfig({ profiles: { p: { name: 'p', mission: 'm', secrets: {} } } }), /secrets/);
   assert.throws(() => parseConfig({ ...led, profiles, agents: [agent('coder', { profile: 'no-such-profile' })] }), /profile/);
+});
+
+test('cron lines, durations and clock times parse, or say why not', () => {
+  const at = new Date(2026, 0, 5, 9, 30).getTime(); // a Monday morning
+  const next = (line: string, after: number) => nextCron(parseCron(line), after)!;
+  assert.equal(next('0 9 * * 1-5', at), new Date(2026, 0, 6, 9, 0).getTime()); // after nine today: the next weekday nine
+  assert.equal(next('*/15 * * * *', at), at + 15 * 60_000); // 9:45
+  assert.equal(next('30 9 * * *', at - 60_000), at); // 9:30 itself, from a minute before
+  assert.equal(new Date(next('0 0 1 1 *', at)).getFullYear(), 2027);
+  assert.equal(nextCron(parseCron('0 0 30 2 *'), at), null); // February 30th never comes
+  assert.deepEqual([...parseCron('0 9 * * 7').dow], [0]); // 7 is Sunday
+  for (const bad of ['* * * *', '60 * * * *', '0 25 * * *', '0 9 * * 8', 'a * * * *', '*/0 * * * *', '1-5/0 * * * *', '5-1 * * * *']) assert.throws(() => parseCron(bad), /cron/i, bad);
+  assert.equal(parseDuration('5s'), 5000); assert.equal(parseDuration('10m'), 600_000); assert.equal(parseDuration('2h'), 7_200_000);
+  assert.equal(parseDuration('1d'), 86_400_000); assert.equal(parseDuration('7'), 420_000); // a bare number is minutes
+  assert.equal(parseDuration('in a while'), null); assert.equal(parseDuration('-5m'), null);
+  const noon = new Date(2026, 0, 5, 12, 0).getTime();
+  assert.equal(parseAt('09:30', noon), new Date(2026, 0, 6, 9, 30).getTime()); // passed today: tomorrow
+  assert.equal(parseAt('18:00', noon), new Date(2026, 0, 5, 18, 0).getTime());
+  assert.equal(parseAt('2026-01-06T09:30:00', noon), new Date(2026, 0, 6, 9, 30).getTime());
+  assert.equal(parseAt('sometime', noon), null);
+});
+
+test('clock tool: an agent sets, lists and cancels its own clocks; limits and refusals are named', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')], clocks: { max: 2, globalMax: 3 }, maxTurnsPerHour: 0 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const reviewer = await client(cfg.port, tokens.of('reviewer'));
+  const call = (c: Client, args: Record<string, unknown>) => c.callTool({ name: 'clock', arguments: args });
+  const text = async (c: Client, args: Record<string, unknown>) => ((await call(c, args)).content as { text: string }[])[0]!.text;
+
+  assert.equal(await text(coder, { action: 'list' }), 'No clocks.');
+  const set = JSON.parse(await text(coder, { action: 'set', in: '10m', reason: 'wake me when the verify budget frees a slot' }));
+  assert.ok(set.id > 0 && Date.parse(set.next) > Date.now() + 9 * 60_000);
+  assert.equal(store.clock(set.id)!.kind, 'in');
+  const at = JSON.parse(await text(coder, { action: 'set', at: new Date(Date.now() + 86_400_000).toISOString(), reason: 'check the release' }));
+  assert.equal(store.clock(at.id)!.kind, 'at');
+  const list = JSON.parse(await text(coder, { action: 'list' })) as { id: number; reason: string; in_seconds: number }[];
+  assert.deepEqual(list.map((c) => [c.id, c.reason]), [[set.id, 'wake me when the verify budget frees a slot'], [at.id, 'check the release']]);
+  assert.ok(list.every((c) => c.in_seconds > 0));
+  // Each clock is its owner's: the other agent neither sees nor cancels it.
+  assert.equal(await text(reviewer, { action: 'list' }), 'No clocks.');
+  assert.match(await text(reviewer, { action: 'cancel', id: set.id }), new RegExp(`No clock ${set.id} of yours`));
+  assert.ok(store.clock(set.id));
+  // Limits: two per agent, three in all.
+  assert.match(await text(coder, { action: 'every', cron: '0 * * * *', reason: 'hourly check' }), /You hold 2 clocks already/);
+  await text(reviewer, { action: 'set', in: '1h', reason: 'one' });
+  assert.match(await text(reviewer, { action: 'set', in: '1h', reason: 'too many in all' }), /The hub holds 3 clocks already/);
+  assert.equal(await text(coder, { action: 'cancel', id: at.id }), `Clock ${at.id} cancelled.`);
+  assert.equal(store.clock(at.id), undefined);
+  // Refusals: nothing is stored, and the reason is said.
+  for (const args of [{ action: 'set', in: '10m' }, { action: 'set', reason: 'r' }, { action: 'set', in: '10m', at: '10:00', reason: 'r' },
+    { action: 'set', in: 'soon', reason: 'r' }, { action: 'set', at: 'now', reason: 'r' }, { action: 'set', in: '0s', reason: 'r' },
+    { action: 'every', reason: 'r' }, { action: 'every', cron: '* * *', reason: 'r' }, { action: 'every', cron: '0 0 30 2 *', reason: 'r' }, { action: 'cancel' }]) {
+    const r = await call(coder, args);
+    assert.ok(r.isError, JSON.stringify(args));
+    assert.ok(((r.content as { text: string }[])[0]!.text).length > 10, JSON.stringify(args));
+  }
+  assert.equal(store.clockCount(), 2);
+  // A recurring one is a clock too, and lists its cron and its next match.
+  const every = JSON.parse(await text(coder, { action: 'every', cron: '0 9 * * 1-5', reason: 'weekday standup' }));
+  assert.equal(store.clock(every.id)!.cron, '0 9 * * 1-5');
+  const listed = JSON.parse(await text(coder, { action: 'list' })).find((c: { id: number }) => c.id === every.id);
+  assert.equal(new Date(listed.next).getHours(), 9);
+  assert.notEqual([0, 6].includes(new Date(listed.next).getDay()), true);
+  assert.equal(listed.cron, '0 9 * * 1-5');
+});
+
+test('a clock fires: the agent ends its turn, and the hub starts a new one with the reason within seconds', async () => {
+  const { store } = await hub({ agents: [agent('coder')] });
+  // The spec tells the scripted agent to set a clock for two seconds ahead, with this reason.
+  const t = store.createTask({ title: 'x', spec: 'CLOCKSET retry the flaky pair', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(t)!.status === 'done');
+  assert.deepEqual(store.clocksOf('coder').map((c) => [c.kind, c.reason]), [['in', 'retry the flaky pair']]);
+  // The turn that set it is over. The clock's turn comes by itself, with the reason as its input.
+  const started = Date.now();
+  await until(() => toHuman(store).some(([, body]) => /^clock \d+ fired: retry the flaky pair$/.test(body)));
+  assert.ok(Date.now() - started < 15_000, `${Date.now() - started} ms`);
+  assert.deepEqual(store.clocksOf('coder'), []); // a one-off clock is spent
+  const turns = store.turnsLastHour('coder');
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(store.turnsLastHour('coder'), turns); // and it fires once
+});
+
+test('clocks survive a restart: still listed, and they still fire', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'clocks-'));
+  const db = join(dir, 'hub.db');
+  let s = new Store(db);
+  const soon = s.addClock({ agent: 'coder', kind: 'at', at: Date.now() + 3000, reason: 'check the release' });
+  const hourly = s.addClock({ agent: 'coder', kind: 'every', at: Date.now() + 3_600_000, cron: '0 * * * *', reason: 'hourly check' });
+  s.close();
+  const { cfg, store, scheduler, tokens } = await hub({ ...led, db, agents: [agent('coder')], tickMs: 20 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const list = JSON.parse(((await coder.callTool({ name: 'clock', arguments: { action: 'list' } })).content as { text: string }[])[0]!.text) as { id: number; reason: string; cron?: string }[];
+  assert.deepEqual(list.map((c) => [c.id, c.reason, c.cron]), [[soon, 'check the release', undefined], [hourly, 'hourly check', '0 * * * *']]);
+  // The scheduler restarted on the same database: the clock due in three seconds still fires, once.
+  await scheduler.stop();
+  const next = new Scheduler(cfg, store, tokens, undefined);
+  next.start();
+  after(() => next.stop());
+  await until(() => toHuman(store).some(([, body]) => body === `clock ${soon} fired: check the release`));
+  assert.equal(store.clock(soon), undefined);
+  assert.ok(store.clock(hourly)); // the far one is untouched
+});
+
+test('a recurring clock fires at every match and waits for the next one; a paused or disabled heartbeat holds the clocks too', async () => {
+  const clockTime = fakeClock();
+  const minute = 60_000;
+  const { store, scheduler, tokens, cfg } = await hub({ ...led, agents: [agent('coder')], tickMs: 20 }, clockTime.now);
+  const every = store.addClock({ agent: 'coder', kind: 'every', at: clockTime.now() + minute, cron: '* * * * *', reason: 'check the release' });
+  const fired = () => toHuman(store).filter(([, body]) => body.includes('fired: check the release')).length;
+  // Not due yet: nothing fires.
+  clockTime.set(clockTime.now() + minute - 1000);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(fired(), 0);
+  // Due: one turn, and the next match is stored before it, so a crash cannot fire it twice.
+  clockTime.set(clockTime.now() + 1000);
+  await until(() => fired() === 1);
+  const dueNow = clockTime.now();
+  assert.equal(store.clock(every)!.at, nextCron(parseCron('* * * * *'), dueNow)); // the next whole minute
+  const idle = async (s: Scheduler) => until(() => ['idle', 'sleeping VM'].includes(s.progress().find((p) => p.name === 'coder')!.state));
+  await idle(scheduler);
+  // The operator's pause takes precedence (what `npm run cli -- heartbeat <agent> pause|disable` writes): a clock that falls due waits.
+  store.setHeartbeatControl('coder', 'paused', clockTime.now() + 10 * minute);
+  clockTime.set(dueNow + minute);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(fired(), 1);
+  assert.ok(store.clock(every)!.at <= clockTime.now()); // due, and held
+  // Disabled holds it too; enabled lets it go at once.
+  store.setHeartbeatControl('coder', 'disabled', null);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(fired(), 1);
+  store.setHeartbeatControl('coder', 'on', null);
+  await until(() => fired() === 2);
+  // Cancelled, it fires no more.
+  const coder = await client(cfg.port, tokens.of('coder'));
+  await coder.callTool({ name: 'clock', arguments: { action: 'cancel', id: every } });
+  clockTime.set(clockTime.now() + 5 * minute);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(fired(), 2);
 });
 
 test('auth, per-agent tools and message limits', async () => {

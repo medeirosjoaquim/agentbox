@@ -74,6 +74,15 @@ async function steps() {
 }
 
 async function act(prompt: string) {
+  const clock = /^Clock (\d+) fired: (.*)$/m.exec(prompt);
+  if (clock) return void await call('send_message', { to: 'human', body: `clock ${clock[1]} fired: ${clock[2]}` });
+  if (prompt.includes('CLOCKSET')) { // sets a clock with the reason the spec gives after it, and reports what the hub answered
+    const reason = prompt.split('CLOCKSET ')[1]!.split('\n')[0]!;
+    const every = /CLOCKEVERY (\S+ \S+ \S+ \S+ \S+)/.exec(prompt)?.[1];
+    const r = await call('clock', every ? { action: 'every', cron: every, reason } : { action: 'set', in: '2s', reason });
+    await call('send_message', { to: 'human', body: `clock set: ${(r.content as { text: string }[])[0]!.text}` });
+    return void await call('finish_task', { status: 'done', summary: 'clock set' });
+  }
   // Records how many unread messages each mail prompt says are still waiting, for the paging test (#95).
   const more = /\((\d+) more unread messages?: call inbox/.exec(prompt);
   if (more) appendFileSync(join(tmpdir(), `agentbox-pages-${new URL(hub.url).port}`), `${more[1]} `);

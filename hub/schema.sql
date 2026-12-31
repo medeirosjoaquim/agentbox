@@ -241,6 +241,19 @@ CREATE TABLE IF NOT EXISTS turns (
   started_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
+-- Alarms and recurring schedules an agent sets for itself with the `clock` tool. `at` is the next due time in ms;
+-- for `every` it moves to the next match of `cron` before the turn runs, so a crash does not fire it twice.
+CREATE TABLE IF NOT EXISTS clocks (
+  id INTEGER PRIMARY KEY,
+  agent TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('in', 'at', 'every')),
+  at INTEGER NOT NULL, -- ms
+  cron TEXT,
+  reason TEXT NOT NULL,
+  created_at INTEGER NOT NULL -- ms
+);
+CREATE INDEX IF NOT EXISTS clocks_due ON clocks (at);
+
 -- What each task cost, for comparing team setups. One row per agent turn spent on a task.
 CREATE TABLE IF NOT EXISTS task_turns (
   id INTEGER PRIMARY KEY,

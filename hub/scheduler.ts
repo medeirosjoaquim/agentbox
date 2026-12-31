@@ -12,6 +12,7 @@ import type { Repo } from './repo.ts';
 import { advanceRuns } from './runs.ts';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, type Budget, type Delivery, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
+import { nextCron, parseCron } from './cron.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
 type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number;
@@ -25,6 +26,9 @@ const lasted = (ms: number) => (ms >= 90_000 ? `${(ms / 60_000).toFixed(1)}min` 
 const SIGNAL_LAG_MS = 2000;
 
 /** The prompt of a heartbeat turn: the purpose, and that nothing may come of it. */
+/** The input of a turn a clock starts: the reason the agent gave, as its own instruction. */
+const CLOCK_PROMPT = (c: { id: number; reason: string }) => `${RULES}\n\nClock ${c.id} fired: ${c.reason}\nThis is a clock you set for yourself. Do what it asks, then end your turn.`;
+
 const HEARTBEAT_PROMPT = (purpose: string) => `${RULES}\n\nHeartbeat check: ${purpose}\nThis is a scheduled check, not a task. If there is nothing to do, end your turn without sending anything.`;
 
 /** How often findings past the retention window are archived. */
@@ -491,6 +495,13 @@ export class Scheduler {
           continue;
         }
         if (wake === 'checkin') continue; // the orchestrator was waked: its check-in ran
+        // A clock the agent set for itself goes first: it asked for exactly this minute.
+        const clock = this.clockDue(w);
+        if (clock) {
+          try { this.launch(w, clock, this.store.reserveTurn(w.cfg.name), this.now()); }
+          catch (e) { w.runPaused = true; this.tellRunPaused((e as Error).message); }
+          continue;
+        }
         // A heartbeat turn is a turn like any other: it takes from the run's budget, and waits while that is spent.
         if (this.heartbeatDue(w)) {
           try { this.launch(w, { prompt: HEARTBEAT_PROMPT(w.cfg.heartbeat!.purpose) }, this.store.reserveTurn(w.cfg.name), this.now()); }
@@ -542,6 +553,26 @@ export class Scheduler {
         .finally(() => { w.turnId = undefined; w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); w.collecting = undefined;
           try { this.store.endTurn(reserved!.id, Date.now() - spentAt); } catch (e) { this.log(w, `run time not saved: ${(e as Error).message}`); }
         }); // a later turn must not wait on this one's collection
+  }
+
+  /**
+   * The earliest clock of the agent that is due, as the job to run. A one-off clock is spent; a recurring one waits
+   * for its next match, both before the turn, so a crash in the turn does not fire it twice. The operator's heartbeat
+   * settings take precedence: while the agent's heartbeat is paused or disabled, its clocks wait too.
+   */
+  private clockDue(w: Worker): Job | null {
+    const now = this.now();
+    const due = this.store.dueClocks(now).find((c) => c.agent === w.cfg.name);
+    if (!due) return null;
+    const ctl = this.store.heartbeatControl(w.cfg.name);
+    if (ctl?.state === 'disabled' || ctl?.state === 'paused') return null;
+    let next: number | null = null;
+    if (due.kind === 'every') {
+      try { next = nextCron(parseCron(due.cron!), now); } catch { next = null; } // a cron that no longer parses ends the clock
+    }
+    this.store.clockFired(due.id, next);
+    this.store.event('decision', w.cfg.name, `clock ${due.id} fired: ${due.reason}`);
+    return { prompt: CLOCK_PROMPT(due) };
   }
 
   /** A heartbeat turn fell due while the agent was busy: it is rescheduled, never queued. Returns whether it did. */

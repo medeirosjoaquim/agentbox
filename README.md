@@ -438,6 +438,23 @@ If it reaches `maxTurnsPerHour` while something is waiting for it, the hub tells
 Two idle agents that keep replying to each other are stopped after `maxReplyLoop` messages in a row: the next reply is
 refused, `status` shows why on both, and you are told once. Your message to either of them ends the stop.
 
+### Clocks
+
+An agent can set alarms for itself with the `clock` tool, and the hub wakes it with the reason it gave as its next
+input: "wake me in 10 minutes", "retry the flaky pair in 5 minutes", "check the release every hour".
+
+    clock set in 10m "the verify budget may have freed a slot"     once, from now: 30s, 10m, 2h, 1d
+    clock set at 18:00 "check the release"                        once, at a local time today (tomorrow when passed) or a date
+    clock every "0 9 * * 1-5" "weekday standup"                   a five-field cron line, at every match
+    clock list                                                     its clocks, with the next due time
+    clock cancel <id>
+
+A clock is a turn like any other: it waits while the agent is busy, paused or out of hourly budget, and a recurring
+clock's next match is stored before its turn runs, so a crash never fires it twice. Clocks are kept in the hub database
+and survive a restart. `clocks.max` (default 20) bounds the clocks one agent may hold and `clocks.globalMax`
+(default 200) all of them together. The operator's heartbeat settings take precedence: while an agent's heartbeat is
+paused or disabled (`npm run cli -- heartbeat <agent> pause|disable`), its clocks wait too.
+
 ### Heartbeat turns
 
 An agent in `agents` may have `heartbeat: { intervalMinutes, purpose }`: every so often, when it has no task and no
