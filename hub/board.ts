@@ -91,7 +91,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       if (nudged) stalled.push(`#${t.id} "${t.title}" (${t.role}): ${t.owner} has waited ${age(t.waiting_since!, now)} for the human's answer (nudged). Reply: npm run cli -- send ${t.owner} --reply ${t.waiting_for} <text>`);
       else if (slow || (t.status === 'waiting' && t.waiting_since !== null && now - t.waiting_since > opts.stalledMs)) {
         stalled.push(`#${t.id} "${t.title}" (${t.role}): ${t.owner} has held it for ${age(at, now)}${waits}, past the limit of ${age(opts.stalledMs, 0)}. Ask ${t.owner}, or cancel and requeue.`);
-      } else claimed.push(`#${t.id} "${t.title}" (${t.role})${t.coordination ? ` [${describeCoordination(t.coordination)}]` : ''}: ${t.owner}, ${t.status}${since}${waits}`);
+      } else claimed.push(`#${t.id} "${t.title}" (${t.role})${t.coordination ? ` [${describeCoordination(t.coordination)}]` : ''}: ${t.owner}, ${t.status}${since}${waits}${t.needs ? `; needs: ${t.needs}` : ''}`);
       continue;
     }
     if (depsNotDone.length) {
@@ -100,7 +100,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       stalled.push(`#${t.id} "${t.title}" (${t.role}) is pinned to ${t.assignee}, which is gone. Cancel it and queue it for the role.`);
     } else if (roleMissing) {
       stalled.push(`#${t.id} "${t.title}" (${t.role}): no agent has the role. Spawn one.`);
-    } else unowned.push(`#${t.id} "${t.title}" (${t.role})${t.coordination ? ` [${describeCoordination(t.coordination)}]` : ''}${t.assignee ? `, for ${t.assignee}` : ''}: ready to claim`);
+    } else unowned.push(`#${t.id} "${t.title}" (${t.role})${t.coordination ? ` [${describeCoordination(t.coordination)}]` : ''}${t.assignee ? `, for ${t.assignee}` : ''}${t.needs ? `; needs: ${t.needs}` : ''}: ready to claim`);
   }
   const findings = store.activeFindings();
   const notes = store.noteTitles(opts.notes);
@@ -127,9 +127,10 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       section('UNOWNED', unowned),
       section('OFFERS AND HELP', [
         ...store.offers().map((o) => `#${o.task_id}: offer by ${o.agent}${o.capability ? ` (${o.capability})` : ''}${o.note ? `: ${o.note}` : ''}`),
-        ...store.helpRequests().filter((h) => h.taken_by === null).map((h) => `#${h.task_id}: help request ${h.id} by ${h.by}: ${h.what}`),
+        ...store.helpRequests().filter((h) => h.taken_by === null && h.resolved_at === null).map((h) => `#${h.task_id}: help request ${h.id} by ${h.by}: ${h.what}`),
+      ...store.helpRequests().filter((h) => h.taken_by !== null && h.resolved_at === null).map((h) => `#${h.task_id}: help request ${h.id} by ${h.by} taken by ${h.taken_by}`),
       ]),
-      section('ROSTER', store.roster().map((r) => `${r.agent}: ${r.free ? 'free' : 'busy'}, can do ${r.can.join(', ')}${r.note ? `: ${r.note}` : ''}`)),
+      section('ROSTER', store.roster().map((r) => `${r.agent}: ${r.free ? 'free' : 'busy'}, can do ${r.can.join(', ')}${r.helped ? `, helped ${r.helped}` : ''}${r.note ? `: ${r.note}` : ''}`)),
       section('TEAMS', store.teams().filter((t) => t.state !== 'dissolved').map((t) => {
         const members = store.teamMembers(t.id).map((m) => `${m.agent} (${m.role})`).join(', ') || 'none';
         const teamTasks = open.filter((task) => task.owner === t.name);
