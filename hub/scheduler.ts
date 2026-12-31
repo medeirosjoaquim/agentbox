@@ -3,6 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { AcpAgent, type AgentChannel } from './acp.ts';
 import { DurableAgent } from './durable.ts';
 import { canSteer, hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
+import { age, leadStatus, type LeadStatus } from './board.ts';
 import { budgetLimits, type AgentConfig, type HubConfig } from './config.ts';
 import { oneLine, tail } from './format.ts';
 import { checkBlockers } from './blockers.ts';
@@ -424,11 +425,47 @@ export class Scheduler {
   private log(w: Worker, text: string) { console.log(`[${w.cfg.name}] ${oneLine(text)}`); }
 
   /** Plain code decides who runs next. Each worker does at most one turn at a time. Runs move on first, so a task that just ended starts the next step. */
+  /** The lead's line for the board, from the running hub's own view of its idleness. */
+  leadStatus(): LeadStatus | null {
+    const lead = this.workers.find((w) => w.cfg.orchestrator);
+    return lead ? leadStatus(this.store, lead.cfg.name, { stalledMs: this.cfg.lead.stallMinutes * 60_000 }, this.now()) : null;
+  }
+
+  /** True since the escalation of the current stall; reset once the lead had a turn or nothing is unowned. */
+  private leadStallTold = false;
+  /**
+   * Stalled-work escalation (#281): with work unowned and no lead turn for `lead.stallMinutes`, the human is told
+   * once per incident, with the list; with `autoReassign`, idle agents are told to claim the work themselves. What
+   * they claim stays theirs: the lead, when back, finds the owners on the board and merges once.
+   */
+  private checkLeadStall() {
+    const lead = this.workers.find((w) => w.cfg.orchestrator);
+    if (!lead || lead.busy || lead.paused) { this.leadStallTold = false; return; }
+    const l = this.leadStatus()!;
+    if (l.state !== 'dead' || !l.unowned || this.store.hasUnread(lead.cfg.name)) { this.leadStallTold = false; return; }
+    if (this.leadStallTold) return;
+    this.leadStallTold = true;
+    const open = this.store.tasks().filter((t) => t.status !== 'done' && t.status !== 'failed' && !t.owner && !t.waiting_on);
+    const list = open.map((t) => `#${t.id} "${t.title}" (${t.role})`).join(', ');
+    const body = `The lead ${lead.cfg.name} has had no turn for ${age(0, l.idleMs!)} and ${open.length} task${open.length === 1 ? ' is' : 's are'} unowned: ${list}. `
+      + `${l.pending} message${l.pending === 1 ? '' : 's'} wait for the lead. npm run cli -- board shows all.`;
+    this.store.send({ from: 'hub', to: 'human', body, taskId: null });
+    this.store.event('decision', null, `lead ${lead.cfg.name} stalled ${age(0, l.idleMs!)}: told the human about ${open.length} unowned task(s)`);
+    this.log(lead, `stalled ${age(0, l.idleMs!)}: the human was told`);
+    if (!this.cfg.lead.autoReassign) return;
+    for (const w of this.workers) {
+      if (w === lead || w.paused) continue; // mail waits for a busy agent's next turn; a paused one is left alone
+      const mine = open.filter((t) => t.role === w.cfg.role);
+      if (mine.length) this.store.send({ from: 'hub', to: w.cfg.name, body: `The lead is stalled. Claim what is yours directly, from the board: ${mine.map((t) => `#${t.id} "${t.title}"`).join(', ')}.`, taskId: null });
+    }
+  }
+
   private tick() {
     const budget = this.store.currentBudget() ?? this.store.openBudget(budgetLimits(this.cfg));
     // Blockers first: a task that can start again is claimed in this same pass.
     try { checkBlockers(this.cfg, this.store); } catch (e) { console.log(`[hub] blockers not checked: ${(e as Error).message}`); }
     try { advanceRuns(this.cfg, this.store); } catch (e) { console.log(`[hub] runs not advanced: ${(e as Error).message}`); }
+    try { this.checkLeadStall(); } catch (e) { console.log(`[hub] lead stall not checked: ${(e as Error).message}`); }
     for (const w of this.workers) {
       this.checkStall(w);
       // A heartbeat that falls due mid-turn is rescheduled, not queued: one turn at a time.

@@ -147,6 +147,12 @@ const Config = z.object({
   findingsRetentionDays: z.number().int().min(0).default(30),
   /** Current findings at most. Archived ones are not counted: they take no room in a prompt. */
   maxFindings: z.number().int().min(1).default(200),
+  /** The lead (orchestrator) is watched: with work unowned and no lead turn for this long, the human is told once. */
+  lead: z.object({
+    stallMinutes: z.number().int().min(1).default(15),
+    /** On a stall, idle agents are told to claim the unowned work themselves; what they claim stays theirs when the lead is back. */
+    autoReassign: z.boolean().default(false),
+  }).default({ stallMinutes: 15, autoReassign: false }),
   /** Wake the orchestrator if work is open and nothing has happened for this long. */
   checkInMs: z.number().default(20 * 60_000),
   /** Operators may define personality profiles here. Each agent may reference one by id. */

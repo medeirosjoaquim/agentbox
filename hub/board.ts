@@ -11,7 +11,27 @@ export type BoardOptions = {
   notes: number;
   /** Verification runs right now, as only the running hub knows them; omitted when it is not asked. */
   verify?: { running: number; waiting: number; budget: number };
+  /** The lead's line, from `leadStatus`; omitted when there is no lead. */
+  lead?: LeadStatus;
 };
+
+/** The lead (orchestrator), watched: `active` within a minute of its last turn, `idle` after that, `dead` past the stall limit. */
+export type LeadStatus = { name: string; state: 'active' | 'idle' | 'dead'; idleMs: number | null; lastTurn: number | null; unowned: number; pending: number };
+/** `stalledMs` is `lead.stallMinutes`. Idleness counts from the lead's last turn, in the database, so the hub and the CLI agree. */
+export function leadStatus(store: Store, name: string, opts: { stalledMs: number }, now = Date.now()): LeadStatus {
+  const lastTurn = store.lastTurnStart(name);
+  const since = lastTurn;
+  const idleMs = since === null ? null : Math.max(0, now - since);
+  const state = idleMs === null ? 'active' : idleMs > opts.stalledMs ? 'dead' : idleMs > 60_000 ? 'idle' : 'active';
+  const open = store.tasks().filter((t) => t.status !== 'done' && t.status !== 'failed');
+  return { name, state, idleMs, lastTurn, unowned: open.filter((t) => !t.owner && !t.waiting_on).length, pending: store.unreadCount(name) };
+}
+/** `lead: active`, `lead: idle 12m`, or `lead: dead 40m without a turn`, with what waits for it. */
+export function leadLine(l: LeadStatus) {
+  const for_ = age(0, l.idleMs!); // `age` takes a timestamp, so from time 0
+  const head = l.state === 'dead' ? `dead, ${for_} without a turn` : l.state === 'idle' ? `idle ${for_}` : 'active';
+  return `LEAD ${l.name}: ${head}; ${l.unowned} unowned task${l.unowned === 1 ? '' : 's'}, ${l.pending} message${l.pending === 1 ? '' : 's'} to act on.`;
+}
 
 export type BoardSection = { title: string; lines: string[] };
 export type Board = { header: string[]; sections: BoardSection[]; counts: { open: number; unowned: number; claimed: number; stalled: number; findings: number; notes: number; decisions: number } };
@@ -78,6 +98,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
     header: [
       `BOARD: ${open.length} open task${open.length === 1 ? '' : 's'}: ${unowned.length} unowned, ${claimed.length} claimed, ${stalled.length} stalled; `
         + `${findings.length} active finding${findings.length === 1 ? '' : 's'}, ${notes.length} newest notes, ${decisions.length} decision${decisions.length === 1 ? '' : 's'}.`,
+      ...(opts.lead ? [leadLine(opts.lead)] : []),
       ...(workers.some((w) => w.state === 'unknown') ? ['Agent states are not known here (the hub is not asked); only a role nobody has counts as missing.'] : []),
       opts.verify ? `VERIFY RUNS: ${opts.verify.running} running, ${opts.verify.waiting} waiting (budget ${opts.verify.budget}).`
         : 'VERIFY RUNS: known to the running hub only (npm run cli -- status).',
@@ -99,7 +120,8 @@ export function boardText(b: Board): string {
 }
 
 /** One call for callers that have only the store and a config: workers come from the config with unknown state. */
-export function boardFrom(store: Store, cfg: { agents: { name: string; role: string }[]; harnesses: Record<string, unknown>; turnTimeoutMs: number }, opts?: Partial<BoardOptions>) {
+export function boardFrom(store: Store, cfg: { agents: { name: string; role: string; orchestrator?: boolean }[]; harnesses: Record<string, unknown>; turnTimeoutMs: number; lead?: { stallMinutes: number } }, opts?: Partial<BoardOptions>) {
   const workers: WorkerState[] = cfg.agents.map((a) => ({ name: a.name, role: a.role, state: 'unknown' as const }));
-  return board(store, workers, Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, ...opts });
+  const lead = cfg.agents.find((a) => a.orchestrator);
+  return board(store, workers, Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, ...(lead ? { lead: leadStatus(store, lead.name, { stalledMs: (cfg.lead?.stallMinutes ?? 15) * 60_000 }) } : {}), ...opts });
 }

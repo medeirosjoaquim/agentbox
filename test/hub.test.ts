@@ -27,7 +27,7 @@ import type { AgentConfig } from '../hub/config.ts';
 import { deliverEvents } from '../hub/notify.ts';
 import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
-import { board, boardText } from '../hub/board.ts';
+import { board, boardText, leadLine } from '../hub/board.ts';
 import { exportRun, scrub } from '../hub/export.ts';
 import { operator } from '../hub/operator.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
@@ -6214,6 +6214,115 @@ test('board: every open task is listed once under UNOWNED, CLAIMED or STALLED, t
   assert.match(cli.stdout, /no agent has the role\. Spawn one\./);
 });
 
+
+// --- Lead liveness and stalled-work escalation (#281): the lead is watched, and unowned work outlives a dead lead ---
+
+const escalation = (store: Store) => store.recentMessages(500).filter((m) => m.recipient === 'human' && /^The lead orchestrator-fake has had no turn for/.test(m.body));
+
+test('lead liveness: the board says active, idle or dead; a dead lead with unowned work escalates once with the list, a claim made meanwhile stays, and the lead recovers', async () => {
+  let offset = 0; // the hub's clock runs ahead of the machine's
+  const { cfg, store, tokens, scheduler } = await hub({ ...led, lead: { stallMinutes: 15 }, checkInMs: 3_600_000, tickMs: 20, agents: [agent('coder', { routing: 'claim' }), agent('reviewer', { routing: 'claim' })] }, () => Date.now() + offset);
+  const lead = () => scheduler.leadStatus()!;
+  const leadTurns = () => store.turnsLastHour('orchestrator-fake');
+  const settled = () => !scheduler.progress().some((p) => p.name === 'orchestrator-fake' && /working|active/.test(p.state));
+  /** Waits for the lead's next turn to end. */
+  const leadTurn = async () => { const before = leadTurns(); store.send({ from: 'human', to: 'orchestrator-fake', body: 'TEXT-GOAL', taskId: null }); await until(() => leadTurns() > before && settled()); };
+  await scheduler.pause('coder', true); await scheduler.pause('reviewer', true); // nobody claims: the work stays unowned
+  const work = ['api', 'ui', 'docs'].map((t) => store.createTask({ title: t, spec: 'LEAD-ok', role: 'coder', createdBy: 'human' }));
+  await leadTurn(); // a turn, so its idleness has a start
+  offset = 2 * 60_000;
+  assert.equal(lead().state, 'idle');
+  assert.match(leadLine(lead()), /^LEAD orchestrator-fake: idle 2m; 3 unowned tasks, 0 messages to act on\.$/);
+  offset = 14 * 60_000;
+  assert.equal(lead().state, 'idle'); // not yet
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(escalation(store).length, 0);
+  // The board, the agent tool and the CLI carry the lead's line.
+  offset = 16 * 60_000; // dead
+  await until(() => escalation(store).length === 1);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(escalation(store).length, 1); // one escalation for the incident, not one per task
+  const told = escalation(store)[0]!.body;
+  assert.match(told, /^The lead orchestrator-fake has had no turn for 16m and 3 tasks are unowned: #\d+ "api" \(coder\), #\d+ "ui" \(coder\), #\d+ "docs" \(coder\)\. 0 messages wait for the lead\. npm run cli -- board shows all\.$/);
+  assert.ok(work.every((id) => told.includes(`#${id} "`)));
+  assert.match(store.decisions().map((d) => d.text).find((t) => t.startsWith('lead orchestrator-fake stalled'))!, /^lead orchestrator-fake stalled 16m: told the human about 3 unowned task\(s\)$/);
+  assert.equal(lead().state, 'dead');
+  assert.match(leadLine(lead()), /^LEAD orchestrator-fake: dead, 16m without a turn; 3 unowned tasks, 0 messages to act on\.$/);
+  // The human's client and the agent tool show the same line at the top of the board.
+  const text = boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(led.harnesses), { stalledMs: 20 * 60_000, notes: 20, lead: lead() }));
+  assert.match(text.split('\n')[1]!, /^LEAD orchestrator-fake: dead, 16m without a turn/);
+  const coder = await client((cfg as { port: number }).port, tokens.of('coder'));
+  assert.match(((await coder.callTool({ name: 'board', arguments: {} })).content as { text: string }[])[0]!.text, /^BOARD:[^\n]*\nLEAD orchestrator-fake: dead, 16m without a turn; 3 unowned tasks/);
+  await coder.close();
+  const file = join(mkdtempSync(join(tmpdir(), 'lead-')), 'hub.config.json');
+  writeFileSync(file, JSON.stringify({ ...led, lead: { stallMinutes: 15 }, port: port + 710, db: cfg.db, agents: [] }));
+  const cli = cliRun(file, 'board');
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.match(cli.stdout, /^BOARD:[^\n]*\nLEAD orchestrator-fake: (active|idle|dead)[^\n]*; 3 unowned tasks, 0 messages to act on\./); // from the database alone
+  // A claim made during the stall is the claimant's: the lead's return changes no owner and merges nothing twice.
+  const mine = store.claim('coder', 'coder')!.id;
+  assert.equal(store.task(mine)!.owner, 'coder');
+  assert.equal(lead().unowned, 2);
+  // The lead is back: a mail turn makes it active, and the escalation is not repeated for this incident.
+  offset = 0;
+  await leadTurn();
+  assert.equal(lead().state, 'active');
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(escalation(store).length, 1);
+  assert.equal(store.task(mine)!.owner, 'coder'); // still the claimant's
+  // It stalls again with the two others still unowned: a new incident, told once more, without the claimed one.
+  offset = 16 * 60_000;
+  await until(() => escalation(store).length === 2);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(escalation(store).length, 2);
+  assert.match(escalation(store)[1]!.body, /2 tasks are unowned: #\d+ "(docs|ui|api)" \(coder\), #\d+ "(docs|ui|api)" \(coder\)\./);
+  assert.ok(!escalation(store)[1]!.body.includes(`#${mine} "`));
+  assert.equal(store.task(mine)!.owner, 'coder');
+  // Nothing unowned any more: no escalation while the lead is dead with nothing to do.
+  for (const id of work.filter((id) => id !== mine)) store.finish(id, 'done', 'ok', null, 'done');
+  offset = 0;
+  await leadTurn();
+  offset = 30 * 60_000;
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(escalation(store).length, 2);
+});
+
+test('with autoReassign, a dead lead makes the agents claim the stalled work themselves, and the lead finds the owners when back', async () => {
+  let offset = 0;
+  const { store, scheduler } = await hub({ ...led, lead: { stallMinutes: 15, autoReassign: true }, checkInMs: 3_600_000, tickMs: 20, agents: [agent('coder', { routing: 'claim' })] }, () => Date.now() + offset);
+  const settled = () => !scheduler.progress().some((p) => p.name === 'orchestrator-fake' && /working|active/.test(p.state));
+  const leadTurns = () => store.turnsLastHour('orchestrator-fake');
+  const leadTurn = async () => { const before = leadTurns(); store.send({ from: 'human', to: 'orchestrator-fake', body: 'TEXT-GOAL', taskId: null }); await until(() => leadTurns() > before && settled()); };
+  const told = () => store.recentMessages(200).filter((m) => m.recipient === 'coder' && m.body.startsWith('The lead is stalled.'));
+  // The only coder is busy with a hung turn, so two tasks of its role stay unowned while the lead goes dead.
+  const hung = store.createTask({ title: 'hang', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(hung)!.status === 'running');
+  const two = [1, 2].map((i) => store.createTask({ title: `t${i}`, spec: 'LEAD-ok', role: 'coder', createdBy: 'human' }));
+  const ghost = store.createTask({ title: 'no role', spec: 'x', role: 'nobody', createdBy: 'human' }); // nobody has the role: it stays unowned
+  await leadTurn();
+  offset = 16 * 60_000;
+  await until(() => escalation(store).length === 1); // the human is told, with the list
+  assert.match(escalation(store)[0]!.body, /3 tasks are unowned: #\d+ "t1" \(coder\), #\d+ "t2" \(coder\), #\d+ "no role" \(nobody\)\./);
+  // The busy coder is told too: it reads that at its next turn. A paused agent would not be written to.
+  assert.match(told()[0]!.body, /^The lead is stalled\. Claim what is yours directly, from the board: #\d+ "t1", #\d+ "t2"\.$/);
+  assert.equal(told().length, 1);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(escalation(store).length, 1);
+  await scheduler.cancel(hung, 'enough');
+  await until(() => two.every((id) => ['done', 'running'].includes(store.task(id)!.status)));
+  await until(settled);
+  assert.ok(two.every((id) => store.task(id)!.owner === 'coder'), two.map((id) => store.task(id)!.owner).join(',')); // each ran under its own claim
+  assert.equal(store.task(ghost)!.owner, null);
+  // The lead is back: it finds the owners on the board; nothing is run again and nothing new is told while it is active.
+  const escalations = escalation(store).length, toldCount = told().length;
+  offset = 0;
+  await leadTurn();
+  assert.equal(scheduler.leadStatus()!.state, 'active');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(escalation(store).length, escalations);
+  assert.equal(told().length, toldCount);
+  assert.ok(two.every((id) => store.task(id)!.attempts === 0), two.map((id) => store.task(id)!.attempts).join(',')); // once each
+});
 
 // --- Verify budget (#280): test runs are a resource of the fleet, run by the hub inside the agent's VM under a budget ---
 
