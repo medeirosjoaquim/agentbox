@@ -71,7 +71,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
 
   mcp.registerTool('board', { description: 'One read of where everything is: open tasks as UNOWNED (claim one), CLAIMED (by whom, for how long) and STALLED (why), then active findings, '
     + 'the newest note titles and the decisions so far. Newest first in each section. The counts in the first line match the sections.' }, async () =>
-    ok(boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, ...(verify ? { verify: verify.counts() } : {}) }))));
+    ok(boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, ...(verify ? { verify: verify.counts() } : {}), ...(() => { const lead = scheduler.leadStatus(); return lead ? { lead } : {}; })() }))));
   if (verify) mcp.registerTool('verify', {
     description: 'Run a verification command (tests, a linter, a build) in your own work directory, under the fleet\'s verify budget: '
       + 'the hub runs so many at once on the host and holds the rest in a queue. Every request ends: with the exit code and output, '
