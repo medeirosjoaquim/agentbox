@@ -1,6 +1,7 @@
 # You and the hub: the CLI, your own MCP client, the apps
 
-The same operator route as text and as tools. `npm run cli -- help` and the README list the same commands.
+The same operator route as text and as tools. `npm run cli -- help` lists the commands; the
+[reference](tools.md) has every command and every tool with its flags.
 
 ## Run the team yourself
 
@@ -17,6 +18,12 @@ them, guide it, cancel what went wrong, and retire what is done:
     npm run cli -- cancel 7 "going the wrong way"
     npm run cli -- drain coder-1
     npm run cli -- remove coder-1
+    npm run cli -- claim coder-2 --lane 1     # claim a task for it, as its task_claim does
+    npm run cli -- pr 7 --print              # push the branch and print the gh command, without opening the PR
+
+With no command, `agentbox` prints your page: what waits on you, what is stuck or over quota, what is in
+flight, each row with the command that acts on it. Teams have their own commands, `team charter|members|propose|vote|decisions`
+and `veto`: see the reference.
 
 These commands go to the running hub, which alone creates VMs, hands out tokens and starts turns. The hub
 accepts them only with a key it writes next to its database, readable by your user alone: no agent in a VM has it,
@@ -52,15 +59,15 @@ For Kimi that is `~/.kimi-code/mcp.json`.
 
 | Tool | What it does |
 |---|---|
-| `ask` | Send the orchestrator a goal, question or answer |
-| `inbox` | Read its replies, PR links and failures; can wait up to 50 seconds |
+| `ask` | Send the orchestrator a goal, question or answer; `reply_to` answers one of its messages |
+| `inbox` | Read its replies, PR links and failures; `wait_seconds` waits up to 50 s |
 | `status` | Is the hub running, which agents exist, how tasks are going |
 | `get_task` | One task in full, with its result |
 | `add_task` | Queue a task directly, without the orchestrator; `agent` pins it to one agent |
 | `retry_task` | Queue a failed task again |
 | `open_pr` | Push a finished task and open a PR with your GitHub login |
 | `spawn_agent` | Create an agent from a configured harness; with `wait`, once it is ready |
-| `agents` | Every agent and what it is doing: waiting for its VM, idle, working, paused |
+| `agents` | Every agent and what it is doing: waiting for its VM, idle, active, paused |
 | `send_message` | Guide one agent directly, without the orchestrator |
 | `cancel_task` | Stop an open task; what its agent committed is kept |
 | `claim` | Claim a task for an agent, as its own `task_claim` does: the oldest open task of its role with all dependencies done and no claim. Optional `label` and `lane` |
@@ -68,6 +75,16 @@ For Kimi that is `~/.kimi-code/mcp.json`.
 | `resume_agent` | Resume it; the mail that waited is delivered once |
 | `drain_agent` | Let an agent finish its turn, then pause it |
 | `remove_agent` | Delete a spawned agent and its VM, once it is idle |
+| `heartbeat` | `disable`, `enable`, `wake`, or `pause` for `minutes`: the agent's scheduled heartbeat turns |
+| `finding_promote` | Promote an observation into a finding, as the human: `topic`, `body`, and the task or message it is about |
+| `runs`, `get_run`, `decide_run`, `retry_run`, `cancel_run`, `export_run` | The goal runs: list, read one, answer a step, queue a failed step again, stop one, export one redacted |
+| `board` | The same one read as the CLI: unowned, claimed and stalled tasks, findings, notes, decisions, roster, help |
+| `activity` | What happened, newest first; filter by `agent` or `lane` |
+| `inspect`, `replay` | The event log after a sequence number; the board as it was at one |
+| `page` | Your page, as text: what waits on you, what is stuck, what is in flight, with the command for each |
+
+Every tool with its arguments is in the [reference](tools.md). The client can also read the roster, the open help
+requests, a task, a run, the notes and the findings as resources.
 
 Good to know:
 

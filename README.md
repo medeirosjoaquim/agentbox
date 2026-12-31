@@ -71,7 +71,9 @@ KVM for the VMs) to two agents working on one task. In short:
 
 ## The ten commands you use
 
-`agentbox help` (or `agentbox help`) lists all commands with their options; your MCP client has the same ones as tools.
+`agentbox help` lists all commands with their options; your MCP client has the same ones as tools. Every command and
+every tool, with its flags, is in the [reference](docs/tools.md). `agentbox` alone prints your page: what waits on
+you, what is stuck, what is in flight, each with the command that acts on it.
 
 | command | what |
 |---|---|
@@ -131,6 +133,7 @@ of the reference says its scope in the sentence where it makes a claim. The summ
 | [Profiles](docs/profiles.md) | a mission and a way of working per agent |
 | [Limits and goal runs](docs/runs.md) | run limits, budgets, multi-step runs, one-call live runs |
 | [You and the hub](docs/operator.md) | the CLI, your own MCP client, the board and activity apps |
+| [Reference: commands and tools](docs/tools.md) | every CLI command and MCP tool with its flags, checked against the code |
 | [Budget and metering](docs/metering.md) | the verify budget, cost per task and per agent |
 | [Git](docs/git.md) | how commits travel, pull requests |
 | [Event sources](docs/event-sources.md) | GitHub releases and checks as events, rules |
