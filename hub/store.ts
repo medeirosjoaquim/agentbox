@@ -213,6 +213,21 @@ export class Store {
     }
   }
 
+  // --- idempotency (#512) ---
+  /** Check if a msgId has been used before. Returns the stored result if found, null otherwise. */
+  checkIdempotency(op: string, caller: string, msgId: string): string | null {
+    const row = this.get<{ result: string }>(
+      'SELECT result FROM idempotency_keys WHERE op = ? AND caller = ? AND msg_id = ?',
+      op, caller, msgId);
+    return row?.result ?? null;
+  }
+  /** Store the result for a msgId so replays return it. */
+  storeIdempotency(op: string, caller: string, msgId: string, result: unknown): void {
+    this.run(
+      'INSERT OR REPLACE INTO idempotency_keys (op, caller, msg_id, result) VALUES (?, ?, ?, ?)',
+      op, caller, msgId, JSON.stringify(result));
+  }
+
   // --- timeline ---
   /** A new run of the hub process. Every timeline event until `endHubRun` belongs to it. */
   startHubRun(): string {
@@ -662,8 +677,14 @@ export class Store {
     const row = this.get<Omit<Task, 'coordination'> & { coordination: string | null }>("SELECT * FROM tasks WHERE owner = ? AND status IN ('running', 'waiting')", agent);
     return row && this.withCoordination(row);
   }
-  /** Atomically give the oldest unblocked task for this role to the agent. `byLead`: the human or the lead may give a task back to the agent whose claim was taken over. */
-  claim(agent: string, role: string, filter: { label?: string; lane?: number; fullLanes?: number[]; byLead?: boolean } = {}) {
+  /** Atomically give the oldest unblocked task for this role to the agent. `byLead`: the human or the lead may give a task back to the agent whose claim was taken over.
+   * With `msgId` (#512): replaying the same msgId returns the original task without claiming a second one. */
+  claim(agent: string, role: string, filter: { label?: string; lane?: number; fullLanes?: number[]; byLead?: boolean; msgId?: string } = {}) {
+    // Idempotency check (#512)
+    if (filter.msgId) {
+      const cached = this.checkIdempotency('claim', agent, filter.msgId);
+      if (cached !== null) return JSON.parse(cached) as Task;
+    }
     // One statement, so two agents claiming at once get different tasks: the second finds the first's task taken.
     const task = this.get<Task>(`
       UPDATE tasks SET status = 'running', owner = ?, claimed_by = ?, claimed_at = ? WHERE id = (
@@ -676,7 +697,10 @@ export class Store {
         ORDER BY t.id LIMIT 1)
       RETURNING *`, agent, agent, Date.now(), role, agent, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? []), filter.byLead ? 1 : 0, agent);
     if (task) this.event(task.claimed_by === agent ? 'claim' : 'dispatch', agent, `task ${task.id} (${role})${task.claimed_by === agent ? ' claimed' : ' resumed'}`, task.id);
-    return task && this.withCoordination(task as unknown as Omit<Task, 'coordination'> & { coordination: string | null });
+    const result = task && this.withCoordination(task as unknown as Omit<Task, 'coordination'> & { coordination: string | null });
+    // Store the result for idempotency (#512)
+    if (filter.msgId && result) this.storeIdempotency('claim', agent, filter.msgId, result);
+    return result;
   }
   /** Tasks an agent with `role` could claim now, newest last: open, dependencies done, nobody's claim. */
   claimableCount(role: string, filter: { label?: string; lane?: number; fullLanes?: number[]; agent?: string } = {}) {
@@ -1279,13 +1303,22 @@ export class Store {
 
   // --- messages ---
   /** Returns the new message's id. `urgent` asks for delivery during the recipient's turn, where its harness allows that.
-   * A message from the human to an agent ends a reply loop that was stopped between them. */
-  send(m: { from: string; to: string; body: string; taskId: number | null; replyTo?: number | null; urgent?: boolean }): number {
+   * A message from the human to an agent ends a reply loop that was stopped between them.
+   * With `msgId` (#512): replaying the same msgId returns the original message id without sending a second message. */
+  send(m: { from: string; to: string; body: string; taskId: number | null; replyTo?: number | null; urgent?: boolean; msgId?: string }): number {
+    // Idempotency check (#512)
+    if (m.msgId) {
+      const cached = this.checkIdempotency('send', m.from, m.msgId);
+      if (cached !== null) return JSON.parse(cached) as number;
+    }
     // Who wrote to whom is the timeline's business; what was written is not.
     this.event('delivery', m.from, `to ${m.to}${m.urgent ? ' (urgent)' : ''}${m.taskId ? ` about task ${m.taskId}` : ''}${m.replyTo ? ` (reply ${m.replyTo})` : ''}`, m.taskId);
     if (m.from === 'human') this.run('DELETE FROM reply_stops WHERE a = ? OR b = ?', m.to, m.to);
-    return Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to, urgent, sent_ms) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    const msgId = Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to, urgent, sent_ms) VALUES (?, ?, ?, ?, ?, ?, ?)',
       m.from, m.to, m.taskId, m.body, m.replyTo ?? null, m.urgent ? 1 : 0, m.urgent ? Date.now() : null).lastInsertRowid);
+    // Store the result for idempotency (#512)
+    if (m.msgId) this.storeIdempotency('send', m.from, m.msgId, msgId);
+    return msgId;
   }
   /** An urgent message reached the agent, steered into its turn or read between turns. */
   delivered(id: number) { this.run('UPDATE messages SET delivered_ms = ? WHERE id = ?', Date.now(), id); }
