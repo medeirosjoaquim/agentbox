@@ -1208,7 +1208,7 @@ test('last activity: a turn that hangs goes stale while it keeps running, and ea
   // The activity record is written at a bounded rate: wait until the row carries this activity, not for a duration.
   await until(() => (store.activity().find((x) => x.name === 'coder')?.last_activity_at ?? 0) >= coder().last_activity_at!);
   const at = coder().last_activity_at!;
-  assert.equal(coder().last_progress, 'acp: working on it');
+  assert.equal(coder().last_progress, 'tool: task_claim');
   await advance(c, 1600); // the hub's clock, not real time: quiet for longer than stallMs
   assert.equal(coder().state, 'active'); // the turn runs on (#66: a prompt in flight is active, suspect once quiet for stallMs), and the hub's own timers do not count as life
   assert.ok(coder().quiet_ms! > 0); // quietly running, its last sign of life unchanged
