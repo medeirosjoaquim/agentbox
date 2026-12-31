@@ -14,6 +14,7 @@ import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
 import { exportRun } from './export.ts';
 import { appHtml, appMeta, appUri, viewOf } from './app.ts';
+import { pageText, type Page } from './page.ts';
 import { activity, activityText, ACTIVITY_LIMIT } from './activity.ts';
 import { boardFrom, boardText } from './board.ts';
 import { inspect, inspectText } from './inspect.ts';
@@ -200,7 +201,7 @@ mcp.registerTool('runs', { description: 'Every run of a goal: its current step, 
 
 // The board and the activity feed are MCP Apps too: a client that supports them shows the page from the `ui` resource
 // beside the chat, and the page calls the same tool for its data. The text stays for every other client.
-const app = (view: 'board' | 'activity') => ({ _meta: appMeta(view) });
+const app = (view: 'board' | 'activity' | 'page') => ({ _meta: appMeta(view) });
 mcp.registerTool('board', {
   description: 'One read of where everything is, from the database: open tasks as UNOWNED, CLAIMED and STALLED (with the reason), then active findings, the newest note titles and the decisions. '
     + 'The hub is not asked for agent states, so only a role nobody has counts as missing.',
@@ -257,6 +258,13 @@ mcp.registerTool('cancel_run', { description: 'Stop a run for good: its open tas
   ({ id }) => attempt(async () => { await cancelRun(store, config(), id); return runView(store, store.getRun(id)!); }));
 
 // Run the team yourself: spawn, look, steer, pause, retire. Each tool says when the hub is down.
+mcp.registerTool('page', {
+  description: 'The page for the human: waiting on you (reply from here), stuck or over quota (resume, pause, cancel), in flight (open tasks, the last results with their PR links, spend per agent against the run budget). '
+    + 'Each row names the action as a tool call and as a terminal command. Shows nothing status and board do not.',
+  inputSchema: {}, ...app('page'),
+}, () => appAttempt(() => operator(config(), 'page', {}), (p) => pageText(p as Page)));
+mcp.registerResource('page', appUri('page'), { title: "agentbox: the human's page", mimeType: 'text/html' },
+  (uri) => ({ contents: [{ uri: uri.href, mimeType: 'text/html', text: appHtml('page') }] }));
 operatorTools(mcp, config);
 
 // Resources: read-only views of the store, built on read, never cached. Only public board state.

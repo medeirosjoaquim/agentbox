@@ -584,6 +584,32 @@ export class Scheduler {
     }
   }
 
+  /** Tasks whose human wait was already put before the human; a wait that ends leaves the set. */
+  private nudged = new Set<number>();
+  /**
+   * #398: a task waiting for the human for `humanNudgeMs` is put before the human once more, in the inbox with its
+   * age and the reply command; on the board it counts as nudged from then on. Past an hour it is one human
+   * intervention in the run's metrics, once.
+   */
+  private nudgeHumanWaits() {
+    const now = this.now();
+    const waiting = this.store.tasks().filter((t) => t.status === 'waiting' && t.waiting_on === 'human' && t.waiting_since !== null);
+    const live = new Set(waiting.map((t) => t.id));
+    for (const id of this.nudged) if (!live.has(id)) this.nudged.delete(id);
+    for (const t of waiting) {
+      if (now - t.waiting_since! < this.cfg.humanNudgeMs) continue;
+      if (!this.nudged.has(t.id)) {
+        this.nudged.add(t.id);
+        notify(this.cfg, this.store, `Task ${t.id} "${t.title}": ${t.owner} has waited ${age(t.waiting_since!, now)} for your answer${t.waiting_for !== null ? ` to message ${t.waiting_for}` : ''}. Reply: npm run cli -- send ${t.owner} --reply ${t.waiting_for} <text>`, t.id, { alsoHuman: true });
+      }
+      if (now - t.waiting_since! >= 60 * 60_000 && !this.interventions.has(t.id)) {
+        this.interventions.add(t.id);
+        this.store.event('decision', t.owner, `human intervention: task ${t.id} waited ${age(t.waiting_since!, now)} for the human`, t.id);
+      }
+    }
+  }
+  private interventions = new Set<number>();
+
   /**
    * Takeover (#317): a claim older than `turnTimeoutMs` whose agent disappeared (gone from the config, or here with no
    * live session and no turn on the task) goes back to the board, and the human is told. The next owner is told
@@ -651,6 +677,7 @@ export class Scheduler {
     try { advanceRuns(this.cfg, this.store); } catch (e) { console.log(`[hub] runs not advanced: ${(e as Error).message}`); }
     try { this.checkLeadStall(); } catch (e) { console.log(`[hub] lead stall not checked: ${(e as Error).message}`); }
     try { this.checkRunEnd(); } catch (e) { console.log(`[hub] run end not checked: ${(e as Error).message}`); }
+    try { this.nudgeHumanWaits(); } catch (e) { console.log(`[hub] human waits not nudged: ${(e as Error).message}`); }
     try { this.takeoverStale(); } catch (e) { console.log(`[hub] stale claims not checked: ${(e as Error).message}`); }
     // Event sources: one poll per monitor per interval, by the hub. Slow reads never hold the tick.
     void pollSources(this.cfg, this.store).catch((e) => console.log(`[hub] sources not polled: ${(e as Error).message}`));

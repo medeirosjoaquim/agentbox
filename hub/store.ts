@@ -745,6 +745,8 @@ export class Store {
   setPrUrl(id: number, url: string) { this.run('UPDATE pr_attempts SET url = ? WHERE task_id = ?', url, id); }
   prAttempt(id: number) { return this.get<{ branch: string }>('SELECT branch FROM pr_attempts WHERE task_id = ?', id)?.branch ?? null; }
   /** The PR attempt of a task: the branch pushed and, once opened, the pull request's url. */
+  /** The newest task outcomes, with when they finished: the last results of a run. */
+  lastOutcomes(limit = 3) { return this.all<{ task_id: number; finished_at: number; outcome: string | null }>('SELECT task_id, finished_at, outcome FROM outcomes ORDER BY finished_at DESC LIMIT ?', limit); }
   prOf(id: number) { return this.get<{ branch: string; url: string | null }>('SELECT branch, url FROM pr_attempts WHERE task_id = ?', id) ?? null; }
   /** Turns already spent stay counted; only the outcome is cleared. */
   retry(id: number) {

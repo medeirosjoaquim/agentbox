@@ -15,6 +15,7 @@ import { buildImage } from './image.ts';
 import { buildReport, reportHtml, reportMarkdown } from './report.ts';
 import { boardFrom, boardText } from './board.ts';
 import { NOT_RUNNING, operator, type OperatorCommand } from './operator.ts';
+import { pageText, type Page } from './page.ts';
 import { inspect, inspectText } from './inspect.ts';
 import { replayRun, replayText } from './replay.ts';
 import { tellLead } from './notify.ts';
@@ -168,6 +169,19 @@ const through = async (cmd: OperatorCommand, args: unknown) => {
   catch (e) { die((e as Error).message); }
 };
 const stateOf = (s: { name: string; state: string }) => `${s.name}: ${s.state}`;
+
+// No command: the human's page, the three sections with their actions (#398). The running hub knows the agents'
+// states; without it the board says what the database alone knows, and that the hub is down.
+if (cmd === undefined) {
+  try {
+    console.log(printable(pageText((await operator(cfg, 'page', {})) as unknown as Page)));
+  } catch (e) {
+    if (!(e as Error).message.startsWith(NOT_RUNNING)) die((e as Error).message);
+    console.log(printable(`The hub is not running: start it with npm start. ${boardText(boardFrom(store, cfg))}`));
+  }
+  store.close();
+  process.exit(0);
+}
 
 switch (cmd) {
   case 'chat': {
