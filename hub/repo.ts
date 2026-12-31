@@ -322,6 +322,25 @@ export class Repo {
   }
 
   /**
+   * A one-line summary of what a task changed, read from the mirror (#481): files, insertions and deletions of
+   * `refs/heads/task/<id>` against `refs/base/<id>`, the commit the task started from. Null when either ref is
+   * missing or the comparison fails, so the caller shows no summary rather than a wrong one.
+   */
+  async diffSummary(taskId: number): Promise<string | null> {
+    try {
+      const stat = await this.git('diff', '--shortstat', '--no-renames', `refs/base/${taskId}...refs/heads/${branch(taskId)}`);
+      const files = /^(\d+) file/.exec(stat)?.[1];
+      if (files === undefined) return null;
+      const added = /^(\d+) insertion/.exec(stat)?.[1];
+      const deleted = /^(\d+) deletion/.exec(stat)?.[1];
+      const n = files === '1' ? '1 file' : `${files} files`;
+      return [n, ...(added ? [`+${added}`] : []), ...(deleted ? [`-${deleted}`] : [])].join(' ');
+    } catch {
+      return null; // no branch or no base in the mirror: no summary, never a wrong one
+    }
+  }
+
+  /**
    * `head` if the task made it, otherwise null. New means it has commits that no mirror branch or task start has,
    * which keeps amended and rebased work and ignores an agent that only checked out older or others' commits.
    * Commits removed on purpose are new too, as long as the task's own branch was moved back to them.

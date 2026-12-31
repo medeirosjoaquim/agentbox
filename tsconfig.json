@@ -8,8 +8,23 @@
     "allowImportingTsExtensions": true,
     "erasableSyntaxOnly": true,
     "skipLibCheck": true,
-    "types": ["node"]
+    "types": [
+      "node"
+    ]
   },
-  "include": ["hub", "scripts", "test", "eval", "coordination"],
-  "types": ["node", "@cloudflare/workers-types"]
+  "include": [
+    "hub",
+    "scripts",
+    "test",
+    "eval",
+    "coordination"
+  ],
+  "types": [
+    "node",
+    "@cloudflare/workers-types"
+  ],
+  "exclude": [
+    "coordination",
+    "node_modules"
+  ]
 }

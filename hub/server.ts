@@ -29,6 +29,16 @@ const ok = (data: unknown) => ({
 });
 const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
 
+/** #481: the one-line diff summaries of the last finished tasks, read from the mirror when there is one. */
+const diffsOf = async (store: Store, repo: Repo) => {
+  const m = new Map<number, string>();
+  for (const o of store.lastOutcomes(3)) {
+    const s = await repo.diffSummary(o.task_id);
+    if (s) m.set(o.task_id, s);
+  }
+  return m;
+};
+
 export type HubDeps = { cfg: HubConfig; store: Store; tokens: Tokens; scheduler: Scheduler; fleet: Fleet; repo?: Repo; bots: Bots; verify?: Verify };
 
 /**
@@ -104,7 +114,8 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     // pull (#319): the board is where such an agent gets its mail, read at once as the human's is.
     const own = scheduler.deliveryOf(me.name) === 'pull' ? store.takeUnread(me.name, null) : [];
     const communication = { agents: cfg.agents.map((a) => ({ name: a.name, mode: modeName(store.currentTask(a.name), a.profile ? cfg.profiles[a.profile]?.delivery : undefined) })), runs: store.openRuns().map((r) => ({ id: r.id, goal: r.goal, topology: r.topology })) };
-    const text = boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, humanNudgeMs: cfg.humanNudgeMs, ...(verify ? { verify: verify.counts() } : {}), ...(() => { const lead = scheduler.leadStatus(); return lead ? { lead } : {}; })(), communication }));
+    const diffs = repo ? await diffsOf(store, repo) : undefined;
+    const text = boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, humanNudgeMs: cfg.humanNudgeMs, ...(verify ? { verify: verify.counts() } : {}), ...(() => { const lead = scheduler.leadStatus(); return lead ? { lead } : {}; })(), communication, ...(diffs ? { diffs } : {}) }));
     if (own.length) return ok(text + '\n\nYOUR MAIL (pull: your mail arrives here, ' + own.length + ' message' + (own.length === 1 ? '' : 's') + '):\n'
       + own.map((m) => `  ${m.id} from ${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}: ${JSON.stringify(m.body.slice(0, 200))}${m.reply_to ? ` (reply_to ${m.reply_to})` : ''}`).join('\n'));
     return ok(text);
@@ -1008,5 +1019,21 @@ function teamTools(mcp: McpServer, me: { name: string }, deps: { cfg: HubConfig;
     if (team.dissolved_at) return fail(`Team ${team_id} is already dissolved.`);
     deps.store.dissolveTeam(team_id);
     return ok({ dissolved: team_id });
+  });
+
+  mcp.registerTool('team_vote', {
+    description: 'Vote on a team proposal: yes or no. Only a member of the team that owns the proposal can vote.',
+    inputSchema: { decision_id: z.number(), vote: z.enum(['yes', 'no']) },
+  }, async ({ decision_id, vote }: { decision_id: number; vote: 'yes' | 'no' }) => {
+    const d = deps.store.getDecision(decision_id);
+    if (!d) return fail(`Decision ${decision_id} not found.`);
+    if (d.status !== 'proposed') return fail(`Decision ${decision_id} is ${d.status}, not open for voting.`);
+    const roster = deps.store.teamMembersByName(d.team);
+    if (!roster.some((m) => m.agent === me.name)) return fail(`You are not a member of team ${d.team}; only members vote.`);
+    deps.store.voteDecision(decision_id, me.name, vote === 'yes');
+    const after = deps.store.getDecision(decision_id)!;
+    const yes = after.accepted_by ? (JSON.parse(after.accepted_by) as string[]).length : 0;
+    const no = after.rejected_by ? (JSON.parse(after.rejected_by) as string[]).length : 0;
+    return ok({ decision_id, status: after.status, yes, no });
   });
 }
