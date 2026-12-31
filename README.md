@@ -642,6 +642,10 @@ was stopped, by a failed turn or an idle stop, and stops it again; a VM that is 
 a new branch is where the task started, and the branch of a retried task keeps what an earlier run left.
 Starting a stopped VM to read it is tested against a stand-in `msb` only.
 Your own working copy is only read.
+Before anything starts, at `npm start` and at every `up`, the hub checks `repo.path`: it must be a directory that is a git
+checkout with the configured branch, or the hub refuses to start with the path, the reason and the fix, and no VM is made.
+If the repository becomes unreachable while the hub runs, the mirror keeps serving what it has, the human is told once
+with git's own error, and the fetch is tried again five minutes later, not on every turn.
 
 An agent that finishes a task as `done` with uncommitted changes in its working tree is refused once and told to
 commit or stash them. If it finishes `done` again anyway, the task ends without those changes, and you and the
