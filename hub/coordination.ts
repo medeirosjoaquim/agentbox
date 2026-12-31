@@ -1,5 +1,6 @@
 // The coordination pattern of one task (#279, from the design in #276): a property of the task, declared in its
-// spec and enforced by the hub, never by a prompt. A spec may end with a block of plain `key: value` lines:
+// spec and enforced by the hub, never by a prompt. A spec may carry a block of plain `key: value` lines, at the end
+// or ended by a blank line before the rest of the spec (#319 puts it first):
 //
 //   coordination:
 //     pattern: pair
@@ -19,6 +20,8 @@ export const Coordination = z.object({
   max_concurrency: z.number().int().min(1).max(50).optional(),
   /** Who brings the reviewed work into the project: the lead (told by the hub) or the human. Default: as before. */
   merge: z.enum(['lead', 'human']).optional(),
+  /** How mail reaches the task's agent during a turn (#319): midturn, turn_boundary or pull. Overrides the agent's profile. */
+  delivery: z.enum(['midturn', 'turn_boundary', 'pull']).optional(),
   /** Set by the hub on the review task a pair creates: the task it is the verdict for. */
   review_of: z.number().int().optional(),
   /** Set by the hub on the review task: what the worker reported, kept for the original's result. */
@@ -39,7 +42,8 @@ export function parseCoordination(spec: string): Coordination | null {
   if (at < 0) return null;
   const raw: Record<string, string> = {};
   for (const line of lines.slice(at + 1)) {
-    if (!line.trim()) continue;
+    // A blank line after the first entry ends the block; what follows is spec text again.
+    if (!line.trim()) { if (Object.keys(raw).length) break; continue; }
     const m = LINE.exec(line.trim());
     if (!m) throw new Error(`coordination block: expected "key: value", got ${JSON.stringify(line.trim())}`);
     raw[m[1]!] = m[2]!;
@@ -50,6 +54,7 @@ export function parseCoordination(spec: string): Coordination | null {
     lane: raw.lane === undefined ? undefined : Number(raw.lane),
     max_concurrency: raw.max_concurrency === undefined ? undefined : Number(raw.max_concurrency),
     merge: raw.merge,
+    delivery: raw.delivery,
   });
   if (!parsed.success) throw new Error(`coordination block: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`);
   const c = Object.fromEntries(Object.entries(parsed.data).filter(([, v]) => v !== undefined)) as Coordination;
@@ -62,13 +67,17 @@ export function parseCoordination(spec: string): Coordination | null {
 export function stripCoordination(spec: string): string {
   const lines = spec.split('\n');
   const at = lines.findIndex((l) => l.trim().toLowerCase() === 'coordination:');
-  return at < 0 ? spec : lines.slice(0, at).join('\n').trimEnd();
+  if (at < 0) return spec;
+  let end = at + 1;
+  while (end < lines.length && (lines[end]!.trim() || end === at + 1)) end++;
+  return [...lines.slice(0, at), ...lines.slice(end)].join('\n').trim();
 }
 
 /** As the board and the prompts name it. */
 export function describeCoordination(c: Coordination | null): string {
   if (!c) return '';
-  if (c.pattern === 'pair') return `pair, reviewed by ${c.review_of ? `task ${c.review_of}` : c.reviewer}${c.merge ? `, merge ${c.merge}` : ''}`;
-  if (c.pattern === 'swarm') return `swarm, lane ${c.lane ?? 'any'}, at most ${c.max_concurrency} at a time`;
-  return 'solo';
+  const delivery = c.delivery ? `, delivery ${c.delivery}` : '';
+  if (c.pattern === 'pair') return `pair, reviewed by ${c.review_of ? `task ${c.review_of}` : c.reviewer}${c.merge ? `, merge ${c.merge}` : ''}${delivery}`;
+  if (c.pattern === 'swarm') return `swarm, lane ${c.lane ?? 'any'}, at most ${c.max_concurrency} at a time${delivery}`;
+  return `solo${delivery}`;
 }

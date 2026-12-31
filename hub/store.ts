@@ -66,7 +66,8 @@ export const FINDING_LIMITS = { prompt: 10, search: 20 };
 export type RunStatus = 'active' | 'waiting' | 'blocked' | 'done' | 'cancelled';
 export type StepKind = 'work' | 'review' | 'decision' | 'timer';
 export type StepStatus = 'pending' | 'queued' | 'running' | 'waiting' | 'fixing' | 'done' | 'failed' | 'blocked' | 'cancelled';
-export type Run = { id: number; goal: string; created_by: string; created_at: number; version: number; status: RunStatus; result: string | null };
+export type Topology = 'mesh' | 'star' | 'none';
+export type Run = { id: number; goal: string; created_by: string; created_at: number; version: number; status: RunStatus; result: string | null; topology: Topology };
 export type Step = {
   run_id: number; n: number; version: number; title: string; spec: string; kind: StepKind; role: string | null; depends_on: string;
   status: StepStatus; task_id: number | null; fix_task_id: number | null; attempts: number; fixes: number; max_fixes: number;
@@ -417,6 +418,11 @@ export class Store {
   tasks() {
     return this.all<Omit<Task, 'coordination'> & { coordination: string | null }>('SELECT * FROM tasks ORDER BY id').map((r) => this.withCoordination(r));
   }
+  /** The run a task belongs to, through its steps (a fix task counts for its step), or null for a task outside every run. */
+  runOfTask(taskId: number) {
+    const row = this.get<{ run_id: number }>('SELECT run_id FROM run_steps WHERE task_id = ? OR fix_task_id = ? LIMIT 1', taskId, taskId);
+    return row ? this.getRun(row.run_id) : null;
+  }
   /** The review task a pair made for `id`, if any. */
   reviewOf(id: number) { return this.tasks().find((t) => t.coordination?.review_of === id); }
   dependencies(id: number) {
@@ -693,9 +699,9 @@ export class Store {
   getRun(id: number) { return this.get<Run>('SELECT * FROM runs WHERE id = ?', id); }
   runs() { return this.all<Run>('SELECT * FROM runs ORDER BY id'); }
   /** The run and its first plan version, in one transaction. */
-  createRun(goal: string, createdBy: string, steps: StepRow[]): number {
+  createRun(goal: string, createdBy: string, steps: StepRow[], topology: Topology = 'mesh'): number {
     return this.tx(() => {
-      const id = Number(this.run('INSERT INTO runs (goal, created_by, created_at) VALUES (?, ?, ?)', goal, createdBy, Date.now()).lastInsertRowid);
+      const id = Number(this.run('INSERT INTO runs (goal, created_by, created_at, topology) VALUES (?, ?, ?, ?)', goal, createdBy, Date.now(), topology).lastInsertRowid);
       this.insertSteps(id, 1, steps);
       return id;
     });
@@ -978,6 +984,10 @@ export class Store {
     return this.get<{ n: number }>("SELECT count(*) n FROM messages WHERE task_id = ? AND sender NOT IN ('human', 'hub')", taskId)!.n;
   }
   /** Read and not claimed: what a next turn delivers. */
+  /** Unread messages of `to`, oldest first, claimed or not: for the hub to decide whether one of them must wake the agent. */
+  unreadOf(to: string) {
+    return this.all<Message>('SELECT * FROM messages WHERE recipient = ? AND read_at IS NULL ORDER BY id', to);
+  }
   hasUnread(to: string) {
     return !!this.get(`SELECT 1 FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
       AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') LIMIT 1`, to);
@@ -994,10 +1004,11 @@ export class Store {
    * At most `limit` messages and `bytes` of their bodies are taken, oldest first; a single message larger than `bytes` is still
    * taken, alone, so it never blocks the rest. What does not fit stays unread for the next turn or inbox call (#95).
    */
-  takeUnread(to: string, turn: number | null = null, then?: (mail: Message[]) => void, limit = Infinity, bytes = Infinity): Delivery[] {
+  /** `before`: only messages that existed when the turn began, for an agent whose mail waits for the end of its turn (#319). */
+  takeUnread(to: string, turn: number | null = null, then?: (mail: Message[]) => void, limit = Infinity, bytes = Infinity, before?: number): Delivery[] {
     const now = Date.now();
     return this.tx(() => {
-      const mail = this.pageUnread(to, limit, bytes).map(({ id, n }) => {
+      const mail = this.pageUnread(to, limit, bytes, before).map(({ id, n }) => {
         const message = this.deliverMessage(id);
         if (turn === null) { this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id); return { ...message, delivery_id: '' }; }
         this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, now, 'claimed');
@@ -1008,9 +1019,9 @@ export class Store {
     });
   }
   /** The ids of the oldest unread messages of `to` that fit in a page, with each body's size in bytes. At least one, when any is unread. */
-  private pageUnread(to: string, limit: number, bytes: number) {
+  private pageUnread(to: string, limit: number, bytes: number, before?: number) {
     const rows = this.all<{ id: number; n: number }>(`SELECT m.id, length(CAST(m.body AS BLOB)) n FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
-      AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') ORDER BY m.id`, to);
+      AND (? IS NULL OR m.id <= ?) AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') ORDER BY m.id`, to, before ?? null, before ?? null);
     const page: { id: number; n: number }[] = [];
     let used = 0;
     for (const r of rows) {
