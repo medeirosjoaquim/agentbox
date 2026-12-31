@@ -43,13 +43,13 @@ import { gateConfig } from '../scripts/gate-isolation.ts';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 import { Verify } from '../hub/verify.ts';
-import { WAIT_MS, PROCESS_WAIT_MS, SETTLE_MS, fake, agent, led, clock, test, finishFile, freePort, hub, until, settle, client, toHuman, toLead, ports, pause, after, hubProcess, MSB, fakeMsb, untilHub, ownTmp, exitsSoon, withPath, assertInterrupted, collecting, gitProject, gitHub, stateOf, resting, cliWith, humanClient, filedHub, solo, failedTask, CLI, MCP, advance, ticks } from './hub-helpers.ts';
+import {
+  CLI, MCP, MSB, PROCESS_WAIT_MS, SETTLE_MS, WAIT_MS, advance, after, agent, assertInterrupted, cliWith, client, clock, collecting, exitsSoon, failedTask, fake, fakeMsb, filedHub, finishFile, freePort, gitHub, gitProject, hub, hubProcess, humanClient, led, ownTmp, pause, ports, resting, scratch, settle, solo, stateOf, test, ticks, toHuman, toLead, until, untilHub, withPath,
+} from './hub-helpers.ts';
 
 /** The ports of hubs this file starts as their own process: above the counter's start, so parallel area files never share one. */
 ports.next += 1000;
 
-/** A fresh empty directory for an agent to work in (never the checkout, see #347). */
-const scratch = () => mkdtempSync(join(tmpdir(), 'agentbox-cwd-'));
 
 test('VMs get a deny-by-default network and only references to secrets', () => {
   const secrets = (store: string) => ({ OPENAI_API_KEY: { store, hosts: ['api.openai.com'] } });
@@ -1359,6 +1359,56 @@ test('provider faults are told from the error text: quota and rate limits, sign-
   assert.equal(providerFault('agent exited (3)'), null);
   assert.equal(providerFault('session/prompt timed out'), null);
   assert.equal(providerFault('VM coder does not start: error: incomplete creation'), null);
+  // Only the provider's own words (#461): a disk quota, a bare status number, an overload, a PR number.
+  assert.equal(providerFault('Error: disk quota exceeded while writing the object store'), null);
+  assert.equal(providerFault('exit 429'), null);
+  assert.equal(providerFault('merged PR #403 and closed #429'), null);
+  assert.equal(providerFault('529 overloaded, retry later'), null);
+  assert.equal(providerFault('Error: 401 Incorrect API key provided'), 'sign-in error');
+  assert.equal(providerFault('HTTP 403 {"message":"Forbidden"}'), 'sign-in error');
+  assert.equal(providerFault('task 401 could not be collected'), null);
+});
+
+test('a quota fault pauses the agents on that provider, not the whole harness kind: on pi, GLM and MiniMax are two providers', async () => {
+  const glm = agent('coder-glm', { kind: 'pi', model: 'zai/glm-5.4', role: 'coder' });
+  const mm = agent('coder-mm', { kind: 'pi', model: 'minimax/MiniMax-M4', role: 'coder' });
+  const { store, scheduler } = await hub({ agents: [glm, mm], quotaCooldownMs: 10_000 });
+  const a = store.createTask({ title: 'x', spec: 'QUOTA', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  const row = (name: string) => scheduler.progress().find((p) => p.name === name)!;
+  assert.match(row('coder-glm').state, /^zai over quota, resumes in \d+ min$/);
+  assert.doesNotMatch(row('coder-mm').state, /quota/); // another provider on the same kind: not paused
+  assert.equal(toHuman(store).filter(([, b]) => b.includes('coder-glm: zai over quota')).length, 1);
+  assert.equal(store.quotaOf('coder-glm')!.provider, 'zai');
+  assert.equal(store.quotaOf('coder-mm'), null);
+});
+
+test('the cool-off outlives a restart: a hub that starts again finds the pause, with the time left, and does not tell the human again', async () => {
+  const c = clock();
+  const one = agent('coder-one', { kind: 'pi', role: 'coder' });
+  const other = agent('coder-mm', { kind: 'custom', role: 'coder' });
+  const { store, cfg, tokens, scheduler } = await hub({ agents: [one, other], quotaCooldownMs: 20 * 60_000 }, c.now);
+  const a = store.createTask({ title: 'x', spec: 'QUOTA', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  await until(() => /over quota/.test(scheduler.progress().find((p) => p.name === 'coder-one')!.state));
+  await advance(c, 5 * 60_000);
+  const notices = toHuman(store).length;
+  // The restart: a new scheduler over the same database, as `npm start` after a crash makes one.
+  scheduler.stop();
+  const again = new Scheduler(cfg, store, tokens, undefined, c.now);
+  again.start();
+  try {
+    const row = again.progress().find((p) => p.name === 'coder-one')!;
+    assert.match(row.state, /^pi over quota, resumes in 15 min$/);
+    const turns = store.turnsLastHour('coder-one');
+    await pause(300);
+    assert.equal(store.turnsLastHour('coder-one'), turns); // still paused
+    assert.equal(toHuman(store).length, notices); // no second notice
+    // The cool-off ends by itself on the restarted hub too, and the record goes with it.
+    await advance(c, 16 * 60_000);
+    await until(() => !/over quota/.test(again.progress().find((p) => p.name === 'coder-one')!.state));
+    assert.equal(store.quotaOf('coder-one'), null);
+  } finally { again.stop(); }
 });
 
 test('a turn that fails on quota pauses that harness, re-offers the task to another harness, and tells the human once', async () => {

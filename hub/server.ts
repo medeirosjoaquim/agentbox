@@ -570,10 +570,13 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
       const all = store.tasks().slice(-50);
       const ctx = all.some((t) => t.status === 'ready' || t.status === 'waiting') ? store.blockerContext(scheduler.progress(), Object.keys(cfg.harnesses)) : undefined;
       const out = [];
+      // Behind today's base, for a finished branch that is not brought in yet (#392): one refresh of the mirror for
+      // all of them, then one read-only git call each, so only those (#450).
+      const toCheck = all.filter((t) => t.commit_sha && !store.prOf(t.id)).map((t) => t.id);
+      const checks = repo && toCheck.length ? await repo.mergeChecks(toCheck).catch(() => new Map()) : new Map();
       for (const t of all) {
         const pr = store.prOf(t.id);
-        // Behind today's base, for a finished branch that is not brought in yet (#392); one git call each, so only those.
-        const behind = repo && t.commit_sha && !pr ? await repo.mergeCheck(t.id).then((c) => c.behind).catch(() => null) : null;
+        const behind = checks.get(t.id)?.behind ?? null;
         out.push({
           id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
           depends_on: store.dependencies(t.id).map((d) => d.id), label: t.label ?? null, lane: t.lane ?? null,
