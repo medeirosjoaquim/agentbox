@@ -1,0 +1,101 @@
+// One board read (#278, from the design in #276): where every open task is, what is stalled and why, and what the
+// team has recorded, in one plain-text view. State lives here; mail and rooms are conversation.
+// Read-only, from the database alone: the CLI works while the hub is down (it then cannot see what agents are doing,
+// and says so), the agent tool and the human's MCP client show the same text.
+import type { Store, Task, WorkerState } from './store.ts';
+
+export type BoardOptions = {
+  /** A claim older than this, with the task still open, is stalled. The hub's turnTimeoutMs. */
+  stalledMs: number;
+  /** How many note titles to show. */
+  notes: number;
+};
+
+export type BoardSection = { title: string; lines: string[] };
+export type Board = { header: string[]; sections: BoardSection[]; counts: { open: number; unowned: number; claimed: number; stalled: number; findings: number; notes: number; decisions: number } };
+
+/** `5m`, `2h`, `3d`: an age in one short word. */
+export const age = (ms: number | null, now: number): string => {
+  if (ms === null) return 'not started';
+  const s = Math.max(0, Math.floor((now - ms) / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86_400) return `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}m`;
+  return `${Math.floor(s / 86_400)}d`;
+};
+
+const when = (s: number | null) => (s === null ? '' : new Date(s).toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'short' }));
+
+/** The moment a task was last claimed: its first turn, else when it began waiting, else null. */
+function claimedAt(store: Store, t: Task): number | null {
+  const turn = store.firstTurnOf(t.id);
+  if (turn !== null) return turn;
+  return t.waiting_since;
+}
+
+/**
+ * The board. Every open task is in exactly one of UNOWNED, CLAIMED or STALLED: a task with an owner is CLAIMED unless
+ * its claim is past the limit; a task without one is UNOWNED when its dependencies are done and an agent has the
+ * role, and STALLED otherwise, with the reason on the line.
+ */
+export function board(store: Store, workers: WorkerState[], harnesses: string[], opts: BoardOptions, now = Date.now()): Board {
+  const ctx = store.blockerContext(workers, harnesses);
+  const open = store.tasks().filter((t) => t.status !== 'done' && t.status !== 'failed').sort((a, b) => b.id - a.id);
+  const unowned: string[] = [], claimed: string[] = [], stalled: string[] = [];
+  for (const t of open) {
+    const deps = ctx.deps.get(t.id) ?? [];
+    const depsNotDone = deps.filter((d) => d.status !== 'done');
+    const withRole = workers.filter((w) => w.role === t.role);
+    // From the CLI the agents' state is unknown: only a role nobody has at all counts as missing.
+    const roleMissing = !withRole.length;
+    const assigneeGone = !!t.assignee && !workers.some((w) => w.name === t.assignee);
+    const at = claimedAt(store, t);
+    const since = at === null ? '' : `, claimed ${age(at, now)} ago`;
+    if (t.owner) {
+      const slow = at !== null && now - at > opts.stalledMs;
+      const waits = t.status === 'waiting' ? `, waiting for ${t.waiting_on}${t.waiting_since ? ` since ${age(t.waiting_since, now)} ago` : ''}` : '';
+      if (slow || (t.status === 'waiting' && t.waiting_since !== null && now - t.waiting_since > opts.stalledMs)) {
+        stalled.push(`#${t.id} "${t.title}" (${t.role}): ${t.owner} has held it for ${age(at, now)}${waits}, past the limit of ${age(opts.stalledMs, 0)}. Ask ${t.owner}, or cancel and requeue.`);
+      } else claimed.push(`#${t.id} "${t.title}" (${t.role}): ${t.owner}, ${t.status}${since}${waits}`);
+      continue;
+    }
+    if (depsNotDone.length) {
+      stalled.push(`#${t.id} "${t.title}" (${t.role}) waits for ${depsNotDone.map((d) => `#${d.id} (${d.status}${d.owner ? `, ${d.owner}` : ''})`).join(', ')}. Retry or finish that first.`);
+    } else if (assigneeGone) {
+      stalled.push(`#${t.id} "${t.title}" (${t.role}) is pinned to ${t.assignee}, which is gone. Cancel it and queue it for the role.`);
+    } else if (roleMissing) {
+      stalled.push(`#${t.id} "${t.title}" (${t.role}): no agent has the role. Spawn one.`);
+    } else unowned.push(`#${t.id} "${t.title}" (${t.role})${t.assignee ? `, for ${t.assignee}` : ''}: ready to claim`);
+  }
+  const findings = store.activeFindings();
+  const notes = store.noteTitles(opts.notes);
+  const decisions = store.decisions();
+  const section = (title: string, lines: string[]) => ({ title: `${title} (${lines.length})`, lines });
+  return {
+    counts: { open: open.length, unowned: unowned.length, claimed: claimed.length, stalled: stalled.length, findings: findings.length, notes: notes.length, decisions: decisions.length },
+    header: [
+      `BOARD: ${open.length} open task${open.length === 1 ? '' : 's'}: ${unowned.length} unowned, ${claimed.length} claimed, ${stalled.length} stalled; `
+        + `${findings.length} active finding${findings.length === 1 ? '' : 's'}, ${notes.length} newest notes, ${decisions.length} decision${decisions.length === 1 ? '' : 's'}.`,
+      ...(workers.some((w) => w.state === 'unknown') ? ['Agent states are not known here (the hub is not asked); only a role nobody has counts as missing.'] : []),
+    ],
+    sections: [
+      section('UNOWNED', unowned),
+      section('CLAIMED', claimed),
+      section('STALLED', stalled),
+      section('FINDINGS', findings.map((f) => `#${f.id} by ${f.author}${f.task_id ? ` (task ${f.task_id})` : ''}: ${f.topic}`)),
+      section('NOTES', notes.map((n) => `#${n.id} by ${n.author}: ${n.title}`)),
+      section('DECISIONS', decisions.map((d) => `${when(d.at)} ${d.by}: ${d.text}`)),
+    ],
+  };
+}
+
+/** The board as plain text, newest first within each section. */
+export function boardText(b: Board): string {
+  return [b.header.join('\n'), ...b.sections.flatMap((s) => [`\n${s.title}`, ...(s.lines.length ? s.lines.map((l) => `  ${l}`) : ['  none'])])].join('\n');
+}
+
+/** One call for callers that have only the store and a config: workers come from the config with unknown state. */
+export function boardFrom(store: Store, cfg: { agents: { name: string; role: string }[]; harnesses: Record<string, unknown>; turnTimeoutMs: number }, opts?: Partial<BoardOptions>) {
+  const workers: WorkerState[] = cfg.agents.map((a) => ({ name: a.name, role: a.role, state: 'unknown' as const }));
+  return board(store, workers, Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, ...opts });
+}

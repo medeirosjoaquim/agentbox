@@ -22,6 +22,7 @@ pull request and on every push to `main`.
 | `hub/schema.sql`, `hub/store.ts` | SQLite; the only place that contains SQL |
 | `hub/scheduler.ts` | Plain code that decides who runs next; prompts, retries, limits, idle stop |
 | `hub/blockers.ts` | Says once why a ready task cannot start (failed prerequisite, no agent with the role) and once when it can again |
+| `hub/board.ts` | One board read: every open task once as UNOWNED, CLAIMED or STALLED (with the reason), then findings, notes and decisions; CLI, agent tool and human MCP show the same text |
 | `hub/runs.ts` | Goal runs: a validated plan of steps, each one task; moved on from the database on every tick, so restarts resume |
 | `hub/fleet.ts` | Spawns and removes agents while the hub runs |
 | `hub/notify.ts` | Sends hub events to the orchestrator, or to the human if there is none |

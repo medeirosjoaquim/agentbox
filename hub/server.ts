@@ -10,6 +10,7 @@ import { profileSummaries, type AgentConfig, type HubConfig } from './config.ts'
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
 import { deliverEvents, notify } from './notify.ts';
+import { board, boardText } from './board.ts';
 import { accepts, newKey, OPERATOR_FILE, runOperator } from './operator.ts';
 import { UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
@@ -66,6 +67,10 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     try { return ok(`Added note ${store.addNote(me.name, title, body)}.`); }
     catch (e) { return fail((e as Error).message); }
   });
+
+  mcp.registerTool('board', { description: 'One read of where everything is: open tasks as UNOWNED (claim one), CLAIMED (by whom, for how long) and STALLED (why), then active findings, '
+    + 'the newest note titles and the decisions so far. Newest first in each section. The counts in the first line match the sections.' }, async () =>
+    ok(boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20 }))));
 
   mcp.registerTool('note_list', {
     description: 'Read the shared notes board. Omit id to list all titles; give an id to read that note. ' +
