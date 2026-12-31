@@ -8,7 +8,11 @@
 // Pull-request creation stays off: the plan has no `github` section. Output is a sanitized report (status + short notes,
 // no credentials, no transcripts); nothing from a turn is recorded verbatim.
 //
-// Not part of `npm test` (AGENTS.md: tests need no VM, key or network). The plan and `redact` are covered there.
+// Each hub starts with a fresh database, so it has none of the records `npm run cli -- login` wrote into the project's
+// hub.db. Before its setup check it copies the records of the keys it runs, by name only (#327): from
+// `${optIn}_PROVISION_FROM=<hub.db>`, or by default the database of hub.config.json, the one the CLI records into.
+//
+// Not part of `npm test` (AGENTS.md: tests need no VM, key or network). The plan, `redact` and `provision` are covered there.
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -16,8 +20,9 @@ import { join, resolve } from 'node:path';
 import { createServer, type AddressInfo } from 'node:net';
 import { Bots, startBotServer } from '../hub/bots.ts';
 import { ensureVm, listVms, removeVm } from '../hub/agents.ts';
-import { parseConfig, type AgentConfig, type HubConfig } from '../hub/config.ts';
+import { CONFIG_PATH, loadConfig, parseConfig, type AgentConfig, type HubConfig } from '../hub/config.ts';
 import { Fleet } from '../hub/fleet.ts';
+import { STRATEGIES } from '../hub/login.ts';
 import { Repo } from '../hub/repo.ts';
 import { Scheduler } from '../hub/scheduler.ts';
 import { keyUsers, missingKeys } from '../hub/secrets.ts';
@@ -37,6 +42,8 @@ export type LiveConfig = {
   env?: Record<string, string>;
   /** Prints the adapter version inside the VM, e.g. ['claude', '--version']. */
   versionCommand: string[];
+  /** A Pi agent's starting model, "provider/model". Empty for the other kinds, which have no such field. */
+  model?: string;
 };
 
 export type LiveSpec = {
@@ -45,14 +52,22 @@ export type LiveSpec = {
   optIn: string;
   /** Default results file, relative to the working directory. Override with `${optIn}_REPORT`. */
   resultsFile: string;
+  /** The entry file under test/, e.g. codex-live.ts: what the skip message tells the human to run. */
+  entryFile: string;
   /** The agent's name in the plan, also the VM's name. */
   agentName: string;
   configs: LiveConfig[];
 };
 
-/** The hub config of one live run: a disposable repo and mirror, one VM, tight budgets, no PR creation. */
-export function livePlan(p: { dir: string; port: number; config: LiveConfig; agentName: string }) {
+/**
+ * The hub config of one live run: a disposable repo and mirror, one VM, tight budgets, no PR creation. `storeName`, the
+ * configuration's `${optIn}_STORE_<ID>` override, is the store reference of each of its secrets: one for the whole
+ * configuration, so the record copied for it and the check of it name the same key.
+ */
+export function livePlan(p: { dir: string; port: number; config: LiveConfig; agentName: string; storeName?: string }) {
   const { config: c } = p;
+  const storeName = p.storeName ?? c.store;
+  const secrets = Object.fromEntries(Object.entries(c.secrets).map(([variable, ref]) => [variable, { ...ref, store: storeName }]));
   return {
     port: p.port,
     db: join(p.dir, 'hub.db'),
@@ -64,9 +79,50 @@ export function livePlan(p: { dir: string; port: number; config: LiveConfig; age
     maxTurnsPerHour: 12,
     maxMessagesPerTask: 12,
     repo: { path: join(p.dir, 'repo'), branch: 'main', mirror: join(p.dir, 'repo.git') },
-    agents: [{ name: p.agentName, kind: c.kind, command: c.command, role: 'coder', runner: 'msb', cwd: '/work', secrets: c.secrets, env: c.env ?? {} }],
+    agents: [{ name: p.agentName, kind: c.kind, command: c.command, role: 'coder', runner: 'msb', cwd: '/work', model: c.model, secrets, env: c.env ?? {} }],
   };
 }
+
+/** The store reference a configuration runs with: its `${optIn}_STORE_<ID>` override, else its own. */
+export const storeNameOf = (spec: LiveSpec, config: LiveConfig, env: NodeJS.ProcessEnv = process.env) =>
+  env[`${spec.optIn}_STORE_${config.id.toUpperCase()}`] ?? config.store;
+
+/** The `login` ids of a spec's keys, as `npm run cli -- login` takes them: a configuration's id is usually one of them. */
+export const loginIds = (spec: LiveSpec) => [...new Set(spec.configs.flatMap((c) =>
+  Object.keys(c.secrets).map((v) => STRATEGIES.find((s) => s.kind === c.kind && s.variable === v)?.id).filter((id): id is string => id !== undefined)))];
+
+/**
+ * Where a live hub copies its key records from: `${optIn}_PROVISION_FROM`, else the database of hub.config.json, the one
+ * `npm run cli -- login` records into (found as the CLI finds it, HUB_CONFIG honoured). Null when neither is there.
+ */
+export function provisionSource(optIn: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  const given = env[`${optIn}_PROVISION_FROM`];
+  if (given) return given;
+  try { return loadConfig(CONFIG_PATH).db; } catch { return null; }
+}
+
+/**
+ * Gives a live hub's fresh database the records of the keys its plan uses, copied by name from `source`, another hub's
+ * database (#327): `login` records what it stored, and a hub started on a fresh database sees none of it. Only the names
+ * the plan refers to are copied, never the whole table, so each configuration still stands alone with its own key. The
+ * table holds names only, so no value is read. A source that is missing, unreadable or has none of the names provisions
+ * nothing, and nothing is thrown.
+ */
+export function provision(store: Store, cfg: HubConfig, source: string | null) {
+  if (!source) return;
+  const recorded = Store.storedSecretsOf(source);
+  for (const a of keyUsers(cfg)) for (const [, ref] of Object.entries(a.secrets)) {
+    if (recorded.has(ref.store)) store.recordSecret(ref.store);
+  }
+}
+
+/**
+ * The setup check's blocked note: what is missing, where a record was looked for, and how to provision. The opt-in name is
+ * set off in backticks: `redact`, which every note goes through, would drop the whole variable name as key-shaped.
+ */
+export const notProvisioned = (missing: string[], source: string | null, optIn: string, ids: string[]) =>
+  `store reference not provisioned: ${missing.join(' | ')}; ${source ? `no record of it in ${source}` : 'no hub.db to copy a record from'}. `
+  + `To provision, run "npm run cli -- login ${ids.join(' | ')}" in the checkout, or point the \`${optIn}\`_PROVISION_FROM variable at the hub.db that has the record`;
 
 /** Notes and diagnostics are recorded after this: no bearer tokens, no key-shaped strings, no long secrets. */
 export function redact(s: string): string {
@@ -105,10 +161,11 @@ export async function runLive(spec: LiveSpec, env: NodeJS.ProcessEnv = process.e
   const budgetMs = Number(env[`${spec.optIn}_BUDGET_MS`] ?? 30 * 60_000);
   const checks: Check[] = [];
   const configurations: Record<string, unknown>[] = [];
+  const source = provisionSource(spec.optIn, env);
   for (const config of spec.configs) {
-    const storeName = env[`${spec.optIn}_STORE_${config.id.toUpperCase()}`] ?? config.store;
+    const storeName = storeNameOf(spec, config, env);
     console.log(`\n== ${config.id}: ${config.label} (store reference "${storeName}")`);
-    const { run, report } = await oneConfiguration(spec, config, storeName, budgetMs);
+    const { run, report } = await oneConfiguration(spec, config, storeName, source, budgetMs);
     checks.push(...run);
     configurations.push(report);
   }
@@ -119,7 +176,7 @@ export async function runLive(spec: LiveSpec, env: NodeJS.ProcessEnv = process.e
   return { report, reportPath: resolve(env[`${spec.optIn}_REPORT`] ?? spec.resultsFile) };
 }
 
-async function oneConfiguration(spec: LiveSpec, config: LiveConfig, storeName: string, budgetMs: number) {
+async function oneConfiguration(spec: LiveSpec, config: LiveConfig, storeName: string, source: string | null, budgetMs: number) {
   const AGENT = spec.agentName;
   const checks: Check[] = [];
   const end = Date.now() + budgetMs;
@@ -128,7 +185,7 @@ async function oneConfiguration(spec: LiveSpec, config: LiveConfig, storeName: s
     return end;
   };
   /** One check: `fn` returns the verdict, throws when it cannot run at all. */
-  const check = async (id: string, title: string, fn: () => Promise<{ status: Check['status']; note: string }>) => {
+  const check = async (id: string, title: string, fn: () => Promise<{ status: Check['status']; note: string }> | { status: Check['status']; note: string }) => {
     try {
       const r = await fn();
       checks.push({ id: `${config.id}:${id}`, title, status: r.status, note: redact(r.note).slice(0, 500) });
@@ -140,7 +197,7 @@ async function oneConfiguration(spec: LiveSpec, config: LiveConfig, storeName: s
   };
 
   const dir = mkdtempSync(join(tmpdir(), `${AGENT}-live-`));
-  const cfg: HubConfig = parseConfig(livePlan({ dir, port: await freePort(), config, agentName: AGENT }));
+  const cfg: HubConfig = parseConfig(livePlan({ dir, port: await freePort(), config, agentName: AGENT, storeName }));
   const store = new Store(cfg.db);
   const closers: { closeAllConnections(): void; close(): void }[] = [];
   let scheduler: Scheduler | undefined;
@@ -150,18 +207,21 @@ async function oneConfiguration(spec: LiveSpec, config: LiveConfig, storeName: s
   try {
     mkdirSync(cfg.repo!.path, { recursive: true });
     const git = (args: string[]) => sh('git', ['-C', cfg.repo!.path, '-c', 'user.name=live', '-c', 'user.email=live@agentbox', ...args]);
-    git(['init', '-q', '-b', 'main']);
+    git(['init', '-q']);
+    git(['symbolic-ref', 'HEAD', 'refs/heads/main']); // git 2.25 has no init -b
     writeFileSync(join(cfg.repo!.path, 'README.md'), `disposable repo for the live ${AGENT} check\n`);
     git(['add', 'README.md']);
     git(['commit', '-qm', 'seed']);
 
+    // This hub started with a fresh database: the records of the keys it runs come from the project's hub.db, by name.
+    provision(store, cfg, source);
     await check('setup', 'operator-provisioned store reference, only this configuration, disposable repo, PR creation off', async () => {
       const a = cfg.agents[0]!;
       const missing = missingKeys(keyUsers(cfg), store.storedSecrets());
-      if (missing.length) return { status: 'blocked', note: `store reference not provisioned: ${missing.join(' | ')}` };
+      if (missing.length) return { status: 'blocked', note: notProvisioned(missing, source, spec.optIn, loginIds(spec)) };
       if (Object.keys(a.secrets).join() !== Object.keys(config.secrets).join()) return { status: 'fail', note: 'the plan gives the agent another key than this configuration' };
       if (cfg.github.autoPrAfter) return { status: 'fail', note: 'PR creation is not disabled in the plan' };
-      return { status: 'pass', note: `store "${storeName}" recorded for ${Object.keys(a.secrets).join(', ')} only; disposable repo at ${cfg.repo!.path}; no github section, PR creation off; key never read by this script` };
+      return { status: 'pass', note: `store "${storeName}" recorded for ${Object.keys(a.secrets).join(', ')} only${source ? ` (record copied from ${source})` : ''}; disposable repo at ${cfg.repo!.path}; no github section, PR creation off; key never read by this script` };
     });
 
     const tokens = new Tokens(cfg.agents.map((a) => a.name));
@@ -273,9 +333,9 @@ async function oneConfiguration(spec: LiveSpec, config: LiveConfig, storeName: s
 /** What the entry file prints when not opted in. */
 export function skipped(spec: LiveSpec) {
   return `Live check skipped. It spends real model turns in a real VM; opt in explicitly:
-  ${spec.optIn}=1 node test/${spec.agentName}-live.ts
+  ${spec.optIn}=1 node test/${spec.entryFile}
 Needs: the msb CLI, a built image (npm run cli -- build) and a stored key (npm run cli -- login ${spec.configs.map((c) => c.id).join(' | ')}).
-Variables: ${spec.configs.map((c) => `${spec.optIn}_STORE_${c.id.toUpperCase()} (default "${c.store}")`).join(', ')}, ${spec.optIn}_REPORT (results file, default ${spec.resultsFile}), ${spec.optIn}_BUDGET_MS (default 30 min).`;
+Variables: ${spec.configs.map((c) => `${spec.optIn}_STORE_${c.id.toUpperCase()} (default "${c.store}")`).join(', ')}, ${spec.optIn}_PROVISION_FROM (hub.db the key records are copied from, default the db of hub.config.json), ${spec.optIn}_REPORT (results file, default ${spec.resultsFile}), ${spec.optIn}_BUDGET_MS (default 30 min).`;
 }
 
 /** The entry point of a `test/<name>-live.ts` file: skip unless opted in, run, write the report, exit with the verdict. */

@@ -17,6 +17,7 @@ export const CLAUDE_LIVE: LiveSpec = {
   issue: 76,
   optIn: 'AGENTBOX_CLAUDE_LIVE',
   resultsFile: 'claude-live-results.json',
+  entryFile: 'claude-live.ts',
   agentName: 'claude-live',
   configs: [
     { id: 'subscription', label: 'Claude Pro or Max subscription', store: subscription.store, kind: 'claude',

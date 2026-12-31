@@ -6,7 +6,7 @@
 // Small budgets: one VM, a few short tasks, one turn per task, a minutes-long turn cap and idle stop.
 // Pull-request creation stays off: the plan has no `github` section. Output is a sanitized report
 // (status + short notes, no credentials, no transcripts); nothing from a turn is recorded verbatim.
-//
+// The key record is copied, by name only, from the project's hub.db (AGENTBOX_KIMI_LIVE_PROVISION_FROM, default the db of hub.config.json; #327).
 // Not part of `npm test` (AGENTS.md: tests need no VM, key or network). `npm run test:kimi-live` runs this file.
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -25,6 +25,7 @@ import { keyUsers, missingKeys } from '../hub/secrets.ts';
 import { startServer } from '../hub/server.ts';
 import { Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
+import { notProvisioned, provision, provisionSource } from './live-harness.ts';
 
 export const OPT_IN = 'AGENTBOX_KIMI_LIVE';
 const KIMI = STRATEGIES.find((s) => s.id === 'kimi')!;
@@ -97,12 +98,14 @@ export async function main() {
     console.log(`Live check skipped. It spends real model turns in a real VM; opt in explicitly:
   ${OPT_IN}=1 node test/kimi-live.ts
 Needs: the msb CLI, a built image (npm run cli -- build) and a stored Moonshot key (npm run cli -- login kimi).
-Variables: AGENTBOX_KIMI_STORE (default "kimi"), AGENTBOX_KIMI_MODEL (default "${KIMI.env!.KIMI_MODEL_NAME}"), AGENTBOX_KIMI_LIVE_REPORT (results file, default ${RESULTS}).`);
+Variables: AGENTBOX_KIMI_STORE (default "kimi"), AGENTBOX_KIMI_MODEL (default "${KIMI.env!.KIMI_MODEL_NAME}"), AGENTBOX_KIMI_LIVE_PROVISION_FROM (hub.db the key records are copied from, default the db of hub.config.json), AGENTBOX_KIMI_LIVE_REPORT (results file, default ${RESULTS}), AGENTBOX_KIMI_LIVE_BUDGET_MS (default 30 min).`);
     process.exit(2);
   }
   const storeName = process.env.AGENTBOX_KIMI_STORE ?? 'kimi';
   const model = process.env.AGENTBOX_KIMI_MODEL ?? KIMI.env!.KIMI_MODEL_NAME!;
   const reportPath = process.env.AGENTBOX_KIMI_LIVE_REPORT ?? resolve(RESULTS);
+  // The hub.db the key records are copied from: the one `login` records into, unless PROVISION_FROM names another.
+  const source = provisionSource(OPT_IN);
   const end = Date.now() + Number(process.env.AGENTBOX_KIMI_LIVE_BUDGET_MS ?? 30 * 60_000);
   const deadline = (what: string) => {
     if (end - Date.now() < 30_000) throw new Error(`budget spent: ${what}`);
@@ -128,16 +131,19 @@ Variables: AGENTBOX_KIMI_STORE (default "kimi"), AGENTBOX_KIMI_MODEL (default "$
   const vms = new Set<string>();
   try {
     mkdirSync(cfg.repo!.path, { recursive: true });
-    sh('git', ['-C', cfg.repo!.path, 'init', '-q', '-b', 'main']);
+    sh('git', ['-C', cfg.repo!.path, 'init', '-q']);
+    sh('git', ['-C', cfg.repo!.path, 'symbolic-ref', 'HEAD', 'refs/heads/main']); // git 2.25 has no init -b
     writeFileSync(join(cfg.repo!.path, 'README.md'), 'disposable repo for the live kimi check\n');
     sh('git', ['-C', cfg.repo!.path, '-c', 'user.name=live', '-c', 'user.email=live@agentbox', 'add', 'README.md']);
     sh('git', ['-C', cfg.repo!.path, '-c', 'user.name=live', '-c', 'user.email=live@agentbox', 'commit', '-qm', 'seed']);
 
+    // This hub started with a fresh database: the record of the key it runs comes from the project's hub.db, by name.
+    provision(store, cfg, source);
     await check('setup', 'operator-provisioned store reference, disposable repo, PR creation off', () => {
       const missing = missingKeys(keyUsers(cfg), store.storedSecrets());
-      if (missing.length) return { status: 'blocked', note: `store reference not provisioned: ${missing.join(' | ')}` };
+      if (missing.length) return { status: 'blocked', note: notProvisioned(missing, source, OPT_IN, ['kimi']) };
       if (cfg.github.autoPrAfter) return { status: 'fail', note: 'PR creation is not disabled in the plan' };
-      return { status: 'pass', note: `store "${storeName}" recorded; disposable repo at ${cfg.repo!.path}; no github section, PR creation off; key never read by this script` };
+      return { status: 'pass', note: `store "${storeName}" recorded${source ? ` (record copied from ${source})` : ''}; disposable repo at ${cfg.repo!.path}; no github section, PR creation off; key never read by this script` };
     });
 
     const tokens = new Tokens(cfg.agents.map((a) => a.name));

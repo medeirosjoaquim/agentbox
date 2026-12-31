@@ -4,15 +4,13 @@ Written 29 December 2026. Ticked boxes are built and merged.
 
 ## Source and confidence
 
-The requested article, <https://www.letta.com/blog/studying-swarm-architectures/>, was **not read**: the site
-returned 403 and search found no post with that title. The findings below come from search summaries of
-Letta's [Swarm Harnesses](https://www.letta.com/blog/swarm-harness/) (also 403) and
-[The New Stack](https://thenewstack.io/letta-multi-model-swarm/) (also 403). The Anthropic point comes from a
-[third-party dev.to post](https://dev.to/kirtivr/multi-agent-coordination-is-a-harness-problem-1ma6), which was read.
+The requested article, <https://www.letta.com/blog/studying-swarm-architectures/>, is now accessible and was read.
+Caveat per the owner (issue #46): the mixed-model figures below concern a different experiment. The architecture
+study itself found that sustained peer collaboration helped on inference optimization, with higher communication
+costs, and that its results varied by task and model.
 
-**First:** get the article text and check this plan against it.
-
-## Reported findings
+The table below is kept as the mixed-model baseline to compare against; treat the gaps as indicative, as no
+token costs, repeat runs or variance were reported.
 
 Letta's setup: one coordinator and four workers, each with its own context and git branch, with cross-agent
 messaging and git-backed shared memory. vLLM decoding speedup after 6 hours:
@@ -23,8 +21,6 @@ messaging and git-backed shared memory. vLLM decoding speedup after 6 hours:
 | All-Gemini swarm | 7.9% |
 | All-Opus swarm | 7.7% |
 | Single Opus 5.5 agent | 3.7% |
-
-No token costs, repeat runs or variance were found, so treat the gaps as indicative.
 
 agentbox already has the coordinator and workers shape, and `maxSpawned: 4` matches Letta's team size.
 

@@ -16,6 +16,14 @@ CREATE TABLE IF NOT EXISTS tasks (
   waiting_since INTEGER, -- ms
   attempts INTEGER NOT NULL DEFAULT 0,
   prepared INTEGER NOT NULL DEFAULT 0, -- branch checked out and session opened
+  profile_text TEXT, -- the agent's profile as the session began: a change applies to the next new task
+  label TEXT, -- free-form, for an agent's claim filter
+  lane INTEGER, -- 0..lanes-1, so parallel agents can split work by lane
+  coordination TEXT, -- JSON, the task's coordination pattern (#279), parsed from the spec; enforced by the hub
+  claimed_by TEXT, -- who claimed it, by push or by task claim; NULL once it ends or the claimer is gone
+  claimed_at INTEGER, -- ms
+  reoffered_from TEXT, -- the owner whose claim was taken over (#317); it may not claim the task again without the lead
+  reoffered_at INTEGER, -- ms
   created_by TEXT NOT NULL,
   summary TEXT,
   commit_sha TEXT
@@ -39,7 +47,8 @@ CREATE TABLE IF NOT EXISTS messages (
   delivery_id TEXT, -- set at the first delivery; the same whenever it is delivered again
   urgent INTEGER NOT NULL DEFAULT 0, -- sent with urgent: delivered during a turn where the harness can be steered
   sent_ms INTEGER, -- when it was sent, in ms: for the send-to-delivery time of urgent messages
-  delivered_ms INTEGER -- when an urgent message reached the agent
+  delivered_ms INTEGER, -- when an urgent message reached the agent
+  acknowledged_ms INTEGER -- when the agent acknowledged it acted on the urgent message
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
 
@@ -67,8 +76,8 @@ CREATE TABLE IF NOT EXISTS stored_secrets (
 );
 
 -- A run's budget: what every agent together may spend. Opened with the configured limits, open until it is ended. The pause
--- is saved, so it outlives a hub restart. Cost is kept as a limit only: the hub cannot measure it, so it is reported
--- as unknown. (A goal run, in `runs`, is a plan of steps; this is the spending side.)
+-- is saved, so it outlives a hub restart. Cost is measured from the calls recorded in llm_calls (#320); calls with no
+-- price are unknown, never free. (A goal run, in `runs`, is a plan of steps; this is the spending side.)
 CREATE TABLE IF NOT EXISTS budgets (
   id INTEGER PRIMARY KEY,
   turns_limit INTEGER, -- null: no limit
@@ -76,10 +85,29 @@ CREATE TABLE IF NOT EXISTS budgets (
   cost_limit REAL, -- accepted, never measured
   turns_used INTEGER NOT NULL DEFAULT 0,
   active_ms INTEGER NOT NULL DEFAULT 0,
+  cost_used REAL NOT NULL DEFAULT 0, -- the sum of the priced calls in llm_calls; unpriced ones are not free, only unknown
   paused_reason TEXT,
   started_at INTEGER NOT NULL DEFAULT (unixepoch()),
   ended_at INTEGER
 );
+
+-- Metering (#320): one row per model call an agent reports through the hub's metering endpoint. Cost is null and
+-- priced is 0 for a model with no price: unknown, never free. The raw exchange, when the project keeps it, is a file.
+CREATE TABLE IF NOT EXISTS llm_calls (
+  id INTEGER PRIMARY KEY,
+  budget_id INTEGER NOT NULL REFERENCES budgets(id), -- the run it was made in
+  agent TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id), -- null: a call outside any task
+  model TEXT NOT NULL,
+  tokens_in INTEGER NOT NULL,
+  tokens_out INTEGER NOT NULL,
+  latency_ms INTEGER,
+  cost_usd REAL, -- null when the model has no price
+  priced INTEGER NOT NULL DEFAULT 1, -- 0: no price list entry, so the cost is unknown
+  raw_path TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX IF NOT EXISTS llm_calls_budget ON llm_calls(budget_id);
 
 -- Mail a turn delivered and has not settled yet. One row per message; the same message under a new turn gets a new row.
 CREATE TABLE IF NOT EXISTS claims (
@@ -174,11 +202,22 @@ CREATE TABLE IF NOT EXISTS heartbeats (
   occurrences INTEGER NOT NULL DEFAULT 0
 );
 
+-- Operator control of an agent's heartbeat turns (#67): 'on', 'paused' (no scheduled turns until paused_until, ms)
+-- or 'disabled'. `wake` is a pending manual-wake request the running hub consumes; written by the CLI and the
+-- human's MCP client, read by the hub.
+CREATE TABLE IF NOT EXISTS heartbeat_control (
+  name TEXT PRIMARY KEY,
+  state TEXT NOT NULL DEFAULT 'on' CHECK (state IN ('on', 'paused', 'disabled')),
+  paused_until INTEGER,
+  wake INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS spawned (
   name TEXT PRIMARY KEY,
   harness TEXT NOT NULL,
   role TEXT NOT NULL,
-  profile TEXT -- id in `profiles`, so a restart gives the agent its profile again
+  profile TEXT, -- id in `profiles`, so a restart gives the agent its profile again
+  profile_hash TEXT -- profileHash of the profile as it was when the agent was spawned: a later edit is told apart
 );
 
 -- VMs whose creation has not finished. `id` is also a label on the VM, so only that very VM is ever replaced.
@@ -198,11 +237,49 @@ CREATE TABLE IF NOT EXISTS interrupted (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id)
 );
 
+-- One hub process, for the timeline (`npm run cli -- timeline`). Started by the scheduler, never by the CLI.
+CREATE TABLE IF NOT EXISTS hub_runs (
+  id TEXT PRIMARY KEY,
+  started_at INTEGER NOT NULL, -- ms
+  stopped_at INTEGER -- ms, null while the hub runs or after a crash
+);
+
+-- What happened, in order, append-only: tasks made, claimed, ended; mail; turns; merges; decisions. Never a message
+-- body, a prompt or anything secret: `summary` is a few words by the hub itself, with names and task ids.
+-- `seq` is the cursor of `inspect --after-seq`: nothing is updated or deleted, so two reads with it never overlap.
+CREATE TABLE IF NOT EXISTS event_log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  run TEXT REFERENCES hub_runs(id), -- null: outside a hub run, as when the CLI queues a task
+  at INTEGER NOT NULL, -- ms
+  kind TEXT NOT NULL,
+  agent TEXT, -- null for the hub itself
+  task_id INTEGER REFERENCES tasks(id),
+  summary TEXT NOT NULL
+);
+-- The timeline of the newest design is the log, read per run. (An older database has a `timeline` table: delete hub.db*.)
+DROP TABLE IF EXISTS timeline;
+CREATE VIEW timeline AS SELECT seq AS id, run, agent, kind, at, summary FROM event_log;
+CREATE INDEX IF NOT EXISTS event_log_run ON event_log (run, seq);
+
 CREATE TABLE IF NOT EXISTS turns (
   id INTEGER PRIMARY KEY,
   agent TEXT NOT NULL,
-  started_at INTEGER NOT NULL DEFAULT (unixepoch())
+  started_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  counted INTEGER NOT NULL DEFAULT 1 -- 0: a repeat of the previous turn's error, a retry rather than work (#339)
 );
+
+-- Alarms and recurring schedules an agent sets for itself with the `clock` tool. `at` is the next due time in ms;
+-- for `every` it moves to the next match of `cron` before the turn runs, so a crash does not fire it twice.
+CREATE TABLE IF NOT EXISTS clocks (
+  id INTEGER PRIMARY KEY,
+  agent TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('in', 'at', 'every')),
+  at INTEGER NOT NULL, -- ms
+  cron TEXT,
+  reason TEXT NOT NULL,
+  created_at INTEGER NOT NULL -- ms
+);
+CREATE INDEX IF NOT EXISTS clocks_due ON clocks (at);
 
 -- What each task cost, for comparing team setups. One row per agent turn spent on a task.
 CREATE TABLE IF NOT EXISTS task_turns (
@@ -212,6 +289,13 @@ CREATE TABLE IF NOT EXISTS task_turns (
   harness TEXT NOT NULL, -- kept here because spawned agents are deleted
   started_at INTEGER NOT NULL, -- ms
   ended_at INTEGER NOT NULL -- ms, moved forward while the turn runs, so a hub crash keeps it
+);
+
+-- Which event classes an agent asked to be woken by (hub/events.ts). An agent without a row is a pull agent.
+CREATE TABLE IF NOT EXISTS event_subs (
+  agent TEXT PRIMARY KEY,
+  classes TEXT NOT NULL, -- JSON array of event classes
+  at INTEGER NOT NULL -- ms
 );
 
 -- Why a ready task cannot start, as long as it cannot: one notice when it is recorded, one when the row goes.
@@ -230,7 +314,8 @@ CREATE TABLE IF NOT EXISTS runs (
   version INTEGER NOT NULL DEFAULT 1, -- the plan version; each revision of its pending steps adds one
   status TEXT NOT NULL DEFAULT 'active'
     CHECK (status IN ('active', 'waiting', 'blocked', 'done', 'cancelled')),
-  result TEXT
+  result TEXT,
+  topology TEXT NOT NULL DEFAULT 'mesh' CHECK (topology IN ('mesh', 'star', 'none')) -- who may message whom for this run (#319)
 );
 
 CREATE TABLE IF NOT EXISTS run_steps (
@@ -271,7 +356,8 @@ CREATE TABLE IF NOT EXISTS task_outcomes (
 CREATE TABLE IF NOT EXISTS pr_attempts (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
   branch TEXT NOT NULL,
-  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  url TEXT -- the pull request once opened (#340); null while only the branch was pushed or the commands were printed
 );
 
 -- Findings promoted from messages or threads. Scoped to a task; supersedes links to an older finding it replaces.
@@ -301,3 +387,94 @@ CREATE TABLE IF NOT EXISTS operations (
 );
 -- Current findings only, for the prompt and the capacity count.
 CREATE INDEX IF NOT EXISTS findings_current ON findings (archived_at) WHERE archived_at IS NULL;
+
+-- Event sources (#316): monitors the hub polls, the transitions it saw, and what a transition does.
+CREATE TABLE IF NOT EXISTS monitors (
+  id INTEGER PRIMARY KEY,
+  source TEXT NOT NULL,
+  repo TEXT NOT NULL, -- "OWNER/REPO" for GitHub sources; a file path for the fake CI source of the tests
+  branch TEXT,
+  tag_pattern TEXT,
+  interval_ms INTEGER NOT NULL,
+  last_state TEXT, -- the last reading; a change from it is an event
+  last_poll INTEGER, -- ms
+  added_by TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS source_events (
+  id INTEGER PRIMARY KEY,
+  event TEXT NOT NULL, -- source.release, source.ci-red, source.ci-green
+  monitor INTEGER NOT NULL REFERENCES monitors(id),
+  url TEXT,
+  detail TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS rules (
+  id INTEGER PRIMARY KEY,
+  event TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('task', 'wake', 'unblock')),
+  role TEXT, -- task: the role that takes it
+  title TEXT, -- task
+  spec TEXT, -- task: a template; {url}, {repo}, {branch} and {detail} are filled in
+  agent TEXT, -- wake, unblock: who
+  added_by TEXT NOT NULL
+);
+
+-- Message-based self-organization (#354). The roster is what agents say they can do; offers and help requests are
+-- what they ask of the group. State lives here, in plain rows; the coordination room is the conversation about it.
+CREATE TABLE IF NOT EXISTS roster (
+  agent TEXT PRIMARY KEY,
+  can TEXT NOT NULL, -- JSON array of short capability words
+  free INTEGER NOT NULL, -- 1: idle and asking for work
+  note TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS offers (
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  agent TEXT NOT NULL,
+  capability TEXT, -- what the offer is made with, from the roster when given
+  note TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (task_id, agent)
+);
+
+CREATE TABLE IF NOT EXISTS help_requests (
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  by TEXT NOT NULL,
+  what TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  taken_by TEXT,
+  taken_at INTEGER
+);
+
+-- Message-based self-organization (#354). The roster is what agents say they can do; offers and help requests are
+-- what they ask of the group. State lives here, in plain rows; the coordination room is the conversation about it.
+CREATE TABLE IF NOT EXISTS roster (
+  agent TEXT PRIMARY KEY,
+  can TEXT NOT NULL, -- JSON array of short capability words
+  free INTEGER NOT NULL, -- 1: idle and asking for work
+  note TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS offers (
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  agent TEXT NOT NULL,
+  capability TEXT, -- what the offer is made with, from the roster when given
+  note TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (task_id, agent)
+);
+
+CREATE TABLE IF NOT EXISTS help_requests (
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  by TEXT NOT NULL,
+  what TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  taken_by TEXT,
+  taken_at INTEGER
+);

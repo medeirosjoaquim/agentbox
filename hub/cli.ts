@@ -1,21 +1,31 @@
 import { ensureVm, listVms, removeVm } from './agents.ts';
 import { CONFIG_PATH, budgetLimits, loadConfig, profileSummaries } from './config.ts';
+import { KITS, startLiveRun } from './lifecycle.ts';
+import { createServer, type AddressInfo } from 'node:net';
+import { join, resolve } from 'node:path';
 import { duration, oneLine } from './format.ts';
 import { fileURLToPath } from 'node:url';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { restoreSpawned } from './fleet.ts';
 import { freeName, login, pickStrategies, providerStates, RECORD_NOTE, secretNames, STRATEGIES } from './login.ts';
 import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
+import { buildReport, reportHtml, reportMarkdown } from './report.ts';
+import { boardFrom, boardText } from './board.ts';
 import { NOT_RUNNING, operator, type OperatorCommand } from './operator.ts';
+import { inspect, inspectText } from './inspect.ts';
+import { replayRun, replayText } from './replay.ts';
 import { tellLead } from './notify.ts';
-import { Repo } from './repo.ts';
+import { Repo, repoProblem } from './repo.ts';
 import { exportRunJson } from './export.ts';
+import { relativeRoots, writeTraces } from './traces.ts';
 import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
+import { heartbeatControlLine, heartbeatStatus } from './scheduler.ts';
 import { isKeyed, missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
-import { Store, type WorkerState } from './store.ts';
+import { Meter, usd } from './metering.ts';
+import { Store, prLabel, type WorkerState } from './store.ts';
 
 const USAGE = `usage:
   chat                                  talk to the orchestrator
@@ -39,10 +49,33 @@ const USAGE = `usage:
   remove <agent>                        delete a spawned agent and its VM, when it is idle
   send <agent> <text>                   message an agent; it reads this before its next step
   cancel <id> <reason>                  stop an open task; what was committed is kept
+  claim <agent> [--label x] [--lane n]   claim a task for an agent, as its task_claim does
+  live --goal <text> --agents <harness[:model[=n]],...> [--kit team|chat|review] [--budget-usd X] [--seconds Y]
+         [--stop-when-idle] [--runs-root DIR] [--port N]
+                                         one call, one run: a directory with a hub in it, the agents of the kit, the goal as the first task
+  monitor add <source> <repo> [--branch b] [--tag-pattern p] [--interval-ms n]
+                                         an event source the hub polls: github-release, github-check, fake-ci
+  monitor list | rm <id>
+  rule add <event> task <role> <title> <spec> | rule add <event> wake|unblock <agent>
+                                         what source.release, source.ci-red or source.ci-green does
+  rule list | rm <id>
 
   add <role> <title> <spec> [dep,dep] [--agent name]   queue a task, for one agent only with --agent
   status                                list tasks, with what each one cost and why one is not running
+  board                                 one read: unowned, claimed and stalled tasks, findings, notes, decisions
+  report [run|latest|all] [--out DIR] [--live [--for MS]]
+                                         the run report from the event log: agents, task timeline, who talked to whom,
+                                         claims, stalls, cost and the rubric; --out writes report.md and report.html there,
+                                         --live prints it, then streams new events until Ctrl-C (or --for)
   profiles                              the profiles an agent can be given: id, name, mission
+
+  timeline [run]                        what happened, in order: the newest run, or one by its id
+  inspect [--after-seq n] [--limit k] [--wait-idle]   the append-only event log after a sequence number; next: is the cursor
+  replay <run> --to-seq <n>              the board as it was at a sequence number
+  heartbeat <agent> disable             no scheduled heartbeat turns for the agent
+  heartbeat <agent> enable              scheduled heartbeat turns again
+  heartbeat <agent> pause <minutes>     none until then; it resumes on its own
+  heartbeat <agent> wake                one heartbeat turn now, whatever its state
   log                                   recent messages
   inbox                                 messages addressed to you
   notes                                 the notes board: id, author, title
@@ -64,8 +97,12 @@ const USAGE = `usage:
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
   run cancel <id>                       stop a run
   run export <id> [file]               a redacted export of the run, as JSON: no message bodies or secrets
-  pr <id> [--allow-workflows]           push a finished task and open a PR
-  pr <id> [--allow-workflows]           push a finished task and open a PR
+  export-traces [run|latest|all] --out DIR
+                                         the run as AutoSaddler traces: one case per task, one session per agent
+                                         turn, a normalized trace per case; credentials and project paths scrubbed
+  pr <id> [--base <branch>] [--title <text>] [--allow-workflows] [--print]
+                                         push a finished task and open a PR from the host, with your gh login;
+                                         --print (or github.open off) pushes only and prints the gh command
 spawn, agents, pause, resume, drain, remove, cancel and send go through the running hub: start it first (npm start).`;
 
 const cfg = loadConfig(CONFIG_PATH);
@@ -217,6 +254,8 @@ switch (cmd) {
     await buildImage(cfg);
     break;
   case 'up': {
+    // A wrong repository path is refused before any VM is made (#338).
+    if (cfg.repo) { const problem = await repoProblem(cfg.repo); if (problem) die(`${problem}\nFix "repo.path" in the config.`); }
     const vms = cfg.agents.filter((a) => a.runner === 'msb');
     for (const n of args) if (!vms.some((a) => a.name === n)) die(`Unknown VM agent "${n}"`);
     const wanted = vms.filter((a) => (!args.length || args.includes(a.name)));
@@ -294,6 +333,49 @@ switch (cmd) {
     if (!args[0]) die(USAGE);
     console.log(stateOf(await through('drain', { name: args[0] }) as { name: string; state: string }));
     break;
+  case 'live': {
+    // One call, one run: a directory, a hub in it, the agents of a kit, and the goal as the first task.
+    const opt = (flag: string) => { const i = args.indexOf(flag); return i === -1 ? undefined : args[i + 1]; };
+    const goal = opt('--goal'), roster = opt('--agents'), kit = (opt('--kit') ?? 'team') as 'team' | 'chat' | 'review';
+    if (!goal || !roster) { die(USAGE); throw new Error(); } // die never returns; this is for the types
+    if (!(kit in KITS)) die(`Choose a kit from: ${Object.keys(KITS).join(', ')}`);
+    const runsRoot = resolve(opt('--runs-root') ?? 'runs');
+    const r = await startLiveRun({ goal, agents: roster, kit, budgetUsd: opt('--budget-usd') ? Number(opt('--budget-usd')) : undefined,
+      seconds: opt('--seconds') ? Number(opt('--seconds')) : undefined, stopWhenIdle: args.includes('--stop-when-idle'),
+      base: cfg, runsRoot, port: Number(opt('--port') ?? 0) || await (async () => {
+        const probe = createServer(); probe.listen(0, '127.0.0.1'); await new Promise((r) => probe.once('listening', r));
+        const { port } = probe.address() as AddressInfo; probe.close(); return port;
+      })() });
+    console.log(`${r.id}\n  directory: ${r.dir}\n  hub pid:   ${r.pid}\n  summary:   ${join(r.dir, 'summary.json')} once the run ends\n  stop it:   npm run cli -- run-stop` + (args.includes('--stop-when-idle') ? '' : ' (or wait: it does not stop by itself)'));
+    break;
+  }
+  case 'monitor': {
+    const [action, ...rest] = args;
+    if (action === 'list') { console.table(await through('monitor_list', {})); break; }
+    if (action === 'rm') { if (!rest[0]) die(USAGE); console.log(await through('monitor_remove', { id: Number(rest[0]) })); break; }
+    if (action !== 'add' || rest.length < 2) die(USAGE);
+    const opts: { branch?: string; tag_pattern?: string; interval_ms?: number } = {};
+    for (let i = 2; i < rest.length; i++) {
+      if (rest[i] === '--branch' && rest[i + 1]) opts.branch = rest[++i];
+      else if (rest[i] === '--tag-pattern' && rest[i + 1]) opts.tag_pattern = rest[++i];
+      else if (rest[i] === '--interval-ms' && rest[i + 1]) opts.interval_ms = Number(rest[++i]);
+      else die(USAGE);
+    }
+    console.log(await through('monitor_add', { source: rest[0]!, repo: rest[1]!, ...opts }));
+    break;
+  }
+  case 'rule': {
+    const [action, ...rest] = args;
+    if (action === 'list') { console.table(await through('rule_list', {})); break; }
+    if (action === 'rm') { if (!rest[0]) die(USAGE); console.log(await through('rule_remove', { id: Number(rest[0]) })); break; }
+    // rule add <event> task <role> <title> <spec> | rule add <event> wake|unblock <agent>
+    if (action !== 'add' || rest.length < 3) die(USAGE);
+    const body = rest[1] === 'task'
+      ? (rest.length < 5 ? die(USAGE) : { action: 'task', role: rest[2], title: rest[3], spec: rest.slice(4).join(' ') })
+      : { action: rest[1], agent: rest[2] };
+    console.log(await through('rule_add', { event: rest[0]!, ...body } as never));
+    break;
+  }
   case 'remove':
     if (!args[0]) die(USAGE);
     console.log(await through('remove', { name: args[0] }));
@@ -304,13 +386,61 @@ switch (cmd) {
     console.log(await through('cancel', { id: Number(raw), reason: why.join(' ') }));
     break;
   }
+  case 'claim': {
+    const [who, ...rest] = args;
+    const filter: { label?: string; lane?: number } = {};
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--label' && rest[i + 1]) filter.label = rest[++i];
+      else if (rest[i] === '--lane' && rest[i + 1]) filter.lane = Number(rest[++i]);
+      else die(USAGE);
+    }
+    console.log(await through('claim', { agent: who ?? '', ...filter }));
+    break;
+  }
+  case 'report': {
+    const arg = args.find((a) => !a.startsWith('--') && !['out', 'live', 'for'].includes(a)) ?? 'latest';
+    const opt = (flag: string) => { const i = args.indexOf(flag); return i === -1 ? undefined : args[i + 1]; };
+    const out = opt('--out');
+    const render = (to: string | null) => { const r = buildReport(store, to); return { md: reportMarkdown(r), html: reportHtml(r), r }; };
+    const run = arg === 'all' ? null : arg;
+    if (!args.includes('--live')) {
+      const { md, html } = render(run);
+      if (!out) { process.stdout.write(md); break; }
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, 'report.md'), md);
+      writeFileSync(join(out, 'report.html'), html);
+      console.log(`Report written to ${join(out, 'report.md')} and ${join(out, 'report.html')}`);
+      break;
+    }
+    // Live: the report now, then every new event as it is logged, then the report again at the end.
+    const id = run && run !== 'latest' ? run : store.hubRuns().at(-1)?.id;
+    process.stdout.write(render(run).md + '\n## Live: new events\n');
+    const until = opt('--for') ? Date.now() + Number(opt('--for')) : Infinity;
+    let cursor = store.lastSeq();
+    while (Date.now() < until) {
+      const fresh = store.eventsAfter(cursor, 200, id);
+      for (const e of fresh) { console.log(`${new Date(e.at).toLocaleTimeString('en-GB')} #${e.seq} ${e.kind} ${e.agent ?? 'hub'}${e.task_id ? ` task ${e.task_id}` : ''}: ${e.summary}`); cursor = e.seq; }
+      await sleep(1000);
+    }
+    process.stdout.write('\n' + render(run).md);
+    break;
+  }
+  case 'board': {
+    // Verification runs are known to the running hub only; without it, the board says so.
+    const live = await operator(cfg, 'status', {}).then((s) => (s as { verify?: { running: number; waiting: number; budget: number } | null }).verify ?? undefined, () => undefined);
+    console.log(printable(boardText(boardFrom(store, cfg, live ? { verify: live } : {}))));
+    break;
+  }
   case 'status': {
     const metrics = new Map(store.taskMetrics().map((m) => [m.task_id, m]));
-    console.table(store.tasks().map(({ id, status, role, owner, title, commit_sha }) => {
+    console.table(store.tasks().map(({ id, status, role, owner, title, commit_sha, claimed_by }) => {
       // A task created after the metrics were read has no row yet.
       const m = metrics.get(id) ?? { harness: null, agents: null, turns: 0, active_ms: null, wall_ms: null, outcome: null };
+      const pr = store.prOf(id);
       return { id, status, role, owner, title: printable(title), commit: commit_sha, agents: m.agents,
-        harness: m.harness, turns: m.turns, time: duration(m.active_ms), wall: duration(m.wall_ms), outcome: m.outcome };
+        harness: m.harness, turns: m.turns, time: duration(m.active_ms), wall: duration(m.wall_ms), outcome: m.outcome,
+        pr: pr ? (pr.url ? prLabel(pr.url) : 'branch pushed') : '-',
+        claim: claimed_by ? `${claimed_by}${store.claimState(store.task(id)!, cfg.stallMs) === 'stalled' ? ' (stalled)' : ''}` : '-' };
     }));
     // What each agent is doing lives in the running hub, which the CLI does not ask; the VM record is all it can see.
     // Spawned agents whose harness left the config are not restored into it, but may still be named by a task.
@@ -323,14 +453,68 @@ switch (cmd) {
     for (const t of open) {
       for (const line of store.blockers(t, ctx!)) console.log(`#${t.id} blocked_by: ${printable(line)}`);
     }
+    // The meter (#320): per task and per agent, the priced calls and the ones with no price (unknown, never free).
+    const spend = new Meter(store, cfg.prices).sums();
+    const cost = (s: { cost_usd: number; unpriced: number; calls: number } | undefined) => !s ? '-' : `${usd(s.cost_usd)}${s.unpriced ? ` (+${s.unpriced} unpriced)` : ''}`;
+    const byTask = new Map(spend.by_task.map((t) => [Number(t.key), t]));
+    console.table(store.tasks().map((t) => ({ id: t.id, title: printable(t.title), calls: byTask.get(t.id)?.calls ?? 0, cost: cost(byTask.get(t.id)) })));
+    console.table(spend.by_agent.map((a) => ({ agent: a.key, calls: a.calls, tokens_in: a.tokens_in, tokens_out: a.tokens_out, cost: cost(a) })));
+    console.log(`Run spend: ${spend.calls} calls, ${usd(spend.cost_usd)}, ${spend.unpriced} unpriced (unknown, not free).`);
     const activity = new Map(store.activity().map((a) => [a.name, a]));
-    console.table(cfg.agents.map(({ name }) => {
-      const a = activity.get(name);
+    console.table(cfg.agents.map((ag) => {
+      const a = activity.get(ag.name);
       const at = a?.last_activity_at == null ? 'unknown' : new Date(a.last_activity_at).toLocaleString();
-      return { agent: name, last_activity: at, last_progress: printable(a?.last_progress ?? 'unknown') };
+      return { agent: ag.name, last_activity: at, last_progress: printable(a?.last_progress ?? 'unknown'),
+        heartbeat: heartbeatControlLine(store.heartbeatControl(ag.name), ag.heartbeat?.timezone, Date.now()) ?? heartbeatStatus(ag) };
     }));
     break;
   }
+  case 'heartbeat': {
+    const [name, action, ...rest] = args;
+    if (!cfg.agents.some((a) => a.name === name)) die(`Unknown agent "${name ?? ''}"`);
+    if (action === 'disable') { store.setHeartbeatControl(name!, 'disabled', null); console.log(`${name}: heartbeat disabled`); }
+    else if (action === 'enable') { store.setHeartbeatControl(name!, 'on', null); console.log(`${name}: heartbeat on`); }
+    else if (action === 'pause') {
+      const minutes = Number(rest[0]);
+      if (!Number.isInteger(minutes) || minutes <= 0) die('npm run cli -- heartbeat <agent> pause <minutes>');
+      store.setHeartbeatControl(name!, 'paused', Date.now() + minutes * 60_000);
+      console.log(`${name}: heartbeat paused for ${minutes} min`);
+    } else if (action === 'wake') { store.requestHeartbeatWake(name!); console.log(`${name}: one heartbeat turn runs when the hub next sees it`); }
+    else die(USAGE);
+    break;
+  }
+  case 'timeline': {
+    const runs = store.hubRuns();
+    const run = args[0] ? runs.find((r) => r.id === args[0] || r.id.startsWith(args[0]!)) : runs.at(-1);
+    if (!run) die(args[0] ? `No run "${args[0]}".${runs.length ? ` Runs: ${runs.map((r) => r.id).join(', ')}` : ''}` : 'No run yet.');
+    const clock = (ms: number) => new Date(ms).toLocaleTimeString('en-GB', { hour12: false });
+    const shown = run!;
+    console.log(`run ${shown.id}: ${clock(shown.started_at)}${shown.stopped_at ? ` to ${clock(shown.stopped_at)}` : ' (still open, or the hub crashed)'}`);
+    for (const { at, agent, kind, summary } of store.timeline(shown.id)) console.log(`${clock(at)}  ${(agent ?? 'hub').padEnd(20)} ${kind.padEnd(9)} ${printable(summary)}`);
+    break;
+  }
+  case 'inspect': {
+    const flag = (name: string) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
+    const afterSeq = flag('--after-seq');
+    if (afterSeq !== undefined && !/^\d+$/.test(afterSeq ?? '')) die('--after-seq takes a sequence number');
+    const limit = flag('--limit');
+    if (limit !== undefined && !/^\d+$/.test(limit ?? '')) die('--limit takes a number');
+    const { events, next } = await inspect(cfg, store, { afterSeq: afterSeq === undefined ? undefined : Number(afterSeq), limit: limit === undefined ? undefined : Number(limit), waitIdle: args.includes('--wait-idle') });
+    console.log(inspectText({ events, next }));
+    break;
+  }
+  case 'replay': {
+    const runArg = args[0], to = args.indexOf('--to-seq');
+    if (!runArg || to < 0 || !/^\d+$/.test(args[to + 1] ?? '')) die(USAGE);
+    const runs = store.hubRuns();
+    const run = runs.find((r) => r.id === runArg || r.id.startsWith(runArg))?.id ?? runArg;
+    console.log(replayText(replayRun(store, run, Number(args[to + 1]))));
+    break;
+  }
+  case 'profiles':
+    if (!Object.keys(cfg.profiles).length) console.log('No profiles in the config. Add them under "profiles" to give agents a mission besides their role.');
+    console.table(profileSummaries(cfg));
+    break;
   case 'log':
     for (const m of store.recentMessages()) console.log(`${m.sender} -> ${m.recipient}: ${printable(m.body)}`);
     break;
@@ -454,11 +638,22 @@ switch (cmd) {
     one(); // a command with a run that is not there
     break;
   }
+  case 'export-traces': {
+    const arg = args.find((a) => !a.startsWith('--') && a !== 'out') ?? 'latest';
+    const i = args.indexOf('--out');
+    const out = (i === -1 ? undefined : args[i + 1]) || die('export-traces needs --out DIR');
+    const m = writeTraces(store, resolve(out), arg, relativeRoots(cfg.repo?.path, cfg.repo?.mirror, process.cwd(), process.env.HOME));
+    console.log(`Traces of ${m.run?.id ?? arg} written to ${resolve(out)}: ${m.cases.length} case(s), ${m.sessions.length} session(s); `
+      + `${m.sources.raw_calls} of ${m.sources.model_calls} model calls had prompts and tool calls.`);
+    break;
+  }
   case 'pr': {
     const id = Number(args[0]);
     if (!Number.isInteger(id)) die(USAGE);
     if (!cfg.repo) die('Set "repo" in the config first');
-    console.log(await openPr(cfg, store, new Repo(cfg.repo!, store), id, { allowWorkflows: args.includes('--allow-workflows') }));
+    const flag = (name: string) => { const at = args.indexOf(name); return at >= 0 ? args[at + 1] : undefined; };
+    console.log(await openPr(cfg, store, new Repo(cfg.repo!, store), id, {
+      allowWorkflows: args.includes('--allow-workflows'), base: flag('--base'), title: flag('--title'), open: !args.includes('--print') }));
     break;
   }
   case 'mcp': {
@@ -480,7 +675,7 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
       run: r.id,
       turns: r.turns_limit === null ? `${r.turns_used}` : `${r.turns_used} of ${r.turns_limit}`,
       time: r.time_limit_ms === null ? human(r.active_ms) : `${human(r.active_ms)} of ${human(r.time_limit_ms)}`,
-      cost: r.cost_limit === null ? '-' : `unknown of ${r.cost_limit}`, // the hub cannot measure what was spent
+      cost: `${usd(r.cost_used)} of ${r.cost_limit ?? 'no limit'}`,
       paused: r.paused_reason ?? 'no',
     });
     const [action, ...rest] = args;

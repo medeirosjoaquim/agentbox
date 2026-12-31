@@ -10,5 +10,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["hub", "scripts", "test"]
+  "include": ["hub", "scripts", "test", "eval"]
 }

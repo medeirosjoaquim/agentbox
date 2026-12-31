@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -102,10 +102,21 @@ export const hubLabel = (cfg: HubConfig) => `agentbox.hub=${createHash('sha256')
 export async function sweepSecretDirs() {
   for (const name of await readdir(tmpdir())) {
     const pid = /^agentbox-(\d+)-/.exec(name)?.[1];
-    // Without a pid, from before it was added to the name: no owner to check, so it goes as it is found.
+    // Without a pid, from before it was added to the name: mkdtemp's "agentbox-" plus exactly six letters or digits,
+    // and nothing in it the hub does not make (a secret conf, a saved image), or a test checkout such as
+    // "agentbox-dev-<time>" in the temp dir would go with them (#258).
+    if (pid ? alive(Number(pid)) : !(await oldTempFolder(name))) continue; // in use, or not the hub's
     // Another user's folder cannot be removed, and is not ours to report.
-    if (pid ? !alive(Number(pid)) : name.startsWith('agentbox-')) await rm(join(tmpdir(), name), { recursive: true, force: true }).catch(() => {});
+    await rm(join(tmpdir(), name), { recursive: true, force: true }).catch(() => {});
   }
+}
+/** Whether a folder is one the hub made under its first naming, before the pid was in it. */
+async function oldTempFolder(name: string) {
+  if (!/^agentbox-[A-Za-z0-9]{6}$/.test(name)) return false;
+  const dir = join(tmpdir(), name);
+  if (!(await stat(dir)).isDirectory()) return false;
+  const inside = await readdir(dir);
+  return inside.every((f) => f === 'secrets.yaml' || f === 'image.tar');
 }
 
 /** A new temporary folder. Its name holds this process's pid, so `sweepSecretDirs` removes it if the process dies first. */

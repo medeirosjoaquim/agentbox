@@ -5,7 +5,7 @@
 import { z } from 'zod';
 import type { HubConfig } from './config.ts';
 import { notify } from './notify.ts';
-import type { Run, RunStatus, Step, StepKind, StepRow, Store, Task } from './store.ts';
+import type { Run, RunStatus, Step, StepKind, StepRow, Store, Task, Topology } from './store.ts';
 
 /** Enforced here, whatever the orchestrator's plan says. */
 export const RUN_LIMITS = { open: 10, steps: 20, fixes: 3, waitSeconds: 3600, title: 200, goal: 4000, spec: 20_000 };
@@ -86,11 +86,11 @@ export function checkPlan(input: StepDef[], kept: Pick<Step, 'n'>[] = []): StepR
   return rows.sort((a, b) => a.n - b.n);
 }
 
-export function startRun(store: Store, goal: string, input: StepDef[], createdBy: string): number {
+export function startRun(store: Store, goal: string, input: StepDef[], createdBy: string, topology: Topology = 'mesh'): number {
   if (!goal.trim()) throw new Error('A run needs a goal.');
   if (goal.length > RUN_LIMITS.goal) throw new Error(`A goal is at most ${RUN_LIMITS.goal} characters.`);
   if (store.openRuns().length >= RUN_LIMITS.open) throw new Error(`${RUN_LIMITS.open} runs are already open; finish or cancel one first.`);
-  return store.createRun(goal.trim(), createdBy, checkPlan(input));
+  return store.createRun(goal.trim(), createdBy, checkPlan(input), topology);
 }
 
 /** Replaces the steps that have not started with a new version of the plan. Steps underway or finished stay. */
@@ -272,7 +272,7 @@ export function decideRun(store: Store, cfg: HubConfig, id: number, answer: stri
 }
 
 export type RunView = {
-  id: number; goal: string; status: RunStatus; version: number; created_by: string; created_at: number; result: string | null;
+  id: number; goal: string; status: RunStatus; version: number; created_by: string; created_at: number; result: string | null; topology: Topology;
   steps: { n: number; kind: StepKind; title: string; status: Step['status']; attempts: number; fixes: number; max_fixes: number; task: number | null; fix_task: number | null;
     depends_on: number[]; output: string | null; commit: string | null; wake_at: number | null; question: string | null; answer: string | null }[];
   /** Steps underway or waiting, and what each waits for. */
@@ -316,7 +316,7 @@ export function runView(store: Store, run: Run): RunView {
     next = lines.length ? lines.join('\n') : 'Nothing left to do.';
   }
   return {
-    id: run.id, goal: run.goal, status: run.status, version: run.version, created_by: run.created_by, created_at: run.created_at, result: run.result,
+    id: run.id, goal: run.goal, status: run.status, version: run.version, created_by: run.created_by, created_at: run.created_at, result: run.result, topology: run.topology,
     steps: steps.map((s) => ({ n: s.n, kind: s.kind, title: s.title, status: s.status, attempts: s.attempts, fixes: s.fixes, max_fixes: s.max_fixes,
       task: s.task_id, fix_task: s.fix_task_id, depends_on: s.depends_on, output: s.output, commit: s.commit_sha, wake_at: s.wake_at, question: s.question, answer: s.answer })),
     current: open.map((s) => `${s.n} "${s.title}": ${waitsFor(s)}`),

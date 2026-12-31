@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { cpus } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
@@ -18,18 +20,21 @@ export const Heartbeat = z.object({
   /** An IANA zone such as "Europe/Paris" that quiet hours are read in. The host's zone when omitted. */
   timezone: timezone.optional(),
 }).strict();
-
-const Profile = z.object({
-  id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
-  name: z.string().min(1).max(100),
-  mission: z.string().min(1).max(500),
-  workingStyle: z.string().min(1).max(500),
-  /** How the agent writes: to the human and to other agents. */
+/** An operator-written personality: how an agent works, never what it may do. */
+/** `workingStyle`, as the README writes it, is the same key as `working_style`. */
+const Profile = z.preprocess((p) => {
+  if (typeof p !== 'object' || p === null || !('workingStyle' in p)) return p;
+  const { workingStyle, ...rest } = p as Record<string, unknown>;
+  return { ...rest, working_style: workingStyle };
+}, z.object({
+  name: z.string().min(1).max(60).regex(/^[^\p{C}\p{Zl}\p{Zp}]+$/u, 'must be one line'),
+  mission: z.string().min(1).max(2000),
+  /** How mail reaches the agent during a turn (#319): midturn (brought in at the next tool boundary), turn_boundary (when the turn ends) or pull (it reads the board itself). */
+  delivery: z.enum(['midturn', 'turn_boundary', 'pull']).optional(),
+  working_style: z.string().max(2000).default(''),
   communication: z.string().max(1000).default(''),
-  /** What it knows well, as short labels. */
   expertise: z.array(z.string().min(1).max(100)).max(20).default([]),
-}).strict();
-
+}).strict());
 const profileId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/);
 
 const Agent = z.object({
@@ -53,6 +58,10 @@ const Agent = z.object({
    * off by a crash continues from there. Needs `command`, as no built-in kind has a durable worker yet (AGENTS.md).
    */
   durable: z.boolean().default(false),
+  /** A named preset of tools and pattern for a live run (hub/lifecycle.ts): team, chat or review. */
+  kit: z.enum(['team', 'chat', 'review']).optional(),
+  /** push: the hub gives an idle agent its next task itself (default). claim: the agent claims work with task claim; an idle agent is told to. */
+  routing: z.enum(['push', 'claim']).default('push'),
   /** msb: inside the microVM called `name`. local: straight on the host, NO isolation. */
   runner: z.enum(['msb', 'local']),
   cwd: z.string().regex(/^\/[\w./-]*$/, 'must be an absolute path without spaces').default('/work'),
@@ -92,6 +101,8 @@ const Config = z.object({
     /** Open a PR by itself when a task with this role is done, e.g. "reviewer". Off when omitted. */
     autoPrAfter: z.string().optional(),
     draft: z.boolean().default(true),
+    /** Whether `pr` and auto-PR open the pull request with the host's gh login. Off: the branch is pushed and the exact gh command is printed (#340). */
+    open: z.boolean().default(true),
   }).strict().prefault({}),
   vm: z.object({
     image: z.string().default('agentbox:latest'),
@@ -107,22 +118,42 @@ const Config = z.object({
   turnTimeoutMs: z.number().default(30 * 60_000),
   /** During an open turn, no text, tool call or hub tool for this long makes an agent suspect: the human is told once, and again once it is active. The turn still ends at turnTimeoutMs. */
   stallMs: z.number().default(5 * 60_000),
+  /** Verification runs (`verify` tool) are a resource of the fleet: so many at once on the whole host, each ended by the hub after `timeoutMs`. */
+  verify: z.object({
+    concurrency: z.number().int().min(1).default(Math.max(1, Math.floor(cpus().length / 2))),
+    timeoutMs: z.number().default(10 * 60_000),
+  }).prefault({}),
   /** How long `msb create` may take for one VM. Pulling a large image is slow: raise it if a creation is cut short. */
   vmCreateTimeoutMs: z.number().default(30 * 60_000),
   /** On Ctrl-C, how long to wait for turns and VM creations before ending them and stopping the VMs. */
   shutdownTimeoutMs: z.number().default(30_000),
   idleStopMs: z.number().default(5 * 60_000),
+  /** A live run (`npm run cli -- run --stop-when-idle`): once everything is parked for this long, the run ends and its summary is written to `runDir`. */
+  stopWhenIdleMs: z.number().optional(),
+  /** Where a live run writes its summary; set by `npm run cli -- run`. */
+  runDir: z.string().optional(),
+  /** A live run's hard limit in seconds, from --seconds. */
+  runSeconds: z.number().optional(),
   /** Resume a task if another agent has not replied by then. Waiting on the human never times out. */
   replyTimeoutMs: z.number().default(15 * 60_000),
   maxAttempts: z.number().int().default(3),
+  /** Turns one agent may run in an hour. A turn that fails again with the same error as the one before is not counted (#339). */
   maxTurnsPerHour: z.number().int().default(30),
-  /** What one run may spend, counted over every agent, lead included. Omitted means no limit. `cost` is kept as a ceiling
-   * the hub cannot measure: it is reported as unknown, never as spent. */
+  /** The orchestrator coordinates many workers and legitimately turns more often: its own, higher budget. */
+  orchestratorMaxTurnsPerHour: z.number().int().default(120),
+  /** How many times in a row a turn may fail with the same error before the agent is paused and the human told once. */
+  maxErrorRetries: z.number().int().default(3),
+  /** What one run may spend, counted over every agent, lead included. Omitted means no limit. `cost` is spent by the
+   * model calls recorded in the meter (#320); a call with no price is unknown, never free. */
   limits: z.object({
     turns: z.number().int().positive().optional(),
     minutes: z.number().positive().optional(),
     cost: z.number().positive().optional(),
   }).strict().optional(),
+  /** Prices per model for the meter (#320): USD per million tokens in and out. A model not listed is flagged as unpriced. */
+  prices: z.record(z.string().min(1), z.object({ input: z.number().nonnegative(), output: z.number().nonnegative() }).strict()).default({}),
+  /** The meter (#320). `rawDir`: a directory to keep every recorded call's raw request and response in; off (null) unless set. */
+  metering: z.object({ rawDir: z.string().min(1).nullable().default(null) }).strict().prefault({}),
   maxMessagesPerTask: z.number().int().default(30),
   /** At most this many messages, and this many bytes of their bodies, reach an agent in one turn or inbox call. The rest stay unread. */
   inboxPage: z.object({ messages: z.number().int().min(1).default(20), bytes: z.number().int().min(1).default(16_000) }).strict().prefault({}),
@@ -133,10 +164,18 @@ const Config = z.object({
   /** Which harness leads. It plans, spawns agents, hands out tasks and reports to you. */
   orchestrator: z.string().optional(),
   maxSpawned: z.number().int().default(4),
+  /** Clocks an agent sets for itself (the `clock` tool): how many each agent may hold, and all agents together. */
+  clocks: z.object({ max: z.number().int().min(1).default(20), globalMax: z.number().int().min(1).default(200) }).prefault({}),
   /** How long a finding stays in the prompts. After that the hub archives it; it stays searchable. 0 keeps them all. */
   findingsRetentionDays: z.number().int().min(0).default(30),
   /** Current findings at most. Archived ones are not counted: they take no room in a prompt. */
   maxFindings: z.number().int().min(1).default(200),
+  /** The lead (orchestrator) is watched: with work unowned and no lead turn for this long, the human is told once. */
+  lead: z.object({
+    stallMinutes: z.number().int().min(1).default(15),
+    /** On a stall, idle agents are told to claim the unowned work themselves; what they claim stays theirs when the lead is back. */
+    autoReassign: z.boolean().default(false),
+  }).default({ stallMinutes: 15, autoReassign: false }),
   /** Wake the orchestrator if work is open and nothing has happened for this long. */
   checkInMs: z.number().default(20 * 60_000),
   /** Operators may define personality profiles here. Each agent may reference one by id. */
@@ -145,6 +184,7 @@ const Config = z.object({
   agents: z.array(Agent).default([]),
   /** Service bots: scripts that read their inbox and reply over the loopback bot endpoint (hub/bots.ts). */
   bots: z.array(z.object({ name: z.string().regex(/^[a-z][a-z0-9-]{0,20}$/), role: z.string().regex(/^[a-z][a-z0-9-]{0,20}$/) })).default([]),
+  /** Personalities agents and harnesses may name in `profile`. */
 }).refine((c) => new Set(c.agents.map((a) => a.name)).size === c.agents.length, 'agent names must be unique')
   .refine((c) => !c.agents.some((a) => a.name === 'human' || a.name === 'hub'), '"human" and "hub" are reserved names')
   .refine((c) => new Set(c.bots.map((b) => b.name)).size === c.bots.length, 'bot names must be unique')
@@ -169,6 +209,8 @@ const Config = z.object({
 export type AgentConfig = Omit<z.infer<typeof Agent>, 'orchestrator'> & { orchestrator: boolean; harness?: string };
 export type BotConfig = z.infer<typeof Config>['bots'][number];
 export type ProfileConfig = z.infer<typeof Profile>;
+/** Identifies the content of a profile, so what a spawned agent was given can be told apart from a later edit of it. */
+export const profileHash = (p: object) => createHash('sha256').update(JSON.stringify(p)).digest('hex').slice(0, 12);
 export type HubConfig = Omit<z.infer<typeof Config>, 'agents'> & { agents: AgentConfig[] };
 export const budgetLimits = (cfg: HubConfig): import('./store.ts').RunLimits =>
   ({ turns: cfg.limits?.turns ?? null, timeMs: cfg.limits?.minutes === undefined ? null : Math.round(cfg.limits.minutes * 60_000), cost: cfg.limits?.cost ?? null });
@@ -204,4 +246,11 @@ export function loadConfig(path: string): HubConfig {
   if (cfg.repo) { cfg.repo.path = abs(cfg.repo.path); cfg.repo.mirror = abs(cfg.repo.mirror); }
   if (cfg.vm.dockerfile) cfg.vm.dockerfile = abs(cfg.vm.dockerfile);
   return cfg;
+}
+
+/** The delivery modes of #319. Without one, mail behaves as before: urgent is steered where the harness can, the rest is read with inbox or at the next turn. */
+export type DeliveryMode = 'midturn' | 'turn_boundary' | 'pull';
+/** The delivery mode that applies to an agent right now: its task's coordination block first, then its profile. */
+export function deliveryOf(cfg: HubConfig, agent: { profile?: string } | undefined, task: { coordination: { delivery?: DeliveryMode } | null } | undefined): DeliveryMode | undefined {
+  return task?.coordination?.delivery ?? (agent?.profile ? cfg.profiles[agent.profile]?.delivery : undefined);
 }

@@ -1,6 +1,9 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { execPrefix, inAgent } from './agents.ts';
 import type { AgentConfig, HubConfig } from './config.ts';
@@ -33,12 +36,55 @@ export class UncommittedChanges extends Error {
  * Git talks to each VM through its exec channel (git's ext:: transport),
  * so agents need no git credentials and no network access to the repo.
  */
+/**
+ * Why `cfg.path` cannot be mirrored, or null when it can: it must be a directory that is a git checkout with the
+ * configured branch. Checked before any VM is made, at `npm start` and at `up`, so a wrong path fails at once (#338).
+ */
+export async function repoProblem(cfg: NonNullable<HubConfig['repo']>): Promise<string | null> {
+  const path = resolve(cfg.path);
+  if (!existsSync(path)) return `repo.path does not exist: ${path}`;
+  if (!(await stat(path)).isDirectory()) return `repo.path is not a directory: ${path}`;
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  const git = async (...args: string[]) => run('git', ['-C', path, ...args], { timeout: 30_000, env })
+    .then(() => null, (e: { stderr?: string; message: string }) => (e.stderr ?? e.message).trim().split('\n')[0] || 'git failed');
+  if (await git('rev-parse', '--git-dir')) return `repo.path is not a git checkout: ${path}`;
+  const branch = cfg.branch ?? 'main';
+  if ((await git('rev-parse', '-q', '--verify', `refs/heads/${branch}`)) !== null) {
+    const branches = (await run('git', ['-C', path, 'branch', '--format=%(refname:short)'], { timeout: 30_000, env }).catch(() => ({ stdout: '' }))).stdout.trim().split('\n').filter(Boolean).join(', ') || 'none';
+    return `repo.path has no branch "${branch}": ${path} (branches: ${branches})`;
+  }
+  return null;
+}
+
+/** The directories the hub must never run an agent's git in: its own code, its working directory, the source repository, the mirror. */
+const HUB_DIRS: string[] = [fileURLToPath(new URL('../', import.meta.url)), process.cwd()];
+
+/**
+ * Why a local agent must not have `cwd` as its working directory (#347): inside the hub's own checkout, its working
+ * directory, the source repository or the mirror, the hub would push refs into that repository and check the mirror
+ * out over it. With the stand-in or a real VM the cwd is the VM's, so only `runner: "local"` is checked.
+ */
+export function cwdProblem(a: { name: string; cwd?: string; runner?: string }, repo?: { path: string; mirror: string }): string | null {
+  if (a.runner === 'msb' || !a.cwd) return null;
+  const cwd = resolve(a.cwd);
+  const forbidden: [string, string][] = [
+    ...[...HUB_DIRS, ...(repo ? [repo.path, repo.mirror] : [])].map((d) => [resolve(d), d] as [string, string]),
+  ];
+  for (const [dir, shown] of forbidden) {
+    if (cwd === dir || cwd.startsWith(dir + sep)) return `Agent ${a.name} has cwd ${cwd}, inside ${shown}: the hub would check its mirror out there. Give the agent a "cwd" of its own.`;
+  }
+  return null;
+}
+
 export class Repo {
   private dir: string;
   private source: string;
   private main: string;
   private store: Store;
   private queue: Promise<unknown> = Promise.resolve();
+  /** A fetch from the source that fails: told to the human once, tried again after a pause; the mirror serves what it has. */
+  private down: { retryAt: number; error: string } | null = null;
+  private static readonly RETRY_MS = 5 * 60_000;
 
   constructor(cfg: NonNullable<HubConfig['repo']>, store: Store) {
     this.dir = resolve(cfg.mirror);
@@ -66,17 +112,38 @@ export class Repo {
   }
 
   private async refresh() {
+    if (this.down && Date.now() < this.down.retryAt) return; // the source is still unreachable: work from the mirror until the next try
     if (!existsSync(this.dir)) await run('git', ['init', '-q', '--bare', this.dir]);
-    await this.git('fetch', '-q', '--no-tags', this.source, `+refs/heads/${this.main}:refs/heads/${this.main}`);
+    try {
+      await this.git('fetch', '-q', '--no-tags', this.source, `+refs/heads/${this.main}:refs/heads/${this.main}`);
+      this.down = null;
+    } catch (e) {
+      // The exact git error, to the human, once per outage; then a pause, not a retry on every turn (#338).
+      const error = String((e as { stderr?: string }).stderr ?? (e as Error).message).trim().split('\n').filter(Boolean).at(-1) ?? 'fetch failed';
+      const first = this.down === null;
+      this.down = { retryAt: Date.now() + Repo.RETRY_MS, error };
+      if (first) {
+        const stale = await this.git('rev-parse', '-q', '--verify', `refs/heads/${this.main}`).then(() => true, () => false);
+        this.store.send({ from: 'hub', to: 'human', taskId: null, body: `The mirror could not fetch from ${this.source}: ${error}. `
+          + (stale ? `The agents work from the mirror as it was; the hub tries again in ${Repo.RETRY_MS / 60_000} minutes.` : 'There is nothing in the mirror yet, so turns that need the repository fail until it is back.') });
+      }
+    }
   }
 
   /** Show the orchestrator the current main branch, with every task branch as hub/task/<id>. */
   view(a: AgentConfig) {
     return this.serial(async () => {
+      this.guard(a);
       await this.refresh();
       await this.send(a);
       await inAgent(a, `git checkout -q -f --detach refs/remotes/hub/${this.main}`);
     });
+  }
+
+  /** Refuses, before any git runs, to work in the hub's own directories (#347). */
+  private guard(a: AgentConfig) {
+    const problem = cwdProblem(a, { path: this.source, mirror: this.dir });
+    if (problem) throw new Error(problem);
   }
 
   private async send(a: AgentConfig) {
@@ -87,6 +154,7 @@ export class Repo {
   /** Send every branch to the agent and check out a fresh branch for the task. */
   prepare(a: AgentConfig, task: Task) {
     return this.serial(async () => {
+      this.guard(a);
       await this.refresh();
       const deps = this.store.dependencies(task.id);
       const base = deps.length === 1 ? branch(deps[0]!.id) : this.main;

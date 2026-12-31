@@ -1,9 +1,9 @@
-// Live Codex integration check for issue #77 (#236): a real `codex-acp` in a real microVM, driven by the hub over
-// ACP and the hub MCP tools, against a disposable repo. One configuration, with only its own key, the OpenAI API key
-// (OPENAI_API_KEY), so the result shows that the codex harness works alone. The body is test/live-harness.ts.
+// Live Codex integration check for issue #77: a real `codex-acp` in a real microVM, driven by the hub over ACP and the
+// hub MCP tools, against a disposable repo. One configuration, the OpenAI API key (OPENAI_API_KEY), set up in the VM by
+// the hub's `codex login --with-api-key` from the host store reference, so a clean VM needs no interactive login; the
+// ChatGPT subscription sign-in is tracked separately in #11. The body is test/live-harness.ts.
 //
 // Explicit opt-in only, it spends real model turns:  AGENTBOX_CODEX_LIVE=1 npm run test:codex-live
-// Without the opt-in variable, or without the stored key, it is skipped: exit code 2, nothing runs, nothing is spent.
 // Needs the key stored first (`npm run cli -- login openai`) and a built image. Not part of `npm test`.
 import { pathToFileURL } from 'node:url';
 import { STRATEGIES } from '../hub/login.ts';
@@ -15,9 +15,10 @@ export const CODEX_LIVE: LiveSpec = {
   issue: 77,
   optIn: 'AGENTBOX_CODEX_LIVE',
   resultsFile: 'codex-live-results.json',
+  entryFile: 'codex-live.ts',
   agentName: 'codex-live',
   configs: [
-    { id: 'openai', label: 'OpenAI API key (Codex)', store: openai.store, kind: 'codex',
+    { id: 'apikey', label: 'OpenAI API key', store: openai.store, kind: 'codex',
       secrets: { [openai.variable]: { store: openai.store, hosts: openai.hosts } }, versionCommand: ['codex', '--version'] },
   ],
 };

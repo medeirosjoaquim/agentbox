@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ensureVm, removeVm } from './agents.ts';
-import { agentFromHarness, type HubConfig } from './config.ts';
+import { agentFromHarness, profileHash, type HubConfig } from './config.ts';
 import { notify } from './notify.ts';
 import type { Scheduler } from './scheduler.ts';
 import { missingKeys } from './secrets.ts';
@@ -15,6 +15,9 @@ export function restoreSpawned(cfg: HubConfig, store: Store) {
       // A profile that is gone from the config is not invented: the agent comes back with its harness and role only.
       const profile = s.profile && cfg.profiles[s.profile] ? s.profile : undefined;
       if (s.profile && !profile) console.warn(`[hub] ${s.name} has no profile "${s.profile}" any more; it continues without one`);
+      // The profile was edited since the agent was spawned: its next new session gets the new text, and that is said once here.
+      if (profile && s.profile_hash && profileHash(cfg.profiles[profile]!) !== s.profile_hash)
+        console.warn(`[hub] ${s.name}: profile "${profile}" changed since it was spawned; its next new task gets the new text`);
       cfg.agents.push(agentFromHarness(cfg, s.harness, s.name, s.role, profile));
     } else {
       // Without its harness it can never run again, so its work must not wait for it.
@@ -66,7 +69,7 @@ export class Fleet {
     if (profile && !this.cfg.profiles[profile]) throw new Error(`Unknown profile "${profile}". Available: ${Object.keys(this.cfg.profiles).join(', ') || 'none'}`);
     const { used, max } = this.capacity();
     if (used >= max) throw new Error(`Limit of ${max} spawned agents reached. Remove one first.`);
-    const name = this.store.addSpawned(harness, role, this.cfg.agents.map((a) => a.name), profile);
+    const name = this.store.addSpawned(harness, role, this.cfg.agents.map((a) => a.name), profile, profile ? profileHash(this.cfg.profiles[profile]!) : null);
     const agent = agentFromHarness(this.cfg, harness, name, role, profile);
     const done = ensureVm(agent, this.cfg, this.store, this.scheduler.abort.signal).then(() => {
       this.tokens.add(name);

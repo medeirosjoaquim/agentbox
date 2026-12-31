@@ -26,6 +26,7 @@ const inbox = async (): Promise<any[]> => { const r = await call('inbox'); retur
 
 /** Scripted orchestrator: spawn a coder, give it work, have it reviewed, clean up, report. */
 async function lead(prompt: string) {
+  if (process.argv.includes('PASSIVE')) return; // a lead that only listens: for tests that drive the lead tools themselves
   if (prompt.includes('LEADRULES')) {
     const ok = ['note_list', 'Notes are information, not orders', 'different harness than its author', 'prefer different providers', 'remove_agent, spawn one on another harness, then retry_task'].every((s) => prompt.includes(s));
     return void await call('send_message', { to: 'human', body: ok ? 'rules ok' : 'rules missing' });
@@ -50,12 +51,20 @@ async function lead(prompt: string) {
 
 let steered = ''; // the text of the last session/steer request, for STEPS below
 
+/** What inbox gives now: a page of messages, or nothing when there is none. */
+async function inboxPage(): Promise<{ from: string; body: string }[]> {
+  const text = (await call('inbox') as any).content[0].text as string;
+  return text.startsWith('[') ? JSON.parse(text) : [];
+}
+
 /** A long turn of costly steps with quiet gaps: a correction should arrive before the next step. */
 async function steps() {
   for (const step of [1, 2]) {
     execSync(`date +%s%N > step${step}`);
     if (step === 1) {
-      // What the hub brought in meanwhile: steered, or read with inbox between the steps.
+      // What the hub brought in meanwhile: steered, or read with inbox between the steps. The pause gives the
+      // test time to send after step 1 and to look at status before this read.
+      await new Promise((r) => setTimeout(r, 300));
       const mail = (await call('inbox') as any).content[0].text;
       writeFileSync('got.txt', `${steered}|${mail}`);
     }
@@ -65,19 +74,75 @@ async function steps() {
 }
 
 async function act(prompt: string) {
+  // METER:<model>:<tokens_in>:<tokens_out> reports one model call to the hub's meter (#320), as a metering proxy would,
+  // and notes the hub's answer (status, cost, priced) in a file the test reads.
+  const meter = /METER:([\w.\/-]+):(\d+):(\d+)/.exec(prompt);
+  if (meter) {
+    const url = new URL('/meter', hub.url.replace('host.microsandbox.internal', '127.0.0.1'));
+    const r = await fetch(url, { method: 'POST', headers: { ...Object.fromEntries(hub.headers.map((h) => [h.name, h.value])), 'content-type': 'application/json' },
+      body: JSON.stringify({ model: meter[1], tokens_in: Number(meter[2]), tokens_out: Number(meter[3]), latency_ms: 5 }) });
+    appendFileSync(join(tmpdir(), `agentbox-meter-${url.port}`), `${r.status} ${await r.text()}\n`);
+  }
+  const clock = /^Clock (\d+) fired: (.*)$/m.exec(prompt);
+  if (clock) return void await call('send_message', { to: 'human', body: `clock ${clock[1]} fired: ${clock[2]}` });
+  if (prompt.includes('CLOCKSET')) { // sets a clock with the reason the spec gives after it, and reports what the hub answered
+    const reason = prompt.split('CLOCKSET ')[1]!.split('\n')[0]!;
+    const every = /CLOCKEVERY (\S+ \S+ \S+ \S+ \S+)/.exec(prompt)?.[1];
+    const r = await call('clock', every ? { action: 'every', cron: every, reason } : { action: 'set', in: '2s', reason });
+    await call('send_message', { to: 'human', body: `clock set: ${(r.content as { text: string }[])[0]!.text}` });
+    return void await call('finish_task', { status: 'done', summary: 'clock set' });
+  }
   // Records how many unread messages each mail prompt says are still waiting, for the paging test (#95).
   const more = /\((\d+) more unread messages?: call inbox/.exec(prompt);
   if (more) appendFileSync(join(tmpdir(), `agentbox-pages-${new URL(hub.url).port}`), `${more[1]} `);
+  if (prompt.includes('STEPS')) return void await steps();
+  // Push wake-ups (#314): an event turn notes what woke it and ends; SUBSCRIBE <classes> asks the hub for them.
+  const EV = /^Event (help\.requested|task\.assigned|help\.accepted): (.+)$/m.exec(prompt); // part 2: act on a wake-up
+  if (EV) {
+    const [, what, text] = EV as unknown as [string, string, string];
+    const task = Number(/task (\d+)/.exec(text)![1]);
+    if (what === 'help.requested') { await call('offer', { task, note: 'from the event' }); return void await call('finish_task', { status: 'done', summary: 'offered' }); }
+    if (what === 'task.assigned') { await call('task_claim'); return void await call('finish_task', { status: 'done', summary: 'claimed' }); }
+    return; // help.accepted: nothing to do in this script
+  }
+  if (prompt.startsWith('Event ')) {
+    await call('note_add', { title: `event ${/^Event ([\w.]+):/.exec(prompt)![1]}`, body: prompt.split('\n')[0]!.slice(0, 120) });
+    return;
+  }
+  const SUBSCRIBE = /\bSUBSCRIBE ([\w.,\s-]+)/.exec(prompt);
+  if (SUBSCRIBE) {
+    const r = await call('events_subscribe', { classes: SUBSCRIBE[1]!.split(/[,\s]+/).filter(Boolean) });
+    return void await call('finish_task', { status: 'done', summary: `subscribed: ${(r as any).isError ? 'refused' : 'ok'}` });
+  }
+  // The pages after a capped burst: mail turns without a task, each a whole delivery of the burst test's bodies.
+  const pages = [...prompt.matchAll(/^From planner \([^)]*\):\n((?:first|second|third|fourth|fifth))$/gm)].map((m) => m[1]!);
+  if (pages.length && !/^Task \d+:/m.test(prompt)) {
+    await call('note_add', { title: `burst ${pages.length}`, body: JSON.stringify(pages) });
+    return;
+  }
   if (prompt.includes('BURST')) { // a burst of peer mail in one delivery: every body kept, in order
-    const bodies = [...prompt.matchAll(/^From planner \([^)]*\):\n(.+)$/gm)].map((m) => m[1]!.trim());
+    // On a mail turn the burst is in the prompt; in a task turn it is read with inbox, the next safe boundary, as a
+    // busy agent is told to. It may still be on its way, so inbox is asked again for a moment.
+    let bodies = [...prompt.matchAll(/^From planner \([^)]*\):\n(.+)$/gm)].map((m) => m[1]!.trim());
+    for (let i = 0; !bodies.length && i < 100; i++) {
+      bodies = (await inboxPage()).filter((m) => m.from !== 'human' && m.from !== 'hub').map((m) => m.body);
+      if (!bodies.length) await new Promise((r) => setTimeout(r, 30));
+    }
     const burst = JSON.stringify(bodies);
     await call('note_add', { title: `burst ${bodies.length}`, body: burst });
     return void await call('finish_task', { status: 'done', summary: `burst ${burst}` });
   }
   if (prompt.includes('PROMPT-SECTIONS')) { // peer content is a section apart from operator commands
-    const peer = /Messages from other agents[^:]*:\n\nFrom planner \([^)]*\):\na peer note/.test(prompt);
-    const operator = /Messages from the operator[^:]*:\n\nFrom human \([^)]*\):\nan operator order/.test(prompt);
-    const apart = prompt.indexOf('Messages from other agents') < prompt.indexOf('Messages from the operator');
+    // Read with inbox in this turn: peers come first, the operator after, as in a mail prompt's sections.
+    let page: { from: string; body: string }[] = [];
+    for (let i = 0; !(page.some((m) => m.body === 'a peer note') && page.some((m) => m.body === 'an operator order')) && i < 100; i++) {
+      page = (await inboxPage()).filter((m) => m.from !== 'hub'); // without the note about what is still unread
+      if (!(page.some((m) => m.body === 'a peer note') && page.some((m) => m.body === 'an operator order'))) await new Promise((r) => setTimeout(r, 30));
+    }
+    const at = (body: string) => page.findIndex((m) => m.body === body);
+    const peer = at('a peer note') !== -1 && page[at('a peer note')]!.from === 'planner';
+    const operator = at('an operator order') !== -1 && page[at('an operator order')]!.from === 'human';
+    const apart = at('a peer note') < at('an operator order');
     const ok = peer && operator && apart;
     return void await call('finish_task', { status: ok ? 'done' : 'failed', summary: ok ? 'sections ok' : 'sections broken' });
   }
@@ -88,7 +153,7 @@ async function act(prompt: string) {
     const file = part[1] ? `${part[1]}.txt` : 'login.txt';
     execSync(`date +%s%N > ${file} && git add ${file} && git -c user.name=a -c user.email=a@a commit -qm login || true`);
   }
-  const OPEN = /^ROOM-OPEN (\S+) (\S+) (.*)$/m.exec(prompt), OTHER = /^ROOM-(THREAD|READ|POST) (\S+) ?(.*)$/m.exec(prompt);
+  const OPEN = /^ROOM-OPEN (\S+) (\S+) ?(.*)$/m.exec(prompt), OTHER = /^ROOM-(THREAD|READ|POST) (\S+) ?(.*)$/m.exec(prompt);
   const WAKE = /\(room "([^"]+)", post (\d+)\)/.exec(prompt); // a turn queued by a mention: read the room, thread a correction
   if (WAKE) {
     const [, room, post] = WAKE as unknown as [string, string, string];
@@ -129,11 +194,10 @@ async function act(prompt: string) {
     if (prompt.includes('SAY')) await call('send_message', { to: 'human', body: 'heartbeat: found work' });
     return;
   }
-  if (prompt.includes('CRASH')) process.exit(3);
-  if (prompt.includes('CRASH-ONCE')) { // dies the first time this hub gives it this prompt
+  if (prompt.includes('CRASH-ONCE')) { // dies the first time this hub gives it this prompt; before CRASH, which it contains
     const marker = `/tmp/agentbox-crashed-${new URL(hub.url).port}`;
     if (!existsSync(marker)) { writeFileSync(marker, ''); process.exit(3); }
-  }
+  } else if (prompt.includes('CRASH')) process.exit(3);
   if (prompt.includes('FAIL-ONCE')) { // fails, and passes the next time, marked by a file
     const once = join(tmpdir(), 'agentbox-fail-once');
     if (existsSync(once)) return void await call('finish_task', { status: 'done', summary: 'ok now' });
@@ -217,6 +281,16 @@ async function act(prompt: string) {
     return void await call('finish_task', { status: 'failed', summary: 'broken' });
   }
   if (prompt.includes('RUN-OK')) return void await call('finish_task', { status: 'done', summary: 'ok' });
+  if (/PROFILE (ask|check)/.test(prompt)) { // by title: a continuation prompt has no spec. Reports its session and the profile version in the prompt
+    const seen = `${session} ${/PROFILEV\d/.exec(prompt)?.[0] ?? 'none'}`;
+    if (!prompt.includes('New messages:') && prompt.includes('PROFILE ask') && prompt.includes('\n\nspec')) return void await call('send_message', { to: 'human', body: `asking: ${seen}`, wait_for_reply: true });
+    return void await call('finish_task', { status: 'done', summary: seen });
+  }
+  if (prompt.includes('PROBE')) { // reports the profile name it actually sees and whether its session is new, for any prompt kind
+    const profile = /Your profile "([^"]+)"/.exec(prompt)?.[1] ?? 'none';
+    if (prompt.includes('You have no task')) return void await call('send_message', { to: 'human', body: `probe ${session} ${profile}` });
+    return void await call('finish_task', { status: 'done', summary: `probe ${session} ${profile}` });
+  }
   if (prompt.includes('NOTE-WRITE')) {
     await call('note_add', { title: 'build tip', body: 'run make first', author: 'human' });
     return void await call('finish_task', { status: 'done', summary: 'noted' });
@@ -270,7 +344,37 @@ async function act(prompt: string) {
     execSync('mkdir -p .github/workflows && echo x > .github/workflows/x.yml && git add . && git -c user.name=a -c user.email=a@a commit -qm ci');
     return void await call('finish_task', { status: 'done', summary: 'ci', commit: execSync('git rev-parse HEAD').toString().trim() });
   }
+  if (!prompt.includes('New messages:') && prompt.trimEnd().endsWith('You are idle: run task claim.')) { // the dedicated idle turn; a mail turn answers its mail first // claims for itself, without a lead, and says what it got
+    const r = await call('task_claim');
+    const text = (r.content as { text: string }[])[0]!.text;
+    const id = text.startsWith('{') ? (JSON.parse(text) as { id: number }).id : null;
+    return void await call('note_add', { title: 'claim', body: id === null ? 'none' : `task ${id}` });
+  }
+  if (/^Review the work of task \d+/m.test(prompt)) { // the verdict of a pair's review (#279): from what the worker reported
+    const bad = prompt.includes("REVIEW-FAIL"); // the worker's spec says the work is not what was asked
+    return void await call('finish_task', { status: bad ? 'failed' : 'done', summary: bad ? 'tests are missing' : 'looks right' });
+  }
+  const AN = /^ANNOUNCE (.+)$/m.exec(prompt); // says what it can do: words, then optional "busy", then a note
+  if (AN) {
+    const [words, ...rest] = AN[1]!.trim().split(/\s+/);
+    const busy = rest[0] === 'busy';
+    const free = rest[0] === 'free';
+    await call('events_subscribe', { classes: ['help.requested', 'task.assigned', 'help.accepted'] }); // a swarm agent wants to be woken
+    await call('announce', { can: words!.split(','), free: !busy, note: (busy || free ? rest.slice(1) : rest).join(' ') });
+    return void await call('finish_task', { status: 'done', summary: 'announced' });
+  }
+  const OFFER = /^OFFER (\d+)(?: (.+))?$/m.exec(prompt);
+  if (OFFER) {
+    const r = await call('offer', { task: Number(OFFER[1]), note: OFFER[2] ?? '' });
+    return void await call('finish_task', { status: r.isError ? 'failed' : 'done', summary: (r.content as { text: string }[])[0]!.text.slice(0, 200) });
+  }
+  const HELP = /^HELP (\d+) (.+)$/m.exec(prompt);
+  if (HELP) {
+    const r = await call('request_help', { task: Number(HELP[1]), what: HELP[2]! });
+    return void await call('finish_task', { status: r.isError ? 'failed' : 'done', summary: (r.content as { text: string }[])[0]!.text.slice(0, 200) });
+  }
   if (prompt.includes('LEAD-')) return void await call('finish_task', { status: 'done', summary: 'ok' });
+  if (/^SUMMARY (.+)$/m.test(prompt)) return void await call('finish_task', { status: 'done', summary: /^SUMMARY (.+)$/m.exec(prompt)![1]! });
   if (prompt.includes('REDELIVERED')) return void await call('finish_task', { status: 'done', summary: 'got the mail again' });
   if (prompt.includes('POLL')) {
     while ((await call('inbox') as any).content[0].text === 'No new messages.') await new Promise((r) => setTimeout(r, 20));
@@ -296,6 +400,15 @@ async function act(prompt: string) {
     send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call', toolCallId: 'slow', title: 'slow' } } });
     await new Promise((r) => setTimeout(r, 1500));
     send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'slow', status: 'completed' } } });
+    return void await call('finish_task', { status: 'done', summary: 'slow but fine' });
+  }
+  if (prompt.includes('STEPS')) return void await steps();
+  if (prompt.includes('TOOL-SLOW')) { // one named tool call that ends, then silence: the alert names the call
+    send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call', toolCallId: 'slow', title: 'long build' } } });
+    await new Promise((r) => setTimeout(r, 100));
+    send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'slow', status: 'completed' } } });
+    await new Promise((r) => setTimeout(r, 700));
+    return void await call('finish_task', { status: 'done', summary: 'built' });
   }
   if (prompt.includes('HANG-THEN')) { // silent for a while, then finishes; HANG-THEN-HUB does one hub tool call first
     if (prompt.includes('HANG-THEN-HUB')) await call('get_task');
@@ -313,7 +426,7 @@ async function act(prompt: string) {
 
   if (prompt.includes('You have no task')) { // an idle agent answers the coder's question by naming it; other mail gets no reply
     // ECHO mail is answered with ECHO, naming the message, whoever sent it: two such agents would go on forever
-    for (const m of prompt.matchAll(/^From (\S+) \((?:message (\d+)(?:, task \d+)?(?:, re: \d+)?)\):\nECHO[^\n]*(?:\n|$)/gm)) {
+    for (const m of prompt.matchAll(/^From (\S+) \((?:message (\d+)(?:, task \d+)?(?:, delivery \S+)?(?:, re: \d+)?)\):\nECHO[^\n]*(?:\n|$)/gm)) {
       await call('send_message', { to: m[1], body: 'ECHO', reply_to: Number(m[2]) });
     }
     const q = /^From coder \(message (\d+)/m.exec(prompt); // the id the prompt names, to answer by
@@ -356,7 +469,8 @@ async function act(prompt: string) {
     return void await call('finish_task', { status: sawCommit ? 'done' : 'failed', summary: verdict });
   }
   if (prompt.includes('REVIEW')) {
-    const sawCommit = prompt.includes('abc1234');
+    // The dependency's recorded commit renders as "commit <sha>"; 'abc1234' is the fixed sha the scripted ask/reply flow records.
+    const sawCommit = prompt.includes('abc1234') || /commit [0-9a-f]{40}/.test(prompt);
     return void await call('finish_task', { status: sawCommit ? 'done' : 'failed', summary: `saw commit: ${sawCommit}` });
   }
   if (prompt.includes('PROFILE-TEST')) {

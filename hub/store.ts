@@ -1,31 +1,43 @@
 import { DatabaseSync } from 'node:sqlite';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { parseCoordination, type Coordination } from './coordination.ts';
 import { oneLine } from './format.ts';
+import type { Monitor, SourceEvent } from './sources.ts';
+
+export type Rule = { id: number; event: string; action: 'task' | 'wake' | 'unblock'; role: string | null; title: string | null; spec: string | null; agent: string | null };
 
 export type Task = {
   id: number; title: string; spec: string; role: string; assignee: string | null;
   status: 'ready' | 'running' | 'waiting' | 'done' | 'failed';
-  owner: string | null; waiting_on: string | null; waiting_for: number | null; waiting_since: number | null; attempts: number; prepared: 0 | 1; created_by: string;
-  summary: string | null; commit_sha: string | null;
+  owner: string | null; waiting_on: string | null; waiting_for: number | null; waiting_since: number | null; attempts: number; prepared: 0 | 1; profile_text: string | null; created_by: string;
+  summary: string | null; commit_sha: string | null; label: string | null; lane: number | null; claimed_by: string | null; claimed_at: number | null;
+  reoffered_from: string | null; reoffered_at: number | null;
+  coordination: Coordination | null;
 };
 export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
 export type TaskMetrics = {
   task_id: number; harness: string | null; agents: string | null; turns: number; active_ms: number | null;
   wall_ms: number | null; outcome: Outcome | null;
 };
+/** A message as the trace export reads it: a direct message, or a room post (`room` set, `to` null). Times in ms. */
+export type Talk = { id: number; room: string | null; from: string; to: string | null; task_id: number | null; body: string; created_at: number; reply_to: number | null;
+  urgent: number; sent_ms: number | null; delivered_ms: number | null };
+
 export type Message = {
   id: number; sender: string; recipient: string; task_id: number | null;
   body: string; reply_to: number | null; created_at: number; read_at: number | null;
-  urgent: 0 | 1; sent_ms: number | null; delivered_ms: number | null;
+  urgent: 0 | 1; sent_ms: number | null; delivered_ms: number | null; acknowledged_ms: number | null;
+  /** Set at the first delivery; the same whenever it is delivered again (null on a database from before it, until then). */
+  delivery_id?: string | null;
 };
-export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms'>;
+export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms' | 'acknowledged_ms'>;
 
 /** What an agent is doing, as `Scheduler.progress()` and the CLI report it. */
 export type WorkerState = { name: string; role: string; state: string };
 export type RunLimits = { turns: number | null; timeMs: number | null; cost: number | null };
 /** One row of `budgets`: the limits as columns, what was spent, and why it is paused, if it is. */
-export type Budget = { id: number; turns_limit: number | null; time_limit_ms: number | null; cost_limit: number | null; turns_used: number; active_ms: number; paused_reason: string | null; started_at: number; ended_at: number | null };
+export type Budget = { id: number; turns_limit: number | null; time_limit_ms: number | null; cost_limit: number | null; turns_used: number; active_ms: number; cost_used: number; paused_reason: string | null; started_at: number; ended_at: number | null };
 /** A message as delivered: the same delivery_id each time it is delivered again to the same recipient. */
 export type Delivery = Message & { delivery_id: string };
 
@@ -37,13 +49,21 @@ export type Activity = { name: string; last_activity_at: number | null; last_pro
 /** Bounds the heartbeat columns: a chunk of agent text is free text. */
 export const ACTIVITY = { progress: 200, writeMs: 1000 };
 
-/** What an agent is doing, as `Scheduler.progress()` and the CLI report it. */
-export type WorkerState = { name: string; role: string; state: string };
+/** A timeline event. `summary` is the hub's own few words, never an agent's text. */
+export type TimelineEvent = { id: number; run: string; agent: string | null; kind: string; at: number; summary: string };
+/** One line of the append-only `event_log`. */
+export type LogEvent = { seq: number; run: string | null; at: number; kind: string; agent: string | null; task_id: number | null; summary: string };
+export type HubRun = { id: string; started_at: number; stopped_at: number | null };
+/** Bounds a timeline summary. */
+export const EVENT_SUMMARY = 200;
+
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
 export type Room = { id: number; name: string; created_by: string; members: string[] };
 export type RoomMessage = { id: number; room_id: number; author: string; thread: number | null; body: string; created_at: number };
 /** page bounds one read of a room: the rest comes with `since` set to the last id read. body bounds one message. */
 export const ROOM_LIMITS = { page: 50, body: 4000 };
+/** The room the hub's self-organization talks in (#354); made on first use. */
+export const COORDINATION_ROOM = 'coordination';
 
 export type Finding = {
   id: number; author: string; task_id: number | null; topic: string; body: string;
@@ -54,7 +74,9 @@ export const FINDING_LIMITS = { prompt: 10, search: 20 };
 export type RunStatus = 'active' | 'waiting' | 'blocked' | 'done' | 'cancelled';
 export type StepKind = 'work' | 'review' | 'decision' | 'timer';
 export type StepStatus = 'pending' | 'queued' | 'running' | 'waiting' | 'fixing' | 'done' | 'failed' | 'blocked' | 'cancelled';
-export type Run = { id: number; goal: string; created_by: string; created_at: number; version: number; status: RunStatus; result: string | null };
+export type Topology = 'mesh' | 'star' | 'none';
+export type Run = { id: number; goal: string; created_by: string; created_at: number; version: number; status: RunStatus; result: string | null; topology: Topology };
+export type Clock = { id: number; agent: string; kind: 'in' | 'at' | 'every'; at: number; cron: string | null; reason: string; created_at: number };
 export type Step = {
   run_id: number; n: number; version: number; title: string; spec: string; kind: StepKind; role: string | null; depends_on: string;
   status: StepStatus; task_id: number | null; fix_task_id: number | null; attempts: number; fixes: number; max_fixes: number;
@@ -72,10 +94,15 @@ const STEP_FIELDS = new Set(['version', 'title', 'spec', 'kind', 'role', 'depend
 export const NOTE_LIMITS = { title: 100, body: 4000, count: 100, perAuthor: 20, promptTitles: 20 };
 
 /** Columns a later version added to `messages`, with their type as in schema.sql. */
-const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER']] as const;
+const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER'], ['acknowledged_ms', 'INTEGER'], ['delivery_id', 'TEXT']] as const;
+
+/** `PR #12` from a GitHub pull request url, else the url as it is (#340). */
+export const prLabel = (url: string | null | undefined) => (url ? (/pull\/(\d+)/.exec(url) ? `PR #${/pull\/(\d+)/.exec(url)![1]}` : url) : '');
 
 export class Store {
   private db: DatabaseSync;
+  /** The hub run this process started with `startHubRun`; null in the CLI and before the scheduler starts. */
+  private runId: string | null = null;
   private sends = new Map<string, number[]>(); // send times per agent, ms, for the hourly cap on taskless sends
   /** Transactions nest: an inner one is saved by the outer commit, or undone with its rollback. */
   private depth = 0;
@@ -85,7 +112,8 @@ export class Store {
     this.db.exec('PRAGMA busy_timeout = 5000');
     // Only a database without the newest table gets the schema, which takes a write lock: the CLI, the human's MCP client
     // and tests open a database the hub is writing to all the time.
-    if (!this.get('SELECT 1 FROM sqlite_master WHERE name = ?', 'run_steps')) {
+    // `event_log` is the newest table (#329): a database from between the two gets the schema too, since every statement in it is IF NOT EXISTS.
+    if (!this.get('SELECT 1 FROM sqlite_master WHERE name = ?', 'run_steps') || !this.get('SELECT 1 FROM sqlite_master WHERE name = ?', 'event_log')) {
       this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
     }
     // A database from before `messages` grew these columns gets them here. Reading them takes no lock; the write
@@ -93,6 +121,28 @@ export class Store {
     const have = new Set(this.all<{ name: string }>('PRAGMA table_info(messages)').map((c) => c.name));
     for (const [column, type] of ADDED) {
       if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
+    }
+    // A run from before metering (#320) gets what was spent, as nothing measured then.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'budgets'")
+      && !this.all<{ name: string }>('PRAGMA table_info(budgets)').some((c) => c.name === 'cost_used')) {
+      this.db.exec('ALTER TABLE budgets ADD COLUMN cost_used REAL NOT NULL DEFAULT 0');
+    }
+    // PR attempts from before #340 had no url column.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'pr_attempts'")
+      && !this.all<{ name: string }>('PRAGMA table_info(pr_attempts)').some((c) => c.name === 'url')) {
+      this.db.exec('ALTER TABLE pr_attempts ADD COLUMN url TEXT');
+    }
+    // Runs from before topologies (#319) were all mesh, which is the default.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'runs'")
+      && !this.all<{ name: string }>('PRAGMA table_info(runs)').some((c) => c.name === 'topology')) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN topology TEXT NOT NULL DEFAULT 'mesh'");
+    }
+    // Tasks from before takeover (#317) get their two columns the same way.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'tasks'")) {
+      const taskColumns = new Set(this.all<{ name: string }>('PRAGMA table_info(tasks)').map((c) => c.name));
+      for (const [column, type] of [['reoffered_from', 'TEXT'], ['reoffered_at', 'INTEGER']]) {
+        if (!taskColumns.has(column)) this.db.exec(`ALTER TABLE tasks ADD COLUMN ${column} ${type}`);
+      }
     }
     // Receipts from before the author was part of their key would match another member's post: they are only a
     // guard against a doubled send, so such a database starts them over.
@@ -107,6 +157,62 @@ export class Store {
           PRIMARY KEY (room_id, author, key))`);
     }
   }
+
+  // --- timeline ---
+  /** A new run of the hub process. Every timeline event until `endHubRun` belongs to it. */
+  startHubRun(): string {
+    const started = Date.now();
+    const id = `${new Date(started).toISOString().slice(0, 19)}-${randomBytes(3).toString('hex')}`;
+    this.runId = id;
+    this.run('INSERT INTO hub_runs VALUES (?, ?, NULL)', id, started);
+    return id;
+  }
+  endHubRun() {
+    if (this.runId) this.run('UPDATE hub_runs SET stopped_at = ? WHERE id = ?', Date.now(), this.runId);
+    this.runId = null;
+  }
+  get currentRun() { return this.runId; }
+  /**
+   * Append what happened to the log, in the current hub run or outside any. `summary` is one bounded line; the
+   * caller keeps message bodies, prompts and secrets out of it. Returns the sequence number, the cursor of `inspect`.
+   */
+  event(kind: string, agent: string | null, summary: string, taskId: number | null = null): number {
+    return Number(this.run('INSERT INTO event_log (run, at, kind, agent, task_id, summary) VALUES (?, ?, ?, ?, ?, ?)',
+      this.runId, Date.now(), kind, agent, taskId, oneLine(summary).slice(0, EVENT_SUMMARY)).lastInsertRowid);
+  }
+  /** The newest sequence number: what `inspect --after-seq` starts from to see only what comes next. */
+  lastSeq(): number { return this.get<{ seq: number }>('SELECT coalesce(max(seq), 0) seq FROM event_log')!.seq; }
+  /** Everything after `seq`, oldest first, at most `limit`; `run` keeps one run only. */
+  eventsAfter(seq: number, limit = 200, run?: string): LogEvent[] {
+    return this.all<LogEvent>(`SELECT * FROM event_log WHERE seq > ?${run ? ' AND run = ?' : ''} ORDER BY seq LIMIT ?`, seq, ...(run ? [run] : []), limit);
+  }
+  /** Everything of `run` up to `seq`, oldest first: what `replay` folds. */
+  eventsUpTo(run: string, seq: number): LogEvent[] { return this.all<LogEvent>('SELECT * FROM event_log WHERE run = ? AND seq <= ? ORDER BY seq', run, seq); }
+  /** The events of `run`, or the newest run, in order. */
+  /** The newest `limit` events of every run, newest first: the human's activity feed. */
+  recentTimeline(limit: number): TimelineEvent[] {
+    return this.all<TimelineEvent>('SELECT * FROM timeline ORDER BY id DESC LIMIT ?', limit);
+  }
+  /** What reached the human and wants its attention, newest first: the hub's notices and urgent mail. Bodies stay out of the feed. */
+  escalations(limit: number) {
+    return this.all<Pick<Message, 'id' | 'sender' | 'task_id' | 'created_at' | 'sent_ms'>>(`SELECT id, sender, task_id, created_at, sent_ms FROM messages
+      WHERE recipient = 'human' AND (sender = 'hub' OR urgent = 1) ORDER BY id DESC LIMIT ?`, limit);
+  }
+  /** The first turn spent on each task: who claimed it and when, in ms. One row per task that ever ran. */
+  firstTurns() {
+    return this.all<{ task_id: number; agent: string; started_at: number }>('SELECT task_id, agent, min(started_at) started_at FROM task_turns GROUP BY task_id');
+  }
+  /** When the task of a pull request attempt ended, in ms: the moment of the merge. Null without an attempt. */
+  prAttemptAt(id: number) {
+    return this.get<{ finished_at: number }>(`SELECT o.finished_at FROM task_outcomes o JOIN pr_attempts p ON p.task_id = o.task_id
+      WHERE o.task_id = ?`, id)?.finished_at ?? null;
+  }
+  /** The timeline of `run`, or the newest hub run, in order. */
+  timeline(run?: string): TimelineEvent[] {
+    const id = run ?? this.get<{ id: string }>('SELECT id FROM hub_runs ORDER BY started_at DESC LIMIT 1')?.id;
+    return id ? this.all<TimelineEvent>('SELECT * FROM timeline WHERE run = ? ORDER BY id', id) : [];
+  }
+  hubRuns(): HubRun[] { return this.all<HubRun>('SELECT * FROM hub_runs ORDER BY started_at'); }
 
   close() { this.db.close(); }
 
@@ -145,15 +251,17 @@ export class Store {
   }
   activity() { return this.all<Activity>('SELECT name, last_activity_at, last_progress FROM agents'); }
 
-  spawned() { return this.all<{ name: string; harness: string; role: string; profile: string | null }>('SELECT * FROM spawned ORDER BY rowid'); }
+  spawned() {
+    return this.all<{ name: string; harness: string; role: string; profile: string | null; profile_hash: string | null }>('SELECT * FROM spawned ORDER BY rowid');
+  }
   /** Picks <role>-<n>. Names are never reused, so a new agent cannot inherit old mail or sessions. */
-  addSpawned(harness: string, role: string, taken: string[], profile?: string): string {
+  addSpawned(harness: string, role: string, taken: string[], profile?: string, profileHash?: string | null): string {
     return this.tx(() => {
       let n = 1;
       while (taken.includes(`${role}-${n}`) || this.get('SELECT 1 FROM agents WHERE name = ?', `${role}-${n}`)) n++;
       const name = `${role}-${n}`;
       this.registerAgent(name);
-      this.run('INSERT INTO spawned (name, harness, role, profile) VALUES (?, ?, ?, ?)', name, harness, role, profile ?? null);
+      this.run('INSERT INTO spawned (name, harness, role, profile, profile_hash) VALUES (?, ?, ?, ?, ?)', name, harness, role, profile ?? null, profileHash ?? null);
       return name;
     });
   }
@@ -174,6 +282,7 @@ export class Store {
   forget(name: string) {
     return this.tx(() => {
       this.run('DELETE FROM spawned WHERE name = ?', name);
+      this.run("UPDATE tasks SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ? AND status IN ('ready', 'running', 'waiting')", name);
       this.run('UPDATE tasks SET assignee = NULL WHERE assignee = ?', name);
       this.run(`UPDATE tasks SET status = 'ready', owner = NULL, prepared = 0, waiting_on = NULL, waiting_for = NULL, waiting_since = NULL
         WHERE owner = ? AND status IN ('running', 'waiting')`, name);
@@ -196,6 +305,28 @@ export class Store {
   /** The agent is gone for good: drop its due time, so a name is never held by a stale row. */
   removeHeartbeatDue(name: string) { this.run('DELETE FROM heartbeats WHERE name = ?', name); }
 
+  // --- heartbeat operator control: written by the CLI and the human's MCP client, read by the hub (#67) ---
+  heartbeatControl(name: string) {
+    return this.get<{ state: 'on' | 'paused' | 'disabled'; paused_until: number | null; wake: number }>(
+      'SELECT state, paused_until, wake FROM heartbeat_control WHERE name = ?', name) ?? null;
+  }
+  /** Pause, resume or disable an agent's scheduled heartbeat turns. A pending wake is left as it is. */
+  setHeartbeatControl(name: string, state: 'on' | 'paused' | 'disabled', pausedUntil: number | null) {
+    this.run('INSERT INTO heartbeat_control (name, state, paused_until, wake) VALUES (?, ?, ?, 0) '
+      + 'ON CONFLICT(name) DO UPDATE SET state = excluded.state, paused_until = excluded.paused_until', name, state, pausedUntil);
+  }
+  /** A manual wake the running hub has not consumed yet. */
+  requestHeartbeatWake(name: string) {
+    this.run('INSERT INTO heartbeat_control (name, state, paused_until, wake) VALUES (?, \'on\', NULL, 1) '
+      + 'ON CONFLICT(name) DO UPDATE SET wake = 1', name);
+  }
+  /** Takes a pending wake: true exactly once per request. Reads first, so an idle agent costs no write per tick. */
+  takeHeartbeatWake(name: string) {
+    if (!this.get('SELECT 1 FROM heartbeat_control WHERE name = ? AND wake = 1', name)) return false;
+    this.run('UPDATE heartbeat_control SET wake = 0 WHERE name = ?', name);
+    return true;
+  }
+
   // --- VM creation ---
   creation(name: string) { return this.get<{ id: string; pid: number }>('SELECT id, pid FROM creating WHERE name = ?', name); }
   /** Returns the pid of another live process that is creating this VM; then nothing is recorded. */
@@ -212,13 +343,21 @@ export class Store {
   dropCreation(name: string) { this.run('DELETE FROM creating WHERE name = ?', name); }
 
   recordTurn(name: string): number { return Number(this.run('INSERT INTO turns (agent) VALUES (?)', name).lastInsertRowid); }
+  /** A turn that failed again with the same error does not count against the hourly budget (#339). The row stays: claims and task turns name it. */
+  unrecordTurn(id: number) { this.run('UPDATE turns SET counted = 0 WHERE id = ?', id); }
+  /** The turns that count against the hourly budget: a repeat of the previous turn's error is not among them (#339). */
+  countedTurnsLastHour(name: string) {
+    return this.get<{ n: number }>('SELECT count(*) n FROM turns WHERE agent = ? AND counted = 1 AND started_at > unixepoch() - 3600', name)!.n;
+  }
   turnsLastHour(name: string) {
     return this.get<{ n: number }>('SELECT count(*) n FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600', name)!.n;
   }
 
+  /** When `name` last began a turn, in ms; null before its first turn. */
+  lastTurnStart(name: string) { const t = this.get<{ t: number | null }>('SELECT max(started_at) t FROM turns WHERE agent = ?', name)!.t; return t === null ? null : t * 1000; }
   /** When an agent at its limit may run again, in seconds: once the `max`th newest turn is an hour old. */
   turnFreeAt(name: string, max: number) {
-    return this.get<{ t: number }>(`SELECT started_at + 3600 t FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600
+    return this.get<{ t: number }>(`SELECT started_at + 3600 t FROM turns WHERE agent = ? AND counted = 1 AND started_at > unixepoch() - 3600
       ORDER BY started_at DESC LIMIT 1 OFFSET ?`, name, max - 1)?.t;
   }
 
@@ -240,6 +379,19 @@ export class Store {
   recordSecret(name: string) { this.run('INSERT OR IGNORE INTO stored_secrets (name) VALUES (?)', name); }
   forgetSecret(name: string) { this.run('DELETE FROM stored_secrets WHERE name = ?', name); }
   storedSecrets() { return new Set(this.all<{ name: string }>('SELECT name FROM stored_secrets').map((r) => r.name)); }
+  /**
+   * The names recorded in the database at `path`, another hub's. Opened read-only and closed at once, so a hub writing
+   * to it goes undisturbed and a missing file is not made. Empty when it cannot be read: no such file, not a database,
+   * or one without the table. Names only, as in `stored_secrets`. (On a WAL database nobody has open, SQLite leaves an
+   * empty -wal and -shm beside it, which the next hub's open removes.)
+   */
+  static storedSecretsOf(path: string): Set<string> {
+    try {
+      const db = new DatabaseSync(path, { readOnly: true });
+      try { return new Set(db.prepare('SELECT name FROM stored_secrets').all().map((r) => (r as { name: string }).name)); }
+      finally { db.close(); }
+    } catch { return new Set(); }
+  }
 
   // --- metrics ---
   /** The caller decides the harness label: the kind for agents in the config, the harness name for spawned ones. */
@@ -263,6 +415,66 @@ export class Store {
       LEFT JOIN task_turns r ON r.task_id = t.id
       LEFT JOIN task_outcomes o ON o.task_id = t.id
       GROUP BY t.id ORDER BY t.id`, Date.now());
+  }
+
+  // --- events (hub/events.ts): who asked to be woken ---
+  /** Records the classes an agent subscribes to; an empty list is a pull agent again. */
+  subscribeEvents(agent: string, classes: string[]) {
+    if (!classes.length) { this.run('DELETE FROM event_subs WHERE agent = ?', agent); return; }
+    this.run('INSERT OR REPLACE INTO event_subs VALUES (?, ?, ?)', agent, JSON.stringify(classes), Date.now());
+  }
+  /** The agents subscribed to a class. */
+  eventSubscribers(cls: string): string[] {
+    return this.all<{ agent: string; classes: string }>('SELECT agent, classes FROM event_subs').filter((r) => (JSON.parse(r.classes) as string[]).includes(cls)).map((r) => r.agent);
+  }
+  /** Every agent with a subscription and its classes; agents not in it are pull agents. */
+  eventSubs(): Map<string, string[]> {
+    return new Map(this.all<{ agent: string; classes: string }>('SELECT agent, classes FROM event_subs ORDER BY agent').map((r) => [r.agent, JSON.parse(r.classes) as string[]]));
+  }
+
+  // --- report (hub/report.ts): who talked to whom, and every event ---
+  /** Every event of the log, oldest first. */
+  allEvents(): LogEvent[] { return this.all<LogEvent>('SELECT * FROM event_log ORDER BY seq'); }
+  /** Direct messages and room posts sent between `since` and `until` (ms; kept to the second, as messages are), oldest first, with their bodies. For the trace export only. */
+  talkBetweenWithBodies(since: number, until: number): Talk[] {
+    since = Math.floor(since / 1000) * 1000; until = Math.floor(until / 1000) * 1000 + 999;
+    const direct = this.all<Talk>(`SELECT id, NULL room, sender "from", recipient "to", task_id, body, created_at * 1000 created_at, reply_to, urgent, sent_ms, delivered_ms
+      FROM messages WHERE created_at * 1000 >= ? AND created_at * 1000 <= ?`, since, until);
+    const posts = this.all<Talk>(`SELECT p.id, r.name room, p.author "from", NULL "to", NULL task_id, p.body, p.created_at * 1000 created_at, p.thread reply_to, 0 urgent, NULL sent_ms, NULL delivered_ms
+      FROM room_messages p JOIN rooms r ON r.id = p.room_id WHERE p.created_at * 1000 >= ? AND p.created_at * 1000 <= ?`, since, until);
+    return [...direct, ...posts].sort((a, b) => a.id - b.id);
+  }
+  /** Direct messages and room posts sent between `since` and `until` (ms): who talked to whom, how urgently, and how fast it arrived. */
+  talkBetween(since: number, until: number) {
+    const direct = this.all<{ room_id: number | null; sender: string; recipient: string | null; urgent: number; sent_ms: number | null; delivered_ms: number | null }>(
+      'SELECT NULL room_id, sender, recipient, urgent, sent_ms, delivered_ms FROM messages WHERE coalesce(sent_ms, created_at * 1000) >= ? AND coalesce(sent_ms, created_at * 1000) < ?', since, until);
+    const rooms = this.all<{ room_id: number; sender: string; recipient: null; urgent: 0; sent_ms: null; delivered_ms: null }>(
+      'SELECT room_id, author sender, NULL recipient, 0 urgent, NULL sent_ms, NULL delivered_ms FROM room_messages WHERE created_at * 1000 >= ? AND created_at * 1000 < ?', since, until);
+    return [...direct, ...rooms];
+  }
+  roomName(roomId: number): string | null { return this.get<{ name: string }>('SELECT name FROM rooms WHERE id = ?', roomId)?.name ?? null; }
+  roomMembers(roomId: number): string[] { return this.all<{ agent: string }>('SELECT agent FROM room_members WHERE room_id = ?', roomId).map((r) => r.agent); }
+  /** The role an agent was last configured with, from its tasks or its claims; null when unknown. */
+  agentRole(name: string): string | null {
+    return this.get<{ role: string }>("SELECT role FROM tasks WHERE owner = ? OR claimed_by = ? ORDER BY id DESC LIMIT 1", name, name)?.role ?? null;
+  }
+
+  // --- board (hub/board.ts): one read of where everything is ---
+  /** When the first turn on the task started, in ms; null before any turn. */
+  firstTurnOf(taskId: number) {
+    return this.get<{ at: number }>('SELECT min(started_at) at FROM task_turns WHERE task_id = ?', taskId)?.at ?? null;
+  }
+  /** Findings not archived, newest first. */
+  activeFindings(limit = 100) {
+    return this.all<Finding>('SELECT * FROM findings WHERE archived_at IS NULL ORDER BY id DESC LIMIT ?', limit);
+  }
+  /** What was decided: the human's answers to decision steps, and the decision events of the timeline, newest first. */
+  decisions(): { at: number; by: string; text: string }[] {
+    const answers = this.all<{ at: number; by: string; text: string }>(`SELECT s.updated_at at, r.created_by as by, s.answer text FROM run_steps s JOIN runs r ON r.id = s.run_id
+      WHERE s.kind = 'decision' AND s.answer IS NOT NULL ORDER BY s.updated_at DESC`);
+    const events = this.all<{ at: number; by: string | null; text: string }>("SELECT at, agent by, summary text FROM timeline WHERE kind = 'decision' ORDER BY at DESC LIMIT 50")
+      .map((e) => ({ at: e.at, by: e.by ?? 'hub', text: e.text }));
+    return [...answers, ...events].sort((a, b) => b.at - a.at).slice(0, 50);
   }
 
   // --- export (hub/export.ts): counts and times only, never a body ---
@@ -295,19 +507,40 @@ export class Store {
   }
 
   // --- tasks ---
-  createTask(t: { title: string; spec: string; role: string; assignee?: string; createdBy: string; dependsOn?: number[] }): number {
+  createTask(t: { title: string; spec: string; role: string; assignee?: string; createdBy: string; dependsOn?: number[]; label?: string | null; lane?: number | null; coordination?: Coordination | null }): number {
+  // A block in the spec is refused here, when the task is made, if it is not valid.
+  const coordination = t.coordination === undefined ? parseCoordination(t.spec) : t.coordination;
+  // A swarm block names its lane: it is the task's lane for claiming too, unless the caller set one.
+  const lane = t.lane ?? coordination?.lane ?? null;
     return this.tx(() => {
-      const id = Number(this.run('INSERT INTO tasks (title, spec, role, assignee, created_by) VALUES (?, ?, ?, ?, ?)',
-        t.title, t.spec, t.role, t.assignee ?? null, t.createdBy).lastInsertRowid);
+      const id = Number(this.run('INSERT INTO tasks (title, spec, role, assignee, created_by, label, lane, coordination) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        t.title, t.spec, t.role, t.assignee ?? null, t.createdBy, t.label ?? null, lane, coordination ? JSON.stringify(coordination) : null).lastInsertRowid);
       for (const d of new Set(t.dependsOn ?? [])) {
         if (d === id || !this.task(d)) throw new Error(`Unknown dependency: task ${d}`);
         this.run('INSERT INTO task_deps VALUES (?, ?)', id, d);
       }
+      this.event('task', null, `task ${id} "${t.title}" (${t.role}) queued by ${t.createdBy}${t.dependsOn?.length ? `, after ${t.dependsOn.join(', ')}` : ''}`, id);
       return id;
     });
   }
-  task(id: number) { return this.get<Task>('SELECT * FROM tasks WHERE id = ?', id); }
-  tasks() { return this.all<Task>('SELECT * FROM tasks ORDER BY id'); }
+  /** A task row with its coordination pattern read back; the column holds JSON. */
+  private withCoordination<T extends { coordination: string | null }>({ coordination, ...row }: T): Omit<T, 'coordination'> & { coordination: Coordination | null } {
+    return { ...row, coordination: coordination ? (JSON.parse(coordination) as Coordination) : null };
+  }
+  task(id: number) {
+    const row = this.get<Omit<Task, 'coordination'> & { coordination: string | null }>('SELECT * FROM tasks WHERE id = ?', id);
+    return row && this.withCoordination(row);
+  }
+  tasks() {
+    return this.all<Omit<Task, 'coordination'> & { coordination: string | null }>('SELECT * FROM tasks ORDER BY id').map((r) => this.withCoordination(r));
+  }
+  /** The run a task belongs to, through its steps (a fix task counts for its step), or null for a task outside every run. */
+  runOfTask(taskId: number) {
+    const row = this.get<{ run_id: number }>('SELECT run_id FROM run_steps WHERE task_id = ? OR fix_task_id = ? LIMIT 1', taskId, taskId);
+    return row ? this.getRun(row.run_id) : null;
+  }
+  /** The review task a pair made for `id`, if any. */
+  reviewOf(id: number) { return this.tasks().find((t) => t.coordination?.review_of === id); }
   dependencies(id: number) {
     return this.all<Task>('SELECT t.* FROM tasks t JOIN task_deps d ON d.depends_on = t.id WHERE d.task_id = ? ORDER BY t.id', id);
   }
@@ -367,35 +600,95 @@ export class Store {
   }
   /** The one unfinished task an agent owns, if any. */
   currentTask(agent: string) {
-    return this.get<Task>("SELECT * FROM tasks WHERE owner = ? AND status IN ('running', 'waiting')", agent);
+    const row = this.get<Omit<Task, 'coordination'> & { coordination: string | null }>("SELECT * FROM tasks WHERE owner = ? AND status IN ('running', 'waiting')", agent);
+    return row && this.withCoordination(row);
   }
-  /** Atomically give the oldest unblocked task for this role to the agent. */
-  claim(agent: string, role: string) {
-    return this.get<Task>(`
-      UPDATE tasks SET status = 'running', owner = ? WHERE id = (
+  /** Atomically give the oldest unblocked task for this role to the agent. `byLead`: the human or the lead may give a task back to the agent whose claim was taken over. */
+  claim(agent: string, role: string, filter: { label?: string; lane?: number; fullLanes?: number[]; byLead?: boolean } = {}) {
+    // One statement, so two agents claiming at once get different tasks: the second finds the first's task taken.
+    const task = this.get<Task>(`
+      UPDATE tasks SET status = 'running', owner = ?, claimed_by = ?, claimed_at = ? WHERE id = (
         SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
           SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on
           WHERE d.task_id = t.id AND p.status <> 'done')
+          ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'}
+          ${!filter.fullLanes?.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${filter.fullLanes.map(() => '?').join(',')}))`}
+          AND (? OR t.reoffered_from IS NULL OR t.reoffered_from <> ?)
         ORDER BY t.id LIMIT 1)
-      RETURNING *`, agent, role, agent, agent);
+      RETURNING *`, agent, agent, Date.now(), role, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? []), filter.byLead ? 1 : 0, agent);
+    if (task) this.event(task.claimed_by === agent ? 'claim' : 'dispatch', agent, `task ${task.id} (${role})${task.claimed_by === agent ? ' claimed' : ' resumed'}`, task.id);
+    return task && this.withCoordination(task as unknown as Omit<Task, 'coordination'> & { coordination: string | null });
+  }
+  /** Tasks an agent with `role` could claim now, newest last: open, dependencies done, nobody's claim. */
+  claimableCount(role: string, filter: { label?: string; lane?: number; fullLanes?: number[] } = {}) {
+    return this.all<Pick<Task, 'id'>>(`
+      SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND t.assignee IS NULL AND NOT EXISTS (
+        SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on
+        WHERE d.task_id = t.id AND p.status <> 'done')
+        ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'}
+        ${!filter.fullLanes?.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${filter.fullLanes.map(() => '?').join(',')}))`} ORDER BY t.id`,
+      role, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? [])).length;
+  }
+  /** A claimed task with no turn since its claim for longer than `stallMs` is stalled; null otherwise. */
+  claimState(t: Task, stallMs: number, now: () => number = Date.now): 'stalled' | null {
+    if (t.claimed_at === null || !['running', 'waiting'].includes(t.status)) return null;
+    const turned = this.get<{ n: number }>('SELECT count(*) n FROM task_turns WHERE task_id = ? AND started_at >= ?', t.id, t.claimed_at)!.n;
+    // `now` is the caller's clock: the hub passes its own, so a test moves it.
+    return turned === 0 && now() - t.claimed_at > stallMs ? 'stalled' : null;
+  }
+  /** Open tasks claimed before `now - ms` whose claim is older than the limit: candidates for takeover (#317). */
+  staleClaims(ms: number, now = Date.now()): Task[] {
+    return this.all<Task & { coordination: string | null }>("SELECT * FROM tasks WHERE owner IS NOT NULL AND claimed_at IS NOT NULL AND claimed_at < ? AND status IN ('running', 'waiting') ORDER BY id", now - ms)
+      .map((t) => this.withCoordination(t) as unknown as Task);
+  }
+  /**
+   * Takeover (#317): the claim goes back to the board with the previous owner kept on the task, which the next owner
+   * is told about in its prompt. The branch and what was committed on it stay where they are.
+   */
+  reoffer(id: number, why: string, now = Date.now()) {
+    return this.tx(() => {
+      const t = this.task(id);
+      if (!t || !t.owner || t.reoffered_from) return null;
+      this.run("UPDATE tasks SET status = 'ready', owner = NULL, claimed_by = NULL, claimed_at = NULL, prepared = 0, reoffered_from = ?, reoffered_at = ? WHERE id = ?", t.owner, now, id);
+      this.event('decision', t.owner, `task ${id} re-offered: ${why}; it was claimed by ${t.owner}, branch hub/task/${id}, commit ${t.commit_sha ?? 'none'}`);
+      return this.task(id);
+    });
+  }
+  /** The task `claim` refuses `agent` only because its claim was taken over: then the message that says so. */
+  takeoverRefusal(agent: string, role: string, filter: { label?: string; lane?: number } = {}): Task | null {
+    const t = this.get<Task & { coordination: string | null }>(`
+      SELECT t.* FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND t.reoffered_from = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
+        SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done')
+        ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'} ORDER BY t.id LIMIT 1`,
+      role, agent, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]));
+    return t ? (this.withCoordination(t) as unknown as Task) : null;
+  }
+  releaseClaims(agent: string) {
+    this.run("UPDATE tasks SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ? AND status IN ('running', 'waiting')", agent);
   }
   /** Whether `claim` would find a task for this agent now, without giving it one. */
-  claimable(role: string, agent: string) {
+  /** `fullLanes`: lanes at their swarm concurrency, which no claim may add to this pass. */
+  claimable(role: string, agent: string, fullLanes: number[] = []) {
     return !!this.get(`SELECT 1 FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
-      SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done') LIMIT 1`, role, agent, agent);
+      SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done')
+      ${!fullLanes.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${fullLanes.map(() => '?').join(',')}))`} LIMIT 1`, role, agent, agent, ...fullLanes);
   }
-  markPrepared(id: number) { this.run('UPDATE tasks SET prepared = 1 WHERE id = ?', id); }
+  /** `profileText` is kept with the task, so a profile changed later never reaches a session that is under way. */
+  markPrepared(id: number, profileText: string | null = null) { this.run('UPDATE tasks SET prepared = 1, profile_text = ? WHERE id = ?', profileText, id); }
   /** Ask `on` for the task's owner and wait for the answer. The question and the wait are saved together. Returns the message id. */
   ask(taskId: number, on: string, body: string): number {
     return this.tx(() => {
       const task = this.task(taskId)!;
       const id = this.send({ from: task.owner!, to: on, body, taskId: taskId });
       this.run("UPDATE tasks SET status = 'waiting', waiting_on = ?, waiting_for = ?, waiting_since = ? WHERE id = ?", on, id, Date.now(), taskId);
+      this.event('wait', task.owner, `task ${taskId} waits for ${on}`);
       return id;
     });
   }
   resume(agent: string) {
+    const waited = this.all<{ id: number }>("SELECT id FROM tasks WHERE owner = ? AND status = 'waiting'", agent);
     this.run("UPDATE tasks SET status = 'running', waiting_on = NULL, waiting_for = NULL, waiting_since = NULL WHERE owner = ? AND status = 'waiting'", agent);
+    for (const t of waited) this.event('wait', agent, `task ${t.id} answered, resumed`);
   }
   /** Whether `m` is the answer a waiting task waits for: from the one asked, naming its question. */
   isReply(task: Task, m: Message) { return task.status === 'waiting' && m.reply_to !== null && m.reply_to === task.waiting_for && m.sender === task.waiting_on; }
@@ -414,8 +707,10 @@ export class Store {
   /** `event` is then told to whoever is in charge: stored here, in the same commit, so a crash cannot lose it. */
   finish(id: number, status: 'done' | 'failed', summary: string, commit: string | null, outcome: Outcome = status, event?: { body: string; alsoHuman?: boolean }) {
     this.tx(() => {
-      this.run('UPDATE tasks SET status = ?, summary = ?, commit_sha = ? WHERE id = ?', status, summary, commit, id);
+      this.run("UPDATE tasks SET status = ?, summary = ?, commit_sha = ?, claimed_by = NULL, claimed_at = NULL WHERE id = ?", status, summary, commit, id);
       this.run('INSERT OR REPLACE INTO task_outcomes VALUES (?, ?, ?)', id, outcome, Date.now());
+      this.event('result', this.get<{ owner: string | null }>('SELECT owner FROM tasks WHERE id = ?', id)?.owner ?? null,
+        `task ${id} ${status}${outcome !== status ? ` (${outcome})` : ''}${commit ? ` commit ${commit.slice(0, 7)}` : ''}`, id);
       if (event) this.run('INSERT INTO events (body, task_id, also_human) VALUES (?, ?, ?)', event.body, id, event.alsoHuman ? 1 : 0);
       this.run('DELETE FROM uncommitted_refused WHERE task_id = ?', id);
     });
@@ -434,14 +729,29 @@ export class Store {
   }
   /** Work that was collected after `finish` ended a task: a cancelled or given-up task is collected afterwards. */
   setCommit(id: number, commit: string) { this.run('UPDATE tasks SET commit_sha = ? WHERE id = ?', commit, id); }
+  /**
+   * A pair (#279): the worker's work is collected, but the task is complete only once the review task `reviewId`
+   * has given its verdict. It waits for that review, never for a reply, so no timeout resumes it.
+   */
+  waitForReview(id: number, commit: string | null, reviewId: number) {
+    this.run("UPDATE tasks SET status = 'waiting', waiting_on = ?, waiting_for = NULL, waiting_since = ?, commit_sha = ? WHERE id = ?", `review ${reviewId}`, Date.now(), commit, id);
+  }
   /** The branch a PR was asked for, before gh is called: a retry looks for that PR first. */
-  recordPrAttempt(id: number, branch: string) { this.run('INSERT OR REPLACE INTO pr_attempts VALUES (?, ?, unixepoch())', id, branch); }
+  recordPrAttempt(id: number, branch: string) {
+    this.run("INSERT OR REPLACE INTO pr_attempts (task_id, branch, created_at) VALUES (?, ?, unixepoch())", id, branch);
+    this.event('merge', null, `task ${id}: pull request attempt on ${branch}`, id);
+  }
+  /** The pull request opened for the branch: on record, so status can show it and a retry returns it. */
+  setPrUrl(id: number, url: string) { this.run('UPDATE pr_attempts SET url = ? WHERE task_id = ?', url, id); }
   prAttempt(id: number) { return this.get<{ branch: string }>('SELECT branch FROM pr_attempts WHERE task_id = ?', id)?.branch ?? null; }
+  /** The PR attempt of a task: the branch pushed and, once opened, the pull request's url. */
+  prOf(id: number) { return this.get<{ branch: string; url: string | null }>('SELECT branch, url FROM pr_attempts WHERE task_id = ?', id) ?? null; }
   /** Turns already spent stay counted; only the outcome is cleared. */
   retry(id: number) {
     return this.tx(() => {
-      const retried = Number(this.run("UPDATE tasks SET status = 'ready', owner = NULL, attempts = 0, prepared = 0 WHERE id = ? AND status = 'failed'", id).changes) > 0;
+      const retried = Number(this.run("UPDATE tasks SET status = 'ready', owner = NULL, attempts = 0, prepared = 0, profile_text = NULL WHERE id = ? AND status = 'failed'", id).changes) > 0;
       if (retried) {
+        this.event('retry', null, `task ${id} requeued`);
         this.run('DELETE FROM task_outcomes WHERE task_id = ?', id);
         this.run('DELETE FROM interrupted WHERE task_id = ?', id); // must not excuse an attempt of the new run
       }
@@ -473,7 +783,8 @@ export class Store {
       if (!open) throw new Error('No run is open.');
       if (open.paused_reason) throw new Error(open.paused_reason);
       hit = open.turns_limit !== null && open.turns_used >= open.turns_limit ? 'turn limit'
-        : open.time_limit_ms !== null && open.active_ms >= open.time_limit_ms ? 'time limit' : null;
+        : open.time_limit_ms !== null && open.active_ms >= open.time_limit_ms ? 'time limit'
+        : open.cost_limit !== null && open.cost_used >= open.cost_limit ? 'cost limit' : null;
       if (hit) return open;
       this.run('UPDATE budgets SET turns_used = turns_used + 1 WHERE id = ?', open.id);
       return { ...open, turns_used: open.turns_used + 1 };
@@ -490,6 +801,43 @@ export class Store {
   /** A reservation that found no turn to do, e.g. a task cancelled in between, goes back. */
   unreserveTurn(runId: number) { this.run('UPDATE budgets SET turns_used = max(turns_used - 1, 0) WHERE id = ?', runId); }
   endTurn(runId: number, activeMs: number) { this.run('UPDATE budgets SET active_ms = active_ms + ? WHERE id = ?', activeMs, runId); }
+  // --- metering (#320) ---
+  /** One model call, added to its run's spend in the same transaction. */
+  recordCall(c: Omit<import('./metering.ts').Call, 'id' | 'created_at'>): number {
+    return this.tx(() => {
+      const id = Number(this.run('INSERT INTO llm_calls (budget_id, agent, task_id, model, tokens_in, tokens_out, latency_ms, cost_usd, priced, raw_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        c.budget_id, c.agent, c.task_id, c.model, c.tokens_in, c.tokens_out, c.latency_ms, c.cost_usd, c.priced, c.raw_path).lastInsertRowid);
+      if (c.priced && c.cost_usd !== null) this.run('UPDATE budgets SET cost_used = cost_used + ? WHERE id = ?', c.cost_usd, c.budget_id);
+      return id;
+    });
+  }
+  call(id: number) { return this.get<import('./metering.ts').Call>('SELECT * FROM llm_calls WHERE id = ?', id); }
+  setCallRawPath(id: number, file: string) { this.run('UPDATE llm_calls SET raw_path = ? WHERE id = ?', file, id); }
+  /** The calls of one run (the open one by default), oldest first. */
+  /** One line for the board: the open run's spend and its budget state, from the recorded calls. Null when nothing is recorded. */
+  spendLine() {
+    const rows = this.calls();
+    const run = this.currentBudget();
+    if (!rows.length && !run?.paused_reason) return null;
+    const priced = rows.filter((c) => c.priced && c.cost_usd !== null);
+    const usd = priced.reduce((t, c) => t + c.cost_usd!, 0);
+    const unpriced = rows.length - priced.length;
+    const per = new Map<string, number>();
+    for (const c of priced) per.set(c.agent, (per.get(c.agent) ?? 0) + c.cost_usd!);
+    const byAgent = [...per].map(([a, v]) => `${a} $${v.toFixed(4)}`).join(', ');
+    const limit = run?.cost_limit === null || run?.cost_limit === undefined ? '' : ` of $${run.cost_limit} budget`;
+    return `SPEND: ${rows.length} model calls, $${usd.toFixed(4)}${limit}${unpriced ? `, ${unpriced} unpriced (unknown, not free)` : ''}`
+      + `${byAgent ? `; ${byAgent}` : ''}${run?.paused_reason ? `. ${run.paused_reason}` : ''}`;
+  }
+  /** Every metered call made between `since` and `until` (ms; kept to the second, as calls are), oldest first. For the trace export. */
+  callsBetween(since: number, until: number) {
+    since = Math.floor(since / 1000) * 1000; until = Math.floor(until / 1000) * 1000 + 999;
+    return this.all<import('./metering.ts').Call>('SELECT * FROM llm_calls WHERE created_at * 1000 >= ? AND created_at * 1000 <= ? ORDER BY id', since, until);
+  }
+  calls(budgetId?: number) {
+    const id = budgetId ?? this.currentBudget()?.id;
+    return id === undefined ? [] : this.all<import('./metering.ts').Call>('SELECT * FROM llm_calls WHERE budget_id = ? ORDER BY id', id);
+  }
   resumeBudget() { this.run('UPDATE budgets SET paused_reason = NULL WHERE ended_at IS NULL'); }
   /** The human's override: new limits for the open run. `null' means no limit, as in the config. */
   setBudgetLimits(limits: RunLimits) {
@@ -513,9 +861,9 @@ export class Store {
   getRun(id: number) { return this.get<Run>('SELECT * FROM runs WHERE id = ?', id); }
   runs() { return this.all<Run>('SELECT * FROM runs ORDER BY id'); }
   /** The run and its first plan version, in one transaction. */
-  createRun(goal: string, createdBy: string, steps: StepRow[]): number {
+  createRun(goal: string, createdBy: string, steps: StepRow[], topology: Topology = 'mesh'): number {
     return this.tx(() => {
-      const id = Number(this.run('INSERT INTO runs (goal, created_by, created_at) VALUES (?, ?, ?)', goal, createdBy, Date.now()).lastInsertRowid);
+      const id = Number(this.run('INSERT INTO runs (goal, created_by, created_at, topology) VALUES (?, ?, ?, ?)', goal, createdBy, Date.now(), topology).lastInsertRowid);
       this.insertSteps(id, 1, steps);
       return id;
     });
@@ -558,6 +906,50 @@ export class Store {
       "SELECT task_id, fix_task_id FROM run_steps WHERE run_id = ? AND task_id IS NOT NULL AND status IN ('queued', 'running', 'waiting', 'fixing')", runId);
   }
 
+  /** What an agent says it can do. `can` are short words; `free` says it is idle and asking for work. */
+  announce(agent: string, can: string[], free: boolean, note: string) {
+    this.run('INSERT OR REPLACE INTO roster VALUES (?, ?, ?, ?, ?)', agent, JSON.stringify(can), free ? 1 : 0, note, Date.now());
+  }
+  roster(): { agent: string; can: string[]; free: boolean; note: string; updated_at: number }[] {
+    return this.all<{ agent: string; can: string; free: number; note: string; updated_at: number }>('SELECT * FROM roster ORDER BY agent')
+      .map((r) => ({ agent: r.agent, can: JSON.parse(r.can) as string[], free: r.free === 1, note: r.note, updated_at: r.updated_at }));
+  }
+  forgetAnnouncement(agent: string) { this.run('DELETE FROM roster WHERE agent = ?', agent); }
+  /** An offer for an open task: one per agent and task, the newest replacing the older. */
+  offer(taskId: number, agent: string, capability: string | null, note: string) {
+    const t = this.task(taskId);
+    if (!t) throw new Error(`No task ${taskId}.`);
+    if (t.status === 'done' || t.status === 'failed') throw new Error(`Task ${taskId} is ${t.status}: nothing to offer for.`);
+    this.run('INSERT OR REPLACE INTO offers VALUES (?, ?, ?, ?, ?)', taskId, agent, capability, note, Date.now());
+  }
+  withdrawOffers(agent: string) { this.run('DELETE FROM offers WHERE agent = ?', agent); }
+  offers(): { task_id: number; agent: string; capability: string | null; note: string; at: number }[] {
+    return this.all('SELECT o.* FROM offers o JOIN tasks t ON t.id = o.task_id WHERE t.status NOT IN (\'done\', \'failed\') ORDER BY o.at, o.task_id');
+  }
+  /** Pins an open task to one agent: only it may claim it (#279's assignee), as when an offer wins. */
+  assign(id: number, agent: string) { this.run('UPDATE tasks SET assignee = ? WHERE id = ?', agent, id); }
+  /** A working agent asks the group for help with a task. Open until someone takes it. */
+  requestHelp(taskId: number, by: string, what: string): number {
+    const t = this.task(taskId);
+    if (!t) throw new Error(`No task ${taskId}.`);
+    if (t.status === 'done' || t.status === 'failed') throw new Error(`Task ${taskId} is ${t.status}: no help needed.`);
+    return Number(this.run('INSERT INTO help_requests (task_id, by, what, at) VALUES (?, ?, ?, ?)', taskId, by, what, Date.now()).lastInsertRowid);
+  }
+  helpRequests(): { id: number; task_id: number; by: string; what: string; at: number; taken_by: string | null; taken_at: number | null }[] {
+    return this.all('SELECT * FROM help_requests ORDER BY id');
+  }
+  takeHelp(id: number, agent: string) { this.run('UPDATE help_requests SET taken_by = ?, taken_at = ? WHERE id = ? AND taken_by IS NULL', agent, Date.now(), id); }
+  /** The room the hub coordinates in: made on first use, joined by whoever posts in it. */
+  coordinationPost(author: string, body: string, key: string): number | null {
+    if (!this.room(COORDINATION_ROOM)) this.createRoom(COORDINATION_ROOM, [], 'hub');
+    this.joinRoom(COORDINATION_ROOM, author);
+    // The same key again is the same post: an announcement repeated is not a storm.
+    const before = this.roomSize(COORDINATION_ROOM);
+    this.post(COORDINATION_ROOM, author, body, null, key);
+    const after = this.roomSize(COORDINATION_ROOM);
+    return after > before ? this.history(COORDINATION_ROOM, author).at(-1)!.id : null;
+  }
+
   // --- notes ---
   addNote(author: string, title: string, body: string): number {
     return this.tx(() => {
@@ -584,7 +976,7 @@ export class Store {
     return this.tx(() => {
       if (this.get('SELECT 1 FROM rooms WHERE name = ?', name)) throw new Error(`Room "${name}" exists.`);
       const id = Number(this.run('INSERT INTO rooms (name, created_by) VALUES (?, ?)', name, by).lastInsertRowid);
-      for (const m of new Set([by, ...members])) this.run('INSERT OR IGNORE INTO room_members VALUES (?, ?)', id, m);
+      for (const m of new Set([by, ...members])) this.run('INSERT OR IGNORE INTO room_members (room_id, agent) VALUES (?, ?)', id, m); // by column: the table grew `last_read`
       return id;
     });
   }
@@ -599,6 +991,8 @@ export class Store {
     return this.all<{ name: string; unread: number }>(`SELECT r.name, (SELECT count(*) FROM room_messages x WHERE x.room_id = r.id AND x.id > m.last_read) unread
       FROM rooms r JOIN room_members m ON m.room_id = r.id WHERE m.agent = ? ORDER BY r.id`, agent);
   }
+  /** How many messages a room holds. Reads nothing, so it moves no reader's cursor. */
+  roomSize(name: string) { return this.get<{ n: number }>('SELECT count(*) n FROM room_messages WHERE room_id = (SELECT id FROM rooms WHERE name = ?)', name)!.n; }
   unread(name: string, agent: string) { return this.roomUnread(agent).find((r) => r.name === name)?.unread ?? 0; }
   lastRead(name: string, agent: string) {
     return this.get<{ last_read: number }>('SELECT last_read FROM room_members WHERE agent = ? AND room_id = (SELECT id FROM rooms WHERE name = ?)', agent, name)?.last_read ?? 0;
@@ -607,7 +1001,7 @@ export class Store {
     return !!this.get('SELECT 1 FROM room_members m JOIN rooms r ON r.id = m.room_id WHERE r.name = ? AND m.agent = ?', name, agent);
   }
   /** Membership changes take effect at once: a member who left reads nothing more and can post nothing. */
-  joinRoom(name: string, agent: string) { this.run('INSERT OR IGNORE INTO room_members SELECT id, ? FROM rooms WHERE name = ?', agent, name); }
+  joinRoom(name: string, agent: string) { this.run('INSERT OR IGNORE INTO room_members (room_id, agent) SELECT id, ? FROM rooms WHERE name = ?', agent, name); }
   /** Leaving a room one is not in (or that does not exist) is a mistake, not a silent success. */
   leaveRoom(name: string, agent: string) {
     if (!this.isMember(name, agent)) throw new Error(`You are not a member of room "${name}".`);
@@ -687,7 +1081,7 @@ export class Store {
     if (q.text !== undefined) { where.push('(topic LIKE ? OR body LIKE ? OR evidence_ref LIKE ? OR author LIKE ?)'); args.push(...[q.text, q.text, q.text, q.text].map((t) => `%${t}%`)); }
     if (q.taskId !== undefined) { where.push('task_id = ?'); args.push(q.taskId); }
     if (q.runId !== undefined) { where.push('task_id IN (SELECT task_id FROM run_steps WHERE run_id = ? AND task_id IS NOT NULL)'); args.push(q.runId); }
-    return this.all<Finding>(`SELECT * FROM findings ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`, ...args, q.limit ?? FINDING_LIMITS.search);
+    return this.all<Finding>(`SELECT * FROM findings ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`, ...args, Math.min(q.limit ?? FINDING_LIMITS.search, FINDING_LIMITS.search)); // the cap holds however much is asked for
   }
   /**
    * What a task prompt lists: the current findings of the task, newest first; without any, the newest current findings
@@ -704,20 +1098,53 @@ export class Store {
     return Number(this.run('UPDATE findings SET archived_at = unixepoch() WHERE archived_at IS NULL AND created_at < ?', before).changes);
   }
 
+  // --- event sources (#316) ---
+  monitors(): Monitor[] { return this.all<Monitor>('SELECT id, source, repo, branch, tag_pattern, interval_ms, last_state, last_poll FROM monitors ORDER BY id'); }
+  monitor(id: number) { return this.get<Monitor>('SELECT id, source, repo, branch, tag_pattern, interval_ms, last_state, last_poll FROM monitors WHERE id = ?', id); }
+  addMonitor(m: { source: string; repo: string; branch?: string | null; tag_pattern?: string | null; interval_ms: number }, by: string): number {
+    return Number(this.run('INSERT INTO monitors (source, repo, branch, tag_pattern, interval_ms, added_by) VALUES (?, ?, ?, ?, ?, ?)',
+      m.source, m.repo, m.branch ?? null, m.tag_pattern ?? null, m.interval_ms, by).lastInsertRowid);
+  }
+  removeMonitor(id: number) { this.run('DELETE FROM source_events WHERE monitor = ?', id); return Number(this.run('DELETE FROM monitors WHERE id = ?', id).changes) > 0; }
+  setMonitorPolled(id: number, at: number) { this.run('UPDATE monitors SET last_poll = ? WHERE id = ?', at, id); }
+  setMonitorState(id: number, state: string) { this.run('UPDATE monitors SET last_state = ? WHERE id = ?', state, id); }
+  addSourceEvent(e: Omit<SourceEvent, 'id'>): SourceEvent {
+    const id = Number(this.run('INSERT INTO source_events (event, monitor, url, detail) VALUES (?, ?, ?, ?)', e.event, e.monitor, e.url, e.detail).lastInsertRowid);
+    this.event('source', null, `${e.event} from monitor ${e.monitor}: ${e.url ?? ''}`);
+    return { ...e, id };
+  }
+  sourceEvents(limit = 50) { return this.all<SourceEvent>('SELECT * FROM source_events ORDER BY id DESC LIMIT ?', limit).reverse(); }
+  rules(): Rule[] { return this.all<Rule>('SELECT * FROM rules ORDER BY id'); }
+  rule(id: number) { return this.get<Rule>('SELECT * FROM rules WHERE id = ?', id); }
+  addRule(r: { event: string; action: string; role?: string | null; title?: string | null; spec?: string | null; agent?: string | null }, by: string): number {
+    return Number(this.run('INSERT INTO rules (event, action, role, title, spec, agent, added_by) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      r.event, r.action, r.role ?? null, r.title ?? null, r.spec ?? null, r.agent ?? null, by).lastInsertRowid);
+  }
+  removeRule(id: number) { return Number(this.run('DELETE FROM rules WHERE id = ?', id).changes) > 0; }
+
   // --- messages ---
   /** Returns the new message's id. `urgent` asks for delivery during the recipient's turn, where its harness allows that.
    * A message from the human to an agent ends a reply loop that was stopped between them. */
   send(m: { from: string; to: string; body: string; taskId: number | null; replyTo?: number | null; urgent?: boolean }): number {
+    // Who wrote to whom is the timeline's business; what was written is not.
+    this.event('delivery', m.from, `to ${m.to}${m.urgent ? ' (urgent)' : ''}${m.taskId ? ` about task ${m.taskId}` : ''}${m.replyTo ? ` (reply ${m.replyTo})` : ''}`, m.taskId);
     if (m.from === 'human') this.run('DELETE FROM reply_stops WHERE a = ? OR b = ?', m.to, m.to);
     return Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to, urgent, sent_ms) VALUES (?, ?, ?, ?, ?, ?, ?)',
       m.from, m.to, m.taskId, m.body, m.replyTo ?? null, m.urgent ? 1 : 0, m.urgent ? Date.now() : null).lastInsertRowid);
   }
   /** An urgent message reached the agent, steered into its turn or read between turns. */
   delivered(id: number) { this.run('UPDATE messages SET delivered_ms = ? WHERE id = ?', Date.now(), id); }
+  /** The agent acknowledged it acted on the urgent message. */
+  acknowledge(id: number) { this.run('UPDATE messages SET acknowledged_ms = ? WHERE id = ?', Date.now(), id); }
+  /** Whether one message is still queued or has reached its reader, and when. Only sender and recipient may ask. */
+  messageState(id: number) {
+    return this.get<{ id: number; sender: string; recipient: string; urgent: number; sent_ms: number | null; delivered_ms: number | null; read_at: number | null }>(
+      'SELECT id, sender, recipient, urgent, sent_ms, delivered_ms, read_at FROM messages WHERE id = ?', id);
+  }
   /** Urgent messages of this run and earlier ones, newest last, with how long each took to arrive (`null` while queued). */
   urgent(sinceMs: number) {
-    return this.all<UrgentMessage>('SELECT id, sender, recipient, task_id, body, sent_ms, delivered_ms FROM messages WHERE urgent = 1 AND sent_ms >= ? ORDER BY id', sinceMs)
-      .map((m) => ({ ...m, state: m.delivered_ms === null ? 'queued' as const : 'delivered' as const, latency_ms: m.delivered_ms === null ? null : m.delivered_ms - m.sent_ms! }));
+    return this.all<UrgentMessage>('SELECT id, sender, recipient, task_id, body, sent_ms, delivered_ms, acknowledged_ms FROM messages WHERE urgent = 1 AND sent_ms >= ? ORDER BY id', sinceMs)
+      .map((m) => ({ ...m, state: m.acknowledged_ms !== null ? 'acknowledged' as const : m.delivered_ms === null ? 'queued' as const : 'delivered' as const, latency_ms: m.delivered_ms === null ? null : m.delivered_ms - m.sent_ms! }));
   }
   // --- reply loops ---
   /** The agent a stopped reply loop was with, if any. */
@@ -763,6 +1190,10 @@ export class Store {
     return this.get<{ n: number }>("SELECT count(*) n FROM messages WHERE task_id = ? AND sender NOT IN ('human', 'hub')", taskId)!.n;
   }
   /** Read and not claimed: what a next turn delivers. */
+  /** Unread messages of `to`, oldest first, claimed or not: for the hub to decide whether one of them must wake the agent. */
+  unreadOf(to: string) {
+    return this.all<Message>('SELECT * FROM messages WHERE recipient = ? AND read_at IS NULL ORDER BY id', to);
+  }
   hasUnread(to: string) {
     return !!this.get(`SELECT 1 FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
       AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') LIMIT 1`, to);
@@ -779,13 +1210,14 @@ export class Store {
    * At most `limit` messages and `bytes` of their bodies are taken, oldest first; a single message larger than `bytes` is still
    * taken, alone, so it never blocks the rest. What does not fit stays unread for the next turn or inbox call (#95).
    */
-  takeUnread(to: string, turn: number | null = null, then?: (mail: Message[]) => void, limit = Infinity, bytes = Infinity): Delivery[] {
+  /** `before`: only messages that existed when the turn began, for an agent whose mail waits for the end of its turn (#319). */
+  takeUnread(to: string, turn: number | null = null, then?: (mail: Message[]) => void, limit = Infinity, bytes = Infinity, before?: number): Delivery[] {
     const now = Date.now();
     return this.tx(() => {
-      const mail = this.pageUnread(to, limit, bytes).map(({ id, n }) => {
+      const mail = this.pageUnread(to, limit, bytes, before).map(({ id, n }) => {
         const message = this.deliverMessage(id);
         if (turn === null) { this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', id); return { ...message, delivery_id: '' }; }
-        this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, now);
+        this.run('INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?, ?)', to, turn, id, message.delivery_id, now, 'claimed');
         return message;
       });
       then?.(mail.map(({ delivery_id: _, ...m }) => m as Message));
@@ -793,9 +1225,9 @@ export class Store {
     });
   }
   /** The ids of the oldest unread messages of `to` that fit in a page, with each body's size in bytes. At least one, when any is unread. */
-  private pageUnread(to: string, limit: number, bytes: number) {
+  private pageUnread(to: string, limit: number, bytes: number, before?: number) {
     const rows = this.all<{ id: number; n: number }>(`SELECT m.id, length(CAST(m.body AS BLOB)) n FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
-      AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') ORDER BY m.id`, to);
+      AND (? IS NULL OR m.id <= ?) AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') ORDER BY m.id`, to, before ?? null, before ?? null);
     const page: { id: number; n: number }[] = [];
     let used = 0;
     for (const r of rows) {
@@ -818,13 +1250,13 @@ export class Store {
 
   /** What `to` holds under `turn`, oldest message first. */
   claims(to: string, turn: number) {
-    return this.all<Claim>('SELECT * FROM claims WHERE recipient = ? AND turn = ? ORDER BY message_id', to, turn);
+    return this.all<Claim>("SELECT * FROM claims WHERE recipient = ? AND turn = ? AND state = 'claimed' ORDER BY message_id", to, turn);
   }
-  /** The turn delivered its messages and the agent acted on them: its claims are settled and the messages read for good. The rows stay, as the record of each delivery. */
+  /** The turn delivered its messages and the agent acted on them: its claims are settled and the messages read for good. The rows stay, as the record of each delivery. Urgent messages are acknowledged. */
   settle(to: string, turn: number) {
     this.tx(() => {
       this.run("UPDATE claims SET state = 'settled' WHERE recipient = ? AND turn = ? AND state = 'claimed'", to, turn);
-      this.run('UPDATE messages SET read_at = unixepoch() WHERE id IN (SELECT message_id FROM claims WHERE recipient = ? AND turn = ?)', to, turn);
+      this.run('UPDATE messages SET read_at = unixepoch(), acknowledged_ms = CASE WHEN urgent = 1 AND acknowledged_ms IS NULL THEN ? ELSE acknowledged_ms END WHERE id IN (SELECT message_id FROM claims WHERE recipient = ? AND turn = ?)', Date.now(), to, turn);
     });
   }
   /**
@@ -885,6 +1317,27 @@ export class Store {
       }
       this.run('INSERT INTO operations (caller, operation_id, action, input, result) VALUES (?, ?, ?, ?, ?)', caller, operationId, action, input, result);
     });
+  }
+
+  // --- clocks ---
+  /** A clock the agent set for itself. `at` is its next due time, ms. */
+  addClock(c: { agent: string; kind: 'in' | 'at' | 'every'; at: number; cron?: string; reason: string }): number {
+    return Number(this.run('INSERT INTO clocks (agent, kind, at, cron, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      c.agent, c.kind, c.at, c.cron ?? null, c.reason, Date.now()).lastInsertRowid);
+  }
+  clock(id: number) { return this.get<Clock>('SELECT * FROM clocks WHERE id = ?', id); }
+  clocksOf(agent: string) { return this.all<Clock>('SELECT * FROM clocks WHERE agent = ? ORDER BY at, id', agent); }
+  clockCount(agent?: string) {
+    return this.get<{ n: number }>(`SELECT count(*) n FROM clocks${agent ? ' WHERE agent = ?' : ''}`, ...(agent ? [agent] : []))!.n;
+  }
+  /** Deletes the clock when it is the agent's own. Returns whether there was one. */
+  cancelClock(id: number, agent: string) { return Number(this.run('DELETE FROM clocks WHERE id = ? AND agent = ?', id, agent).changes) > 0; }
+  /** Clocks due at or before `now` (ms), earliest first. */
+  dueClocks(now: number) { return this.all<Clock>('SELECT * FROM clocks WHERE at <= ? ORDER BY at, id', now); }
+  /** A clock fired: a one-off clock is gone; a recurring one waits for its next match (none: it is gone too). */
+  clockFired(id: number, next: number | null) {
+    if (next === null) this.run('DELETE FROM clocks WHERE id = ?', id);
+    else this.run('UPDATE clocks SET at = ? WHERE id = ?', next, id);
   }
 
   // --- bot cursors ---
