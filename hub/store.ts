@@ -157,7 +157,7 @@ export class Store {
     // The governance tables (#407) on a database from before them, or one whose schema file failed midway
     // (#414 review): created one by one here, so each is there whatever the rest of the file did.
     {
-      const blocks = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').split(/\n(?=CREATE TABLE IF NOT EXISTS )/);
+      const blocks = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').replace(/--.*$/gm, '').split(/\n(?=CREATE TABLE IF NOT EXISTS )/);
       for (const table of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes']) {
         if (this.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table)) continue;
         const block = blocks.find((b: string) => b.includes(` ${table} (`));
@@ -1630,7 +1630,7 @@ export class Store {
   }
 
   getTeamMembers(team: string): { member: string; role: string }[] {
-    return this.all<{ member: string; role: string }>('SELECT member, role FROM team_roster_407 WHERE team = ?', team);
+    return this.all<{ member: string; role: string }>('SELECT member, role FROM team_roster_407 WHERE team = ?', team).map((r) => ({ ...r }));
   }
   /**
    * The teams an agent is a member of, oldest membership first (#407): from the governance roster and from the
@@ -1736,23 +1736,25 @@ export class Store {
   setTeamBudget(team: string, turnsLimit?: number, costLimit?: number): void {
     this.run(
       'INSERT INTO team_budgets (team, turns_limit, cost_limit) VALUES (?, ?, ?) ' +
-      'ON CONFLICT(team) DO UPDATE SET turns_limit = ?, cost_limit = ?',
+      'ON CONFLICT(team) DO UPDATE SET turns_limit = COALESCE(?, turns_limit), cost_limit = COALESCE(?, cost_limit)',
       team, turnsLimit ?? null, costLimit ?? null, turnsLimit ?? null, costLimit ?? null);
   }
 
   getTeamBudget(team: string): { turns_limit: number | null; cost_limit: number | null } | null {
-    return this.get<{ turns_limit: number | null; cost_limit: number | null }>('SELECT turns_limit, cost_limit FROM team_budgets WHERE team = ?', team) ?? null;
+    const row = this.get<{ turns_limit: number | null; cost_limit: number | null }>('SELECT turns_limit, cost_limit FROM team_budgets WHERE team = ?', team);
+    return row ? { ...row } : null;
   }
 
   setMemberBudget(member: string, turnsLimit?: number, costLimit?: number): void {
     this.run(
       'INSERT INTO member_budgets (member, turns_limit, cost_limit) VALUES (?, ?, ?) ' +
-      'ON CONFLICT(member) DO UPDATE SET turns_limit = ?, cost_limit = ?',
+      'ON CONFLICT(member) DO UPDATE SET turns_limit = COALESCE(?, turns_limit), cost_limit = COALESCE(?, cost_limit)',
       member, turnsLimit ?? null, costLimit ?? null, turnsLimit ?? null, costLimit ?? null);
   }
 
   getMemberBudget(member: string): { turns_limit: number | null; cost_limit: number | null } | null {
-    return this.get<{ turns_limit: number | null; cost_limit: number | null }>('SELECT turns_limit, cost_limit FROM member_budgets WHERE member = ?', member) ?? null;
+    const row = this.get<{ turns_limit: number | null; cost_limit: number | null }>('SELECT turns_limit, cost_limit FROM member_budgets WHERE member = ?', member);
+    return row ? { ...row } : null;
   }
 
   /** An owner veto: stops a team (all tasks of its members, no new claims), or cancels tasks. Said to the log too. */
