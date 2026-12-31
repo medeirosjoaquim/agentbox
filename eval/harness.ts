@@ -16,6 +16,7 @@ import { startServer } from '../hub/server.ts';
 import { Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 import { computeMetrics } from './metrics.ts';
+import { CAN } from './solver.ts';
 
 export const EVAL_ROOT = fileURLToPath(new URL('.', import.meta.url));
 
@@ -272,6 +273,16 @@ export function summaryTable(rows: { config: string; results: RunResult[] }[]): 
   })].join('\n');
 }
 
+/**
+ * Which of `tasks` a run uses: with a solver (`can` = the names it answers to), those it can do; the others are
+ * skipped, with their names, so a solver run never waits out its budget on them (#434). Without a solver, all.
+ */
+export function splitSolvable(tasks: string[], can: readonly string[] | null): { runnable: string[]; skipped: string[] } {
+  if (can === null) return { runnable: [...tasks], skipped: [] };
+  const runnable = tasks.filter((t) => can.includes(t));
+  return { runnable, skipped: tasks.filter((t) => !runnable.includes(t)) };
+}
+
 export type EvalOptions = { tasks?: string[]; repetitions?: number; resultsRoot?: string; command?: string[]; configs?: string[] };
 
 /** Runs every configuration N times; writes events, metrics and summary.md under eval/results/<timestamp>/. */
@@ -282,13 +293,16 @@ export async function runEval(configs0: EvalConfig[], opts: EvalOptions = {}): P
   const all = allTasks();
   const named = (s: string) => (tasksOfSplit(s) ?? s.split(',').map((x) => x.trim()));
   const tasks = opts.tasks ?? (configs0.some((c) => c.tasks !== 'all') ? named(configs0[0]!.tasks) : all);
+  // The scripted solver answers by name: a task it has no solution for would only wait out the budget (#434).
+  const { runnable, skipped } = splitSolvable(tasks, opts.command ? CAN : null);
+  if (skipped.length) console.log(`solver has no scripted solution for ${skipped.length} task(s); skipped: ${skipped.join(', ')}`);
   for (const t of tasks) if (!all.includes(t)) throw new Error(`No eval task "${t}". Have: ${all.join(', ')}`);
   const results: RunResult[] = [];
   for (const c of configs0) {
     mkdirSync(join(dir, c.name), { recursive: true });
     writeFileSync(join(dir, c.name, 'config.json'), JSON.stringify(c, null, 2));
     for (let r = 1; r <= (opts.repetitions ?? c.repetitions); r++) {
-      const run = await runOnce(c, tasks, r, join(dir, c.name), { command: opts.command });
+      const run = await runOnce(c, runnable, r, join(dir, c.name), { command: opts.command }); // only what the solver can do
       const { timeline, log, ...metrics } = run as RunResult & { timeline: unknown; log: unknown };
       writeFileSync(join(dir, c.name, `run-${r}.communication.json`), JSON.stringify(computeMetrics(log as Parameters<typeof computeMetrics>[0]), null, 2)); // eval/metrics.ts, from the log alone
       writeFileSync(join(dir, c.name, `run-${r}.events.json`), JSON.stringify({ timeline, log }, null, 2));
@@ -297,7 +311,7 @@ export async function runEval(configs0: EvalConfig[], opts: EvalOptions = {}): P
       console.log(`${c.name} run ${r}: ${run.success}/${run.tasks.length} tasks, ${Math.round(run.wall_ms / 1000)} s`);
     }
   }
-  const summary = `# Eval results ${stamp}\n\nTasks: ${tasks.join(', ')}. Each cell: mean ± spread over the repetitions.\n\n${summaryTable(configs0.map((c) => ({ config: c.name, results: results.filter((r) => r.config === c.name) })))}\n`;
+  const summary = `# Eval results ${stamp}\n\nTasks: ${runnable.join(', ')}.${skipped.length ? ` Skipped, no scripted solution: ${skipped.join(', ')}.` : ''} Each cell: mean ± spread over the repetitions.\n\n${summaryTable(configs0.map((c) => ({ config: c.name, results: results.filter((r) => r.config === c.name) })))}\n`;
   writeFileSync(join(dir, 'summary.md'), summary);
   return { dir, summary, results };
 }

@@ -5,6 +5,7 @@ import { execSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
@@ -20,8 +21,8 @@ async function call(name: string, args: Record<string, unknown> = {}) {
   return r;
 }
 
-/** The known solutions: files per task. */
-const FILES: Record<string, Record<string, string>> = {
+/** The known solutions: files per task. Exported so a test can run each against its check.sh, and so the harness can skip what the solver cannot do. */
+export const FILES: Record<string, Record<string, string>> = {
   'sum-file': { 'sum.js': 'console.log(Number(process.argv[2]) + Number(process.argv[3]));\n' },
   fizzbuzz: { 'fizzbuzz.js': `for (let i = 1; i <= Number(process.argv[2]); i++) console.log(i % 15 === 0 ? 'FizzBuzz' : i % 3 === 0 ? 'Fizz' : i % 5 === 0 ? 'Buzz' : i);\n` },
   reverse: { 'reverse.js': 'console.log([...process.argv[2]].reverse().join(""));\n' },
@@ -33,7 +34,7 @@ if (cmd === "add") write([...read(), arg]); else if (cmd === "done") write(read(
 ` },
   palindrome: { 'palindrome.js': 'const t = process.argv[2].toLowerCase().replace(/ /g, ""); console.log(t === [...t].reverse().join("") ? "yes" : "no");\n' },
 };
-const PARTS: Record<string, Record<string, Record<string, string>>> = {
+export const PARTS: Record<string, Record<string, Record<string, string>>> = {
   'api-and-docs': { api: { 'api.js': 'exports.add = (a, b) => a + b; exports.mul = (a, b) => a * b;\nif (require.main === module) console.log(exports.add(Number(process.argv[2]), Number(process.argv[3])), exports.mul(Number(process.argv[2]), Number(process.argv[3])));\n' },
     docs: { 'docs.md': '# API\n\n- `add(a, b)`: returns the sum of two numbers.\n- `mul(a, b)`: returns the product of two numbers.\n' } },
   'fix-and-test': { fix: { 'math.js': 'exports.sum = (xs) => xs.reduce((a, b) => a + b, 0);\nexports.average = (xs) => exports.sum(xs) / xs.length;\n' },
@@ -104,6 +105,15 @@ async function act(prompt: string) {
   await call('finish_task', { status: 'done', summary: `solved ${name}${part ? ` part ${part}` : ''}`, commit: sha });
 }
 
+/** The tasks the solver can do by name; a `--solver` run skips the others instead of waiting out its budget (#434). */
+export const CAN = [...new Set([...Object.keys(FILES), ...Object.keys(PARTS)])].sort();
+/** The files the solver writes for a task (all parts when it has several), or null when it has no solution. */
+export function solutionFor(name: string): Record<string, string> | null {
+  const both = Object.values(PARTS[name] ?? {});
+  return FILES[name] ?? (both.length ? Object.assign({}, ...both) : null);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
 createInterface({ input: process.stdin }).on('line', async (line) => {
   const { id, method, params } = JSON.parse(line);
   switch (method) {
