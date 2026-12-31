@@ -103,7 +103,8 @@ export class Store {
     this.db.exec('PRAGMA busy_timeout = 5000');
     // Only a database without the newest table gets the schema, which takes a write lock: the CLI, the human's MCP client
     // and tests open a database the hub is writing to all the time.
-    if (!this.get('SELECT 1 FROM sqlite_master WHERE name = ?', 'run_steps')) {
+    // `event_log` is the newest table (#329): a database from between the two gets the schema too, since every statement in it is IF NOT EXISTS.
+    if (!this.get('SELECT 1 FROM sqlite_master WHERE name = ?', 'run_steps') || !this.get('SELECT 1 FROM sqlite_master WHERE name = ?', 'event_log')) {
       this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
     }
     // A database from before `messages` grew these columns gets them here. Reading them takes no lock; the write
@@ -116,6 +117,11 @@ export class Store {
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'budgets'")
       && !this.all<{ name: string }>('PRAGMA table_info(budgets)').some((c) => c.name === 'cost_used')) {
       this.db.exec('ALTER TABLE budgets ADD COLUMN cost_used REAL NOT NULL DEFAULT 0');
+    }
+    // Runs from before topologies (#319) were all mesh, which is the default.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'runs'")
+      && !this.all<{ name: string }>('PRAGMA table_info(runs)').some((c) => c.name === 'topology')) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN topology TEXT NOT NULL DEFAULT 'mesh'");
     }
     // Tasks from before takeover (#317) get their two columns the same way.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'tasks'")) {

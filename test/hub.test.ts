@@ -4509,6 +4509,7 @@ test('inspect --wait-idle returns once the fleet has nothing in hand, with every
   const human = await humanClient(file);
   assert.match((await human.call('inspect', { after_seq: cursor, wait_idle: true })).text, /turn ended\\nnext: \d+/);
   await human.close();
+});
 test('the board and the activity feed are MCP Apps on the human client: same data as the text, and the feed follows a claim and a merge without a restart', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'app-'));
   const file = join(dir, 'c.json');
@@ -4540,7 +4541,7 @@ test('the board and the activity feed are MCP Apps on the human client: same dat
   const structured = board.structuredContent as { counts: { open: number; stalled: number }; sections: { title: string; lines: string[] }[] };
   assert.equal(structured.counts.open, 1);
   assert.ok((board.content as { text: string }[])[0]!.text.startsWith('BOARD: 1 open task'));
-  assert.deepEqual(structured.sections.map((sec) => sec.lines.length), [1, 0, 0, 0, 0, 0]); // the review is UNOWNED: ready to claim
+  assert.deepEqual(structured.sections.map((sec) => sec.lines.length), [1, 0, 0, 0, 0, 0, 2]); // the review is UNOWNED: ready to claim; COMMUNICATION lists the two agents
   // The feed, newest first, before and after more happened, with the same client (no restart).
   const feed = async (args: Record<string, unknown> = {}) => {
     const r = await c.callTool({ name: 'activity', arguments: args });
