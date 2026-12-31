@@ -11,6 +11,9 @@ hands out tasks, has the results reviewed and reports back. Approved work become
 
 The hub drives every agent over ACP (stdio). Agents talk back to it over MCP (HTTP).
 
+New here? [Quick start: a first swarm on one machine](docs/quickstart.md) takes a clean Ubuntu machine to two agents
+working on one task.
+
 | kind   | ACP command        | how it finds the hub        |
 |--------|--------------------|-----------------------------|
 | claude | `claude-agent-acp` | passed when a session opens |
@@ -42,6 +45,9 @@ It runs on your machine without isolation, so use it only with that script. From
     kill %1; unset HUB_CONFIG
 
 ## Set up on Ubuntu
+
+A step-by-step walkthrough of this setup, with the first two agents and one task, is in
+[docs/quickstart.md](docs/quickstart.md).
 
 You need Node 22.18+, git and Docker (only to build the image).
 
