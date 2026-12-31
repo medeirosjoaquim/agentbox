@@ -72,13 +72,34 @@ Object.assign(PARTS, {
 });
 
 async function act(prompt: string) {
+  const style = process.env.EVAL_STYLE ?? 'solo';
+  if (prompt.trimEnd().endsWith('You are idle: run task claim.')) {
+    // How work is found depends on the style. The message swarm announces what it can do and offers for a task it
+    // reads on the board; the board claim is the fallback everywhere.
+    const boardText = async () => { const r = await call('board', {}); return (r.content as { text: string }[])[0]!.text; };
+    if (style === 'message-swarm') {
+      await call('announce', { can: Object.keys(FILES).concat(Object.keys(PARTS)), free: true, note: 'solves the eval tasks by name' });
+      const board = await boardText();
+      const open = /#(\d+) "[^"]*" \(coder\)/.exec(board)?.[1];
+      if (open) await call('offer', { task: Number(open), note: 'I can take this one' });
+    }
+    await call('task_claim', {});
+    return;
+  }
+  if (/^Review the work of task \d+/m.test(prompt)) { // the pair's review: the solver's work is right by construction
+    const bad = prompt.includes('REVIEW-FAIL');
+    return void await call('finish_task', { status: bad ? 'failed' : 'done', summary: bad ? 'tests are missing' : 'looks right' });
+  }
   const name = /Eval task: ([a-z-]+)/.exec(prompt)?.[1];
-  const part = /Eval part: (\w+)/.exec(prompt)?.[1];
-  if (!name) return; // not an eval task: nothing to do
-  const files = part ? PARTS[name]?.[part] : FILES[name];
+  const part = /Eval part: (part-a|part-b)/.exec(prompt)?.[1]; // the harness cuts a two-part task into part-a and part-b
+  if (!name) return; // a wake-up or a notice: nothing to do
+  // One agent on a two-part task does both parts in order; with a part, the one named (the first, then the second).
+  const both = Object.values(PARTS[name] ?? {});
+  const files = part === 'part-a' ? both[0] : part === 'part-b' ? both[1] : (FILES[name] ?? Object.assign({}, ...both));
   if (!files) return;
   for (const [file, body] of Object.entries(files)) { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, body); }
-  execSync('git add -A && git -c user.name=solver -c user.email=solver@eval commit -qm "solve"');
+  // Only the solution's files: setup.sh leaves files around that are not the work (a buggy math.js, a todo.json).
+  execSync(`git add -- ${Object.keys(files).map((f) => JSON.stringify(f)).join(' ')} && git -c user.name=solver -c user.email=solver@eval commit -qm "solve"`);
   const sha = execSync('git rev-parse HEAD').toString().trim();
   await call('finish_task', { status: 'done', summary: `solved ${name}${part ? ` part ${part}` : ''}`, commit: sha });
 }
