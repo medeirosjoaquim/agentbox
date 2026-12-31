@@ -791,6 +791,9 @@ function teamTools(mcp: McpServer, me: { name: string }, deps: { cfg: HubConfig;
     if (!call) return fail(`Call ${call_id} not found.`);
     if (call.status !== 'open') return fail(`Call ${call_id} is ${call.status}, not open.`);
     deps.store.joinTeam(call.team_id, me.name, role);
+    // The caller hears about the join on its next turn (#404: "the hub records the join and wakes the caller").
+    deps.store.send({ from: 'hub', to: call.caller, taskId: null,
+      body: `${me.name} joined your team call ${call_id} as ${role}.` });
     return ok({ team_id: call.team_id, joined: me.name, role });
   });
 
