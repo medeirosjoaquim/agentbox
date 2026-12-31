@@ -24,6 +24,7 @@ export type Task = {
   summary: string | null; commit_sha: string | null; label: string | null; lane: number | null; claimed_by: string | null; claimed_at: number | null;
   reoffered_from: string | null; reoffered_at: number | null;
   coordination: Coordination | null;
+  needs: string | null;
 };
 export type Decision = { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null; accepted_by: string | null; rejected_by: string | null; applied_at: number | null; outcome: string | null; created_at: number };
 export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
@@ -148,6 +149,13 @@ export class Store {
       && !this.all<{ name: string }>('PRAGMA table_info(runs)').some((c) => c.name === 'topology')) {
       this.db.exec("ALTER TABLE runs ADD COLUMN topology TEXT NOT NULL DEFAULT 'mesh'");
     }
+    // Teams from before #403 had no state: they were forming, and their created time is the one they already have.
+    // (unixepoch()) is not allowed as an ADD COLUMN default, so the column starts at 0 and is filled from formed_at.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'teams'")
+      && !this.all<{ name: string }>('PRAGMA table_info(teams)').some((c) => c.name === 'state')) {
+      this.db.exec("ALTER TABLE teams ADD COLUMN state TEXT NOT NULL DEFAULT 'forming'; ALTER TABLE teams ADD COLUMN created_by TEXT;"
+        + " ALTER TABLE teams ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0; UPDATE teams SET created_at = formed_at");
+    }
     // Calls from before the proxy (#393) have no status; a NULL is a call the agent reported itself.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'llm_calls'")
       && !this.all<{ name: string }>('PRAGMA table_info(llm_calls)').some((c) => c.name === 'status')) {
@@ -156,8 +164,15 @@ export class Store {
     // Tasks from before takeover (#317) get their two columns the same way.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'tasks'")) {
       const taskColumns = new Set(this.all<{ name: string }>('PRAGMA table_info(tasks)').map((c) => c.name));
-      for (const [column, type] of [['reoffered_from', 'TEXT'], ['reoffered_at', 'INTEGER']]) {
+      for (const [column, type] of [['reoffered_from', 'TEXT'], ['reoffered_at', 'INTEGER'], ['needs', 'TEXT']]) {
         if (!taskColumns.has(column)) this.db.exec(`ALTER TABLE tasks ADD COLUMN ${column} ${type}`);
+      }
+    }
+    // Help requests from before #396 had no resolution or escalation.
+    for (const [column, type] of [['resolved_at', 'INTEGER'], ['escalated_at', 'INTEGER']]) {
+      if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'help_requests'")
+        && !this.all<{ name: string }>('PRAGMA table_info(help_requests)').some((c) => c.name === column)) {
+        this.db.exec(`ALTER TABLE help_requests ADD COLUMN ${column} ${type}`);
       }
     }
     // Receipts from before the author was part of their key would match another member's post: they are only a
@@ -416,6 +431,10 @@ export class Store {
     return Number(this.run(`INSERT INTO task_turns (task_id, agent, harness, started_at, ended_at)
       VALUES (?, ?, ?, ?, ?)`, taskId, agent, harness, now, now).lastInsertRowid);
   }
+  /** A turn that started earlier is booked on a task from its start (a help turn, #396). */
+  startTaskTurnAt(taskId: number, agent: string, harness: string, startedAt: number): number {
+    return Number(this.run(`INSERT INTO task_turns (task_id, agent, harness, started_at, ended_at) VALUES (?, ?, ?, ?, ?)`, taskId, agent, harness, startedAt, Date.now()).lastInsertRowid);
+  }
   touchTaskTurn(id: number) { this.run('UPDATE task_turns SET ended_at = ? WHERE id = ?', Date.now(), id); }
   /**
    * Totals per task, retries included. `active_ms` is time spent in turns. `wall_ms` runs from the first turn
@@ -523,14 +542,14 @@ export class Store {
   }
 
   // --- tasks ---
-  createTask(t: { title: string; spec: string; role: string; assignee?: string; createdBy: string; dependsOn?: number[]; label?: string | null; lane?: number | null; coordination?: Coordination | null }): number {
+  createTask(t: { title: string; spec: string; role: string; assignee?: string; createdBy: string; dependsOn?: number[]; label?: string | null; lane?: number | null; needs?: string | null; coordination?: Coordination | null }): number {
   // A block in the spec is refused here, when the task is made, if it is not valid.
   const coordination = t.coordination === undefined ? parseCoordination(t.spec) : t.coordination;
   // A swarm block names its lane: it is the task's lane for claiming too, unless the caller set one.
   const lane = t.lane ?? coordination?.lane ?? null;
     return this.tx(() => {
-      const id = Number(this.run('INSERT INTO tasks (title, spec, role, assignee, created_by, label, lane, coordination) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        t.title, t.spec, t.role, t.assignee ?? null, t.createdBy, t.label ?? null, lane, coordination ? JSON.stringify(coordination) : null).lastInsertRowid);
+      const id = Number(this.run('INSERT INTO tasks (title, spec, role, assignee, created_by, label, lane, coordination, needs) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        t.title, t.spec, t.role, t.assignee ?? null, t.createdBy, t.label ?? null, lane, coordination ? JSON.stringify(coordination) : null, t.needs?.trim() || null).lastInsertRowid);
       for (const d of new Set(t.dependsOn ?? [])) {
         if (d === id || !this.task(d)) throw new Error(`Unknown dependency: task ${d}`);
         this.run('INSERT INTO task_deps VALUES (?, ?)', id, d);
@@ -733,6 +752,10 @@ export class Store {
         `task ${id} ${status}${outcome !== status ? ` (${outcome})` : ''}${commit ? ` commit ${commit.slice(0, 7)}` : ''}`, id);
       if (event) this.run('INSERT INTO events (body, task_id, also_human) VALUES (?, ?, ?)', event.body, id, event.alsoHuman ? 1 : 0);
       this.run('DELETE FROM uncommitted_refused WHERE task_id = ?', id);
+      this.run('DELETE FROM gave_up_refused WHERE task_id = ?', id);
+      for (const h of this.all<{ id: number; taken_by: string }>('SELECT id, taken_by FROM help_requests WHERE task_id = ? AND resolved_at IS NULL AND taken_by IS NOT NULL', id))
+        this.event('help', h.taken_by, `help request ${h.id} for task ${id} resolved: the task ended`, id);
+      this.run('UPDATE help_requests SET resolved_at = ? WHERE task_id = ? AND resolved_at IS NULL AND taken_by IS NOT NULL', Date.now(), id);
     });
   }
   /**
@@ -947,9 +970,17 @@ export class Store {
   announce(agent: string, can: string[], free: boolean, note: string) {
     this.run('INSERT OR REPLACE INTO roster VALUES (?, ?, ?, ?, ?)', agent, JSON.stringify(can), free ? 1 : 0, note, Date.now());
   }
-  roster(): { agent: string; can: string[]; free: boolean; note: string; updated_at: number }[] {
+  roster(): { agent: string; can: string[]; free: boolean; note: string; updated_at: number; helped?: number }[] {
     return this.all<{ agent: string; can: string; free: number; note: string; updated_at: number }>('SELECT * FROM roster ORDER BY agent')
-      .map((r) => ({ agent: r.agent, can: JSON.parse(r.can) as string[], free: r.free === 1, note: r.note, updated_at: r.updated_at }));
+      .map((r) => ({ agent: r.agent, can: JSON.parse(r.can) as string[], free: r.free === 1, note: r.note, updated_at: r.updated_at, helped: this.helpedCount(r.agent) }));
+  }
+  /** How many help requests the agent took. */
+  helpedCount(agent: string) { return this.get<{ n: number }>('SELECT count(*) n FROM help_requests WHERE taken_by = ?', agent)!.n; }
+  /** Help per agent, for `status` and the run report: requests made, resolved, and the median time to resolve (ms). */
+  helpStats(agent: string) {
+    const made = this.helpRequests().filter((h) => h.by === agent);
+    const resolved = made.filter((h) => h.resolved_at !== null).map((h) => h.resolved_at! - h.at).sort((a, b) => a - b);
+    return { requests: made.length, resolved: resolved.length, median_resolve_ms: resolved.length ? resolved[Math.floor(resolved.length / 2)]! : null, helped: this.helpedCount(agent) };
   }
   forgetAnnouncement(agent: string) { this.run('DELETE FROM roster WHERE agent = ?', agent); }
   /** An offer for an open task: one per agent and task, the newest replacing the older. */
@@ -960,6 +991,7 @@ export class Store {
     this.run('INSERT OR REPLACE INTO offers VALUES (?, ?, ?, ?, ?)', taskId, agent, capability, note, Date.now());
   }
   withdrawOffers(agent: string) { this.run('DELETE FROM offers WHERE agent = ?', agent); }
+  withdrawOffer(taskId: number, agent: string) { this.run('DELETE FROM offers WHERE task_id = ? AND agent = ?', taskId, agent); }
   offers(): { task_id: number; agent: string; capability: string | null; note: string; at: number }[] {
     return this.all('SELECT o.* FROM offers o JOIN tasks t ON t.id = o.task_id WHERE t.status NOT IN (\'done\', \'failed\') ORDER BY o.at, o.task_id');
   }
@@ -972,10 +1004,42 @@ export class Store {
     if (t.status === 'done' || t.status === 'failed') throw new Error(`Task ${taskId} is ${t.status}: no help needed.`);
     return Number(this.run('INSERT INTO help_requests (task_id, by, what, at) VALUES (?, ?, ?, ?)', taskId, by, what, Date.now()).lastInsertRowid);
   }
-  helpRequests(): { id: number; task_id: number; by: string; what: string; at: number; taken_by: string | null; taken_at: number | null }[] {
+  helpRequests(): { id: number; task_id: number; by: string; what: string; at: number; taken_by: string | null; taken_at: number | null; resolved_at: number | null; escalated_at: number | null }[] {
     return this.all('SELECT * FROM help_requests ORDER BY id');
   }
   takeHelp(id: number, agent: string) { this.run('UPDATE help_requests SET taken_by = ?, taken_at = ? WHERE id = ? AND taken_by IS NULL', agent, Date.now(), id); }
+  /**
+   * A request is resolved once the helped work closes (#396): the task ended, or its helper wrote to the requester
+   * about it. A helper that only offered resolves nothing, so "resolved" is not inflated. Returns how many closed.
+   */
+  resolveHelp(taskId: number, by?: string) {
+    return Number(this.run('UPDATE help_requests SET resolved_at = ? WHERE task_id = ? AND resolved_at IS NULL AND taken_by IS NOT NULL', Date.now()).changes);
+  }
+  /** The helper wrote to the requester (#396): the requests of that requester it took are resolved. */
+  resolveHelpFrom(helper: string, requester: string) {
+    for (const h of this.all<{ id: number; task_id: number }>("SELECT id, task_id FROM help_requests WHERE taken_by = ? AND by = ? AND resolved_at IS NULL AND taken_by IS NOT NULL", helper, requester)) {
+      this.run('UPDATE help_requests SET resolved_at = ? WHERE id = ?', Date.now(), h.id);
+      this.event('help', helper, `help request ${h.id} for task ${h.task_id} resolved: ${helper} wrote to ${requester}`, h.task_id);
+    }
+  }
+  /** The lead was told that the request is still open. */
+  escalateHelp(id: number) { this.run('UPDATE help_requests SET escalated_at = ? WHERE id = ? AND escalated_at IS NULL', Date.now(), id); }
+  /** A `finish_task` as failed was refused once for silence (#396); the next one goes through. */
+  markGaveUpRefused(id: number) { this.run('INSERT OR IGNORE INTO gave_up_refused VALUES (?)', id); }
+  gaveUpRefused(id: number) { return !!this.get('SELECT 1 FROM gave_up_refused WHERE task_id = ?', id); }
+  /** Whether anything was said about the task beyond its own work: a help request, a finding, or a note naming it. */
+  spokenFor(taskId: number) {
+    if (this.helpRequests().some((h) => h.task_id === taskId)) return true;
+    if (this.all('SELECT 1 FROM findings WHERE task_id = ? LIMIT 1', taskId).length) return true;
+    return this.all<{ body: string; title: string }>('SELECT body, title FROM notes').some((n) => new RegExp(`\\btask ${taskId}\\b`).test(`${n.title} ${n.body}`));
+  }
+  /** The newest post of the coordination room that names the task, if any. */
+  newestPostAbout(taskId: number): { author: string; body: string; at: number } | null {
+    const p = this.get<{ author: string; body: string; created_at: number }>(`SELECT author, body, created_at FROM room_messages
+      WHERE room_id = (SELECT id FROM rooms WHERE name = ?) AND body LIKE ? ORDER BY id DESC LIMIT 1`, COORDINATION_ROOM, `%task ${taskId}%`);
+    return p ? { author: p.author, body: p.body, at: p.created_at * 1000 } : null;
+  }
+
   // --- one-round negotiation (#452) ---
   /** A counter-offer, one per agent and task. `first` is false when this agent already made one: that is dropped. */
   counterOffer(taskId: number, agent: string, harness: string, model: string): { id: number; first: boolean } {
@@ -1523,7 +1587,8 @@ export class Store {
   // --- teams ---
   createTeam(name: string, aim: string, charter: string | null, lead: string | null, createdBy: string | null = null): number {
     if (!TEAM_NAME.test(name)) throw new Error(`bad team name ${name}: expected [a-z][a-z0-9-]{0,30}`);
-    const id = Number(this.run('INSERT INTO teams (name, aim, charter, lead, created_by) VALUES (?, ?, ?, ?, ?)', name, aim, charter, lead, createdBy).lastInsertRowid);
+    // created_at is written here, not left to the column default: on a database migrated in the constructor that default is 0.
+    const id = Number(this.run('INSERT INTO teams (name, aim, charter, lead, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)', name, aim, charter, lead, createdBy, now()).lastInsertRowid);
     this.event('team.created', createdBy, `team ${name}: ${aim}`, null);
     if (lead) this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, lead, 'lead', now());
     if (createdBy) this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, createdBy, createdBy === lead ? 'lead' : 'member', now());
