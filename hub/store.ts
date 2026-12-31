@@ -281,6 +281,8 @@ export class Store {
     return this.get<{ n: number }>('SELECT count(*) n FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600', name)!.n;
   }
 
+  /** When `name` last began a turn, in ms; null before its first turn. */
+  lastTurnStart(name: string) { const t = this.get<{ t: number | null }>('SELECT max(started_at) t FROM turns WHERE agent = ?', name)!.t; return t === null ? null : t * 1000; }
   /** When an agent at its limit may run again, in seconds: once the `max`th newest turn is an hour old. */
   turnFreeAt(name: string, max: number) {
     return this.get<{ t: number }>(`SELECT started_at + 3600 t FROM turns WHERE agent = ? AND started_at > unixepoch() - 3600
