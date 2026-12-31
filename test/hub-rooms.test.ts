@@ -50,7 +50,7 @@ import { test, finishFile, after, hub, until, settle, clock, client, botClient, 
   ports, pause, roomSize, deliveryProfiles, inboxes, waitingFor, still, hubProcess } from './hub-helpers.ts';
 
 test('rooms: a mention wakes the one named; the author and other members are not woken', async () => {
-  const { store } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const { store } = await hub({ coordination: { routing: 'push' }, agents: [agent('coder'), agent('reviewer'), agent('planner')] });
   const turns = () => ['coder', 'reviewer', 'planner'].map((a) => store.turnsLastHour(a));
   const run = async (spec: string) => {
     const id = store.createTask({ title: spec.split(' ')[0]!, spec, role: 'coder', createdBy: 'human' });
@@ -338,7 +338,7 @@ test('a roster names the agents of a kit, and the chat kit leaves an agent rooms
 });
 
 test('no message storm: with N agents announcing, requesting, offering and repeating it all, the room grows by one post per fact', async () => {
-  const { store } = await hub({ agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('reviewer'), agent('planner'), agent('planner2', { role: 'planner' })] });
+  const { store } = await hub({ coordination: { routing: 'push' }, agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('reviewer'), agent('planner'), agent('planner2', { role: 'planner' })] });
   const run = async (who: string, spec: string) => {
     const id = store.createTask({ title: spec.split(' ')[0]!, spec, role: who.replace(/\d$/, ''), assignee: who, createdBy: 'human' });
     await until(() => ['done', 'failed'].includes(store.task(id)!.status));
