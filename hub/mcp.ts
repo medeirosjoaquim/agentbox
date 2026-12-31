@@ -13,6 +13,7 @@ import { NOT_RUNNING, operator, operatorTools, type OperatorStatus } from './ope
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
 import { exportRun } from './export.ts';
+import { boardFrom, boardText } from './board.ts';
 import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
 import { heartbeatControlLine, heartbeatStatus } from './scheduler.ts';
 import { Store } from './store.ts';
@@ -182,6 +183,9 @@ mcp.registerTool('runs', { description: 'Every run of a goal: its current step, 
     const all = runsSummary(store);
     return all.length ? all : 'No runs.';
   }));
+
+mcp.registerTool('board', { description: 'One read of where everything is, from the database: open tasks as UNOWNED, CLAIMED and STALLED (with the reason), then active findings, the newest note titles and the decisions. '
+    + 'The hub is not asked for agent states, so only a role nobody has counts as missing.' }, () => attempt(() => boardText(boardFrom(store, config()))));
 
 mcp.registerTool('export_run', { description: 'A run as a redacted document to share: steps, tasks, a timeline, message counts and sizes, and turn time per agent and harness. '
     + 'No message bodies, specs, summaries or answers; the goal and titles are kept as one scrubbed line; usage and cost are marked unknown.',

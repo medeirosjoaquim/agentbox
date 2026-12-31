@@ -9,6 +9,7 @@ import { restoreSpawned } from './fleet.ts';
 import { freeName, login, pickStrategies, providerStates, RECORD_NOTE, secretNames, STRATEGIES } from './login.ts';
 import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
+import { boardFrom, boardText } from './board.ts';
 import { NOT_RUNNING, operator, type OperatorCommand } from './operator.ts';
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
@@ -44,6 +45,7 @@ const USAGE = `usage:
 
   add <role> <title> <spec> [dep,dep] [--agent name]   queue a task, for one agent only with --agent
   status                                list tasks, with what each one cost and why one is not running
+  board                                 one read: unowned, claimed and stalled tasks, findings, notes, decisions
   profiles                              the profiles an agent can be given: id, name, mission
 
   timeline [run]                        what happened, in order: the newest run, or one by its id
@@ -323,6 +325,9 @@ switch (cmd) {
     console.log(await through('claim', { agent: who ?? '', ...filter }));
     break;
   }
+  case 'board':
+    console.log(printable(boardText(boardFrom(store, cfg))));
+    break;
   case 'status': {
     const metrics = new Map(store.taskMetrics().map((m) => [m.task_id, m]));
     console.table(store.tasks().map(({ id, status, role, owner, title, commit_sha, claimed_by }) => {
