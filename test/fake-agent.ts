@@ -199,6 +199,11 @@ async function act(prompt: string) {
     const marker = `/tmp/agentbox-crashed-${new URL(hub.url).port}`;
     if (!existsSync(marker)) { writeFileSync(marker, ''); process.exit(3); }
   } else if (prompt.includes('CRASH')) process.exit(3);
+  if (prompt.includes('QUOTA')) { // the first run dies on a 429 as a real agent on a dry provider does; a later one succeeds
+    const marker = `/tmp/agentbox-quota-${new URL(hub.url).port}`;
+    if (!existsSync(marker)) { writeFileSync(marker, ''); console.error('Error: 429 {"error":{"message":"Token Plan usage limit reached, quota exceeded","type":"rate_limit_error"}}'); process.exit(1); }
+    return void await call('finish_task', { status: 'done', summary: 'recovered' });
+  }
   if (prompt.includes('FAIL-ONCE')) { // fails, and passes the next time, marked by a file
     const once = join(tmpdir(), 'agentbox-fail-once');
     if (existsSync(once)) return void await call('finish_task', { status: 'done', summary: 'ok now' });
@@ -373,6 +378,31 @@ async function act(prompt: string) {
   if (HELP) {
     const r = await call('request_help', { task: Number(HELP[1]), what: HELP[2]! });
     return void await call('finish_task', { status: r.isError ? 'failed' : 'done', summary: (r.content as { text: string }[])[0]!.text.slice(0, 200) });
+  }
+  // #396: ask for help, stay busy until an offer shows, then finish; the finish reply is kept in a note.
+  const HELPWAIT = /^HELPWAIT self (.+)$/m.exec(prompt);
+  if (HELPWAIT) {
+    const own = Number(/^Task (\d+):/m.exec(prompt)![1]);
+    await call('request_help', { task: own, what: HELPWAIT[1]! });
+    const end = Date.now() + 8000;
+    let seen = '';
+    while (Date.now() < end) { const r = await call('help_list', {}); seen = (r.content as { text: string }[])[0]!.text; if ((JSON.parse(seen).offers as unknown[]).length) break; await new Promise((r) => setTimeout(r, 50)); }
+    await call('note_add', { title: 'helpwait saw offers', body: seen.slice(0, 200) });
+    const r = await call('finish_task', { status: 'done', summary: 'waited for an offer' });
+    return void await call('note_add', { title: 'helpwait finish reply', body: (r.content as { text: string }[])[0]!.text.slice(0, 1000) });
+  }
+  if (prompt.includes('GIVEUP-SILENT') && !prompt.includes('New messages:')) { // gives up with nothing said: refused once. Written to a file: the hub may stop the agent the moment the task ends.
+    const file = join(tmpdir(), `agentbox-giveup-${new URL(hub.url).port}`);
+    const first = await call('finish_task', { status: 'failed', summary: 'stuck' });
+    appendFileSync(file, `${first.isError ? 'REFUSED: ' : 'WENT THROUGH: '}${(first.content as { text: string }[])[0]!.text.slice(0, 300)}\n`);
+    const second = await call('finish_task', { status: 'failed', summary: 'stuck' });
+    appendFileSync(file, `${second.isError ? 'REFUSED' : 'WENT THROUGH'}\n`);
+    return;
+  }
+  if (prompt.includes('NOTE-GIVEUP')) { // said what is wrong first: the give-up goes through at once
+    const task = Number(/^Task (\d+):/m.exec(prompt)![1]);
+    await call('note_add', { title: 'the spec is wrong', body: `Task ${task} asks for the impossible.` });
+    return void await call('finish_task', { status: 'failed', summary: 'spec is wrong' });
   }
   if (prompt.includes('LEAD-')) return void await call('finish_task', { status: 'done', summary: 'ok' });
   if (/^SUMMARY (.+)$/m.test(prompt)) return void await call('finish_task', { status: 'done', summary: /^SUMMARY (.+)$/m.exec(prompt)![1]! });
