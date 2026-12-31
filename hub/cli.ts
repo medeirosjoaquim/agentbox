@@ -845,7 +845,7 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
       break;
     }
     const id = store.addVeto('owner', team, reason);
-    console.log(`Veto ${id} recorded${team ? ` for team ${team}` : ' for every team'}.`);
+    console.log(`Veto ${id} recorded${team ? ` for team ${team}` : ' for every team'}. Lift it with: npm run cli -- veto lift ${id}`);
     break;
   }
   case 'budget': {

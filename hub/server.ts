@@ -1020,4 +1020,20 @@ function teamTools(mcp: McpServer, me: { name: string }, deps: { cfg: HubConfig;
     deps.store.dissolveTeam(team_id);
     return ok({ dissolved: team_id });
   });
+
+  mcp.registerTool('team_vote', {
+    description: 'Vote on a team proposal: yes or no. Only a member of the team that owns the proposal can vote.',
+    inputSchema: { decision_id: z.number(), vote: z.enum(['yes', 'no']) },
+  }, async ({ decision_id, vote }: { decision_id: number; vote: 'yes' | 'no' }) => {
+    const d = deps.store.getDecision(decision_id);
+    if (!d) return fail(`Decision ${decision_id} not found.`);
+    if (d.status !== 'proposed') return fail(`Decision ${decision_id} is ${d.status}, not open for voting.`);
+    const roster = deps.store.teamMembersByName(d.team);
+    if (!roster.some((m) => m.agent === me.name)) return fail(`You are not a member of team ${d.team}; only members vote.`);
+    deps.store.voteDecision(decision_id, me.name, vote === 'yes');
+    const after = deps.store.getDecision(decision_id)!;
+    const yes = after.accepted_by ? (JSON.parse(after.accepted_by) as string[]).length : 0;
+    const no = after.rejected_by ? (JSON.parse(after.rejected_by) as string[]).length : 0;
+    return ok({ decision_id, status: after.status, yes, no });
+  });
 }

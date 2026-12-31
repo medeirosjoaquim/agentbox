@@ -199,6 +199,12 @@ export class Store {
         this.db.exec(`ALTER TABLE help_requests ADD COLUMN ${column} ${type}`);
       }
     }
+    // Vetoes from before #440 had no lift: an owner could add one but never lift it. They get the two columns here.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'vetoes'")) {
+      const vetoColumns = new Set(this.all<{ name: string }>('PRAGMA table_info(vetoes)').map((c) => c.name));
+      if (!vetoColumns.has('lifted_at')) this.db.exec('ALTER TABLE vetoes ADD COLUMN lifted_at INTEGER');
+      if (!vetoColumns.has('lifted_by')) this.db.exec('ALTER TABLE vetoes ADD COLUMN lifted_by TEXT');
+    }
     // Receipts from before the author was part of their key would match another member's post: they are only a
     // guard against a doubled send, so such a database starts them over.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'room_receipts'")
@@ -1635,7 +1641,7 @@ export class Store {
 
   getVetoes(team?: string): Veto[] {
     if (team) {
-      return this.all('SELECT * FROM vetoes WHERE team = ? OR team IS NULL ORDER BY id', team);
+      return this.all('SELECT * FROM vetoes WHERE (team = ? OR team IS NULL) ORDER BY id', team);
     }
     return this.all('SELECT * FROM vetoes ORDER BY id');
   }
@@ -1689,6 +1695,12 @@ export class Store {
   }
   teamMembers(teamId: number): Array<{ agent: string; role: string; joined_at: number }> {
     return this.all<{ agent: string; role: string; joined_at: number }>('SELECT agent, role, joined_at FROM team_members WHERE team_id = ? ORDER BY joined_at', teamId);
+  }
+  /** Members of a team by its name (not id): the roster for a team that is looked up by name. */
+  teamMembersByName(name: string): Array<{ agent: string; role: string; joined_at: number }> {
+    const t = this.teamByName(name);
+    if (!t) return [];
+    return this.teamMembers(t.id);
   }
   createTeamCall(teamId: number, caller: string, aim: string, rolesNeeded: string[]): number {
     return Number(this.run('INSERT INTO team_calls (team_id, caller, aim, roles_needed) VALUES (?, ?, ?, ?)',
