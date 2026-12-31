@@ -185,6 +185,14 @@ CREATE TABLE IF NOT EXISTS agents (
   last_progress TEXT -- "<source>: <text>", bounded, from the agent's last event
 );
 
+-- A provider's cool-off per agent (#394, kept across restarts by #461): no turn runs until `until` (ms) has passed.
+CREATE TABLE IF NOT EXISTS agent_quota (
+  agent TEXT PRIMARY KEY,
+  fault TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  until INTEGER NOT NULL
+);
+
 -- A notification still to send, committed together with the change that caused it. Sent once at the next start (#58).
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY,
@@ -464,6 +472,18 @@ CREATE TABLE IF NOT EXISTS help_requests (
 -- A `finish_task` as failed that was refused once for silence (#396): no help request and no note for the task.
 CREATE TABLE IF NOT EXISTS gave_up_refused (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id)
+);
+
+-- One-round negotiation (#452): a counter-offer is stated as a harness and a model, never free text, one per agent
+-- and task. The hub settles it in the same tick into a board change or drops it; a second round is not opened.
+CREATE TABLE IF NOT EXISTS counter_offers (
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  agent TEXT NOT NULL,
+  harness TEXT NOT NULL,
+  model TEXT NOT NULL,
+  outcome TEXT NOT NULL, -- repin, accepted, split or dropped
+  at INTEGER NOT NULL,
+  PRIMARY KEY (task_id, agent)
 );
 
 -- Message-based self-organization (#354). The roster is what agents say they can do; offers and help requests are

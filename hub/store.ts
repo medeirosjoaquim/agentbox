@@ -154,7 +154,11 @@ export class Store {
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'teams'")
       && !this.all<{ name: string }>('PRAGMA table_info(teams)').some((c) => c.name === 'state')) {
       this.db.exec("ALTER TABLE teams ADD COLUMN state TEXT NOT NULL DEFAULT 'forming'; ALTER TABLE teams ADD COLUMN created_by TEXT;"
-        + " ALTER TABLE teams ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0; UPDATE teams SET created_at = formed_at");
+        + " ALTER TABLE teams ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0; UPDATE teams SET created_at = formed_at, state = CASE WHEN dissolved_at IS NOT NULL THEN 'dissolved' ELSE 'forming' END");
+    }
+    // Repair databases already migrated by #463: a team dissolved before #403 came back as forming.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'teams'")) {
+      this.db.exec("UPDATE teams SET state = 'dissolved' WHERE state = 'forming' AND dissolved_at IS NOT NULL");
     }
     // Calls from before the proxy (#393) have no status; a NULL is a call the agent reported itself.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'llm_calls'")
@@ -689,6 +693,15 @@ export class Store {
       return this.task(id);
     });
   }
+  /** A provider's cool-off (#394), kept so a restart does not forget it and tell the human again (#461). */
+  setQuota(agent: string, fault: 'over quota' | 'sign-in error', provider: string, until: number) {
+    this.run('INSERT INTO agent_quota (agent, fault, provider, until) VALUES (?, ?, ?, ?) ON CONFLICT(agent) DO UPDATE SET fault = excluded.fault, provider = excluded.provider, until = excluded.until', agent, fault, provider, until);
+  }
+  clearQuota(agent: string) { this.run('DELETE FROM agent_quota WHERE agent = ?', agent); }
+  quotaOf(agent: string): { fault: 'over quota' | 'sign-in error'; provider: string; until: number } | null {
+    return this.get<{ fault: 'over quota' | 'sign-in error'; provider: string; until: number }>('SELECT fault, provider, until FROM agent_quota WHERE agent = ?', agent) ?? null;
+  }
+
   /** Work `agent` re-offered that is still waiting (#394: its harness was over quota and is back): `claim` may give it to the agent again. */
   takeBack(agent: string) {
     this.run("UPDATE tasks SET reoffered_from = NULL WHERE status = 'ready' AND reoffered_from = ? AND owner IS NULL", agent);
@@ -1049,6 +1062,18 @@ export class Store {
       WHERE room_id = (SELECT id FROM rooms WHERE name = ?) AND body LIKE ? ORDER BY id DESC LIMIT 1`, COORDINATION_ROOM, `%task ${taskId}%`);
     return p ? { author: p.author, body: p.body, at: p.created_at * 1000 } : null;
   }
+
+  // --- one-round negotiation (#452) ---
+  /** A counter-offer, one per agent and task. `first` is false when this agent already made one: that is dropped. */
+  counterOffer(taskId: number, agent: string, harness: string, model: string): { id: number; first: boolean } {
+    const first = Number(this.run("INSERT OR IGNORE INTO counter_offers (task_id, agent, harness, model, outcome, at) VALUES (?, ?, ?, ?, 'dropped', ?)", taskId, agent, harness, model, Date.now()).changes) > 0;
+    return { id: this.get<{ id: number }>('SELECT rowid AS id FROM counter_offers WHERE task_id = ? AND agent = ?', taskId, agent)!.id, first };
+  }
+  countersOf(taskId: number) {
+    return this.all<{ id: number; task_id: number; agent: string; harness: string; model: string; outcome: string; at: number }>('SELECT rowid AS id, * FROM counter_offers WHERE task_id = ? ORDER BY rowid', taskId);
+  }
+  setCounterOutcome(id: number, outcome: string) { this.run('UPDATE counter_offers SET outcome = ? WHERE rowid = ?', outcome, id); }
+
   /** The room the hub coordinates in: made on first use, joined by whoever posts in it. */
   coordinationPost(author: string, body: string, key: string): number | null {
     if (!this.room(COORDINATION_ROOM)) this.createRoom(COORDINATION_ROOM, [], 'hub');

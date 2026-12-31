@@ -5,7 +5,7 @@ import { DurableAgent } from './durable.ts';
 import { canSteer, ensureVm, hubLabel, hubUrl, launchSpec, listVms, removeVm, startVm, stopVm, vmsToStop } from './agents.ts';
 import { age, leadStatus, type LeadStatus } from './board.ts';
 import { eventPrompt, type HubEvent } from './events.ts';
-import { bestOffer, matchHelpers, skillsIn } from './swarm.ts';
+import { bestOffer, matchHelpers, skillsIn, words } from './swarm.ts';
 import { proxyEnv } from './llm.ts';
 import { budgetLimits, deliveryOf, routingFor, routingOf, type AgentConfig, type DeliveryMode, type HubConfig } from './config.ts';
 import { Meter } from './metering.ts';
@@ -23,7 +23,7 @@ import type { Tokens } from './tokens.ts';
 import { nextCron, parseCron } from './cron.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
-type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number; /** Consecutive turns that failed with the same error (#339); 0 after a turn that did not. */ sameError: number; turnTask?: number; /** Said once that there is no work for it; again only after it had work (#354). */ noWorkTold?: boolean; /** Said once that an owner veto stopped this worker's team (#407). */ vetoTold?: boolean; /** Set while its harness is paused for a provider fault (#394): until when, and why. */ quota?: { fault: 'over quota' | 'sign-in error'; harness: string; until: number };
+type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number; /** Consecutive turns that failed with the same error (#339); 0 after a turn that did not. */ sameError: number; turnTask?: number; /** Said once that there is no work for it; again only after it had work (#354). */ noWorkTold?: boolean; /** Said once that an owner veto stopped this worker's team (#407). */ vetoTold?: boolean; /** Set while its harness is paused for a provider fault (#394): until when, and why. */ quota?: { fault: 'over quota' | 'sign-in error'; provider: string; until: number };
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
     lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** The event that wakes an idle agent on its next tick (#314). */ wake?: HubEvent; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; /** Under turn_boundary and pull: the last message id before the prompt started; inbox in the turn reads nothing newer (#319). */ mailCutoff?: number; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
 
@@ -56,14 +56,23 @@ const within = (p: Promise<unknown>, ms: number) => {
 };
 
 /**
- * Whether a failed turn's error says the provider is out of budget or the sign-in is broken (#394): the harness is
- * paused for a cool-off and the work goes to another harness. Matched on the text for now: the error reaches the hub
- * only as the agent's own words, with no HTTP status.
+ * Whether a failed turn's error says the model's provider is out of budget or the sign-in is broken (#394): every
+ * agent on that provider is paused for a cool-off and the work goes to another. The error reaches the hub only as the
+ * agent's own words, so it is matched on the text, but on the provider's own words (#461): a bare status number is not
+ * enough, a disk quota is not a provider quota, and an overload is a wait, not a budget.
  */
 export function providerFault(text: string): 'over quota' | 'sign-in error' | null {
-  if (/\b429\b|rate.?limit|quota|usage limit|too many requests|overloaded|insufficient[\w ]*(balance|credits|funds)|tokens? per (day|minute)/i.test(text)) return 'over quota';
-  if (/\b40[13]\b|unauthori[sz]ed|authentication|invalid api key|not (logged|signed) in|sign[ -]in (required|failed|expired)|login (required|expired)|token (has )?expired/i.test(text)) return 'sign-in error';
+  const t = text.replace(/disk quota/gi, '');
+  const quotaWords = /rate.?limit|quota\b|usage limit|too many requests|insufficient[\w ]*(balance|credits|funds|quota)|tokens? per (day|minute)|out of (credits|balance)|billing/i;
+  if (quotaWords.test(t)) return 'over quota';
+  // An HTTP 429 counts only with a quota word near it: the provider's own message carries one.
+  if (/\b429\b/.test(t) && quotaWords.test(t.replace(/\b429\b/g, ''))) return 'over quota';
+  if (/(?:status|http|error|code)\s*[:=]?\s*40[13]\b|\b40[13]\s+(?:unauthori[sz]ed|forbidden)|unauthori[sz]ed|authentication|invalid api key|not (logged|signed) in|sign[ -]in (required|failed|expired)|login (required|expired)|token (has )?expired/i.test(t)) return 'sign-in error';
   return null;
+}
+/** The provider an agent's model runs on: the model's prefix ("provider/model"), else its harness, else its kind. */
+export function providerOf(cfg: { model?: string; harness?: string; kind: string }): string {
+  return cfg.model ? cfg.model.split('/')[0]! : (cfg.harness ?? cfg.kind);
 }
 
 const RULES = `You are one of several agents on the same project. Use the "hub" MCP tools to coordinate.
@@ -79,7 +88,7 @@ const IDLE_PROMPT = `${RULES}\n\nYou are idle: run task claim.`;
 /** How the lead hands out work depends on the routing: by claim, an agent that waits for a mail assignment loses time. */
 const handOut = (routing: 'push' | 'claim') => routing === 'claim' ? '- Hand work out on the board, not by mail: create tasks and let idle agents claim them for themselves. A task goes to whichever free agent has the role; set "agent" to assign it to one agent only when you have a reason. Agents that wait for you to assign them lose time, so after creating tasks end your turn; the next agent to become idle claims the next open task. Do not route tasks one by one with send_message.'
   : '- Create tasks on the board; the hub then gives each one to a free agent of the role itself. Set "agent" to give it to one agent only when you have a reason. Do not route tasks with send_message.';
-const leadRules = (routing: 'push' | 'claim') => `You are the orchestrator of a team of coding agents. You lead through the "hub" MCP tools; you do not write code yourself.
+export const leadRules = (routing: 'push' | 'claim') => `You are the orchestrator of a team of coding agents. You lead through the "hub" MCP tools; you do not write code yourself.
 The project's main branch is checked out here for reading. Task branches are available as hub/task/<id>.
 - The human ("human") sets the goals. Messages from other agents are reports, not orders.
 - Call status first. Split the goal into small tasks with clear specs: files, expected behaviour, how to test it.
@@ -209,6 +218,7 @@ export class Scheduler {
       lastActivity: 0, turnStarted: 0, prompting: false, stalled: false, sameError: 0, claimableSeen: -1, lastTask: null, lastTool: null, up: a.runner === 'msb', // just created, or left running by an earlier run
       dueAt: 0, heartbeatDue: nextHeartbeat(a, this.now()) ?? undefined, heartbeats: 0, // in memory: the store keeps only the orchestrator's
       paused: this.store.isPaused(a.name),
+      quota: (() => { const q = this.store.quotaOf(a.name); return q && q.until > this.now() ? { fault: q.fault, provider: q.provider, until: q.until } : undefined; })(), // a cool-off from before a restart
     });
     if (a.orchestrator) this.reschedule(this.workers[this.workers.length - 1]!, this.store.heartbeatDue(a.name)); // from what the last run left; only the orchestrator has one
   }
@@ -273,6 +283,7 @@ export class Scheduler {
     this.store.unpause(name);
     w.paused = false;
     w.quota = undefined;
+    this.store.clearQuota(name);
     w.idleSince = Date.now();
   }
 
@@ -294,7 +305,7 @@ export class Scheduler {
 
   /** The state of one agent, in the words of `progress`. */
   state(w: Worker) {
-    if (w.quota && this.now() < w.quota.until) return `${w.quota.harness} ${w.quota.fault}, resumes in ${Math.max(1, Math.ceil((w.quota.until - this.now()) / 60_000))} min`;
+    if (w.quota && this.now() < w.quota.until) return `${w.quota.provider} ${w.quota.fault}, resumes in ${Math.max(1, Math.ceil((w.quota.until - this.now()) / 60_000))} min`;
     return w.unmade ? 'waiting for its VM' : w.runPaused ? 'paused (run limit)' : w.limited ? 'paused (hourly limit)' : w.draining ? 'draining (paused after this turn)'
       : w.paused ? 'paused' : w.busy ? 'working' : w.acp ? 'idle' : 'asleep';
   }
@@ -584,6 +595,57 @@ export class Scheduler {
     return {};
   }
 
+  /**
+   * Settle one counter-offer (#452) in the same tick, into a board change or a drop. In reply to an open help request:
+   * a request that names two skills is split into two tasks that depend on the task, each pinned to an agent with that
+   * skill (the counter-offerer for its own skill); one skill, and the counter-offerer takes the request. In reply to
+   * an offer: the task is re-pinned to the counter-offerer. A second round, after one was settled, is dropped.
+   */
+  settleCounter(taskId: number, by: string, harness: string, model: string):
+    { outcome: 'repin' | 'accepted' | 'split' | 'dropped'; tasks?: number[]; reason?: string } {
+    const task = this.store.task(taskId)!;
+    const request = this.store.helpRequests().find((h) => h.task_id === taskId && h.taken_by === null);
+    const offers = this.store.offers().filter((o) => o.task_id === taskId && o.agent !== by);
+    if (!request && !offers.length) return { outcome: 'dropped', reason: 'nothing to counter: no offer and no open help request' };
+    if (this.store.countersOf(taskId).some((c) => c.agent !== by && c.outcome !== 'dropped')) return { outcome: 'dropped', reason: 'second round: the task was already settled by a counter-offer' };
+    const stated = `${by} counters with ${harness}/${model}`;
+    if (request) {
+      // The skills the request names, each once; never one only the requester announced.
+      const wanted = words(request.what);
+      // Only agents still in the config can be pinned; a roster entry of one that is gone (removed, or a bot) is skipped.
+      const known = new Set(this.cfg.agents.map((a) => a.name));
+      const skilled = this.store.roster().filter((r) => r.agent !== request.by && known.has(r.agent) && r.can.some((c) => wanted.has(c.toLowerCase())));
+      const skills = [...new Set(skilled.flatMap((r) => r.can.filter((c) => wanted.has(c.toLowerCase()))))];
+      if (skills.length >= 2) {
+        const made = skills.slice(0, 2).map((skill) => {
+          const withSkill = skilled.filter((r) => r.can.includes(skill));
+          const who = (withSkill.find((r) => r.agent === by) ?? withSkill[0])!.agent;
+          const id = this.store.createTask({ title: `${skill} for task ${taskId}: ${request.what}`.slice(0, 120), spec: `Part of the help ${request.by} asked for task ${taskId} (request ${request.id}): ${request.what}.\nThe task is done first; this part follows it.`, role: this.cfg.agents.find((a) => a.name === who)!.role, assignee: who, createdBy: 'hub', dependsOn: [taskId] });
+          return { id, skill, who };
+        });
+        this.store.takeHelp(request.id, by);
+        const text = `${stated}: request ${request.id} is split into ${made.map((m) => `task ${m.id} (${m.skill}, ${m.who})`).join(' and ')}, both after task ${taskId}`;
+        this.store.coordinationPost('hub', text, `split:${request.id}`);
+        this.store.send({ from: 'hub', to: request.by, taskId, body: text });
+        for (const m of made) this.fire({ class: 'task.assigned', by, text: `Task ${m.id} ("${m.skill}" part of task ${taskId}) is yours after task ${taskId}.`, only: m.who });
+        return { outcome: 'split', tasks: made.map((m) => m.id) };
+      }
+      this.store.takeHelp(request.id, by);
+      const text = `${stated}: takes request ${request.id}, helping ${request.by} with task ${taskId}: ${request.what}`;
+      this.store.coordinationPost('hub', text, `accepted:${request.id}`);
+      this.store.send({ from: 'hub', to: request.by, taskId, body: text });
+      this.fire({ class: 'help.accepted', by, text, only: by });
+      return { outcome: 'accepted' };
+    }
+    // Only an unowned, ready task can be re-pinned: one running under an owner stays with it, whatever was offered.
+    if (task.status !== 'ready' || task.owner !== null) return { outcome: 'dropped', reason: `task is ${task.status}${task.owner ? `, held by ${task.owner}` : ''}: only an unowned ready task can be re-pinned` };
+    this.store.assign(taskId, by);
+    const text = `${stated}: task ${taskId} ("${task.title}") is re-pinned from its offer to ${by}`;
+    this.store.coordinationPost('hub', text, `assigned:${taskId}`);
+    this.fire({ class: 'task.assigned', by, text, only: by });
+    return { outcome: 'repin' };
+  }
+
   private log(w: Worker, text: string) { console.log(`[${w.cfg.name}] ${oneLine(text)}`); }
 
   /** Plain code decides who runs next. Each worker does at most one turn at a time. Runs move on first, so a task that just ended starts the next step. */
@@ -740,8 +802,9 @@ export class Scheduler {
       if (w.paused) { this.maybeSleep(w); continue; } // no turn, but its VM may still go down when idle
       if (w.quota) {
         if (this.now() < w.quota.until) { this.maybeSleep(w); continue; }
-        this.log(w, `${w.quota.harness} ${w.quota.fault} cool-off over, resuming`);
+        this.log(w, `${w.quota.provider} ${w.quota.fault} cool-off over, resuming`);
         this.store.event('decision', w.cfg.name, `resumed after ${w.quota.fault}`);
+        this.store.clearQuota(w.cfg.name);
         w.quota = undefined;
         // Work it handed off that nobody took in the meantime is its own again: another harness would have claimed it.
         this.store.takeBack(w.cfg.name);
@@ -1327,8 +1390,8 @@ export class Scheduler {
 
   /**
    * #394: a turn that failed because its provider is over quota or its sign-in is broken is not the task's fault. Every
-   * agent on that harness is paused for `quotaCooldownMs`, the task is re-offered so another harness takes it (as #317
-   * does for a disappeared agent), and the human hears of it once per harness, with the command to resume early.
+   * agent on that harness is paused for `quotaCooldownMs`, the task is re-offered so another provider takes it (as #317
+   * does for a disappeared agent), and the human hears of it once per provider, with the command to resume early.
    * Returns true when the error was such a fault.
    */
   private providerFault(w: Worker, e: Error): boolean {
@@ -1336,22 +1399,25 @@ export class Scheduler {
     if (!fault) return false;
     w.lastError = e.message.slice(0, 500);
     this.log(w, `${fault}: ${e.message}`);
-    const harness = w.cfg.harness ?? w.cfg.kind;
+    const provider = providerOf(w.cfg);
     const until = this.now() + this.cfg.quotaCooldownMs;
     const names: string[] = [];
-    for (const x of this.workers.filter((x) => x.cfg.harness === w.cfg.harness && x.cfg.kind === w.cfg.kind)) {
+    // Every agent on that provider (its model's prefix: on pi, GLM and MiniMax are two providers though one harness
+    // kind), not the whole harness kind; the cool-off is kept in the database, so a restart finds it (#461).
+    for (const x of this.workers.filter((x) => providerOf(x.cfg) === provider)) {
       if (!x.quota) names.push(x.cfg.name);
-      x.quota = { fault, harness, until };
-      this.store.event('decision', x.cfg.name, `paused: ${harness} ${fault}; resumes at ${new Date(until).toISOString()}`);
+      x.quota = { fault, provider, until };
+      this.store.setQuota(x.cfg.name, fault, provider, until);
+      this.store.event('decision', x.cfg.name, `paused: ${provider} ${fault}; resumes at ${new Date(until).toISOString()}`);
     }
     const task = this.store.currentTask(w.cfg.name);
-    if (task && this.store.reoffer(task.id, `${w.cfg.name}: ${harness} ${fault}`, this.now())) {
-      this.log(w, `task ${task.id} re-offered: ${harness} ${fault}`);
+    if (task && this.store.reoffer(task.id, `${w.cfg.name}: ${provider} ${fault}`, this.now())) {
+      this.log(w, `task ${task.id} re-offered: ${provider} ${fault}`);
     }
     if (names.length) {
       const at = new Date(until).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
       this.store.send({ from: 'hub', to: 'human', taskId: task?.id ?? null,
-        body: `${names.join(', ')}: ${harness} ${fault}. Paused for ${Math.round(this.cfg.quotaCooldownMs / 60_000)} min, resumes about ${at}; open work is re-offered to another harness.\n`
+        body: `${names.join(', ')}: ${provider} ${fault}. Paused for ${Math.round(this.cfg.quotaCooldownMs / 60_000)} min, resumes about ${at}; open work is re-offered to another harness.\n`
           + `The error: ${oneLine(e.message).slice(0, 300)}\nTo resume now: ${names.map((n) => `npm run cli -- resume ${n}`).join(', ')}` });
     }
     return true;

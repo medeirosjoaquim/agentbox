@@ -59,6 +59,29 @@ patterns (#279), wake-up events (#314) and liveness (#281). State lives in the h
 
 The protocol is complete: announce, request help, offer, and the hub matches, wakes, re-announces and tells.
 
+### One-round negotiation: the counter-offer (product owner decision C, #452)
+
+The hub stays a matcher, but a negotiation is allowed when it ends in a board change within one round. A counter-offer
+is stated as a **harness and a model**, never as free text, so it can only name a configuration the hub knows:
+
+| `counter_offer { task, harness, model }` | "I answer that offer, or that help request that matched me, with this harness and model." | One per agent and task. Settled by the hub in the same tick, into a board change or a drop. |
+
+It is accepted only in reply to something on that task: an offer by another agent, or an open help request whose text
+matched the caller. Then the hub settles it at once:
+
+- **re-pin**: the task is unowned and ready, and was offered: it is pinned to the counter-offerer, which is woken to
+  claim it. A task that runs under an owner is never re-pinned, whatever was offered: that counter-offer is dropped.
+- **accepted**: an open help request that names one skill: the counter-offerer takes it, and the requester is told.
+- **split**: the request names two skills: two tasks are made, each depending on the task (`depends_on`), each pinned
+  to an agent still in the configuration that announced that skill, the counter-offerer for its own skill; the
+  request is taken. The lead may offer a split itself with `create_task` and `depends_on`.
+- **dropped**: nothing to counter on that task; a second counter-offer by the same agent on the same task; or a
+  second round, after a counter-offer on that task was settled. A dropped one changes nothing on the board.
+
+A harness that is not in the configuration is refused before any row is written. The rules of politeness hold as
+before: the coordination room holds one post per counter-offer (a repeat is not said again), and a settlement wakes at
+most the counter-offerer and the agents a split pins, so N agents and C counter-offers add exactly C posts.
+
 ## Claiming work
 
 ### The coordination pattern of a task
@@ -82,8 +105,14 @@ A task spec may end with a `coordination` block. It is a property of the task, e
 The pattern is stored on the task and shown by `board` in brackets. A block that does not parse is refused when the task
 is made.
 
-By default the hub gives an idle agent its next task itself (`"routing": "push"` on an agent or harness). With
-`"routing": "claim"` the agent claims work for itself: when a task it could take is open, its next turn ends with
+How work reaches agents is the hub's `coordination.routing`: `"push"` (the hub gives an idle agent its next task
+itself), `"claim"` (each agent claims for itself), or `"auto"`, the default: claim for a team of three or more agents
+besides the lead, push for a smaller team. An agent or harness may set its own `"routing": "push"` or `"claim"`,
+which wins over the hub's. The lead's rules follow it: under claim it puts work on the board and ends its turn,
+never handing tasks out by mail; under push the hub assigns them. The run report prints `Routing: ...` and the eval
+summary has a routing column; `eval` configurations take `coordination.routing` too, with `auto` following the roster.
+
+With `"claim"` the agent claims work for itself: when a task it could take is open, its next turn ends with
 `You are idle: run task claim.`, and `task_claim` (optional `label` and `lane` filters; `create_task` takes the same
 `label` and `lane`) gives it the oldest open task of its role whose dependencies are done and that nobody holds. The
 hub records who claimed what, so two agents asking at once get different tasks; no lead turn is needed between a

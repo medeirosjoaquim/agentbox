@@ -39,8 +39,21 @@ export const PROCESS_WAIT_MS = WAIT_MS * 5;
 export const SETTLE_MS = Number(process.env.HUB_TEST_SETTLE_MS ?? 150);
 
 export const fake = [process.execPath, fileURLToPath(new URL('./fake-agent.ts', import.meta.url))];
-/** A fresh empty directory for an agent to work in. Never the checkout: with a repository configured, the hub checks the mirror out in an agent's cwd (#347). */
-export const scratch = () => mkdtempSync(join(tmpdir(), 'agentbox-cwd-'));
+/**
+ * A fresh empty directory for an agent to work in. Never the checkout: with a repository configured, the hub checks
+ * the mirror out in an agent's cwd (#347). Every one is remembered and removed when the file ends (#455): a test that
+ * leaves these behind puts tens of thousands of agentbox-cwd-* folders in the temp dir a day, which nothing reclaims.
+ */
+const scratchDirs: string[] = [];
+export const scratch = () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agentbox-cwd-'));
+  scratchDirs.push(dir);
+  return dir;
+};
+/** Removes every directory scratch() handed out. Called by finishFile at the end of each test file. */
+export const removeScratchDirs = () => {
+  for (const dir of scratchDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+};
 export const agent = (name: string, extra = {}) =>
   ({ name, kind: 'custom', command: fake, role: name, runner: 'local', cwd: scratch(), ...extra });
 export const led = { orchestrator: 'fake', harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: scratch() } }, agents: [] };
@@ -80,6 +93,7 @@ export function test(name: string, fn: (t: TestContext) => unknown) {
 /** Ends the file as the runner needs it. Call once, at the top level, after the tests are declared. */
 export function finishFile() {
   after(async () => {
+    removeScratchDirs(); // nothing may outlive the file that made them (#455)
     for (let i = 0; i < 5; i++) await new Promise<void>((r) => setImmediate(r)); // the last reports reach stdout
     await new Promise<void>((r) => process.stdout.write('', () => r()));
     await new Promise<void>((r) => process.stderr.write('', () => r()));

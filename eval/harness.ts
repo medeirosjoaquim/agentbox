@@ -269,10 +269,10 @@ const fmt = (xs: (number | null)[]) => (xs.every((x) => x === null) ? '-' : `${m
 
 /** The summary table of a results directory: one row per configuration. */
 export function summaryTable(rows: { config: string; results: RunResult[] }[]): string {
-  const head = '| configuration | runs | success (of tasks) | communication | wall s | turns per agent | tokens in | tokens out | cost usd | messages | reassignments | interventions |\n|---|---|---|---|---|---|---|---|---|---|---|---|';
+  const head = '| configuration | routing | runs | success (of tasks) | communication | wall s | turns per agent | tokens in | tokens out | cost usd | messages | reassignments | interventions |\n|---|---|---|---|---|---|---|---|---|---|---|---|';
   return [head, ...rows.map(({ config, results }) => {
     const per = results.map((r) => r.success / Math.max(1, r.tasks.length));
-    return `| ${config} | ${results.length} | ${(mean(per) * 100).toFixed(0)}% | ${fmt(results.map((r) => r.communication))} | ${fmt(results.map((r) => r.wall_ms / 1000))} | ${fmt(results.map((r) => r.turns_mean))} | ${fmt(results.map((r) => r.tokens_in))} | ${fmt(results.map((r) => r.tokens_out))} | ${fmt(results.map((r) => r.cost_usd))} | ${fmt(results.map((r) => r.messages))} | ${fmt(results.map((r) => r.reassignments))} | ${fmt(results.map((r) => r.interventions))} |`;
+    return `| ${config} | ${[...new Set(results.map((r) => r.routing))].join('/')} | ${results.length} | ${(mean(per) * 100).toFixed(0)}% | ${fmt(results.map((r) => r.communication))} | ${fmt(results.map((r) => r.wall_ms / 1000))} | ${fmt(results.map((r) => r.turns_mean))} | ${fmt(results.map((r) => r.tokens_in))} | ${fmt(results.map((r) => r.tokens_out))} | ${fmt(results.map((r) => r.cost_usd))} | ${fmt(results.map((r) => r.messages))} | ${fmt(results.map((r) => r.reassignments))} | ${fmt(results.map((r) => r.interventions))} |`;
   })].join('\n');
 }
 
