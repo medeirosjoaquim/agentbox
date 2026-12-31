@@ -33,7 +33,7 @@ import { replayRun, replayText } from '../hub/replay.ts';
 import { costOf, Meter } from '../hub/metering.ts';
 import { parseCoordination } from '../hub/coordination.ts';
 import { exportRun, scrub } from '../hub/export.ts';
-import { operator } from '../hub/operator.ts';
+import { OPERATOR, operator } from '../hub/operator.ts';
 import { pollSources } from '../hub/sources.ts';
 import { goalTasks, parseRoster, rosterAgents } from '../hub/lifecycle.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
@@ -3603,7 +3603,9 @@ test('only the human gets through: agent tokens are refused on the operator rout
   // With the key, every command is checked before it runs: a wrong one is answered, never obeyed.
   const run = (cmd: string, args: unknown, method = 'POST') => post('/operator', key, { cmd, args }, method);
   assert.equal((await run('status', {}, 'GET')).status, 405);
-  assert.deepEqual(await (await run('fly', {})).json(), { ok: false, error: `Unknown command "fly". Known: ${['status', 'spawn', 'pause', 'resume', 'send', 'cancel', 'claim', 'drain', 'remove'].join(', ')}.` }); // claim since #304, in the operator's own order
+  // The unknown-command answer names every command there is: the base ones and those of #316 and #322.
+  for (const c of ['status', 'spawn', 'pause', 'resume', 'send', 'cancel', 'claim', 'drain', 'remove', 'monitor_add', 'monitor_list', 'monitor_remove', 'rule_add', 'rule_list', 'rule_remove', 'goal', 'run_inspect', 'run_steer', 'run_agent', 'run_stop']) assert.ok(c in OPERATOR, c);
+  assert.deepEqual(await (await run('fly', {})).json(), { ok: false, error: `Unknown command "fly". Known: ${Object.keys(OPERATOR).join(', ')}.` }); // in the operator's own order
   assert.match((await (await run('spawn', { role: 'coder' })).json()).error, /harness/);
   assert.match((await (await run('pause', { name: 'coder', now: 'yes' })).json()).error, /now/);
   assert.match((await (await run('send', { to: 'coder', body: 'x'.repeat(8001) })).json()).error, /8000/);
@@ -4549,20 +4551,23 @@ test('the board and the activity feed are MCP Apps on the human client: same dat
       text: (r.content as { text: string }[])[0]!.text };
   };
   const first = await feed();
-  assert.deepEqual(first.items.map((i) => [i.kind, i.task]).sort(), [['claim', 1], ['escalation', null], ['merge', 1]].sort());
+  // The feed carries events too (#318, written by Store.send since #329); the board actions are the other kinds.
+  const actions = (items: { kind: string; task: number | null }[]) => items.filter((i) => i.kind !== 'event').map((i) => [i.kind, i.task]);
+  assert.deepEqual(actions(first.items).sort(), [['claim', 1], ['escalation', null], ['merge', 1]].sort());
+  assert.ok(first.items.some((i) => i.kind === 'event'));
   assert.match(first.items.find((i) => i.kind === 'escalation')!.text, /told the human/);
   assert.ok(first.items.every((i, n) => n === 0 || first.items[n - 1]!.at >= i.at)); // newest first
-  assert.match(first.text, /^ACTIVITY: 3 items, newest first\.\n/);
+  assert.match(first.text, new RegExp(`^ACTIVITY: ${first.items.length} items, newest first\\.\\n`));
   const late = store.createTask({ title: 'more', spec: 'x', role: 'coder', createdBy: 'human', lane: 2 });
   store.claim('coder', 'coder', { lane: 2 });
   store.startTaskTurn(late, 'coder', 'fake');
   store.finish(late, 'done', 'ok', 'def5678');
   store.recordPrAttempt(late, 'task/3');
   const second = await feed();
-  assert.deepEqual(second.items.map((i) => [i.kind, i.task]), [['merge', late], ['claim', late], ...first.items.map((i) => [i.kind, i.task])]);
-  assert.deepEqual((await feed({ lane: 2 })).items.map((i) => [i.kind, i.task]), [['merge', late], ['claim', late]]);
-  assert.deepEqual((await feed({ lane: 1 })).items.length, 2);
-  assert.deepEqual((await feed({ agent: 'coder' })).items.map((i) => i.kind), ['merge', 'claim', 'merge', 'claim']);
+  assert.deepEqual(actions(second.items), [['merge', late], ['claim', late], ...actions(first.items)]);
+  assert.deepEqual(actions((await feed({ lane: 2 })).items), [['merge', late], ['claim', late]]);
+  assert.equal(actions((await feed({ lane: 1 })).items).length, 2);
+  assert.deepEqual(actions((await feed({ agent: 'coder' })).items).map(([kind]) => kind), ['merge', 'claim', 'merge', 'claim']);
   assert.equal((await feed({ limit: 1 })).items.length, 1);
   await c.close();
   store.close();
