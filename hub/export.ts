@@ -44,13 +44,18 @@ export const EXPORT_TEXT = 200;
  * the hub stores no secret value, but an agent may paste one into a title.
  */
 export function scrub(text: string): string {
-  return oneLine(text)
+  return scrubSecrets(oneLine(text)).slice(0, EXPORT_TEXT);
+}
+
+/** The credential replacements of `scrub`, on text of any length and shape. Used for trace exports, which keep bodies. */
+export function scrubSecrets(text: string): string {
+  return text
     .replace(/\b(?:sk|pk|ghp|gho|ghu|ghs|ghr|xox[abp]|hf|glpat|npm)-[A-Za-z0-9_\-]{8,}|\b(?:AKIA|ASIA|AIza)[A-Za-z0-9_\-]{12,}/g, '[token]')
+    .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}/g, '[token]')
     .replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+\b/g, '[jwt]')
     .replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [token]')
     .replace(/\b((?:api[_-]?key|token|secret|password|passwd|authorization)\s*[:=]\s*)\S+/gi, '$1[hidden]')
-    .replace(/[a-f0-9]{32,}/gi, (hex) => (/^[0-9]+$/.test(hex) ? hex : '[hex]'))
-    .slice(0, EXPORT_TEXT);
+    .replace(/[a-f0-9]{32,}/gi, (hex) => (/^[0-9]+$/.test(hex) ? hex : '[hex]'));
 }
 
 const median = (xs: number[]) => {
