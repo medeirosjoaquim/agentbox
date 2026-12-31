@@ -19,6 +19,7 @@
     "test:kimi-live": "node test/kimi-live.ts",
     "compare:runs": "node scripts/compare-runs.ts",
     "eval": "node eval/cli.ts",
+    "eval:real": "node eval/real-cli.ts",
     "compare": "node scripts/compare-runs.ts",
     "test:codex-live": "node test/codex-live.ts",
     "test:cross-provider-live": "node test/cross-provider-live.ts",
@@ -28,10 +29,12 @@
     "test:chatgpt-plan": "node --test test/chatgpt-plan.test.ts"
   },
   "dependencies": {
+    "@earendil-works/pi-durable": "^1.12.0",
     "@modelcontextprotocol/sdk": "^1.32.3",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261229.1",
     "@types/node": "^22.20.8",
     "typescript": "^7.1.2"
   }

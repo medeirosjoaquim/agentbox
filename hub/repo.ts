@@ -305,8 +305,22 @@ export class Repo {
       for (const sha of merged) for (const t of this.store.tasks()) if (t.commit_sha === sha) since.push({ task: t.id, title: t.title });
     }
     // Output on a conflict: the tree, then the conflicted paths one per line, then an empty line, then messages in git's locale.
-    const out = await run('git', ['--git-dir', this.dir, 'merge-tree', '--write-tree', '--name-only', base, task], { timeout: 60_000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } })
-      .then(({ stdout }) => ({ code: 0, stdout, stderr: '' }), (e: { code?: number; stdout?: string; stderr?: string }) => ({ code: e.code ?? 1, stdout: e.stdout ?? '', stderr: String(e.stderr ?? '') }));
+    // git 2.25 does not know --write-tree; fall back to the temp-index three-arg form.
+    let out: { code: number; stdout: string; stderr: string };
+    try {
+      const res = await run('git', ['--git-dir', this.dir, 'merge-tree', '--write-tree', '--name-only', base, task], { timeout: 60_000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } })
+      out = { code: 0, stdout: res.stdout, stderr: '' };
+    } catch (e) {
+      const err = e as { code?: number; stdout?: string; stderr?: string };
+      if (err.code === 129) {
+        // git 2.25: merge-tree <base-tree> <branch1> <branch2> — no --write-tree, no --name-only
+        const res = await run('git', ['--git-dir', this.dir, 'merge-tree', base, task], { timeout: 60_000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } })
+          .then(({ stdout }) => ({ code: 0, stdout, stderr: '' }), (e2: { code?: number; stdout?: string; stderr?: string }) => ({ code: e2.code ?? 1, stdout: e2.stdout ?? '', stderr: String(e2.stderr ?? '') }));
+        out = res;
+      } else {
+        out = { code: err.code ?? 1, stdout: err.stdout ?? '', stderr: String(err.stderr ?? '') };
+      }
+    }
     if (out.code !== 0 && out.code !== 1) {
       // Only 1 means a conflict. Anything else is git failing (a bad object, a corrupt mirror): never read as one.
       throw new Error(`git merge-tree exited with ${out.code}: ${(out.stderr || out.stdout).split('\n')[0]!.slice(0, 200) || 'no output'}`);
@@ -319,6 +333,25 @@ export class Repo {
 
   private contains(sha: string, part: string) {
     return this.git('merge-base', '--is-ancestor', part, sha).then(() => true, () => false);
+  }
+
+  /**
+   * A one-line summary of what a task changed, read from the mirror (#481): files, insertions and deletions of
+   * `refs/heads/task/<id>` against `refs/base/<id>`, the commit the task started from. Null when either ref is
+   * missing or the comparison fails, so the caller shows no summary rather than a wrong one.
+   */
+  async diffSummary(taskId: number): Promise<string | null> {
+    try {
+      const stat = await this.git('diff', '--shortstat', '--no-renames', `refs/base/${taskId}...refs/heads/${branch(taskId)}`);
+      const files = /^(\d+) file/.exec(stat)?.[1];
+      if (files === undefined) return null;
+      const added = /^(\d+) insertion/.exec(stat)?.[1];
+      const deleted = /^(\d+) deletion/.exec(stat)?.[1];
+      const n = files === '1' ? '1 file' : `${files} files`;
+      return [n, ...(added ? [`+${added}`] : []), ...(deleted ? [`-${deleted}`] : [])].join(' ');
+    } catch {
+      return null; // no branch or no base in the mirror: no summary, never a wrong one
+    }
   }
 
   /**

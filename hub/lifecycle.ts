@@ -15,7 +15,20 @@ export const KITS = {
   team: { routing: 'claim' as const, description: 'board, git and claim: every agent claims work for itself' },
   chat: { routing: 'push' as const, description: 'rooms only: conversation, no tasks' },
   review: { routing: 'claim' as const, description: 'team, and finished work is reviewed in pairs' },
+  mainframe: { routing: 'claim' as const, description: 'eight roles: supervisor, storage, net, io, watchdog, batch-1..3' },
 };
+
+/** Mainframe kit roles (#514): each has a role name, prompt hint, and tool restrictions. */
+export const MAINFRAME_ROLES = [
+  { role: 'supervisor', hint: 'Decompose the aim into tasks and dispatch to the team. Never edit code yourself.', tools: 'board, git, team' },
+  { role: 'storage', hint: 'Handle repository, file, and database access. Read and write data, never code.', tools: 'repo, file, db' },
+  { role: 'net', hint: 'HTTP, webhooks, search. Read-only network access.', tools: 'http, webhook, search' },
+  { role: 'io', hint: 'Human-facing replies and approval prompts.', tools: 'chat, approval' },
+  { role: 'watchdog', hint: 'Watch budget, latency, stalls. May pause a member. Read-only plus pause/report.', tools: 'board, budget, pause' },
+  { role: 'batch-1', hint: 'Parallel worker. Claim tasks from the shared queue.', tools: 'board, git, claim' },
+  { role: 'batch-2', hint: 'Parallel worker. Claim tasks from the shared queue.', tools: 'board, git, claim' },
+  { role: 'batch-3', hint: 'Parallel worker. Claim tasks from the shared queue.', tools: 'board, git, claim' },
+] as const;
 
 /** "codex:gpt-5=2,claude" -> [{ harness: 'codex', model: 'gpt-5', count: 2 }, { harness: 'claude', model: null, count: 1 }] */
 export function parseRoster(text: string): { harness: string; model: string | null; count: number }[] {

@@ -1,6 +1,6 @@
 import { ensureVm, listVms, removeVm } from './agents.ts';
 import { CONFIG_PATH, budgetLimits, loadConfig, profileSummaries } from './config.ts';
-import { KITS, startLiveRun } from './lifecycle.ts';
+import { KITS, MAINFRAME_ROLES, startLiveRun } from './lifecycle.ts';
 import { createServer, type AddressInfo } from 'node:net';
 import { join, resolve } from 'node:path';
 import { duration, oneLine } from './format.ts';
@@ -126,7 +126,7 @@ const store = new Store(cfg.db);
 restoreSpawned(cfg, store);
 const lead = cfg.agents.find((a) => a.orchestrator)?.name;
 const [cmd, ...args] = process.argv.slice(2);
-const die = (msg: string): never => { console.error(msg); process.exit(1); };
+function die(msg: string): never { console.error(msg); process.exit(1); }
 
 process.on('uncaughtException', (e: Error & { stderr?: string }) => die(e.stderr?.trim() || e.message));
 
@@ -144,8 +144,10 @@ const record = async (name: string, ok: boolean) => {
   await removeSecret(name);
 };
 const showInbox = () => {
-  for (const m of store.takeUnread('human')) {
-    console.log(`[${m.id}] ${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}${m.reply_to ? ` (re: ${m.reply_to})` : ''}: ${printable(m.body)}${howToReply(m)}`); // a question to the human says how to answer
+  // Envelope display: sender, subject (msg_id or empty), body summary; full body fetched on demand (refs #511).
+  const envelopes = store.envelopes('human', 20);
+  for (const env of envelopes) {
+    console.log(`[${env.msg_id ?? 'no-id'}] ${env.sender}${env.task_id ? ` (task ${env.task_id})` : ''}: ${printable(env.body_summary)}`);
   }
 };
 /** Sends for the human, as an answer to message `replyTo` if given. Only an answer resumes an agent that waits for the human. */
@@ -583,6 +585,27 @@ switch (cmd) {
   case 'inbox':
     showInbox();
     break;
+  case 'mail': {
+    // Envelope/body split for mail (refs #511): list envelopes or fetch full body.
+    const [action, msgIdOrId] = args;
+    if (action === 'tail') {
+      const n = msgIdOrId ? Number(msgIdOrId) : 20;
+      const envelopes = store.envelopes('human', n);
+      if (!envelopes.length) console.log('No unread mail.');
+      else for (const env of envelopes) {
+        console.log(`[${env.msg_id ?? 'no-id'}] ${env.sender}${env.task_id ? ` (task ${env.task_id})` : ''}: ${printable(env.body_summary)}`);
+      }
+    } else if (action === 'read' && msgIdOrId) {
+      // Try as number first, then as msg_id string.
+      const idOrMsgId = /^\d+$/.test(msgIdOrId) ? Number(msgIdOrId) : msgIdOrId;
+      const message = store.mailRead('human', idOrMsgId);
+      if (!message) die(`Message "${msgIdOrId}" not found or already read.`);
+      console.log(`[${message!.id}] from ${message!.sender}${message!.task_id ? ` (task ${message!.task_id})` : ''}:\n${printable(message!.body)}`);
+    } else {
+      die(USAGE);
+    }
+    break;
+  }
   case 'notes': {
     const notes = store.noteTitles();
     if (!notes.length) console.log('No notes.');
@@ -730,17 +753,31 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
     const [action, name, ...rest] = args;
     if (!action || !name || !['create', 'join', 'leave', 'dissolve', 'charter', 'members', 'propose', 'vote', 'decisions', 'budget'].includes(action)) die(USAGE);
     if (action === 'create') {
+      const kitFlag = rest.indexOf('--kit');
+      const kit = kitFlag >= 0 ? rest[kitFlag + 1] : null;
       const charterFlag = rest.indexOf('--charter-file');
       const charter = charterFlag >= 0 ? readFileSync(rest[charterFlag + 1]!, 'utf8') : null;
       const leadFlag = rest.indexOf('--lead');
       const leadRaw = leadFlag >= 0 ? rest[leadFlag + 1] : undefined;
       const lead = leadRaw === 'none' ? null : leadRaw ?? null;
       const skip = new Set<number>();
+      if (kitFlag >= 0) { skip.add(kitFlag); skip.add(kitFlag + 1); }
       if (charterFlag >= 0) { skip.add(charterFlag); skip.add(charterFlag + 1); }
       if (leadFlag >= 0) { skip.add(leadFlag); skip.add(leadFlag + 1); }
       const aim = printable(rest.filter((_, i) => !skip.has(i)).join(' '));
       const id = store.createTeam(name, aim, charter, lead, 'human');
-      console.log(`Team ${name} created (#${id}).`);
+      // Mainframe kit (#514): spawn one member per role, supervisor is lead.
+      if (kit === 'mainframe') {
+        const supervisor = `mainframe-supervisor`;
+        store.setTeamLead(id, supervisor);
+        for (const r of MAINFRAME_ROLES) {
+          const agentName = `mainframe-${r.role}`;
+          store.joinTeam(id, agentName, r.role);
+        }
+        console.log(`Team ${name} created (#${id}) with mainframe kit: ${MAINFRAME_ROLES.map(r => r.role).join(', ')}. Supervisor ${supervisor} is lead.`);
+      } else {
+        console.log(`Team ${name} created (#${id}).`);
+      }
       break;
     }
     if (action === 'join') {
@@ -853,7 +890,7 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
       break;
     }
     const id = store.addVeto('owner', team, reason);
-    console.log(`Veto ${id} recorded${team ? ` for team ${team}` : ' for every team'}.`);
+    console.log(`Veto ${id} recorded${team ? ` for team ${team}` : ' for every team'}. Lift it with: npm run cli -- veto lift ${id}`);
     break;
   }
   case 'budget': {
