@@ -630,10 +630,11 @@ export class Store {
       role, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? [])).length;
   }
   /** A claimed task with no turn since its claim for longer than `stallMs` is stalled; null otherwise. */
-  claimState(t: Task, stallMs: number): 'stalled' | null {
+  claimState(t: Task, stallMs: number, now: () => number = Date.now): 'stalled' | null {
     if (t.claimed_at === null || !['running', 'waiting'].includes(t.status)) return null;
     const turned = this.get<{ n: number }>('SELECT count(*) n FROM task_turns WHERE task_id = ? AND started_at >= ?', t.id, t.claimed_at)!.n;
-    return turned === 0 && Date.now() - t.claimed_at > stallMs ? 'stalled' : null;
+    // `now` is the caller's clock: the hub passes its own, so a test moves it.
+    return turned === 0 && now() - t.claimed_at > stallMs ? 'stalled' : null;
   }
   /** Open tasks claimed before `now - ms` whose claim is older than the limit: candidates for takeover (#317). */
   staleClaims(ms: number, now = Date.now()): Task[] {

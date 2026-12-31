@@ -1,0 +1,283 @@
+// The swarm area of the hub's tests, moved from test/hub.test.ts (#369) onto the shared harness.
+import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
+import { createServer, type AddressInfo } from 'node:net';
+import { cpus, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { type TestContext } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { agentFromHarness, parseConfig, budgetLimits, profileHash } from '../hub/config.ts';
+import { nextCron, parseAt, parseCron, parseDuration } from '../hub/cron.ts';
+import { runLoginLive, skippedLogin } from './login-live.ts';
+import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
+import { Fleet, restoreSpawned } from '../hub/fleet.ts';
+import { duration, oneLine, tail } from '../hub/format.ts';
+import { buildImage } from '../hub/image.ts';
+import { startServer } from '../hub/server.ts';
+import { Bots, startBotServer } from '../hub/bots.ts';
+import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, removeVm, startVm, stopVm, sweepSecretDirs } from '../hub/agents.ts';
+import { openPr, quote, repoFromUrl } from '../hub/github.ts';
+import type { AgentConfig } from '../hub/config.ts';
+import { deliverEvents } from '../hub/notify.ts';
+import { Repo, UncommittedChanges, cwdProblem } from '../hub/repo.ts';
+import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
+import { prLabel } from '../hub/store.ts';
+import { board, boardFrom, boardText, leadLine, modeName } from '../hub/board.ts';
+import { buildReport, reportHtml, reportMarkdown } from '../hub/report.ts';
+import { replayRun, replayText } from '../hub/replay.ts';
+import { costOf, Meter } from '../hub/metering.ts';
+import { parseCoordination } from '../hub/coordination.ts';
+import { exportRun, scrub } from '../hub/export.ts';
+import { OPERATOR, operator } from '../hub/operator.ts';
+import { pollSources } from '../hub/sources.ts';
+import { goalTasks, parseRoster, rosterAgents } from '../hub/lifecycle.ts';
+import { allTasks, evalRoster, loadEvalConfig, MANIFEST, partsOf, runEval, standInMsb } from '../eval/harness.ts';
+import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
+import { gateConfig } from '../scripts/gate-isolation.ts';
+import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
+import { Tokens } from '../hub/tokens.ts';
+import { Verify } from '../hub/verify.ts';
+import { livePlan, redact } from './kimi-live.ts';
+import { assert, test, finishFile, after, WAIT_MS, SETTLE_MS, fake, scratch, agent, led, clock, freePort, hub, until, settle, client, botClient, toHuman, toLead, ports, pause, roomSize, deliveryProfiles, inboxes, waitingFor, still, hubProcess, MSB, fakeMsb, untilHub, ownTmp, exitsSoon, withPath, assertInterrupted, collecting, gitProject, gitHub, stateOf, resting, cliWith, humanClient, filedHub, solo, failedTask, CLI, MCP, advance, ticks, port, queued, project, heartbeat, at, runners, leadClient, view, statuses, MARKER, cliRun, durable, durableDir, heartbeatHub, PROFILE_HELP, BLOCKER_MARKER, notices, fakeClock, checkIns, settled, advanceToCheckIn, ctlHub, claimsOf, escalation, pairSpec, near } from './hub-helpers.ts';
+ports.next = 3700; // this file's ports for hubs run as their own process
+
+
+test('peer content is passed apart from operator commands: agents first as information, the human and the hub as what may direct', async () => {
+  const { store } = await hub();
+  const a = store.createTask({ title: 'x', spec: 'PROMPT-SECTIONS', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.prepared === 1);
+  store.send({ from: 'human', to: 'coder', body: 'an operator order', taskId: null });
+  store.send({ from: 'planner', to: 'coder', body: 'a peer note', taskId: null });
+  store.send({ from: 'hub', to: 'coder', body: 'a hub notice', taskId: null });
+  await until(() => store.task(a)!.status === 'done' || store.task(a)!.status === 'failed');
+  assert.equal(store.task(a)!.summary, 'sections ok');
+  // Only peers: one section, and it is not called the operator's.
+  const b = store.createTask({ title: 'y', spec: 'BURST', role: 'reviewer', createdBy: 'human' });
+  await until(() => store.task(b)!.prepared === 1);
+  store.send({ from: 'coder', to: 'reviewer', body: 'just a peer', taskId: null });
+  await until(() => store.task(b)!.status === 'done');
+  assert.equal(store.noteTitles().filter((n) => n.title === 'burst 1').length, 1);
+});
+
+test('a pair task: the worker\'s done opens a review for the named reviewer, the verdict completes it, and the lead hears of the merge only', async () => {
+  const { store, cfg, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')] });
+  const a = store.createTask({ title: 'login', spec: pairSpec('LEAD-'), role: 'coder', createdBy: 'human' });
+  assert.equal(store.task(a)!.coordination?.pattern, 'pair');
+  await until(() => store.task(a)!.status === 'waiting');
+  const review = store.reviewOf(a)!;
+  assert.equal(review.role, 'reviewer');
+  assert.equal(store.task(a)!.waiting_on, `review ${review.id}`);
+  assert.match(review.spec, /^Review the work of task \d+ \("login", branch hub\/task\/\d+\)\./);
+  assert.doesNotMatch(review.spec, /coordination:/); // the worker's block is not passed on as a prompt rule
+  assert.deepEqual(toLead(store), []); // nobody relays the hand-off
+  await until(() => store.task(a)!.status === 'done');
+  assert.equal(store.task(review.id)!.status, 'done');
+  assert.match(store.task(a)!.summary!, /^ok — reviewed by reviewer, may go in: looks right$/);
+  assert.deepEqual(toLead(store), [['hub', 'Task 1 "login" is reviewed by reviewer and done.']]);
+});
+
+test('a pair with merge: lead: the verdict tells the lead to open the PR, the lead\'s tool opens it, and the human\'s path is refused', async () => {
+  const { store, cfg, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')] });
+  const a = store.createTask({ title: 'login', spec: pairSpec('SUMMARY built it', 'lead'), role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  // No repo here, so there is nothing to open: the lead is told, and the human is not.
+  assert.deepEqual(toLead(store).map(([, body]) => body), ['Task 1 "login" is reviewed by reviewer and may go in (merge: lead).']);
+  await assert.rejects(openPr(cfg, store, {} as Repo, a), /says merge: lead: the lead opens its pull request/);
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const names = (await lead.listTools()).tools.map((t) => t.name);
+  assert.ok(names.includes('open_pr'));
+  const other = store.createTask({ title: 'plain', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(other)!.status === 'done');
+  assert.match(((await lead.callTool({ name: 'open_pr', arguments: { id: other } })).content as { text: string }[])[0]!.text, /does not say merge: lead/);
+  await lead.close();
+});
+
+test('a pair whose review fails: the task fails with the verdict, and the human is told', async () => {
+  const { store } = await hub({ agents: [agent('coder'), agent('reviewer')] });
+  const a = store.createTask({ title: 'login', spec: pairSpec('LEAD- REVIEW-FAIL'), role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'failed');
+  assert.match(store.task(a)!.summary!, /^ok — reviewed by reviewer, may not go in: tests are missing$/);
+  assert.equal(store.reviewOf(a)!.status, 'failed');
+  assert.ok(toHuman(store).some(([, body]) => /failed its review by reviewer: tests are missing/.test(body!)));
+});
+
+test('a bad coordination block is refused when the task is made', () => {
+  assert.throws(() => parseCoordination('x\ncoordination:\n  pattern: pair'), /pair needs a reviewer/);
+  assert.throws(() => parseCoordination('x\ncoordination:\n  pattern: swarm\n  lane: 0'), /swarm needs max_concurrency/);
+  assert.throws(() => parseCoordination('x\ncoordination:\n  pattern: mob'), /pattern:/);
+  assert.throws(() => parseCoordination('x\ncoordination:\n  reviewer: reviewer'), /pattern:/);
+});
+
+test('events: a verdict wakes a subscribed idle agent within a second, a pull agent sees nothing, an agent is never woken by its own event, and mail is one turn', async () => {
+  const { cfg, store, tokens, scheduler } = await hub(); // coder, reviewer, planner
+  const turns = (who: string) => store.turnsLastHour(who);
+  const notes = () => store.noteTitles().map((n) => n.title);
+  const sub = store.createTask({ title: 'sub', spec: 'SUBSCRIBE task.verdict, mail.arrived', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(sub)!.status === 'done');
+  assert.equal(store.task(sub)!.summary, 'subscribed: ok'); // the token owner subscribed, from its own spec
+  assert.deepEqual([...store.eventSubs().keys()], ['coder']);
+  const base = { coder: turns('coder'), reviewer: turns('reviewer'), planner: turns('planner') };
+
+  // A verdict by the reviewer: the push agent starts a turn at once; the pull agents do not.
+  const verdict = store.createTask({ title: 'review', spec: 'LEAD-OK', role: 'reviewer', createdBy: 'human' });
+  // A pull agent never turns by itself, so the note arriving at all is the wake-up: no clock to measure.
+  await until(() => notes().includes('event task.verdict'));
+  assert.equal(turns('coder'), base.coder + 1);
+  assert.equal(turns('reviewer'), base.reviewer + 1); // only its own task turn
+  assert.equal(turns('planner'), base.planner); // never subscribed: nothing extra
+  assert.match(store.note(store.noteTitles().find((n) => n.title === 'event task.verdict')!.id)!.body,
+    new RegExp(`^Event task\\.verdict: Task ${verdict} "review" \\(reviewer\\) ended done by reviewer\\.`));
+
+  // No loop: the coder's own verdict does not wake the coder, though it is subscribed and idle.
+  await until(() => !scheduler.progress().find((p) => p.name === 'coder')!.state.includes('working'));
+  const own = store.createTask({ title: 'own', spec: 'LEAD-OK', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(own)!.status === 'done');
+  await settle();
+  assert.equal(turns('coder'), base.coder + 2); // its task turn, and no event turn after it
+  assert.equal(notes().filter((t) => t === 'event task.verdict').length, 1);
+
+  // Mail to the subscriber is one turn, the mail turn: the wake-up adds no second.
+  const before = turns('coder');
+  store.send({ from: 'human', to: 'coder', body: 'a note for you', taskId: null });
+  await until(() => turns('coder') === before + 1);
+  await settle();
+  assert.equal(turns('coder'), before + 1);
+  assert.equal(store.hasUnread('coder'), false);
+
+  // The board shows who is push and who is pull; an empty subscription makes the agent a pull agent again.
+  const boardNow = () => boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20 }));
+  assert.match(boardNow(), /Push \(woken by events\): coder \[task\.verdict, mail\.arrived\]\. Pull \(next turn\): planner, reviewer\./);
+  const c = await client(cfg.port, tokens.of('coder'));
+  const r = await c.callTool({ name: 'events_subscribe', arguments: { classes: [] } });
+  assert.match((r.content as { text: string }[])[0]!.text, /pull agent again/);
+  await c.close();
+  assert.equal(store.eventSubs().size, 0);
+  assert.match(boardNow(), /Push \(woken by events\): none\. Pull \(next turn\): coder, planner, reviewer\./);
+  // A class that does not exist is refused by the tool's schema.
+  const c2 = await client(cfg.port, tokens.of('coder'));
+  const bad = await c2.callTool({ name: 'events_subscribe', arguments: { classes: ['task.exploded'] } });
+  assert.equal(!!bad.isError, true);
+  await c2.close();
+});
+
+test('a fake CI source that turns red creates one task from the template with the link in its spec and wakes the lead; green emits one event and no second task', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sources-'));
+  const file = join(dir, 'ci');
+  writeFileSync(file, 'green\n');
+  const { cfg, store } = await hub({ ...led, agents: [...led.agents, agent('coder')] });
+  // The rules first: a monitor polls as soon as it exists, and its first reading is already an event.
+  await operator(cfg, 'rule_add', { event: 'source.ci-red', action: 'task', role: 'coder', title: 'CI red on {repo}', spec: 'Fix the build: {url}. What was seen: {detail}.' });
+  await operator(cfg, 'rule_add', { event: 'source.ci-green', action: 'wake', agent: 'coder' });
+  const monitor = await operator(cfg, 'monitor_add', { source: 'fake-ci', repo: file, interval_ms: 200 }) as { id: number };
+  // Green first: a first reading is a change from nothing, so it is one event, and the rule wakes the coder.
+  await until(() => store.sourceEvents().some((e) => e.event === 'source.ci-green'));
+  await until(() => store.recentMessages().some((m) => m.sender === 'hub' && m.recipient === 'coder' && m.body.startsWith('source.ci-green: fake-ci://')));
+  assert.equal(store.sourceEvents().length, 1);
+  assert.equal(store.tasks().length, 0);
+
+  // Red: one task from the template, the link in its spec, and the lead told once.
+  writeFileSync(file, 'red\n');
+  await until(() => store.tasks().length === 1);
+  const task = store.tasks()[0]!;
+  assert.equal(task.title, `CI red on ${file}`);
+  assert.equal(task.spec, `Fix the build: fake-ci://${file}. What was seen: file says red.`);
+  assert.equal(task.role, 'coder');
+  assert.equal(task.created_by, 'hub');
+  await until(() => store.sourceEvents().filter((e) => e.event === 'source.ci-red').length === 1);
+  await settle(); // several intervals pass with the file still red
+  assert.equal(store.tasks().length, 1); // red to red is no change: no duplicate task
+  assert.equal(store.sourceEvents().length, 2);
+  assert.ok(store.recentMessages().some((m) => m.sender === 'hub' && m.recipient === 'orchestrator-fake' && m.body.includes('source.ci-red from') && m.body.includes(`created task ${task.id}`)));
+
+  // Green again: one event, the coder woken, still no second task.
+  writeFileSync(file, 'green\n');
+  await until(() => store.sourceEvents().filter((e) => e.event === 'source.ci-green').length === 2);
+  await settle();
+  assert.equal(store.tasks().length, 1);
+  assert.equal(store.sourceEvents().length, 3);
+  assert.equal((await operator(cfg, 'monitor_list', {}) as { id: number; last_state: string }[]).find((m) => m.id === monitor.id)!.last_state, 'green');
+  assert.equal((await operator(cfg, 'rule_list', {}) as unknown[]).length, 2);
+  await assert.rejects(operator(cfg, 'rule_add', { event: 'source.ci-red', action: 'task', role: 'coder' }), /needs a role and a spec/);
+  await assert.rejects(operator(cfg, 'monitor_add', { source: 'github-check', repo: 'o/r' }), /needs a branch/);
+  assert.match(await operator(cfg, 'monitor_remove', { id: monitor.id }), /removed/);
+  assert.equal(store.sourceEvents().length, 0); // what a monitor saw goes with it
+});
+
+test('a help request wakes the agents whose announced skill matches, at most a few; an offer takes it and the requester is told', async () => {
+  const { store } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner'), agent('planner2', { role: 'planner' })] });
+  const run = async (role: string, spec: string) => {
+    const id = store.createTask({ title: spec.split(' ')[0]!, spec, role, createdBy: 'human' });
+    await until(() => ['done', 'failed'].includes(store.task(id)!.status));
+    return store.task(id)!;
+  };
+  await run('coder', 'ANNOUNCE ts busy'); // busy, so the out-of-work notice (part 3) stays out of the turn count
+  await run('reviewer', 'ANNOUNCE git busy');
+  const open = store.createTask({ title: 'slow', spec: 'SLOW 2500 LEAD-', role: 'planner', createdBy: 'human' });
+  await until(() => store.task(open)!.status === 'running');
+  const before = [store.turnsLastHour('coder'), store.turnsLastHour('reviewer')];
+  // Asked by the other planner, so the task is still running when the request is made.
+  const help = await run('planner', `HELP ${open} need ts skills for the tests`);
+  assert.equal(help.status, 'done');
+  assert.match(help.summary!, /"suggested": \[\n\s+"coder"\n\s+\]/); // git is not in the request: reviewer is not woken
+  await until(() => store.helpRequests()[0]!.taken_by !== null);
+  await settle();
+  assert.equal(store.helpRequests()[0]!.taken_by, 'coder'); // woken by the event, it offered, and its offer took the request
+  assert.equal(store.turnsLastHour('coder'), before[0]! + 1); // one wake-up: the offer's reply says it takes it, so no second one
+  assert.equal(store.turnsLastHour('reviewer'), before[1]); // the non-matching agent had no turn for it
+  const [request] = store.helpRequests();
+  assert.ok(store.recentMessages().some((m) => m.recipient === request.by && m.sender === 'hub' && m.body === `coder takes request 1: help ${request.by} with task ${open}: need ts skills for the tests`)); // the requester is told
+  assert.match(store.history('coordination', 'coder').at(-1)!.body, /^coder takes request 1/);
+});
+
+test('when an agent disappears, its offers are withdrawn and said to be open again and its help request is said again, each once', async () => {
+  const { store, scheduler } = await hub({ agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('reviewer')] });
+  const run = async (who: string, spec: string) => {
+    const id = store.createTask({ title: spec.split(' ')[0]!, spec, role: who.replace(/\d$/, ''), assignee: who, createdBy: 'human' });
+    await until(() => ['done', 'failed'].includes(store.task(id)!.status));
+    return store.task(id)!;
+  };
+  await run('coder', 'ANNOUNCE ts');
+  const dep = store.createTask({ title: 'slow', spec: 'SLOW 3000 LEAD-', role: 'reviewer', createdBy: 'human' });
+  const open = store.createTask({ title: 'ts cleanup', spec: 'LEAD-', role: 'coder', createdBy: 'human', dependsOn: [dep] });
+  const other = store.createTask({ title: 'other', spec: 'LEAD-', role: 'coder', createdBy: 'human', dependsOn: [dep] });
+  await run('coder2', `OFFER ${other} I will take it`); // held: coder2 has no announced skill
+  await run('coder2', `HELP ${open} rust skills`); // open: nobody announced rust
+  assert.deepEqual(store.offers().map((o) => o.agent), ['coder2']);
+  const before = roomSize(store);
+  scheduler.remove('coder2');
+  assert.deepEqual(store.offers(), []); // withdrawn
+  assert.deepEqual(store.roster().map((r) => r.agent), ['coder']); // and its announcement forgotten
+  assert.equal(roomSize(store), before + 2); // said again, once each
+  const again = store.history('coordination', 'coder').slice(-2).map((m) => m.body);
+  assert.match(again[0]!, /^Task \d+ \("other"\) is open again: coder2, which offered for it, is gone\.$/);
+  assert.match(again[1]!, /^Help request 1 stands though coder2, which asked, is gone: task \d+ needs rust skills\.$/);
+  assert.equal(store.helpRequests()[0]!.taken_by, null); // still open for whoever matches
+  assert.equal(scheduler.reannounce('coder2', 'is gone'), 0); // nothing left to say: no second post
+  assert.equal(roomSize(store), before + 2);
+});
+
+test('an agent that announced itself free is told once when there is no work, and the human once per role', async () => {
+  const { store } = await hub({ agents: [agent('coder'), agent('reviewer')] });
+  const id = store.createTask({ title: 'ANNOUNCE', spec: 'ANNOUNCE ts', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(id)!.status === 'done');
+  await until(() => store.recentMessages(100).some((m) => m.recipient === 'coder' && m.sender === 'hub' && /No work for role "coder" now/.test(m.body)));
+  await settle(); // many ticks
+  const toCoder = store.recentMessages(100).filter((m) => m.recipient === 'coder' && m.sender === 'hub');
+  assert.equal(toCoder.length, 1);
+  assert.match(toCoder[0]!.body, /If you have other skills, announce them; otherwise ask the human for a goal, or end your turn\./);
+  const toHuman = store.recentMessages(100).filter((m) => m.recipient === 'human' && /coder has no work for role "coder"/.test(m.body));
+  assert.equal(toHuman.length, 1);
+  assert.match(toHuman[0]!.body, /Give a goal, or pause it: npm run cli -- pause coder\.$/);
+  // Work comes: the notice is not repeated until it has had a turn again.
+  const work = store.createTask({ title: 'x', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(work)!.status === 'done');
+  await until(() => store.recentMessages(100).filter((m) => m.recipient === 'coder' && m.sender === 'hub' && /No work/.test(m.body)).length === 2);
+});
+
+finishFile();

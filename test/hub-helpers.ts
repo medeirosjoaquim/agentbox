@@ -26,6 +26,8 @@ import { startServer } from '../hub/server.ts';
 import { Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 import { Verify } from '../hub/verify.ts';
+import { runView } from '../hub/runs.ts';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { restoreSpawned } from '../hub/fleet.ts';
 
 /** The one timeout knob: every wait in every area file gives up after this, unless the environment says otherwise. */
@@ -35,7 +37,7 @@ export const SETTLE_MS = Number(process.env.HUB_TEST_SETTLE_MS ?? 150);
 
 export const fake = [process.execPath, fileURLToPath(new URL('./fake-agent.ts', import.meta.url))];
 /** A fresh empty directory for an agent to work in. Never the checkout: with a repository configured, the hub checks the mirror out in an agent's cwd (#347). */
-const scratch = () => mkdtempSync(join(tmpdir(), 'agentbox-cwd-'));
+export const scratch = () => mkdtempSync(join(tmpdir(), 'agentbox-cwd-'));
 export const agent = (name: string, extra = {}) =>
   ({ name, kind: 'custom', command: fake, role: name, runner: 'local', cwd: scratch(), ...extra });
 export const led = { orchestrator: 'fake', harnesses: { fake: { kind: 'custom', command: fake, runner: 'local', cwd: scratch() } }, agents: [] };
@@ -145,8 +147,8 @@ export async function botClient(p: number, token: string) {
   await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${p}/bots`), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
   return c;
 }
-export const toHuman = (store: Store) => store.recentMessages().filter((m) => m.recipient === 'human').map((m) => [m.sender, m.body] as [string, string | null]);
-export const toLead = (store: Store) => store.recentMessages().filter((m) => m.recipient === 'orchestrator-fake').map((m) => [m.sender, m.body] as [string, string | null]);
+export const toHuman = (store: Store) => store.recentMessages().filter((m) => m.recipient === 'human').map((m) => [m.sender, m.body] as [string, string]);
+export const toLead = (store: Store) => store.recentMessages().filter((m) => m.recipient === 'orchestrator-fake').map((m) => [m.sender, m.body] as [string, string]);
 export { assert };
 
 // --- Helpers that moved with their tests ---
@@ -384,3 +386,133 @@ export const MCP = fileURLToPath(new URL('../hub/mcp.ts', import.meta.url));
 export async function advance(c: Clock, ms: number) { c.advance(ms); await settle(); }
 /** Lets the scheduler run `n` ticks, the hub's smallest unit of real time (tickMs). Not a sleep on a duration. */
 export async function ticks(h: { cfg: { tickMs: number } }, n: number) { await pause(h.cfg.tickMs * n); }
+
+// --- Lifted from hub.test.ts with the area files (#369 slice 3) ---
+
+
+
+export let port = 17777;
+
+export const queued = [['hub', 'The human queued task 1 "slow" again (retry).'], ['hub', 'The human queued task 2 "new" for role coder.']];
+
+export function project() {
+  const dir = mkdtempSync(join(tmpdir(), 'block-'));
+  mkdirSync(join(dir, 'w-coder'));
+  const sh = (c: string, cwd = dir) => execSync(c, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+  sh('git init -q src && git -C src symbolic-ref HEAD refs/heads/main && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
+  const agents = ['coder', 'reviewer', 'planner'].map((role) => {
+    const cwd = join(dir, `w-${role}`);
+    mkdirSync(cwd, { recursive: true });
+    sh('git init -q && git config user.name t && git config user.email t@t', cwd); // so its agents can commit
+    return agent(role, { cwd: join(dir, `w-${role}`) });
+  });
+  const made = () => hub({ repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git') }, agents });
+  /** The task's branch base as the mirror recorded it at `prepare`; `''` before there is one. */
+  const base = (id: number) => sh(`git --git-dir repo.git rev-parse -q --verify refs/base/${id}`);
+  const ref = (r: string) => { try { return sh(`git --git-dir repo.git rev-parse -q --verify ${r}`); } catch { return ''; } };
+  return { dir, sh, made, base, ref };
+}
+
+export const heartbeat = (extra = {}) => parseConfig({ agents: [agent('triage', { heartbeat: { intervalMinutes: 30, purpose: 'triage new issues', ...extra } })] }).agents[0]!.heartbeat!;
+
+export const at = (iso: string) => Date.parse(iso);
+
+export const runners = { ...led, agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('reviewer')] };
+
+export const leadClient = async (cfg: { port: number }, tokens: Tokens) => {
+  const c = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const call = async (name: string, args: Record<string, unknown> = {}) => (await c.callTool({ name, arguments: args })).content as { text: string }[];
+  return { call: async (name: string, args?: Record<string, unknown>) => (await call(name, args))[0]!.text, raw: call, close: () => c.close() };
+};
+
+export const view = (store: Store, id: number) => runView(store, store.getRun(id)!);
+
+export const statuses = (store: Store, id: number) => view(store, id).steps.map((s) => s.status);
+
+export const MARKER = join(process.cwd(), '.run-fail-once');
+
+export const cliRun = (file: string, ...args: string[]) => {
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args],
+    { env: { ...process.env as Record<string, string>, HUB_CONFIG: file }, encoding: 'utf8' });
+  return { stdout: r.stdout as string, stderr: r.stderr as string, status: r.status ?? -1 };
+};
+
+export const durable = [process.execPath, fileURLToPath(new URL('./fake-durable.ts', import.meta.url))];
+
+export function durableDir() {
+  const dir = mkdtempSync(join(tmpdir(), 'durable-'));
+  const store = join(dir, 'store'), log = join(dir, 'steps.log');
+  const text = (f: string) => (existsSync(f) ? readFileSync(f, 'utf8') : '');
+  return {
+    dir, env: { DURABLE_STORE: store, STEP_LOG: log }, ran: () => text(log),
+    journal: () => text(join(store, 'journal.jsonl')).split('\n').filter(Boolean).map((l) => JSON.parse(l)),
+  };
+}
+
+export async function heartbeatHub(extra: { purpose?: string; maxTurnsPerRun?: number; hub?: object } = {}, names: string[] = ['triage']) {
+  const { scheduler, store, cfg } = await hub({ agents: names.map((n) => n === 'triage'
+    ? agent('triage', { heartbeat: { intervalMinutes: 1, purpose: extra.purpose ?? 'triage new issues', ...('maxTurnsPerRun' in extra ? { maxTurnsPerRun: extra.maxTurnsPerRun } : {}) } }) : agent(n)), ...extra.hub });
+  const worker = () => (scheduler as unknown as { workers: { heartbeatDue?: number; heartbeats: number }[] }).workers[0]!;
+  const due = (ms = -1) => { worker().heartbeatDue = Date.now() + ms; };
+  const settled = async () => { await sleep(150); }; // several ticks
+  return { scheduler, store, cfg, due, settled, worker, turns: () => store.turnsLastHour('triage') };
+}
+
+export const PROFILE_HELP = (where: string, id: string) => `${where} names profile "${id}", which is not under "profiles". Remove "profile" there or add it to "profiles".`;
+
+export const BLOCKER_MARKER = join(tmpdir(), 'agentbox-fail-once');
+
+export const notices = (store: Store, prefix: string) => toHuman(store).filter(([, b]) => b.startsWith(prefix));
+
+export function fakeClock(start = 1_000_000) {
+  let t = start;
+  return { now: () => t, set: (at: number) => { t = at; } };
+}
+
+export const checkIns = (store: Store) => toLead(store).filter(([, body]) => body.startsWith('Check-in')).length;
+
+export const settled = async (store: Store, scheduler: Scheduler) => {
+  await new Promise((r) => setTimeout(r, 60)); // a few ticks: a scheduler that just started has not acted yet
+  await until(() => !store.hasUnread('orchestrator-fake') && !store.unreadCount('orchestrator-fake'));
+  await until(() => ['idle', 'sleeping VM'].includes(scheduler.progress().find((p) => p.name === 'orchestrator-fake')!.state));
+};
+
+export const advanceToCheckIn = async (clock: { now: () => number; set: (at: number) => void }, store: Store, scheduler: Scheduler, n: number) => {
+  for (let i = 0; i < 400 && checkIns(store) < n; i++) {
+    clock.set(clock.now() + 1);
+    await new Promise((r) => setTimeout(r, 25));
+    await settled(store, scheduler);
+  }
+  assert.equal(checkIns(store), n);
+};
+
+export async function ctlHub() {
+  const dir = mkdtempSync(join(tmpdir(), 'hbctl-'));
+  const file = join(dir, 'c.json');
+  const agents = [agent('triage', { heartbeat: { intervalMinutes: 1, purpose: 'triage new issues' } })];
+  const { store, cfg, scheduler } = await hub({ db: join(dir, 'hub.db'), agents });
+  // The CLI and the human's MCP client reach the running hub on its port, with the key next to its database. The hub
+  // listens on a free port, never the default: another hub there would refuse this one's key.
+  writeFileSync(file, JSON.stringify({ db: 'hub.db', port: cfg.port, agents }));
+  const env = { ...process.env as Record<string, string>, HUB_CONFIG: file };
+  const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args], { env, encoding: 'utf8' });
+  const c = new Client({ name: 't', version: '0' });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [fileURLToPath(new URL('../hub/mcp.ts', import.meta.url))], stderr: 'ignore', env }));
+  const call = async (name: string, args = {}) => ((await c.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
+  let closed = false;
+  const close = () => { if (!closed) { closed = true; c.close().catch(() => {}); } };
+  after(close); // a failed assertion must not leave the stdio client open and keep the runner alive
+  const worker = () => (scheduler as unknown as { workers: { heartbeatDue?: number; heartbeats: number }[] }).workers[0]!;
+  const due = (ms = -1) => { worker().heartbeatDue = Date.now() + ms; };
+  const turns = () => store.turnsLastHour('triage');
+  const settled = async () => { await sleep(150); }; // several ticks
+  return { store, cfg, scheduler, cli, call, close: () => c.close(), due, turns, settled, worker };
+}
+
+export const claimsOf = (store: Store) => store.noteTitles().filter((n) => n.title === 'claim').map((n) => [n.author, store.note(n.id)!.body] as [string, string]);
+
+export const escalation = (store: Store) => store.recentMessages(500).filter((m) => m.recipient === 'human' && /^The lead orchestrator-fake has had no turn for/.test(m.body));
+
+export const pairSpec = (work: string, merge?: string) => work + '\n\ncoordination:\n  pattern: pair\n  reviewer: reviewer' + (merge ? `\n  merge: ${merge}` : '');
+
+export const near = (a: number, b: number) => Math.abs(a - b) < 1e-9;
