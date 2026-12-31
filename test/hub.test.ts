@@ -4298,6 +4298,64 @@ test('reading unrelated messages cannot make the scheduler retry or give up the 
   assert.equal(store.turnsLastHour('coder'), 4); // the question, then one turn per delivery
 });
 
+test('the board and the activity feed are MCP Apps on the human client: same data as the text, and the feed follows a claim and a merge without a restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'app-'));
+  const file = join(dir, 'c.json');
+  writeFileSync(file, JSON.stringify({ db: 'hub.db', agents: [agent('coder'), agent('reviewer')] }));
+  const store = new Store(join(dir, 'hub.db'));
+  const a = store.createTask({ title: 'fix login', spec: 'x', role: 'coder', createdBy: 'human', lane: 1 });
+  const b = store.createTask({ title: 'review it', spec: 'x', role: 'reviewer', createdBy: 'human' });
+  store.claim('coder', 'coder', { lane: 1 });
+  store.startTaskTurn(a, 'coder', 'fake'); // the claim is the first turn on the task
+  store.finish(a, 'done', 'ok', 'abc1234');
+  store.recordPrAttempt(a, 'task/1');
+  store.send({ from: 'hub', to: 'human', body: 'lead stalled', taskId: null });
+
+  const c = new Client({ name: 'human', version: '0' });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [MCP], stderr: 'ignore', env: { ...process.env as Record<string, string>, HUB_CONFIG: file } }));
+  // Both tools point at a `ui` resource, and the resources are the page for each.
+  const tools = (await c.listTools()).tools;
+  assert.deepEqual(tools.filter((t) => t.name === 'board' || t.name === 'activity').map((t) => [t.name, (t._meta as { ui?: { resourceUri?: string } })?.ui?.resourceUri]),
+    [['board', 'ui://agentbox/board'], ['activity', 'ui://agentbox/activity']]);
+  const resources = (await c.listResources()).resources.map((r) => r.uri).sort();
+  assert.deepEqual(resources, ['ui://agentbox/activity', 'ui://agentbox/board']);
+  const page = await c.readResource({ uri: 'ui://agentbox/board' });
+  const html = (page.contents[0] as { text: string }).text;
+  assert.match(html, /tools\/call/);
+  assert.match(html, /ui\/initialize/);
+  assert.match((await c.readResource({ uri: 'ui://agentbox/activity' })).contents[0]!.mimeType ?? 'text/html', /text\/html/);
+  // The structured data is what the page renders; the text is what every other client reads.
+  const board = await c.callTool({ name: 'board', arguments: {} });
+  const structured = board.structuredContent as { counts: { open: number; stalled: number }; sections: { title: string; lines: string[] }[] };
+  assert.equal(structured.counts.open, 1);
+  assert.ok((board.content as { text: string }[])[0]!.text.startsWith('BOARD: 1 open task'));
+  assert.deepEqual(structured.sections.map((sec) => sec.lines.length), [1, 0, 0, 0, 0, 0]); // the review is UNOWNED: ready to claim
+  // The feed, newest first, before and after more happened, with the same client (no restart).
+  const feed = async (args: Record<string, unknown> = {}) => {
+    const r = await c.callTool({ name: 'activity', arguments: args });
+    return { items: (r.structuredContent as { items: { kind: string; at: number; agent: string | null; lane: number | null; task: number | null; text: string }[] }).items,
+      text: (r.content as { text: string }[])[0]!.text };
+  };
+  const first = await feed();
+  assert.deepEqual(first.items.map((i) => [i.kind, i.task]).sort(), [['claim', 1], ['escalation', null], ['merge', 1]].sort());
+  assert.match(first.items.find((i) => i.kind === 'escalation')!.text, /told the human/);
+  assert.ok(first.items.every((i, n) => n === 0 || first.items[n - 1]!.at >= i.at)); // newest first
+  assert.match(first.text, /^ACTIVITY: 3 items, newest first\.\n/);
+  const late = store.createTask({ title: 'more', spec: 'x', role: 'coder', createdBy: 'human', lane: 2 });
+  store.claim('coder', 'coder', { lane: 2 });
+  store.startTaskTurn(late, 'coder', 'fake');
+  store.finish(late, 'done', 'ok', 'def5678');
+  store.recordPrAttempt(late, 'task/3');
+  const second = await feed();
+  assert.deepEqual(second.items.map((i) => [i.kind, i.task]), [['merge', late], ['claim', late], ...first.items.map((i) => [i.kind, i.task])]);
+  assert.deepEqual((await feed({ lane: 2 })).items.map((i) => [i.kind, i.task]), [['merge', late], ['claim', late]]);
+  assert.deepEqual((await feed({ lane: 1 })).items.length, 2);
+  assert.deepEqual((await feed({ agent: 'coder' })).items.map((i) => i.kind), ['merge', 'claim', 'merge', 'claim']);
+  assert.equal((await feed({ limit: 1 })).items.length, 1);
+  await c.close();
+  store.close();
+});
+
 test('the human answers by message id from the CLI and the MCP client; without it the wait stays and the hint says how', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'reply-cli-'));
   const file = join(dir, 'c.json');
@@ -6327,6 +6385,53 @@ test('with autoReassign, a dead lead makes the agents claim the stalled work the
   assert.ok(two.every((id) => store.task(id)!.attempts === 0), two.map((id) => store.task(id)!.attempts).join(',')); // once each
 });
 
+// --- Takeover (#317): a claimed task whose agent disappeared goes back to the board, and the next owner is told where the work stands ---
+
+test('takeover: a claim past the limit whose agent disappeared is re-offered with branch and commit, the next owner is told, and the old one needs the lead to get it back', async () => {
+  const { cfg, store, tokens, scheduler } = await hub({ ...led, turnTimeoutMs: 800, tickMs: 20, agents: [agent('a', { role: 'coder', routing: 'claim' }), agent('b', { role: 'coder', routing: 'claim' })] });
+  const prompt = (id: number, by: string) => (scheduler as unknown as { taskPrompt(t: unknown, w: unknown): string }).taskPrompt(store.task(id)!, scheduler.worker(by));
+  /** `a` claims `id` and is never seen again: no turn on the task, gone from the hub. */
+  const vanish = (id: number) => {
+    assert.equal(store.claim('a', 'coder', { label: 'taken' })!.id, id); // a claim made right before the agent died
+    scheduler.remove('a');
+  };
+  await scheduler.pause('a', true); await scheduler.pause('b', true); // neither claims on its own
+  const first = store.createTask({ title: 'fix', spec: 'LEAD-ok', role: 'coder', label: 'taken', createdBy: 'human' });
+  vanish(first);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(store.task(first)!.status, 'running'); // within the limit the claim stands
+  await until(() => store.task(first)!.status === 'ready');
+  const t = store.task(first)!;
+  assert.equal(t.reoffered_from, 'a');
+  assert.equal(t.owner, null);
+  assert.equal(t.prepared, 0); // the next owner's session opens on the branch as it is
+  assert.match(store.decisions().map((d) => d.text).find((x) => x.startsWith(`task ${first} re-offered`))!, /^task \d+ re-offered: a is gone; it was claimed by a, branch hub\/task\/\d+, commit none$/);
+  assert.ok(store.recentMessages(100).some((m) => m.recipient === 'human' && m.body === `Task ${first} "fix" is re-offered: a is gone. Branch hub/task/${first}, commit none.`));
+  assert.ok(!store.claim('a', 'coder', { label: 'taken' }), 'the agent that disappeared cannot claim it back'); // and nothing is told twice
+  assert.equal(store.takeoverRefusal('a', 'coder', { label: 'taken' })!.id, first);
+  // b takes it and is told where the work stands, in its prompt.
+  await scheduler.resume('b');
+  await until(() => store.task(first)!.owner === 'b');
+  const p = prompt(first, 'b');
+  assert.match(p, new RegExp(`\\n\\nThis task was claimed and left by a: continue on branch hub/task/${first}, which has nothing committed; check its notes and the board for where the work stands\\.`));
+  await until(() => store.task(first)!.status === 'done');
+  assert.equal(store.task(first)!.reoffered_from, 'a'); // kept with the task
+  // The agent tool refuses a with the reason; the human, or the lead, can still give a task back.
+  const second = store.createTask({ title: 'more', spec: 'LEAD-ok', role: 'coder', label: 'taken', createdBy: 'human' });
+  await scheduler.pause('b', true); // b must not take it before the check
+  assert.equal(store.claim('a', 'coder', { label: 'taken', byLead: true })!.id, second); // given back by the lead, so a owns it
+  scheduler.remove('a');
+  assert.ok(!store.claim('a', 'coder', { label: 'taken' })); // not re-offered yet: a still owns it
+  await until(() => store.task(second)!.status === 'ready');
+  const a = await client(cfg.port, tokens.of('a'));
+  const said = ((await a.callTool({ name: 'task_claim', arguments: { label: 'taken' } })).content as { text: string }[])[0]!.text;
+  assert.equal(said, `Task ${second} "more" is not yours to claim again: your claim on it was taken over. Only the human or the lead can give it back.`);
+  await a.close();
+  assert.equal(store.task(second)!.owner, null);
+  assert.match(await operator(cfg, 'claim', { agent: 'a', label: 'taken' }), new RegExp(`^Task ${second} "more" claimed for a\\.$`)); // the lead's path
+  assert.equal(store.task(second)!.owner, 'a');
+});
+
 // --- Verify budget (#280): test runs are a resource of the fleet, run by the hub inside the agent's VM under a budget ---
 
 test('verify budget: 40 agents asking at once run at most the budget concurrently, and every request ends', async () => {
@@ -6487,6 +6592,61 @@ test('a bad coordination block is refused when the task is made', () => {
   assert.throws(() => parseCoordination('x\ncoordination:\n  pattern: swarm\n  lane: 0'), /swarm needs max_concurrency/);
   assert.throws(() => parseCoordination('x\ncoordination:\n  pattern: mob'), /pattern:/);
   assert.throws(() => parseCoordination('x\ncoordination:\n  reviewer: reviewer'), /pattern:/);
+});
+
+// --- Push wake-ups (hub/events.ts, #314): a subscribed idle agent is woken at once; a pull agent is not ---
+
+test('events: a verdict wakes a subscribed idle agent within a second, a pull agent sees nothing, an agent is never woken by its own event, and mail is one turn', async () => {
+  const { cfg, store, tokens, scheduler } = await hub(); // coder, reviewer, planner
+  const turns = (who: string) => store.turnsLastHour(who);
+  const notes = () => store.noteTitles().map((n) => n.title);
+  const sub = store.createTask({ title: 'sub', spec: 'SUBSCRIBE task.verdict, mail.arrived', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(sub)!.status === 'done');
+  assert.equal(store.task(sub)!.summary, 'subscribed: ok'); // the token owner subscribed, from its own spec
+  assert.deepEqual([...store.eventSubs().keys()], ['coder']);
+  const base = { coder: turns('coder'), reviewer: turns('reviewer'), planner: turns('planner') };
+
+  // A verdict by the reviewer: the push agent starts a turn at once; the pull agents do not.
+  const verdict = store.createTask({ title: 'review', spec: 'LEAD-OK', role: 'reviewer', createdBy: 'human' });
+  const started = Date.now();
+  await until(() => notes().includes('event task.verdict'), 1500);
+  assert.ok(Date.now() - started < 1500, 'woken within a second or two of the verdict');
+  assert.equal(turns('coder'), base.coder + 1);
+  assert.equal(turns('reviewer'), base.reviewer + 1); // only its own task turn
+  assert.equal(turns('planner'), base.planner); // never subscribed: nothing extra
+  assert.match(store.note(store.noteTitles().find((n) => n.title === 'event task.verdict')!.id)!.body,
+    new RegExp(`^Event task\\.verdict: Task ${verdict} "review" \\(reviewer\\) ended done by reviewer\\.`));
+
+  // No loop: the coder's own verdict does not wake the coder, though it is subscribed and idle.
+  await until(() => !scheduler.progress().find((p) => p.name === 'coder')!.state.includes('working'));
+  const own = store.createTask({ title: 'own', spec: 'LEAD-OK', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(own)!.status === 'done');
+  await pause(1200);
+  assert.equal(turns('coder'), base.coder + 2); // its task turn, and no event turn after it
+  assert.equal(notes().filter((t) => t === 'event task.verdict').length, 1);
+
+  // Mail to the subscriber is one turn, the mail turn: the wake-up adds no second.
+  const before = turns('coder');
+  store.send({ from: 'human', to: 'coder', body: 'a note for you', taskId: null });
+  await until(() => turns('coder') === before + 1);
+  await pause(800);
+  assert.equal(turns('coder'), before + 1);
+  assert.equal(store.hasUnread('coder'), false);
+
+  // The board shows who is push and who is pull; an empty subscription makes the agent a pull agent again.
+  const boardNow = () => boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20 }));
+  assert.match(boardNow(), /Push \(woken by events\): coder \[task\.verdict, mail\.arrived\]\. Pull \(next turn\): planner, reviewer\./);
+  const c = await client(cfg.port, tokens.of('coder'));
+  const r = await c.callTool({ name: 'events_subscribe', arguments: { classes: [] } });
+  assert.match((r.content as { text: string }[])[0]!.text, /pull agent again/);
+  await c.close();
+  assert.equal(store.eventSubs().size, 0);
+  assert.match(boardNow(), /Push \(woken by events\): none\. Pull \(next turn\): coder, planner, reviewer\./);
+  // A class that does not exist is refused by the tool's schema.
+  const c2 = await client(cfg.port, tokens.of('coder'));
+  const bad = await c2.callTool({ name: 'events_subscribe', arguments: { classes: ['task.exploded'] } });
+  assert.equal(!!bad.isError, true);
+  await c2.close();
 });
 
 // --- Event sources (#316): the hub polls, a change is an event, a rule says what it does ---

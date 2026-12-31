@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   coordination TEXT, -- JSON, the task's coordination pattern (#279), parsed from the spec; enforced by the hub
   claimed_by TEXT, -- who claimed it, by push or by task claim; NULL once it ends or the claimer is gone
   claimed_at INTEGER, -- ms
+  reoffered_from TEXT, -- the owner whose claim was taken over (#317); it may not claim the task again without the lead
+  reoffered_at INTEGER, -- ms
   created_by TEXT NOT NULL,
   summary TEXT,
   commit_sha TEXT
@@ -249,6 +251,13 @@ CREATE TABLE IF NOT EXISTS task_turns (
   harness TEXT NOT NULL, -- kept here because spawned agents are deleted
   started_at INTEGER NOT NULL, -- ms
   ended_at INTEGER NOT NULL -- ms, moved forward while the turn runs, so a hub crash keeps it
+);
+
+-- Which event classes an agent asked to be woken by (hub/events.ts). An agent without a row is a pull agent.
+CREATE TABLE IF NOT EXISTS event_subs (
+  agent TEXT PRIMARY KEY,
+  classes TEXT NOT NULL, -- JSON array of event classes
+  at INTEGER NOT NULL -- ms
 );
 
 -- Why a ready task cannot start, as long as it cannot: one notice when it is recorded, one when the row goes.
