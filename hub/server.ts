@@ -417,6 +417,7 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
     capacity: fleet.capacity(),
     budget: scheduler.budget(),
+    spend: scheduler.meter.sums(), // the meter (#320): per task and per agent, with the unpriced calls flagged
     harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind, steer: canSteer(h) })),
     profiles: profileSummaries(cfg), // id, name and mission; the rest is for the prompt
     // Urgent messages of the last hour: queued, or delivered with the time from sending to arriving.
@@ -570,9 +571,15 @@ export function startServer(deps: HubDeps): Promise<Server> {
     const reject = (code: number) => res.writeHead(code, { 'content-type': 'text/plain' }).end(code === 401 ? 'Unauthorized: unknown token' : '');
     try {
       if (req.url === '/operator') return await operatorRoute(req, res, deps, key);
-      if (req.url !== '/mcp') return reject(404);
       const name = tokens.agentFor(/^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '');
       const me = cfg.agents.find((a) => a.name === name);
+      // The meter (#320): an agent reports a model call as it happens; its token names the agent, never the body.
+      if (req.url === '/meter') {
+        if (!me) return reject(401);
+        if (req.method !== 'POST') return reject(405);
+        return await meterRoute(req, res, deps, me);
+      }
+      if (req.url !== '/mcp') return reject(404);
       if (!me) return reject(401);
       if (req.method !== 'POST') return reject(405);
       deps.scheduler.activity(me.name); // a hub tool call is a sign of life
@@ -599,6 +606,28 @@ export function startServer(deps: HubDeps): Promise<Server> {
     http.on('close', () => { try { if (readFileSync(file, 'utf8') === key) rmSync(file, { force: true }); } catch { /* gone already */ } });
   });
 }
+
+/** `POST /meter`: one model call, priced and recorded for the agent whose token sent it and its current task. */
+async function meterRoute(req: IncomingMessage, res: ServerResponse, deps: HubDeps, me: AgentConfig) {
+  const json = (code: number, body: unknown) => res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+  try {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const raw = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    const parsed = MeterCall.safeParse(raw);
+    if (!parsed.success) return json(400, { error: parsed.error.issues.map((i) => i.message).join('; ') });
+    deps.scheduler.activity(me.name);
+    const call = deps.scheduler.meter.record(me.name, deps.store.currentTask(me.name)?.id ?? null, parsed.data);
+    return json(200, { id: call.id, cost_usd: call.cost_usd, priced: !!call.priced });
+  } catch (e) {
+    return json(400, { error: (e as Error).message });
+  }
+}
+const MeterCall = z.object({
+  model: z.string().min(1).max(200), tokens_in: z.number().int().nonnegative(), tokens_out: z.number().int().nonnegative(),
+  latency_ms: z.number().int().nonnegative().optional(),
+  raw: z.object({ request: z.unknown().optional(), response: z.unknown().optional() }).optional(),
+});
 
 /**
  * With an operation id, a call acts once per hub run: a repeated one returns what the first returned, and the id

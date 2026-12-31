@@ -126,13 +126,17 @@ const Config = z.object({
   replyTimeoutMs: z.number().default(15 * 60_000),
   maxAttempts: z.number().int().default(3),
   maxTurnsPerHour: z.number().int().default(30),
-  /** What one run may spend, counted over every agent, lead included. Omitted means no limit. `cost` is kept as a ceiling
-   * the hub cannot measure: it is reported as unknown, never as spent. */
+  /** What one run may spend, counted over every agent, lead included. Omitted means no limit. `cost` is spent by the
+   * model calls recorded in the meter (#320); a call with no price is unknown, never free. */
   limits: z.object({
     turns: z.number().int().positive().optional(),
     minutes: z.number().positive().optional(),
     cost: z.number().positive().optional(),
   }).strict().optional(),
+  /** Prices per model for the meter (#320): USD per million tokens in and out. A model not listed is flagged as unpriced. */
+  prices: z.record(z.string().min(1), z.object({ input: z.number().nonnegative(), output: z.number().nonnegative() }).strict()).default({}),
+  /** The meter (#320). `rawDir`: a directory to keep every recorded call's raw request and response in; off (null) unless set. */
+  metering: z.object({ rawDir: z.string().min(1).nullable().default(null) }).strict().prefault({}),
   maxMessagesPerTask: z.number().int().default(30),
   /** At most this many messages, and this many bytes of their bodies, reach an agent in one turn or inbox call. The rest stay unread. */
   inboxPage: z.object({ messages: z.number().int().min(1).default(20), bytes: z.number().int().min(1).default(16_000) }).strict().prefault({}),

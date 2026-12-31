@@ -76,8 +76,8 @@ CREATE TABLE IF NOT EXISTS stored_secrets (
 );
 
 -- A run's budget: what every agent together may spend. Opened with the configured limits, open until it is ended. The pause
--- is saved, so it outlives a hub restart. Cost is kept as a limit only: the hub cannot measure it, so it is reported
--- as unknown. (A goal run, in `runs`, is a plan of steps; this is the spending side.)
+-- is saved, so it outlives a hub restart. Cost is measured from the calls recorded in llm_calls (#320); calls with no
+-- price are unknown, never free. (A goal run, in `runs`, is a plan of steps; this is the spending side.)
 CREATE TABLE IF NOT EXISTS budgets (
   id INTEGER PRIMARY KEY,
   turns_limit INTEGER, -- null: no limit
@@ -85,10 +85,29 @@ CREATE TABLE IF NOT EXISTS budgets (
   cost_limit REAL, -- accepted, never measured
   turns_used INTEGER NOT NULL DEFAULT 0,
   active_ms INTEGER NOT NULL DEFAULT 0,
+  cost_used REAL NOT NULL DEFAULT 0, -- the sum of the priced calls in llm_calls; unpriced ones are not free, only unknown
   paused_reason TEXT,
   started_at INTEGER NOT NULL DEFAULT (unixepoch()),
   ended_at INTEGER
 );
+
+-- Metering (#320): one row per model call an agent reports through the hub's metering endpoint. Cost is null and
+-- priced is 0 for a model with no price: unknown, never free. The raw exchange, when the project keeps it, is a file.
+CREATE TABLE IF NOT EXISTS llm_calls (
+  id INTEGER PRIMARY KEY,
+  budget_id INTEGER NOT NULL REFERENCES budgets(id), -- the run it was made in
+  agent TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id), -- null: a call outside any task
+  model TEXT NOT NULL,
+  tokens_in INTEGER NOT NULL,
+  tokens_out INTEGER NOT NULL,
+  latency_ms INTEGER,
+  cost_usd REAL, -- null when the model has no price
+  priced INTEGER NOT NULL DEFAULT 1, -- 0: no price list entry, so the cost is unknown
+  raw_path TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX IF NOT EXISTS llm_calls_budget ON llm_calls(budget_id);
 
 -- Mail a turn delivered and has not settled yet. One row per message; the same message under a new turn gets a new row.
 CREATE TABLE IF NOT EXISTS claims (

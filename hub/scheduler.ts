@@ -6,6 +6,7 @@ import { canSteer, hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsTo
 import { age, leadStatus, type LeadStatus } from './board.ts';
 import { eventPrompt, type HubEvent } from './events.ts';
 import { budgetLimits, type AgentConfig, type HubConfig } from './config.ts';
+import { Meter } from './metering.ts';
 import { oneLine, tail } from './format.ts';
 import { checkBlockers } from './blockers.ts';
 import { pollSources } from './sources.ts';
@@ -154,12 +155,15 @@ export class Scheduler {
   private repo: Repo | undefined;
   /** The time the heartbeat works with. Tests pass a clock of their own. */
   private now: () => number;
+  /** The meter (#320): prices and records the model calls agents report. */
+  readonly meter: Meter;
 
   constructor(cfg: HubConfig, store: Store, tokens: Tokens, repo?: Repo, now: () => number = Date.now) {
     this.cfg = cfg;
     this.repo = repo;
     this.store = store;
     this.tokens = tokens;
+    this.meter = new Meter(store, cfg.prices, cfg.metering.rawDir);
     this.now = now;
     for (const a of cfg.agents) this.add(a);
   }
@@ -256,11 +260,12 @@ export class Scheduler {
       : w.paused ? 'paused' : w.busy ? 'working' : w.acp ? 'idle' : 'asleep';
   }
 
-  /** The budget for the orchestrator. Cost is a ceiling it cannot measure, so what was spent is unknown. */
+  /** The budget for the orchestrator. Cost is the sum of the priced calls the meter recorded; unpriced ones are unknown. */
   budget() {
     const run = this.store.openBudget(budgetLimits(this.cfg));
     return { turns: { used: run.turns_used, limit: run.turns_limit }, time_ms: { used: run.active_ms, limit: run.time_limit_ms },
-      cost: { limit: run.cost_limit, used: null, note: run.cost_limit === null ? 'no limit' : 'unknown: the hub cannot measure cost' },
+      cost: { limit: run.cost_limit, used: run.cost_used, unpriced_calls: this.meter.sums().unpriced,
+        note: run.cost_limit === null ? 'no limit' : `spent of ${run.cost_limit} USD` },
       paused: run.paused_reason, started_at: run.started_at };
   }
 

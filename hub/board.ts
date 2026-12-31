@@ -97,6 +97,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
   const subs = store.eventSubs();
   const named = [...new Set([...workers.map((w) => w.name), ...subs.keys()])].sort();
   const push = named.filter((n) => (subs.get(n) ?? []).length), pull = named.filter((n) => !(subs.get(n) ?? []).length);
+  const spend = store.spendLine();
   const section = (title: string, lines: string[]) => ({ title: `${title} (${lines.length})`, lines });
   return {
     counts: { open: open.length, unowned: unowned.length, claimed: claimed.length, stalled: stalled.length, findings: findings.length, notes: notes.length, decisions: decisions.length },
@@ -104,6 +105,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       `BOARD: ${open.length} open task${open.length === 1 ? '' : 's'}: ${unowned.length} unowned, ${claimed.length} claimed, ${stalled.length} stalled; `
         + `${findings.length} active finding${findings.length === 1 ? '' : 's'}, ${notes.length} newest notes, ${decisions.length} decision${decisions.length === 1 ? '' : 's'}.`,
       ...(opts.lead ? [leadLine(opts.lead)] : []),
+      ...(spend ? [spend] : []),
       `Push (woken by events): ${push.length ? push.map((n) => `${n} [${(subs.get(n) ?? []).join(', ')}]`).join(', ') : 'none'}. Pull (next turn): ${pull.length ? pull.join(', ') : 'none'}.`,
       ...(workers.some((w) => w.state === 'unknown') ? ['Agent states are not known here (the hub is not asked); only a role nobody has counts as missing.'] : []),
       opts.verify ? `VERIFY RUNS: ${opts.verify.running} running, ${opts.verify.waiting} waiting (budget ${opts.verify.budget}).`

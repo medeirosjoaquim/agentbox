@@ -17,6 +17,7 @@ import { exportRunJson } from './export.ts';
 import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
 import { heartbeatControlLine, heartbeatStatus } from './scheduler.ts';
 import { isKeyed, missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
+import { Meter, usd } from './metering.ts';
 import { Store, type WorkerState } from './store.ts';
 
 const USAGE = `usage:
@@ -384,6 +385,13 @@ switch (cmd) {
     for (const t of open) {
       for (const line of store.blockers(t, ctx!)) console.log(`#${t.id} blocked_by: ${printable(line)}`);
     }
+    // The meter (#320): per task and per agent, the priced calls and the ones with no price (unknown, never free).
+    const spend = new Meter(store, cfg.prices).sums();
+    const cost = (s: { cost_usd: number; unpriced: number; calls: number } | undefined) => !s ? '-' : `${usd(s.cost_usd)}${s.unpriced ? ` (+${s.unpriced} unpriced)` : ''}`;
+    const byTask = new Map(spend.by_task.map((t) => [Number(t.key), t]));
+    console.table(store.tasks().map((t) => ({ id: t.id, title: printable(t.title), calls: byTask.get(t.id)?.calls ?? 0, cost: cost(byTask.get(t.id)) })));
+    console.table(spend.by_agent.map((a) => ({ agent: a.key, calls: a.calls, tokens_in: a.tokens_in, tokens_out: a.tokens_out, cost: cost(a) })));
+    console.log(`Run spend: ${spend.calls} calls, ${usd(spend.cost_usd)}, ${spend.unpriced} unpriced (unknown, not free).`);
     const activity = new Map(store.activity().map((a) => [a.name, a]));
     console.table(cfg.agents.map((ag) => {
       const a = activity.get(ag.name);
@@ -570,7 +578,7 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
       run: r.id,
       turns: r.turns_limit === null ? `${r.turns_used}` : `${r.turns_used} of ${r.turns_limit}`,
       time: r.time_limit_ms === null ? human(r.active_ms) : `${human(r.active_ms)} of ${human(r.time_limit_ms)}`,
-      cost: r.cost_limit === null ? '-' : `unknown of ${r.cost_limit}`, // the hub cannot measure what was spent
+      cost: `${usd(r.cost_used)} of ${r.cost_limit ?? 'no limit'}`,
       paused: r.paused_reason ?? 'no',
     });
     const [action, ...rest] = args;
