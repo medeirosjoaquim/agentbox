@@ -17,6 +17,10 @@ CREATE TABLE IF NOT EXISTS tasks (
   attempts INTEGER NOT NULL DEFAULT 0,
   prepared INTEGER NOT NULL DEFAULT 0, -- branch checked out and session opened
   profile_text TEXT, -- the agent's profile as the session began: a change applies to the next new task
+  label TEXT, -- free-form, for an agent's claim filter
+  lane INTEGER, -- 0..lanes-1, so parallel agents can split work by lane
+  claimed_by TEXT, -- who claimed it, by push or by task claim; NULL once it ends or the claimer is gone
+  claimed_at INTEGER, -- ms
   created_by TEXT NOT NULL,
   summary TEXT,
   commit_sha TEXT

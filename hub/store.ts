@@ -7,7 +7,7 @@ export type Task = {
   id: number; title: string; spec: string; role: string; assignee: string | null;
   status: 'ready' | 'running' | 'waiting' | 'done' | 'failed';
   owner: string | null; waiting_on: string | null; waiting_for: number | null; waiting_since: number | null; attempts: number; prepared: 0 | 1; profile_text: string | null; created_by: string;
-  summary: string | null; commit_sha: string | null;
+  summary: string | null; commit_sha: string | null; label: string | null; lane: number | null; claimed_by: string | null; claimed_at: number | null;
 };
 export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
 export type TaskMetrics = {
@@ -214,6 +214,7 @@ export class Store {
   forget(name: string) {
     return this.tx(() => {
       this.run('DELETE FROM spawned WHERE name = ?', name);
+      this.run("UPDATE tasks SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ? AND status IN ('ready', 'running', 'waiting')", name);
       this.run('UPDATE tasks SET assignee = NULL WHERE assignee = ?', name);
       this.run(`UPDATE tasks SET status = 'ready', owner = NULL, prepared = 0, waiting_on = NULL, waiting_for = NULL, waiting_since = NULL
         WHERE owner = ? AND status IN ('running', 'waiting')`, name);
@@ -357,10 +358,10 @@ export class Store {
   }
 
   // --- tasks ---
-  createTask(t: { title: string; spec: string; role: string; assignee?: string; createdBy: string; dependsOn?: number[] }): number {
+  createTask(t: { title: string; spec: string; role: string; assignee?: string; createdBy: string; dependsOn?: number[]; label?: string | null; lane?: number | null }): number {
     return this.tx(() => {
-      const id = Number(this.run('INSERT INTO tasks (title, spec, role, assignee, created_by) VALUES (?, ?, ?, ?, ?)',
-        t.title, t.spec, t.role, t.assignee ?? null, t.createdBy).lastInsertRowid);
+      const id = Number(this.run('INSERT INTO tasks (title, spec, role, assignee, created_by, label, lane) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        t.title, t.spec, t.role, t.assignee ?? null, t.createdBy, t.label ?? null, t.lane ?? null).lastInsertRowid);
       for (const d of new Set(t.dependsOn ?? [])) {
         if (d === id || !this.task(d)) throw new Error(`Unknown dependency: task ${d}`);
         this.run('INSERT INTO task_deps VALUES (?, ?)', id, d);
@@ -432,16 +433,36 @@ export class Store {
     return this.get<Task>("SELECT * FROM tasks WHERE owner = ? AND status IN ('running', 'waiting')", agent);
   }
   /** Atomically give the oldest unblocked task for this role to the agent. */
-  claim(agent: string, role: string) {
+  claim(agent: string, role: string, filter: { label?: string; lane?: number } = {}) {
+    // One statement, so two agents claiming at once get different tasks: the second finds the first's task taken.
     const task = this.get<Task>(`
-      UPDATE tasks SET status = 'running', owner = ? WHERE id = (
+      UPDATE tasks SET status = 'running', owner = ?, claimed_by = ?, claimed_at = ? WHERE id = (
         SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
           SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on
           WHERE d.task_id = t.id AND p.status <> 'done')
+          ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'}
         ORDER BY t.id LIMIT 1)
-      RETURNING *`, agent, role, agent, agent);
-    if (task) this.event('dispatch', agent, `task ${task.id} (${role})`);
+      RETURNING *`, agent, agent, Date.now(), role, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]));
+    if (task) this.event('dispatch', agent, `task ${task.id} (${role})${task.claimed_by === agent ? ' claimed' : ''}`);
     return task;
+  }
+  /** Tasks an agent with `role` could claim now, newest last: open, dependencies done, nobody's claim. */
+  claimableCount(role: string, filter: { label?: string; lane?: number } = {}) {
+    return this.all<Pick<Task, 'id'>>(`
+      SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND t.assignee IS NULL AND NOT EXISTS (
+        SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on
+        WHERE d.task_id = t.id AND p.status <> 'done')
+        ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'} ORDER BY t.id`,
+      role, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane])).length;
+  }
+  /** A claimed task with no turn since its claim for longer than `stallMs` is stalled; null otherwise. */
+  claimState(t: Task, stallMs: number): 'stalled' | null {
+    if (t.claimed_at === null || !['running', 'waiting'].includes(t.status)) return null;
+    const turned = this.get<{ n: number }>('SELECT count(*) n FROM task_turns WHERE task_id = ? AND started_at >= ?', t.id, t.claimed_at)!.n;
+    return turned === 0 && Date.now() - t.claimed_at > stallMs ? 'stalled' : null;
+  }
+  releaseClaims(agent: string) {
+    this.run("UPDATE tasks SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ? AND status IN ('running', 'waiting')", agent);
   }
   /** Whether `claim` would find a task for this agent now, without giving it one. */
   claimable(role: string, agent: string) {
@@ -482,7 +503,7 @@ export class Store {
   /** `event` is then told to whoever is in charge: stored here, in the same commit, so a crash cannot lose it. */
   finish(id: number, status: 'done' | 'failed', summary: string, commit: string | null, outcome: Outcome = status, event?: { body: string; alsoHuman?: boolean }) {
     this.tx(() => {
-      this.run('UPDATE tasks SET status = ?, summary = ?, commit_sha = ? WHERE id = ?', status, summary, commit, id);
+      this.run("UPDATE tasks SET status = ?, summary = ?, commit_sha = ?, claimed_by = NULL, claimed_at = NULL WHERE id = ?", status, summary, commit, id);
       this.run('INSERT OR REPLACE INTO task_outcomes VALUES (?, ?, ?)', id, outcome, Date.now());
       this.event('result', this.get<{ owner: string | null }>('SELECT owner FROM tasks WHERE id = ?', id)?.owner ?? null,
         `task ${id} ${status}${outcome !== status ? ` (${outcome})` : ''}${commit ? ` commit ${commit.slice(0, 7)}` : ''}`);

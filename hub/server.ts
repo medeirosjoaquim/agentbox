@@ -315,6 +315,19 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   });
 
   if (me.orchestrator) leadTools(mcp, me, { cfg, store, scheduler, fleet }, once);
+  const claimFilter = { label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional() };
+  mcp.registerTool('task_claim', {
+    description: 'Claim the oldest task that is open, has all dependencies done, matches your role (or is pinned to you) and has no claim. '
+      + 'The hub records you as its claimer and starts it with you: your next turn is the task. Optional label and lane filters.',
+    inputSchema: claimFilter,
+  }, ({ label, lane }) => {
+    try {
+      const t = store.claim(me.name, me.role, { label, lane });
+      return t ? ok({ id: t.id, title: t.title, claimed_at: t.claimed_at, said: `Task ${t.id} "${t.title}" is yours. End your turn; it starts next.` })
+        : ok('No task to claim.');
+    } catch (e) { return fail((e as Error).message); }
+  });
+
   return mcp;
 }
 
@@ -343,7 +356,8 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
       const ctx = all.some((t) => t.status === 'ready' || t.status === 'waiting') ? store.blockerContext(scheduler.progress(), Object.keys(cfg.harnesses)) : undefined;
       return all.map((t) => ({
         id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
-        depends_on: store.dependencies(t.id).map((d) => d.id),
+        depends_on: store.dependencies(t.id).map((d) => d.id), label: t.label ?? null, lane: t.lane ?? null,
+        claim: t.claimed_by ? { by: t.claimed_by, at: t.claimed_at, state: store.claimState(t, cfg.stallMs) ?? 'held' } : null,
         blocked_by: ctx && (t.status === 'ready' || t.status === 'waiting') ? store.blockers(t, ctx) : null,
       }));
     })(),
@@ -364,10 +378,11 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     inputSchema: {
       title: z.string().min(1).max(200), spec: z.string().min(1).max(20_000), role,
       agent: z.string().optional(), depends_on: z.array(id).default([]), operationId: OPERATION_ID.optional(),
+      label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional(),
     },
-  }, ({ title, spec, role, agent, depends_on, operationId }) => once(operationId, 'create_task', { title, spec, role, agent, depends_on }, async () => {
+  }, ({ title, spec, role, agent, depends_on, operationId, label, lane }) => once(operationId, 'create_task', { title, spec, role, agent, depends_on, label, lane }, async () => {
     if (agent && !cfg.agents.some((a) => a.name === agent && a.role === role)) throw new Error(`No agent "${agent}" with role "${role}".`);
-    const task = store.createTask({ title, spec, role, assignee: agent, createdBy: me.name, dependsOn: depends_on });
+    const task = store.createTask({ title, spec, role, assignee: agent, createdBy: me.name, dependsOn: depends_on, label, lane });
     return ok({ id: task, ...(cfg.agents.some((a) => a.role === role) ? {} : { warning: `No agent has the role "${role}" yet. Spawn one.` }) });
   }));
 

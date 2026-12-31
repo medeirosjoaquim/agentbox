@@ -296,6 +296,7 @@ For Kimi that is `~/.kimi-code/mcp.json`.
 | `agents` | Every agent and what it is doing: waiting for its VM, idle, working, paused |
 | `send_message` | Guide one agent directly, without the orchestrator |
 | `cancel_task` | Stop an open task; what its agent committed is kept |
+| `claim` | Claim a task for an agent, as its own `task_claim` does: the oldest open task of its role with all dependencies done and no claim. Optional `label` and `lane` |
 | `pause_agent` | Pause an agent: no new turn, its mail waits. `now` cuts off a running turn, excused |
 | `resume_agent` | Resume it; the mail that waited is delivered once |
 | `drain_agent` | Let an agent finish its turn, then pause it |
@@ -334,6 +335,16 @@ and the agents' tokens are refused on that route. Without a running hub they say
 A pause is saved, so it outlives a hub restart. Mail to a paused agent waits and is delivered once when it
 resumes. Pausing after a turn lets that turn end as it would have; pausing now cuts the turn off, and the task does
 not count that as an attempt.
+
+## Claiming work
+
+By default the hub gives an idle agent its next task itself (`"routing": "push"` on an agent or harness). With
+`"routing": "claim"` the agent claims work for itself: when a task it could take is open, its next turn ends with
+`You are idle: run task claim.`, and `task_claim` (optional `label` and `lane` filters; `create_task` takes the same
+`label` and `lane`) gives it the oldest open task of its role whose dependencies are done and that nobody holds. The
+hub records who claimed what, so two agents asking at once get different tasks; no lead turn is needed between a
+finished task and the next claim. `status` shows each claim, and `stalled` for one that has had no turn for `stallMs`.
+A claim ends with its task, or when the agent is gone. The CLI has `claim <agent> [--label x] [--lane n]` too.
 
 ## The orchestrator
 

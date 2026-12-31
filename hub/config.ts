@@ -55,6 +55,8 @@ const Agent = z.object({
    * off by a crash continues from there. Needs `command`, as no built-in kind has a durable worker yet (AGENTS.md).
    */
   durable: z.boolean().default(false),
+  /** push: the hub gives an idle agent its next task itself (default). claim: the agent claims work with task claim; an idle agent is told to. */
+  routing: z.enum(['push', 'claim']).default('push'),
   /** msb: inside the microVM called `name`. local: straight on the host, NO isolation. */
   runner: z.enum(['msb', 'local']),
   cwd: z.string().regex(/^\/[\w./-]*$/, 'must be an absolute path without spaces').default('/work'),
