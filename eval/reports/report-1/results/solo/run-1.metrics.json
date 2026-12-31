@@ -1,0 +1,83 @@
+{
+  "config": "solo",
+  "repetition": 1,
+  "dir": "/home/strikeragent/agentbox-worktrees/issue-355/eval/results/20261231T172942/solo",
+  "success": 8,
+  "tasks": [
+    {
+      "task": "sum-file",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 565
+    },
+    {
+      "task": "fizzbuzz",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 119
+    },
+    {
+      "task": "reverse",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 119
+    },
+    {
+      "task": "vowels",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 137
+    },
+    {
+      "task": "todo-cli",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 103
+    },
+    {
+      "task": "palindrome",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 105
+    },
+    {
+      "task": "api-and-docs",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 151
+    },
+    {
+      "task": "fix-and-test",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 102
+    }
+  ],
+  "coordination": {
+    "pattern": "solo",
+    "routing": "push",
+    "workers": 3
+  },
+  "merge": "human",
+  "wall_ms": 4661,
+  "turns": {
+    "coder-1": 8
+  },
+  "turns_mean": 8,
+  "tokens_in": 0,
+  "tokens_out": 0,
+  "cost_usd": null,
+  "messages": 0,
+  "room_posts": 0,
+  "communication": 98,
+  "reassignments": 0,
+  "interventions": 0
+}
