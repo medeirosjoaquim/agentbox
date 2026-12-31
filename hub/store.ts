@@ -26,6 +26,8 @@ export type Task = {
   coordination: Coordination | null;
   needs: string | null;
 };
+/** One row of `vetoes`: standing while `lifted_at` is null. */
+export type Veto = { id: number; by: string; team: string | null; reason: string | null; created_at: number; lifted_at: number | null; lifted_by: string | null };
 export type Decision = { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null; accepted_by: string | null; rejected_by: string | null; applied_at: number | null; outcome: string | null; created_at: number };
 export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
 export type TaskMetrics = {
@@ -133,6 +135,24 @@ export class Store {
     const have = new Set(this.all<{ name: string }>('PRAGMA table_info(messages)').map((c) => c.name));
     for (const [column, type] of ADDED) {
       if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
+    }
+    // The governance tables (#407) on a database from before them, or one whose schema file failed midway
+    // (#414 review): created one by one here, so each is there whatever the rest of the file did.
+    {
+      const blocks = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').split(/\n(?=CREATE TABLE IF NOT EXISTS )/);
+      for (const table of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes']) {
+        if (this.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table)) continue;
+        const block = blocks.find((b: string) => b.includes(` ${table} (`));
+        const make = block && /CREATE TABLE IF NOT EXISTS [\s\S]*?;/.exec(block);
+        if (make) this.db.exec(make[0]);
+      }
+    }
+    // A veto from before #440 stands until it is lifted; its lift columns are added here.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'vetoes'")) {
+      const cols = new Set(this.all<{ name: string }>('PRAGMA table_info(vetoes)').map((c) => c.name));
+      for (const [column, type] of [['lifted_at', 'INTEGER'], ['lifted_by', 'TEXT']]) {
+        if (!cols.has(column!)) this.db.exec(`ALTER TABLE vetoes ADD COLUMN ${column} ${type}`);
+      }
     }
     // A run from before metering (#320) gets what was spent, as nothing measured then.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'budgets'")
@@ -647,26 +667,26 @@ export class Store {
     // One statement, so two agents claiming at once get different tasks: the second finds the first's task taken.
     const task = this.get<Task>(`
       UPDATE tasks SET status = 'running', owner = ?, claimed_by = ?, claimed_at = ? WHERE id = (
-        SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
+        SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND (coalesce(t.assignee, ?) = ? OR (${this.teamAssigneeSql('t')})) AND NOT EXISTS (
           SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on
           WHERE d.task_id = t.id AND p.status <> 'done')
           ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'}
           ${!filter.fullLanes?.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${filter.fullLanes.map(() => '?').join(',')}))`}
           AND (? OR t.reoffered_from IS NULL OR t.reoffered_from <> ?)
         ORDER BY t.id LIMIT 1)
-      RETURNING *`, agent, agent, Date.now(), role, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? []), filter.byLead ? 1 : 0, agent);
+      RETURNING *`, agent, agent, Date.now(), role, agent, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? []), filter.byLead ? 1 : 0, agent);
     if (task) this.event(task.claimed_by === agent ? 'claim' : 'dispatch', agent, `task ${task.id} (${role})${task.claimed_by === agent ? ' claimed' : ' resumed'}`, task.id);
     return task && this.withCoordination(task as unknown as Omit<Task, 'coordination'> & { coordination: string | null });
   }
   /** Tasks an agent with `role` could claim now, newest last: open, dependencies done, nobody's claim. */
-  claimableCount(role: string, filter: { label?: string; lane?: number; fullLanes?: number[] } = {}) {
+  claimableCount(role: string, filter: { label?: string; lane?: number; fullLanes?: number[]; agent?: string } = {}) {
     return this.all<Pick<Task, 'id'>>(`
-      SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND t.assignee IS NULL AND NOT EXISTS (
+      SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND (t.assignee IS NULL${filter.agent ? ` OR (${this.teamAssigneeSql('t')})` : ''}) AND NOT EXISTS (
         SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on
         WHERE d.task_id = t.id AND p.status <> 'done')
         ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'}
         ${!filter.fullLanes?.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${filter.fullLanes.map(() => '?').join(',')}))`} ORDER BY t.id`,
-      role, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? [])).length;
+      role, ...(filter.agent ? [filter.agent] : []), ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? [])).length;
   }
   /** A claimed task with no turn since its claim for longer than `stallMs` is stalled; null otherwise. */
   claimState(t: Task, stallMs: number, now: () => number = Date.now): 'stalled' | null {
@@ -709,11 +729,21 @@ export class Store {
   /** The task `claim` refuses `agent` only because its claim was taken over: then the message that says so. */
   takeoverRefusal(agent: string, role: string, filter: { label?: string; lane?: number } = {}): Task | null {
     const t = this.get<Task & { coordination: string | null }>(`
-      SELECT t.* FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND t.reoffered_from = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
+      SELECT t.* FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND t.reoffered_from = ? AND (coalesce(t.assignee, ?) = ? OR (${this.teamAssigneeSql('t')})) AND NOT EXISTS (
         SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done')
         ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'} ORDER BY t.id LIMIT 1`,
       role, agent, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]));
     return t ? (this.withCoordination(t) as unknown as Task) : null;
+  }
+  /** A task pinned to a team ("team:<name>", #475) is every member's to claim: the fragment binds the agent's name once more. */
+  private teamAssigneeSql(alias: string) {
+    return `${alias}.assignee LIKE 'team:%' AND EXISTS (SELECT 1 FROM team_members m JOIN teams tm ON tm.id = m.team_id WHERE tm.name = substr(${alias}.assignee, 6) AND m.agent = ?)`;
+  }
+  /** Whether `agent` may take a task pinned to `assignee`: itself, nobody's, or a team it belongs to. */
+  assigneeAllows(assignee: string | null, agent: string): boolean {
+    if (!assignee) return true;
+    if (assignee.startsWith('team:')) return !!this.get('SELECT 1 FROM team_members m JOIN teams tm ON tm.id = m.team_id WHERE tm.name = ? AND m.agent = ?', assignee.slice(5), agent);
+    return assignee === agent;
   }
   releaseClaims(agent: string) {
     this.run("UPDATE tasks SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ? AND status IN ('running', 'waiting')", agent);
@@ -721,9 +751,9 @@ export class Store {
   /** Whether `claim` would find a task for this agent now, without giving it one. */
   /** `fullLanes`: lanes at their swarm concurrency, which no claim may add to this pass. */
   claimable(role: string, agent: string, fullLanes: number[] = []) {
-    return !!this.get(`SELECT 1 FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
+    return !!this.get(`SELECT 1 FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND (coalesce(t.assignee, ?) = ? OR (${this.teamAssigneeSql('t')})) AND NOT EXISTS (
       SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done')
-      ${!fullLanes.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${fullLanes.map(() => '?').join(',')}))`} LIMIT 1`, role, agent, agent, ...fullLanes);
+      ${!fullLanes.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${fullLanes.map(() => '?').join(',')}))`} LIMIT 1`, role, agent, agent, agent, ...fullLanes);
   }
   /** `profileText` is kept with the task, so a profile changed later never reaches a session that is under way. */
   markPrepared(id: number, profileText: string | null = null) { this.run('UPDATE tasks SET prepared = 1, profile_text = ? WHERE id = ?', profileText, id); }
@@ -1508,19 +1538,32 @@ export class Store {
   getTeamMembers(team: string): { member: string; role: string }[] {
     return this.all<{ member: string; role: string }>('SELECT member, role FROM team_roster_407 WHERE team = ?', team);
   }
-  /** The teams an agent is a member of, oldest membership first (#407). */
+  /**
+   * The teams an agent is a member of, oldest membership first (#407): from the governance roster and from the
+   * `teams` of #403 by name, so a member joined with `team join` is governed too.
+   */
   teamsOf(member: string): string[] {
-    return this.all<{ team: string }>('SELECT team FROM team_roster_407 WHERE member = ? ORDER BY joined_at', member).map((r) => r.team);
+    const roster = this.all<{ team: string; at: number }>('SELECT team, joined_at at FROM team_roster_407 WHERE member = ?', member);
+    const teams = this.all<{ team: string; at: number }>('SELECT t.name team, m.joined_at at FROM team_members m JOIN teams t ON t.id = m.team_id WHERE m.agent = ? AND t.dissolved_at IS NULL', member);
+    return [...roster, ...teams].filter((r) => r.team).sort((a, b) => a.at - b.at).map((r) => r.team);
   }
 
-  /** The newest veto that applies to a team: one naming that team, or one naming no team (every team). */
-  latestVeto(team?: string): { id: number; by: string; team: string | null; reason: string | null } | null {
-    if (team) {
-      return this.get<{ id: number; by: string; team: string | null; reason: string | null }>(
-        'SELECT * FROM vetoes WHERE team = ? OR team IS NULL ORDER BY id DESC LIMIT 1', team) ?? null;
-    }
-    return this.get<{ id: number; by: string; team: string | null; reason: string | null }>(
-      'SELECT * FROM vetoes ORDER BY id DESC LIMIT 1') ?? null;
+  /**
+   * The newest veto that still stands for a team: one naming that team, or one naming no team (every team). An agent
+   * in no team (`team` undefined) is stopped by an all-teams veto only: a veto on one team never stops it (#440).
+   */
+  latestVeto(team?: string): Veto | null {
+    return team
+      ? this.get<Veto>('SELECT * FROM vetoes WHERE lifted_at IS NULL AND (team = ? OR team IS NULL) ORDER BY id DESC LIMIT 1', team) ?? null
+      : this.get<Veto>('SELECT * FROM vetoes WHERE lifted_at IS NULL AND team IS NULL ORDER BY id DESC LIMIT 1') ?? null;
+  }
+  /** The veto is lifted (#440): it stops nothing any more, and the event says who lifted it. */
+  liftVeto(id: number, by: string): boolean {
+    const v = this.get<Veto>('SELECT * FROM vetoes WHERE id = ?', id);
+    if (!v || v.lifted_at !== null) return false;
+    this.run('UPDATE vetoes SET lifted_at = ?, lifted_by = ? WHERE id = ?', Math.floor(Date.now() / 1000), by, id);
+    this.event('decision', by, `veto lifted: ${v.team ? `team ${v.team}` : 'all teams'}${v.reason ? `, was: ${v.reason}` : ''}`);
+    return true;
   }
 
   proposeDecision(team: string, proposal: string, createdBy: string, deadline?: number): number {
@@ -1590,7 +1633,7 @@ export class Store {
     return id;
   }
 
-  getVetoes(team?: string): { id: number; by: string; team: string | null; reason: string | null }[] {
+  getVetoes(team?: string): Veto[] {
     if (team) {
       return this.all('SELECT * FROM vetoes WHERE team = ? OR team IS NULL ORDER BY id', team);
     }
@@ -1603,8 +1646,14 @@ export class Store {
     // created_at is written here, not left to the column default: on a database migrated in the constructor that default is 0.
     const id = Number(this.run('INSERT INTO teams (name, aim, charter, lead, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)', name, aim, charter, lead, createdBy, now()).lastInsertRowid);
     this.event('team.created', createdBy, `team ${name}: ${aim}`, null);
+<<<<<<< HEAD
     if (lead) this.run('INSERT OR IGNORE INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, lead, 'lead', now());
     if (createdBy && createdBy !== lead) this.run('INSERT OR IGNORE INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, createdBy, 'member', now());
+=======
+    // The lead and the creator are members; when they are the same agent, one row, the lead's (#475: the pair is the primary key).
+    if (lead) this.run('INSERT OR IGNORE INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, lead, 'lead', now());
+    if (createdBy) this.run('INSERT OR IGNORE INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, createdBy, 'member', now());
+>>>>>>> origin/dev
     return id;
   }
   team(id: number) { return this.get<{ id: number; name: string; aim: string; charter: string | null; lead: string | null; state: string; created_by: string | null; formed_at: number; created_at: number; dissolved_at: number | null }>('SELECT * FROM teams WHERE id = ?', id); }

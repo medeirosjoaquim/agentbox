@@ -163,7 +163,9 @@ mcp.registerTool('heartbeat', {
 
 mcp.registerTool('finding_promote', {
   description: 'Promote a message or observation into a scoped finding tied to a task. ' +
-    'The author is always the human. Provide a topic and body; optionally reference the source message id.',
+    'The author is always you (the token owner). Private DM content (messages you received but did not send) ' +
+    'is not copied unless you are the sender. Provide a topic and body; optionally reference the source message id. ' +
+    'When source_message_id names a message you sent, the stored body is the message body and your body parameter is ignored.',
   inputSchema: {
     topic: z.string().min(1).max(200),
     body: z.string().min(1).max(4000),
