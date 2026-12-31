@@ -42,6 +42,12 @@ const USAGE = `usage:
   send <agent> <text>                   message an agent; it reads this before its next step
   cancel <id> <reason>                  stop an open task; what was committed is kept
   claim <agent> [--label x] [--lane n]   claim a task for an agent, as its task_claim does
+  monitor add <source> <repo> [--branch b] [--tag-pattern p] [--interval-ms n]
+                                         an event source the hub polls: github-release, github-check, fake-ci
+  monitor list | rm <id>
+  rule add <event> task <role> <title> <spec> | rule add <event> wake|unblock <agent>
+                                         what source.release, source.ci-red or source.ci-green does
+  rule list | rm <id>
 
   add <role> <title> <spec> [dep,dep] [--agent name]   queue a task, for one agent only with --agent
   status                                list tasks, with what each one cost and why one is not running
@@ -304,6 +310,33 @@ switch (cmd) {
     if (!args[0]) die(USAGE);
     console.log(stateOf(await through('drain', { name: args[0] }) as { name: string; state: string }));
     break;
+  case 'monitor': {
+    const [action, ...rest] = args;
+    if (action === 'list') { console.table(await through('monitor_list', {})); break; }
+    if (action === 'rm') { if (!rest[0]) die(USAGE); console.log(await through('monitor_remove', { id: Number(rest[0]) })); break; }
+    if (action !== 'add' || rest.length < 2) die(USAGE);
+    const opts: { branch?: string; tag_pattern?: string; interval_ms?: number } = {};
+    for (let i = 2; i < rest.length; i++) {
+      if (rest[i] === '--branch' && rest[i + 1]) opts.branch = rest[++i];
+      else if (rest[i] === '--tag-pattern' && rest[i + 1]) opts.tag_pattern = rest[++i];
+      else if (rest[i] === '--interval-ms' && rest[i + 1]) opts.interval_ms = Number(rest[++i]);
+      else die(USAGE);
+    }
+    console.log(await through('monitor_add', { source: rest[0]!, repo: rest[1]!, ...opts }));
+    break;
+  }
+  case 'rule': {
+    const [action, ...rest] = args;
+    if (action === 'list') { console.table(await through('rule_list', {})); break; }
+    if (action === 'rm') { if (!rest[0]) die(USAGE); console.log(await through('rule_remove', { id: Number(rest[0]) })); break; }
+    // rule add <event> task <role> <title> <spec> | rule add <event> wake|unblock <agent>
+    if (action !== 'add' || rest.length < 3) die(USAGE);
+    const body = rest[1] === 'task'
+      ? (rest.length < 5 ? die(USAGE) : { action: 'task', role: rest[2], title: rest[3], spec: rest.slice(4).join(' ') })
+      : { action: rest[1], agent: rest[2] };
+    console.log(await through('rule_add', { event: rest[0]!, ...body } as never));
+    break;
+  }
   case 'remove':
     if (!args[0]) die(USAGE);
     console.log(await through('remove', { name: args[0] }));

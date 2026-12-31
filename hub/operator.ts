@@ -8,6 +8,8 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { HubConfig } from './config.ts';
 import type { HubDeps } from './server.ts';
+import { DEFAULT_INTERVAL_MS, EVENTS, SOURCES, SOURCE_NAMES } from './sources.ts';
+import type { Monitor } from './sources.ts';
 
 const name = z.string().regex(/^[a-z0-9][a-z0-9-]*$/);
 const role = z.string().regex(/^[a-z][a-z0-9-]{0,20}$/).refine((r) => r !== 'orchestrator', 'the orchestrator takes no tasks');
@@ -23,6 +25,14 @@ export const OPERATOR = {
   claim: z.strictObject({ agent: name, label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional() }),
   drain: z.strictObject({ name }),
   remove: z.strictObject({ name }),
+  monitor_add: z.strictObject({ source: z.enum(SOURCE_NAMES as [string, ...string[]]), repo: z.string().min(1).max(500), branch: z.string().min(1).max(200).optional(),
+    tag_pattern: z.string().min(1).max(200).optional(), interval_ms: z.number().int().min(100).max(86_400_000).default(DEFAULT_INTERVAL_MS) }),
+  monitor_list: z.strictObject({}),
+  monitor_remove: z.strictObject({ id: z.number().int() }),
+  rule_add: z.strictObject({ event: z.enum(EVENTS as [string, ...string[]]), action: z.enum(['task', 'wake', 'unblock']), role: role.optional(),
+    title: z.string().min(1).max(200).optional(), spec: z.string().min(1).max(20_000).optional(), agent: name.optional() }),
+  rule_list: z.strictObject({}),
+  rule_remove: z.strictObject({ id: z.number().int() }),
 };
 export type OperatorCommand = keyof typeof OPERATOR;
 type Parsed<C extends OperatorCommand> = z.output<(typeof OPERATOR)[C]>;
@@ -69,8 +79,8 @@ const commands = {
   claim: ({ cfg, store }: HubDeps, { agent, label, lane }: Parsed<'claim'>) => {
     const a = cfg.agents.find((x) => x.name === agent);
     if (!a || a.orchestrator) throw new Error(`No agent "${agent}" that takes tasks.`);
-    const t = store.claim(agent, a.role, { label, lane });
-    return t ? `Task ${t.id} "${t.title}" claimed for ${agent}.` : 'No task to claim.';
+    const t = store.claim(agent, a.role, { label, lane, byLead: true });
+    return t ? `Task ${t.id} "${t.title}" claimed for ${agent}.` : `No task to claim.`;
   },
 
   cancel: async ({ scheduler }: HubDeps, { id, reason }: Parsed<'cancel'>) => {
@@ -81,6 +91,31 @@ const commands = {
   drain: async ({ scheduler }: HubDeps, { name: agent }: Parsed<'drain'>) => {
     await scheduler.drain(agent);
     return { name: agent, state: scheduler.state(scheduler.worker(agent)) };
+  },
+
+  monitor_add: ({ store }: HubDeps, { source, repo, branch, tag_pattern, interval_ms }: Parsed<'monitor_add'>) => {
+    const m = { source, repo, branch, tag_pattern, interval_ms, last_state: null, last_poll: null } as Monitor;
+    if (source === 'github-check' && !branch) throw new Error('github-check needs a branch.');
+    if (tag_pattern) { try { new RegExp(tag_pattern); } catch (e) { throw new Error(`Bad tag pattern: ${(e as Error).message}`); } }
+    const id = store.addMonitor({ source, repo, branch, tag_pattern, interval_ms }, 'human');
+    return { id, source, what: SOURCES[source]!.describe(m), interval_ms };
+  },
+  monitor_list: ({ store }: HubDeps) => store.monitors().map((m) => ({ id: m.id, source: m.source, what: SOURCES[m.source]?.describe(m) ?? m.repo, interval_ms: m.interval_ms, last_state: m.last_state })),
+  monitor_remove: ({ store }: HubDeps, { id }: Parsed<'monitor_remove'>) => {
+    if (!store.removeMonitor(id)) throw new Error(`No monitor ${id}.`);
+    return `Monitor ${id} removed.`;
+  },
+  rule_add: ({ cfg, store }: HubDeps, r: Parsed<'rule_add'>) => {
+    if (r.action === 'task' && (!r.role || !r.spec)) throw new Error('A task rule needs a role and a spec.');
+    if (r.action !== 'task' && !r.agent) throw new Error(`A ${r.action} rule needs an agent.`);
+    if (r.agent && !cfg.agents.some((a) => a.name === r.agent)) throw new Error(`No agent "${r.agent}".`);
+    const id = store.addRule(r, 'human');
+    return { id, ...r };
+  },
+  rule_list: ({ store }: HubDeps) => store.rules(),
+  rule_remove: ({ store }: HubDeps, { id }: Parsed<'rule_remove'>) => {
+    if (!store.removeRule(id)) throw new Error(`No rule ${id}.`);
+    return `Rule ${id} removed.`;
   },
 
   remove: async ({ fleet }: HubDeps, { name: agent }: Parsed<'remove'>) => {
@@ -174,6 +209,12 @@ export function operatorTools(mcp: McpServer, cfg: () => HubConfig) {
     (args) => run('claim', args));
   mcp.registerTool('drain_agent', { description: 'Let an agent finish its current turn, then pause it: it takes no new work until resumed. ' + link, inputSchema: OPERATOR.drain.shape },
     ({ name }) => run('drain', { name }));
+  for (const [tool, cmd, description] of [
+    ['monitor_add', 'monitor_add', 'Add an event source the hub polls: github-release (repo, optional tag_pattern), github-check (repo, branch) or fake-ci (a file path). One poll per interval_ms (default a minute).'],
+    ['monitor_list', 'monitor_list', 'Every event source and the last state it read.'], ['monitor_remove', 'monitor_remove', 'Remove an event source.'],
+    ['rule_add', 'rule_add', 'What an event does: create a task (role, title, spec template with {url}, {repo}, {branch}, {detail}), wake a named agent, or unblock one.'],
+    ['rule_list', 'rule_list', 'Every rule.'], ['rule_remove', 'rule_remove', 'Remove a rule.'],
+  ] as const) mcp.registerTool(tool, { description, inputSchema: OPERATOR[cmd].shape }, (args: Record<string, unknown>) => run(cmd as OperatorCommand, args));
   mcp.registerTool('remove_agent', {
     description: 'Delete a spawned agent and its VM. Only when it is idle: cancel or drain it first. Finished tasks are kept. ' + link,
     inputSchema: OPERATOR.remove.shape,
