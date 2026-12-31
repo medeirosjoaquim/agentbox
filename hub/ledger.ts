@@ -53,21 +53,15 @@ export function buildLedger(store: Store): Map<string, MemberCredit> {
       
       const credit = ledger.get(agent)!;
       
-      // Use event kind fields instead of parsing summary
+      // Use event kind fields to count contributions
       if (kind === 'claim') {
         credit.tasksClaimed++;
-      } else if (kind === 'result') {
-        // Check if task completed successfully
-        if (summary.includes(' done') || summary.includes(' done (')) {
-          credit.tasksCompleted++;
-        }
-      } else if (kind === 'review') {
-        // Review events: check verdict
-        if (summary.includes('APPROVE')) {
-          credit.reviewsGiven++;
-        } else if (summary.includes('CHANGES')) {
-          credit.fixesAfterChanges++;
-        }
+      } else if (kind === 'result' && task_id !== null) {
+        // Count completed tasks (result event means task finished)
+        credit.tasksCompleted++;
+      } else if (kind === 'review' && task_id !== null) {
+        // Reviews are recorded as 'review' kind events
+        credit.reviewsGiven++;
       } else if (kind === 'handoff') {
         credit.handoffsTaken++;
       }
