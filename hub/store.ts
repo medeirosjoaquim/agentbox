@@ -20,6 +20,10 @@ export type TaskMetrics = {
   task_id: number; harness: string | null; agents: string | null; turns: number; active_ms: number | null;
   wall_ms: number | null; outcome: Outcome | null;
 };
+/** A message as the trace export reads it: a direct message, or a room post (`room` set, `to` null). Times in ms. */
+export type Talk = { id: number; room: string | null; from: string; to: string | null; task_id: number | null; body: string; created_at: number; reply_to: number | null;
+  urgent: number; sent_ms: number | null; delivered_ms: number | null };
+
 export type Message = {
   id: number; sender: string; recipient: string; task_id: number | null;
   body: string; reply_to: number | null; created_at: number; read_at: number | null;
@@ -431,6 +435,15 @@ export class Store {
   // --- report (hub/report.ts): who talked to whom, and every event ---
   /** Every event of the log, oldest first. */
   allEvents(): LogEvent[] { return this.all<LogEvent>('SELECT * FROM event_log ORDER BY seq'); }
+  /** Direct messages and room posts sent between `since` and `until` (ms; kept to the second, as messages are), oldest first, with their bodies. For the trace export only. */
+  talkBetweenWithBodies(since: number, until: number): Talk[] {
+    since = Math.floor(since / 1000) * 1000; until = Math.floor(until / 1000) * 1000 + 999;
+    const direct = this.all<Talk>(`SELECT id, NULL room, sender "from", recipient "to", task_id, body, created_at * 1000 created_at, reply_to, urgent, sent_ms, delivered_ms
+      FROM messages WHERE created_at * 1000 >= ? AND created_at * 1000 <= ?`, since, until);
+    const posts = this.all<Talk>(`SELECT p.id, r.name room, p.author "from", NULL "to", NULL task_id, p.body, p.created_at * 1000 created_at, p.thread reply_to, 0 urgent, NULL sent_ms, NULL delivered_ms
+      FROM room_messages p JOIN rooms r ON r.id = p.room_id WHERE p.created_at * 1000 >= ? AND p.created_at * 1000 <= ?`, since, until);
+    return [...direct, ...posts].sort((a, b) => a.id - b.id);
+  }
   /** Direct messages and room posts sent between `since` and `until` (ms): who talked to whom, how urgently, and how fast it arrived. */
   talkBetween(since: number, until: number) {
     const direct = this.all<{ room_id: number | null; sender: string; recipient: string | null; urgent: number; sent_ms: number | null; delivered_ms: number | null }>(
@@ -814,6 +827,11 @@ export class Store {
     const limit = run?.cost_limit === null || run?.cost_limit === undefined ? '' : ` of $${run.cost_limit} budget`;
     return `SPEND: ${rows.length} model calls, $${usd.toFixed(4)}${limit}${unpriced ? `, ${unpriced} unpriced (unknown, not free)` : ''}`
       + `${byAgent ? `; ${byAgent}` : ''}${run?.paused_reason ? `. ${run.paused_reason}` : ''}`;
+  }
+  /** Every metered call made between `since` and `until` (ms; kept to the second, as calls are), oldest first. For the trace export. */
+  callsBetween(since: number, until: number) {
+    since = Math.floor(since / 1000) * 1000; until = Math.floor(until / 1000) * 1000 + 999;
+    return this.all<import('./metering.ts').Call>('SELECT * FROM llm_calls WHERE created_at * 1000 >= ? AND created_at * 1000 <= ? ORDER BY id', since, until);
   }
   calls(budgetId?: number) {
     const id = budgetId ?? this.currentBudget()?.id;

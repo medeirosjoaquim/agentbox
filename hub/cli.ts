@@ -20,6 +20,7 @@ import { replayRun, replayText } from './replay.ts';
 import { tellLead } from './notify.ts';
 import { Repo, repoProblem } from './repo.ts';
 import { exportRunJson } from './export.ts';
+import { relativeRoots, writeTraces } from './traces.ts';
 import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
 import { heartbeatControlLine, heartbeatStatus } from './scheduler.ts';
 import { isKeyed, missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
@@ -96,6 +97,9 @@ const USAGE = `usage:
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
   run cancel <id>                       stop a run
   run export <id> [file]               a redacted export of the run, as JSON: no message bodies or secrets
+  export-traces [run|latest|all] --out DIR
+                                         the run as AutoSaddler traces: one case per task, one session per agent
+                                         turn, a normalized trace per case; credentials and project paths scrubbed
   pr <id> [--base <branch>] [--title <text>] [--allow-workflows] [--print]
                                          push a finished task and open a PR from the host, with your gh login;
                                          --print (or github.open off) pushes only and prints the gh command
@@ -632,6 +636,15 @@ switch (cmd) {
     }
     if (!['retry', 'decide', 'cancel', 'export'].includes(action ?? '')) die(Number.isInteger(shown) ? `No run ${action}` : USAGE);
     one(); // a command with a run that is not there
+    break;
+  }
+  case 'export-traces': {
+    const arg = args.find((a) => !a.startsWith('--') && a !== 'out') ?? 'latest';
+    const i = args.indexOf('--out');
+    const out = (i === -1 ? undefined : args[i + 1]) || die('export-traces needs --out DIR');
+    const m = writeTraces(store, resolve(out), arg, relativeRoots(cfg.repo?.path, cfg.repo?.mirror, process.cwd(), process.env.HOME));
+    console.log(`Traces of ${m.run?.id ?? arg} written to ${resolve(out)}: ${m.cases.length} case(s), ${m.sessions.length} session(s); `
+      + `${m.sources.raw_calls} of ${m.sources.model_calls} model calls had prompts and tool calls.`);
     break;
   }
   case 'pr': {

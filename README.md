@@ -613,6 +613,14 @@ and sizes, and turn time per agent and harness. Message bodies, specs, summaries
 database; the goal and the titles are kept as one line, cut to 200 characters, with anything that looks like a credential
 replaced. Usage and cost are marked unknown: the hub measures time only.
 
+For AutoSaddler (the optimization of epic #370), `npm run cli -- export-traces [run|latest|all] --out DIR` writes the run as
+traces: one case per task, one session per agent turn (the system prompt and the tool calls with their inputs and outputs when
+`metering.rawDir` kept the raw model calls, the messages sent and received, and the claim, mail, verdict, stall and escalation
+events inside the turn), and one normalized trace per case in the shape AutoSaddler's evidence builder reads. Message bodies
+are kept there, with credentials replaced and project paths made relative. `tools/autosaddler/validate_export.py` runs
+AutoSaddler's own evidence builder over an export, from a read-only clone: `uv run --project /tmp/AutoSaddler --no-sync python
+tools/autosaddler/validate_export.py DIR`. Nothing else in this repository calls AutoSaddler.
+
 `npm run cli -- report [run|latest|all]` answers "how did this run go and how did the agents coordinate", from the event log
 and what the hub keeps: the agents and their roles, every task over time, who talked to whom (direct messages, with the
 urgent ones counted, and room posts to each other member), claims and reassignments, stalls and escalations, cost per
