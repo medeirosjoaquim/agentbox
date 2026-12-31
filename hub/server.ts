@@ -218,7 +218,6 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     store.coordinationPost(me.name, text, `offer:${me.name}:${task}`);
     const settled = scheduler.settleOffers(task, me.name);
     if (settled.accepted) scheduler.bookHelpTurn(me.name, task); // this turn is the help: booked on the helped task
-    if (settled.accepted) scheduler.bookHelpTurn(me.name, task); // this turn is the help: booked on the helped task
     return { said: text, ...settled, ...(settled.accepted ? { outcome: `You take the help request: go to task ${task}.` } : settled.assigned ? { outcome: `Task ${task} is yours: claim it now.` } : {}) };
   }));
   mcp.registerTool('counter_offer', {
