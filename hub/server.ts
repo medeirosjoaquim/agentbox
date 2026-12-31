@@ -30,6 +30,8 @@ export type HubDeps = { cfg: HubConfig; store: Store; tokens: Tokens; scheduler:
 
 /** The tools one agent sees. `me` comes from its token, never from tool input. */
 const OPERATION_ID = z.string().min(1).max(200).regex(/^[^\p{C}]*$/u, 'must be plain text');
+/** What the chat kit leaves an agent: conversation, no work. */
+export const CHAT_TOOLS = new Set(['list_agents', 'list_profiles', 'note_add', 'note_list', 'room_open', 'room_post', 'room_history', 'room_join', 'room_leave', 'room_list', 'inbox', 'send_message', 'message_status', 'finding_promote', 'finding_search']);
 type Result = ReturnType<typeof ok> | ReturnType<typeof fail>;
 const value = (r: Result) => { const t = r.content[0]!.text; try { return JSON.parse(t); } catch { return t; } };
 
@@ -39,6 +41,10 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   const register = mcp.registerTool.bind(mcp) as unknown as (name: string, config: object, cb: (args: never, extra: never) => unknown) => unknown;
   mcp.registerTool = ((name: string, config: object, cb: (args: never, extra: never) => unknown) =>
     register(name, config, (args: never, extra: never) => { scheduler.tooled(me.name, name); return cb(args, extra); })) as unknown as McpServer['registerTool'];
+  // A kit limits what an agent gets: chat is rooms and mail only.
+  const full = register;
+  if (me.kit === 'chat') mcp.registerTool = ((name: string, config: object, cb: (args: never, extra: never) => unknown) =>
+    CHAT_TOOLS.has(name) ? full(name, config, cb) : undefined) as unknown as McpServer['registerTool'];
   const once = operationOnce(store, tokens, me.name);
 
   mcp.registerTool('list_agents', { description: 'List the agents and bots you can message, with their roles.' }, async () =>

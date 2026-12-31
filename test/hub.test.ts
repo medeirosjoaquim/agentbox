@@ -32,6 +32,7 @@ import { parseCoordination } from '../hub/coordination.ts';
 import { exportRun, scrub } from '../hub/export.ts';
 import { operator } from '../hub/operator.ts';
 import { pollSources } from '../hub/sources.ts';
+import { goalTasks, parseRoster, rosterAgents } from '../hub/lifecycle.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { gateConfig } from '../scripts/gate-isolation.ts';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
@@ -6554,4 +6555,66 @@ test('a GitHub source is read with gh, one poll per interval, and a source that 
   console.log = (l: string) => { lines.push(l); };
   try { assert.equal((await pollSources(cfg, store, now + 5000, standIn)).length, 0); } finally { console.log = logged; }
   assert.ok(lines.some((l) => l.includes('monitor 2 (file ') && l.includes('not read')));
+});
+
+// --- Live runs (#322): one call, one run directory, a kit; a run ends by itself when everything is parked ---
+test('a run with two fake agents and a three-task goal finishes by itself with the stop-when-idle summary', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'live-'));
+  const { cfg, store, scheduler } = await hub({ agents: [agent('coder-1', { role: 'coder', routing: 'claim', kit: 'team' }), agent('coder-2', { role: 'coder', routing: 'claim', kit: 'team' })],
+    stopWhenIdleMs: 400, runDir: dir });
+  const ended = new Promise<unknown>((r) => { scheduler.onRunFinished = r; });
+  // The scripted agent finishes a task whose spec says LEAD-ok.
+  for (const t of goalTasks('LEAD-ok: build the login form\nLEAD-ok: build the logout button\nLEAD-ok: write the docs')) await operator(cfg, 'goal', { ...t, role: 'coder' });
+  const summary = await ended as { reason: string; outcomes: { done: number; failed: number; open: number }; open_tasks: unknown[]; cost: { turns: number; usd: string }; tasks: { title: string; status: string }[] };
+  assert.equal(summary.reason, 'everything parked');
+  assert.deepEqual(summary.outcomes, { done: 3, failed: 0, open: 0 });
+  assert.deepEqual(summary.open_tasks, []);
+  assert.equal(summary.tasks.length, 3);
+  assert.equal(summary.cost.turns, 3); // one turn per task, no lead turn between them
+  assert.equal(summary.cost.usd, 'unknown');
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'summary.json'), 'utf8')).outcomes, summary.outcomes);
+  assert.ok(scheduler.runFinished);
+  await assert.rejects(operator(cfg, 'goal', { title: 'late', spec: 'x', role: 'coder' }), /already ended/);
+});
+
+test('run_agent restart on a wedged agent keeps its claims and notes and shows them on the board; run_inspect reads the run', async () => {
+  const { cfg, store, tokens, scheduler } = await hub({ agents: [agent('coder', { role: 'coder', routing: 'claim', kit: 'team' })] });
+  const a = store.createTask({ title: 'wedged', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.owner === 'coder' && scheduler.progress()[0]!.state === 'active'); // it has the task and is stuck in it
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const coderText = async (name: string, args: Record<string, unknown> = {}) => ((await coder.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
+  await coderText('note_add', { title: 'found it', body: 'the lock file is stale' });
+  const noteCount = store.noteTitles().length;
+  // Restarted: a new process, the claim and the note still there, on the board.
+  const r = await operator(cfg, 'run_agent', { action: 'restart', agent: 'coder' }) as { name: string; state: string };
+  assert.equal(r.name, 'coder');
+  assert.equal(store.task(a)!.claimed_by, 'coder');
+  assert.equal(store.noteTitles().length, noteCount);
+  const board = await coderText('board', {});
+  assert.match(board, /wedged/);
+  // The run in one read.
+  const inspect = await operator(cfg, 'run_inspect', {}) as { agents: { name: string; state: string }[]; tasks: { id: number; claim: string | null }[]; notes: unknown[]; ended: boolean };
+  assert.deepEqual(inspect.agents.map((x) => x.name), ['coder']);
+  assert.equal(inspect.tasks[0]!.claim, 'coder');
+  assert.equal(inspect.notes.length, noteCount);
+  assert.equal(inspect.ended, false);
+  await coder.close();
+  await assert.rejects(operator(cfg, 'run_agent', { action: 'restart', agent: 'nobody' }), /No agent "nobody"/);
+  assert.equal(await operator(cfg, 'run_steer', { agent: 'coder', text: 'go on' }), 'Sent to coder.');
+});
+
+test('a roster names the agents of a kit, and the chat kit leaves an agent rooms and mail only', async () => {
+  const roster = parseRoster('codex:gpt-5=2,claude');
+  assert.deepEqual(roster, [{ harness: 'codex', model: 'gpt-5', count: 2 }, { harness: 'claude', model: null, count: 1 }]);
+  assert.deepEqual(rosterAgents(roster, 'review').map((a) => [a.name, a.kit, a.routing]), [['codex-1', 'review', 'claim'], ['codex-2', 'review', 'claim'], ['claude-1', 'review', 'claim']]);
+  assert.throws(() => parseRoster('codex:'), /Bad agent/);
+  assert.deepEqual(goalTasks('a\n\n b \n'), [{ title: 'a', spec: 'a' }, { title: 'b', spec: 'b' }]);
+  const { cfg, tokens } = await hub({ agents: [agent('chatter', { kit: 'chat' }), agent('coder')] });
+  const chatter = await client(cfg.port, tokens.of('chatter'));
+  const names = (await chatter.listTools()).tools.map((t) => t.name);
+  assert.ok(names.includes('room_post') && names.includes('send_message') && names.includes('inbox'));
+  assert.ok(!names.includes('finish_task') && !names.includes('task_claim') && !names.includes('board'), names.join(','));
+  const coder = await client(cfg.port, tokens.of('coder'));
+  assert.ok((await coder.listTools()).tools.some((t) => t.name === 'finish_task'));
+  await chatter.close(); await coder.close();
 });
