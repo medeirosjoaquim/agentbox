@@ -308,7 +308,7 @@ async function act(prompt: string) {
     execSync('mkdir -p .github/workflows && echo x > .github/workflows/x.yml && git add . && git -c user.name=a -c user.email=a@a commit -qm ci');
     return void await call('finish_task', { status: 'done', summary: 'ci', commit: execSync('git rev-parse HEAD').toString().trim() });
   }
-  if (prompt.trimEnd().endsWith('You are idle: run task claim.')) { // claims for itself, without a lead, and says what it got
+  if (!prompt.includes('New messages:') && prompt.trimEnd().endsWith('You are idle: run task claim.')) { // the dedicated idle turn; a mail turn answers its mail first // claims for itself, without a lead, and says what it got
     const r = await call('task_claim');
     const text = (r.content as { text: string }[])[0]!.text;
     const id = text.startsWith('{') ? (JSON.parse(text) as { id: number }).id : null;
