@@ -184,7 +184,8 @@ export { assert, parseConfig };
 // --- Helpers that moved with their tests ---
 
 /** Ports for hubs started as their own process; a counter, so two files never share one. */
-export const ports = { next: 17777, take() { return this.next++; } };
+// One block per test process, far from the fixed services of the test machine (18782 is a tunnel): files run in parallel.
+export const ports = { next: 20000 + (process.pid % 200) * 60, take() { return this.next++; } };
 export const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const roomSize = (store: Store) => store.roomSize('coordination');
 export { after };
@@ -449,7 +450,7 @@ export const heartbeat = (extra = {}) => parseConfig({ agents: [agent('triage', 
 
 export const at = (iso: string) => Date.parse(iso);
 
-export const runners = { ...led, agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('reviewer')] };
+export const runners = { ...led, coordination: { routing: 'push' }, agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('reviewer')] };
 
 export const leadClient = async (cfg: { port: number }, tokens: Tokens) => {
   const c = await client(cfg.port, tokens.of('orchestrator-fake'));
