@@ -366,8 +366,13 @@ test('label and lane filters narrow a claim; status shows claims and a stalled o
   const shown = (await status()).tasks.filter((t) => [x, y, z].includes(t.id));
   assert.deepEqual(shown.map((t) => [t.id, t.claim!.by, t.claim!.state, t.label, t.lane]), [
     [x, 'other', 'held', 'docs', 0], [y, 'other', 'held', 'api', 1], [z, 'coder', 'held', 'docs', 1]]);
-  await advance(c0, 1100); // the hub's clock, not real time: a claim with no turn for stallMs is stalled
-  assert.equal((await status()).tasks.find((t) => t.id === z)!.claim!.state, 'stalled'); // claimed, never turned
+  // The hub's clock, not real time: a claim with no turn for stallMs is stalled. The claim is stamped in real time
+  // when it happens, which under load is after the hub started, so move the clock past that stamp, not past the start.
+  const claimAt = (await status()).tasks.find((t) => t.id === z)!.claim!.at;
+  c0.advance(Math.max(0, claimAt + 1000 + 1 - c0.now()));
+  const stalled = async () => (await status()).tasks.find((t) => t.id === z)!.claim!.state;
+  for (let i = 0; i < 10 && (await stalled()) !== 'stalled'; i++) await settle(); // the status tool is async: poll for the state
+  assert.equal(await stalled(), 'stalled'); // claimed, never turned
   await lead.close();
 
   // A claim is released when the task ends, and when the agent is gone for good.
