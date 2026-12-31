@@ -61,7 +61,6 @@ SEE STATE
   replay <run> --to-seq <n>              the board as it was at a sequence number
   runs                                  every goal run: current step, blockers, next action
   run <id>                              one run in full
-  profiles                              the profiles an agent can be given: id, name, mission
 
 BUDGET
   budget                                the budget of the run: turns and time used against the limits, cost, and whether it is paused
