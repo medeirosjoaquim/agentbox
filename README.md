@@ -184,8 +184,8 @@ titles, before the task itself, marked as information from other agents, not ord
 
     "limits": { "turns": 200, "minutes": 120, "cost": 10 }
 
-Leave any of the three out for no such limit. `cost` is a ceiling you set; the hub cannot measure what a turn costs,
-so it reports that value as unknown, never as spent. A turn is taken from the budget only when an agent has one to
+Leave any of the three out for no such limit. `cost` is spent by the model calls the meter records (below): when the
+priced calls of a run reach it, the run is paused with `cost limit` as the reason. A turn is taken from the budget only when an agent has one to
 do, so idle agents cost nothing. When a limit is reached, the run is paused: no agent gets a turn, the human is told
 once, and the pause is saved, so it outlives a hub restart. You decide what happens next:
 
@@ -676,6 +676,25 @@ Substitution works for HTTPS only. Something like a database password would be a
 throwaway test databases.
 
 Agents identify themselves to the hub with tokens that exist only in memory and change on every hub start.
+
+## Metering: cost per task and per agent
+
+Every model call an agent makes is recorded by the hub with its cost. The hub already limits the hosts a VM may reach;
+the call is reported to it as it happens, with the agent's own token naming the agent and its current task:
+
+    POST /meter   { "model": "m-mini", "tokens_in": 1200, "tokens_out": 300, "latency_ms": 840 }
+
+The hub prices it with `prices` (USD per million tokens in and out) and keeps one row per call in `llm_calls`: agent,
+task, model, tokens in and out, latency, estimated cost and the run it was made in. A model that is not in the price
+list is flagged `unpriced` and its cost is unknown, never free: it is counted in the totals as an unknown call, and the
+`status` tool, `npm run cli -- status` and the board say how many there are. The raw request and response are kept,
+one file per call under `index.jsonl`, only when `metering.rawDir` names a directory; off by default:
+
+    "prices": { "m-mini": { "input": 0.15, "output": 0.6 } },
+    "metering": { "rawDir": "/var/lib/agentbox/llm_calls" }
+
+`status` (tool and CLI) shows the spend per task and per agent; the board's `SPEND` line sums the run and names the
+budget the run is paused at, if it is.
 
 ## Live Claude Code check
 

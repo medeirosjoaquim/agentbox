@@ -29,6 +29,7 @@ import { deliverEvents } from '../hub/notify.ts';
 import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
 import { board, boardFrom, boardText, leadLine } from '../hub/board.ts';
+import { costOf, Meter } from '../hub/metering.ts';
 import { parseCoordination } from '../hub/coordination.ts';
 import { exportRun, scrub } from '../hub/export.ts';
 import { operator } from '../hub/operator.ts';
@@ -4807,7 +4808,7 @@ test('a profile is in the first prompt of a new session only: a changed one appl
 
 // --- Run-wide limits: one budget for every agent, with a saved pause ---
 
-test('the config takes run limits; the budget is reported with cost as unknown, and no limits means none', async () => {
+test('the config takes run limits; the budget is reported with the cost the meter measured, and no limits means none', async () => {
   const none = parseConfig({ agents: [agent('coder')] });
   assert.deepEqual(budgetLimits(none), { turns: null, timeMs: null, cost: null });
   const some = parseConfig({ agents: [agent('coder')], limits: { turns: 10, minutes: 1.5, cost: 5 } });
@@ -4822,8 +4823,8 @@ test('the config takes run limits; the budget is reported with cost as unknown, 
   await lead.close();
   run.turns.used = 0; run.time_ms.used = 0; // whatever turns the lead itself has had by now
   assert.deepEqual(run, { turns: { used: 0, limit: 10 }, time_ms: { used: 0, limit: 90_000 },
-    cost: { limit: 5, used: null, note: 'unknown: the hub cannot measure cost' }, paused: null, started_at: run.started_at });
-  assert.equal(scheduler.budget().cost.used, null);
+    cost: { limit: 5, used: 0, unpriced_calls: 0, note: 'spent of 5 USD' }, paused: null, started_at: run.started_at });
+  assert.equal(scheduler.budget().cost.used, 0);
 });
 
 test('workers do not share the last turn: the budget is taken atomically, the limit pauses the run once, and the human overrides', async () => {
@@ -4893,7 +4894,7 @@ test('a time limit counts what turns took, its pause outlives a restart, and the
   // The CLI shows it, raising the limits alone does not start it, and resuming does.
   const shown = cli('budget');
   assert.equal(shown.status, 0, shown.stderr);
-  assert.match(shown.stdout, /'2'\s+│\s*'\d+\.\ds of 1\.5s'\s+│ '-'\s+│\s*'Run limit reached: time limit\. The run is paused\.'/);
+  assert.match(shown.stdout, /'2'\s+│\s*'\d+\.\ds of 1\.5s'\s+│ '\$0\.000000 of no limit'\s+│\s*'Run limit reached: time limit\. The run is paused\.'/);
   const raised = cli('budget', 'limits', '--minutes', '5');
   assert.equal(raised.status, 0, raised.stderr);
   assert.match(raised.stdout, /Limits set\. The run is still paused/);
@@ -6854,6 +6855,97 @@ test('a GitHub source is read with gh, one poll per interval, and a source that 
   console.log = (l: string) => { lines.push(l); };
   try { assert.equal((await pollSources(cfg, store, now + 5000, standIn)).length, 0); } finally { console.log = logged; }
   assert.ok(lines.some((l) => l.includes('monitor 2 (file ') && l.includes('not read')));
+});
+
+// --- Metering (#320): every model call recorded with cost, per agent and per task, against the run's budget ---
+const near = (a: number, b: number) => Math.abs(a - b) < 1e-9;
+
+test('metering: a price list prices a call by its tokens; a model without one is flagged, never counted as free', () => {
+  const prices = { 'm-mini': { input: 1, output: 2 } }; // USD per million tokens
+  assert.deepEqual(costOf(prices, 'm-mini', 1_000_000, 500_000), { usd: 2, priced: true });
+  assert.deepEqual(costOf(prices, 'nomodel', 10, 10), { usd: null, priced: false });
+  const store = new Store(join(mkdtempSync(join(tmpdir(), 'meter-')), 'hub.db'));
+  after(() => store.close());
+  const rawDir = join(mkdtempSync(join(tmpdir(), 'meter-raw-')), 'llm_calls');
+  const meter = new Meter(store, prices, rawDir);
+  const priced = meter.record('coder', null, { model: 'm-mini', tokens_in: 2_000_000, tokens_out: 0, latency_ms: 12, raw: { request: { q: 1 }, response: { a: 2 } } });
+  const unknown = meter.record('reviewer', null, { model: 'nomodel', tokens_in: 10, tokens_out: 10 });
+  assert.ok(near(priced.cost_usd!, 2) && priced.priced === 1);
+  assert.equal(unknown.cost_usd, null); // unknown, not zero
+  assert.equal(unknown.priced, 0);
+  // The raw exchange is kept in the run directory, one file per call, with an index; only when a directory is configured.
+  assert.ok(priced.raw_path!.startsWith(rawDir) && existsSync(priced.raw_path!) && existsSync(join(rawDir, 'index.jsonl')));
+  assert.deepEqual(JSON.parse(readFileSync(priced.raw_path!, 'utf8')).request, { q: 1 });
+  assert.equal(unknown.raw_path, null); // no raw given: nothing to keep
+  assert.equal(new Meter(store, prices).record('coder', null, { model: 'm-mini', tokens_in: 1, tokens_out: 1, raw: { request: 'x' } }).raw_path, null);
+  // What was spent is the priced calls only; the unpriced ones are counted, as unknown.
+  const sums = meter.sums();
+  assert.equal(sums.calls, 3);
+  assert.ok(near(sums.cost_usd, 2.000003) && sums.unpriced === 1);
+  assert.ok(near(store.currentBudget()!.cost_used, 2.000003));
+  rmSync(rawDir, { recursive: true, force: true });
+});
+
+test('metering: after a run with two agents and three tasks, the per-task and per-agent totals equal the sum of the recorded calls', async () => {
+  const prices = { 'm-mini': { input: 1, output: 2 } };
+  const { store, cfg, tokens, scheduler } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')], prices });
+  const a = store.createTask({ title: 'a', spec: 'METER:m-mini:1000000:500000 LEAD-', role: 'coder', createdBy: 'human' }); // 2.00
+  const b = store.createTask({ title: 'b', spec: 'METER:m-mini:1000000:0 LEAD-', role: 'coder', createdBy: 'human' }); // 1.00
+  const c = store.createTask({ title: 'c', spec: 'METER:fake-provider:10:10 LEAD-', role: 'reviewer', createdBy: 'human' }); // no price list: flagged
+  await until(() => [a, b, c].every((id) => store.task(id)!.status === 'done'));
+  const calls = store.calls();
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls.map((x) => [x.agent, x.task_id, x.model, x.priced]).sort((p, q) => Number(p[1]) - Number(q[1])), [['coder', a, 'm-mini', 1], ['coder', b, 'm-mini', 1], ['reviewer', c, 'fake-provider', 0]]);
+  const sums = scheduler.meter.sums();
+  const task = (id: number) => sums.by_task.find((t) => t.key === String(id))!;
+  assert.ok(near(task(a).cost_usd, 2) && task(a).calls === 1);
+  assert.ok(near(task(b).cost_usd, 1) && near(task(c).cost_usd, 0) && task(c).unpriced === 1);
+  const agentSum = (name: string) => sums.by_agent.find((x) => x.key === name)!;
+  // Per task and per agent, each total is the sum of the recorded calls.
+  assert.ok(near(sums.by_task.reduce((t, x) => t + x.cost_usd, 0), sums.cost_usd));
+  assert.ok(near(sums.by_agent.reduce((t, x) => t + x.cost_usd, 0), sums.cost_usd));
+  assert.ok(near(sums.cost_usd, calls.reduce((t, x) => t + (x.priced ? x.cost_usd! : 0), 0)));
+  assert.ok(near(agentSum('coder').cost_usd, 3) && near(agentSum('reviewer').cost_usd, 0) && agentSum('reviewer').unpriced === 1);
+  assert.ok(near(store.currentBudget()!.cost_used, 3));
+  // The fake provider's answer said so too: priced false and no cost, never zero.
+  const answers = readFileSync(join(tmpdir(), `agentbox-meter-${cfg.port}`), 'utf8').trim().split('\n').map((l) => JSON.parse(l.slice(4)));
+  assert.deepEqual(answers.map((x: { priced: boolean }) => x.priced).sort(), [false, true, true]);
+  assert.equal(answers.find((x: { priced: boolean }) => !x.priced).cost_usd, null);
+  unlinkSync(join(tmpdir(), `agentbox-meter-${cfg.port}`));
+  // The lead's status shows the spend per task and per agent, and the budget's cost as measured.
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const status = JSON.parse(((await lead.callTool({ name: 'status', arguments: {} })).content as { text: string }[])[0]!.text);
+  await lead.close();
+  assert.equal(status.spend.calls, 3);
+  assert.ok(near(status.spend.cost_usd, 3) && status.spend.unpriced === 1);
+  assert.ok(near(status.budget.cost.used, 3) && status.budget.cost.unpriced_calls === 1);
+});
+
+test('metering: a run with a tiny cost budget stops before starting a new turn and reports which budget ended it', async () => {
+  const prices = { 'm-mini': { input: 1, output: 0 } };
+  const { store, cfg, scheduler } = await hub({ agents: [agent('coder')], prices, limits: { cost: 1.5 } });
+  const first = store.createTask({ title: 'dear', spec: 'METER:m-mini:2000000:0 LEAD-', role: 'coder', createdBy: 'human' }); // 2.00 of a 1.50 budget
+  const second = store.createTask({ title: 'never started', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(first)!.status === 'done' && store.currentBudget()!.paused_reason !== null);
+  // The running turn finished; the next one is not started.
+  assert.equal(store.task(first)!.status, 'done');
+  assert.equal(store.task(second)!.status, 'ready');
+  assert.equal(store.task(second)!.owner, null);
+  await pause(200);
+  assert.equal(store.task(second)!.status, 'ready');
+  assert.match(store.currentBudget()!.paused_reason!, /Run limit reached: cost limit\. The run is paused\./);
+  assert.equal(store.recentMessages().filter((m) => m.recipient === 'human' && m.body.startsWith('Run limit reached: cost limit')).length, 1);
+  assert.ok(near(store.currentBudget()!.cost_used, 2));
+  // The board and the budget report it.
+  const text = boardText(boardFrom(store, cfg));
+  assert.match(text, /SPEND: 1 model calls, \$2\.0000 of \$1\.5 budget; coder \$2\.0000\. Run limit reached: cost limit\. The run is paused\./);
+  const b = scheduler.budget();
+  assert.ok(near(b.cost.used, 2) && b.cost.limit === 1.5 && /cost limit/.test(b.paused!));
+  // Raising the limit alone leaves it paused; resuming lets the waiting task run.
+  store.setBudgetLimits({ turns: null, timeMs: null, cost: 5 });
+  assert.equal(store.task(second)!.status, 'ready');
+  store.resumeBudget();
+  await until(() => store.task(second)!.status === 'done');
 });
 
 // --- Live runs (#322): one call, one run directory, a kit; a run ends by itself when everything is parked ---

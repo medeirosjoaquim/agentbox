@@ -74,6 +74,14 @@ async function steps() {
 }
 
 async function act(prompt: string) {
+  // METER:<model>:<tokens_in>:<tokens_out> reports one model call to the hub's meter (#320), as a metering proxy would,
+  // and notes the hub's answer (status, cost, priced) in a file the test reads.
+  const meter = /METER:([\w.\/-]+):(\d+):(\d+)/.exec(prompt);
+  if (meter) {
+    const url = new URL('/meter', hub.url.replace('host.microsandbox.internal', '127.0.0.1'));
+    const r = await fetch(url, { method: 'POST', headers: { ...Object.fromEntries(hub.headers.map((h) => [h.name, h.value])), 'content-type': 'application/json' },
+      body: JSON.stringify({ model: meter[1], tokens_in: Number(meter[2]), tokens_out: Number(meter[3]), latency_ms: 5 }) });
+    appendFileSync(join(tmpdir(), `agentbox-meter-${url.port}`), `${r.status} ${await r.text()}\n`);
   const clock = /^Clock (\d+) fired: (.*)$/m.exec(prompt);
   if (clock) return void await call('send_message', { to: 'human', body: `clock ${clock[1]} fired: ${clock[2]}` });
   if (prompt.includes('CLOCKSET')) { // sets a clock with the reason the spec gives after it, and reports what the hub answered

@@ -33,7 +33,7 @@ export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_
 export type WorkerState = { name: string; role: string; state: string };
 export type RunLimits = { turns: number | null; timeMs: number | null; cost: number | null };
 /** One row of `budgets`: the limits as columns, what was spent, and why it is paused, if it is. */
-export type Budget = { id: number; turns_limit: number | null; time_limit_ms: number | null; cost_limit: number | null; turns_used: number; active_ms: number; paused_reason: string | null; started_at: number; ended_at: number | null };
+export type Budget = { id: number; turns_limit: number | null; time_limit_ms: number | null; cost_limit: number | null; turns_used: number; active_ms: number; cost_used: number; paused_reason: string | null; started_at: number; ended_at: number | null };
 /** A message as delivered: the same delivery_id each time it is delivered again to the same recipient. */
 export type Delivery = Message & { delivery_id: string };
 
@@ -108,6 +108,11 @@ export class Store {
     const have = new Set(this.all<{ name: string }>('PRAGMA table_info(messages)').map((c) => c.name));
     for (const [column, type] of ADDED) {
       if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
+    }
+    // A run from before metering (#320) gets what was spent, as nothing measured then.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'budgets'")
+      && !this.all<{ name: string }>('PRAGMA table_info(budgets)').some((c) => c.name === 'cost_used')) {
+      this.db.exec('ALTER TABLE budgets ADD COLUMN cost_used REAL NOT NULL DEFAULT 0');
     }
     // Tasks from before takeover (#317) get their two columns the same way.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'tasks'")) {
@@ -687,7 +692,8 @@ export class Store {
       if (!open) throw new Error('No run is open.');
       if (open.paused_reason) throw new Error(open.paused_reason);
       hit = open.turns_limit !== null && open.turns_used >= open.turns_limit ? 'turn limit'
-        : open.time_limit_ms !== null && open.active_ms >= open.time_limit_ms ? 'time limit' : null;
+        : open.time_limit_ms !== null && open.active_ms >= open.time_limit_ms ? 'time limit'
+        : open.cost_limit !== null && open.cost_used >= open.cost_limit ? 'cost limit' : null;
       if (hit) return open;
       this.run('UPDATE budgets SET turns_used = turns_used + 1 WHERE id = ?', open.id);
       return { ...open, turns_used: open.turns_used + 1 };
@@ -704,6 +710,38 @@ export class Store {
   /** A reservation that found no turn to do, e.g. a task cancelled in between, goes back. */
   unreserveTurn(runId: number) { this.run('UPDATE budgets SET turns_used = max(turns_used - 1, 0) WHERE id = ?', runId); }
   endTurn(runId: number, activeMs: number) { this.run('UPDATE budgets SET active_ms = active_ms + ? WHERE id = ?', activeMs, runId); }
+  // --- metering (#320) ---
+  /** One model call, added to its run's spend in the same transaction. */
+  recordCall(c: Omit<import('./metering.ts').Call, 'id' | 'created_at'>): number {
+    return this.tx(() => {
+      const id = Number(this.run('INSERT INTO llm_calls (budget_id, agent, task_id, model, tokens_in, tokens_out, latency_ms, cost_usd, priced, raw_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        c.budget_id, c.agent, c.task_id, c.model, c.tokens_in, c.tokens_out, c.latency_ms, c.cost_usd, c.priced, c.raw_path).lastInsertRowid);
+      if (c.priced && c.cost_usd !== null) this.run('UPDATE budgets SET cost_used = cost_used + ? WHERE id = ?', c.cost_usd, c.budget_id);
+      return id;
+    });
+  }
+  call(id: number) { return this.get<import('./metering.ts').Call>('SELECT * FROM llm_calls WHERE id = ?', id); }
+  setCallRawPath(id: number, file: string) { this.run('UPDATE llm_calls SET raw_path = ? WHERE id = ?', file, id); }
+  /** The calls of one run (the open one by default), oldest first. */
+  /** One line for the board: the open run's spend and its budget state, from the recorded calls. Null when nothing is recorded. */
+  spendLine() {
+    const rows = this.calls();
+    const run = this.currentBudget();
+    if (!rows.length && !run?.paused_reason) return null;
+    const priced = rows.filter((c) => c.priced && c.cost_usd !== null);
+    const usd = priced.reduce((t, c) => t + c.cost_usd!, 0);
+    const unpriced = rows.length - priced.length;
+    const per = new Map<string, number>();
+    for (const c of priced) per.set(c.agent, (per.get(c.agent) ?? 0) + c.cost_usd!);
+    const byAgent = [...per].map(([a, v]) => `${a} $${v.toFixed(4)}`).join(', ');
+    const limit = run?.cost_limit === null || run?.cost_limit === undefined ? '' : ` of $${run.cost_limit} budget`;
+    return `SPEND: ${rows.length} model calls, $${usd.toFixed(4)}${limit}${unpriced ? `, ${unpriced} unpriced (unknown, not free)` : ''}`
+      + `${byAgent ? `; ${byAgent}` : ''}${run?.paused_reason ? `. ${run.paused_reason}` : ''}`;
+  }
+  calls(budgetId?: number) {
+    const id = budgetId ?? this.currentBudget()?.id;
+    return id === undefined ? [] : this.all<import('./metering.ts').Call>('SELECT * FROM llm_calls WHERE budget_id = ? ORDER BY id', id);
+  }
   resumeBudget() { this.run('UPDATE budgets SET paused_reason = NULL WHERE ended_at IS NULL'); }
   /** The human's override: new limits for the open run. `null' means no limit, as in the config. */
   setBudgetLimits(limits: RunLimits) {
