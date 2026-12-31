@@ -1,0 +1,9 @@
+{
+  "name": "solo",
+  "repetitions": 3,
+  "tasks": "all",
+  "coordination": { "pattern": "solo", "routing": "push", "workers": 3 },
+  "merge": "human",
+  "roles": { "coder": {"harness": "codex", "model": null} },
+  "budget": { "turns": 40, "minutes": 10 }
+}

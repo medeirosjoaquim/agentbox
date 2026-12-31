@@ -30,6 +30,8 @@ export type Metrics = {
 
 const TASK = /task (\d+)/;
 const taskId = (e: LogLine) => e.task_id ?? Number(TASK.exec(e.summary)?.[1] ?? NaN);
+/** A hub notice to the human that asks something of it: a decision, a stalled or blocked run, a pause. */
+const ASKS = /\?|decide|decision|answer|your answer|waiting for your|blocked|paused|stuck|stalled|may be stuck|failed|cancel|resume|raise the limits|cannot|could not|no agent|no turn|unowned|stall/i;
 const isLeadName = (a: string | null) => !!a && /orchestrator|lead|-lead$/.test(a);
 const pct = (xs: number[], p: number) => (xs.length ? xs[Math.min(xs.length - 1, Math.floor(p * xs.length))]! : null);
 const median = (xs: number[]) => (xs.length ? (xs.length % 2 ? xs[(xs.length - 1) / 2]! : (xs[xs.length / 2 - 1]! + xs[xs.length / 2]!) / 2) : null);
@@ -87,16 +89,26 @@ export function computeMetrics(log: LogLine[], opts: { lead?: string | null } = 
   const idleMean = agentRows.length ? agentRows.reduce((n, x) => n + x.idle_fraction, 0) / agentRows.length : 0;
 
   // Messages by what they are, read from the delivery line: who to whom, about which task, as a reply or not.
+  // #433: a hub notice to the human that only tells is a report, not an escalation. An escalation asks something of
+  // the human: a decision, a blocked or paused run, a stall. Telling a task ended is routine, and a routine notice
+  // about a task that is done is not an escalation.
   const kinds = { assignment: 0, report: 0, verdict: 0, nudge: 0, escalation: 0, other: 0 };
   const askAt = new Map<number, number>(); // a question's message id is not in the log; a report to the lead at t
   let verdictWaits = 0;
+  const finished = (id: number | null) => id !== null && tasks.get(id)?.done === true;
   for (const e of L) {
     if (e.kind !== 'delivery') continue;
     const to = /to (\S+)/.exec(e.summary)?.[1] ?? '';
     const reply = /\(reply/.test(e.summary);
     const aboutTask = /about task/.test(e.summary);
-    if (e.agent === null || e.agent === 'hub') { if (to === 'human') kinds.escalation++; else kinds.nudge++; }
-    else if (e.agent === lead) kinds.assignment++;
+    if (e.agent === null || e.agent === 'hub') {
+      if (to !== 'human') { kinds.nudge++; continue; }
+      const routine = !ASKS.test(e.summary) && finished(e.task_id);
+      if (routine) kinds.report++;
+      else kinds.escalation++;
+      continue;
+    }
+    if (e.agent === lead) kinds.assignment++;
     else if (reply) { kinds.verdict++; const since = askAt.get(e.task_id ?? -1); if (since !== undefined && e.at - since > 0) verdictWaits++; }
     else if (to === lead || to === 'human') { kinds.report++; if (e.task_id !== null) askAt.set(e.task_id, e.at); }
     else kinds.other++;

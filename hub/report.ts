@@ -18,7 +18,7 @@ export type RunReport = {
   stalls: { at: number; text: string }[];
   cost: { calls: number; usd: number; unpriced: number; by_agent: { agent: string; calls: number; usd: number | null }[]; by_task: { task: number | null; calls: number; usd: number | null }[] };
   /** The rubric of the evaluation harness (scripts/compare-runs.ts), computed here from the same facts. */
-  metrics: { completion: number; rework: number; coordination_overhead: number | null; message_fanout: number; latency_ms: number | null };
+  metrics: { completion: number; rework: number; coordination_overhead: number | null; message_fanout: number; latency_ms: number | null; human_interventions: number };
 };
 
 const num = (s: string | null) => (s === null ? 0 : Number(s));
@@ -94,6 +94,7 @@ export function buildReport(store: Store, run: string | 'latest' | null, prices:
       coordination_overhead: totalTurns ? taskless / totalTurns : null,
       message_fanout: agents.length ? rows.filter((m) => m.room_id === null).length / agents.length : 0,
       latency_ms: delivered.length ? Math.round(delivered.reduce((a, b) => a + b, 0) / delivered.length) : null,
+      human_interventions: events.filter((e) => e.kind === 'decision' && /^human intervention:/.test(e.summary)).length,
     },
   };
 }
@@ -116,7 +117,8 @@ export function reportMarkdown(r: RunReport): string {
   out.push(`- Completion: ${(r.metrics.completion * 100).toFixed(0)}% of tasks done`);
   out.push(`- Rework: ${r.metrics.rework.toFixed(2)} retries per task`);
   out.push(`- Coordination overhead: ${r.metrics.coordination_overhead === null ? 'n/a' : `${(r.metrics.coordination_overhead * 100).toFixed(0)}% of turns without a task`}`);
-  out.push(`- Message fan-out: ${r.metrics.message_fanout.toFixed(1)} direct messages per agent; mean delivery latency ${r.metrics.latency_ms === null ? 'n/a' : `${r.metrics.latency_ms} ms`}`, '');
+  out.push(`- Message fan-out: ${r.metrics.message_fanout.toFixed(1)} direct messages per agent; mean delivery latency ${r.metrics.latency_ms === null ? 'n/a' : `${r.metrics.latency_ms} ms`}`);
+  out.push(`- Human interventions: ${r.metrics.human_interventions} wait(s) on the human that ran past an hour`, '');
   out.push('## Agents', '', '| agent | role | turns | taskless | active | done | failed | sent | stalls | retries | cost |', '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|');
   for (const a of r.agents) out.push(`| ${a.name} | ${a.role ?? '-'} | ${a.turns} | ${a.taskless_turns} | ${age(a.active_ms, 0)} | ${a.tasks_done} | ${a.tasks_failed} | ${a.messages_sent} | ${a.stalls} | ${a.retries} | ${usd(a.cost_usd)} |`);
   out.push('', '## Task timeline', '', 'Each bar runs from the first turn to the end; `#` marks a retry.', '');

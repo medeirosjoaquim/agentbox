@@ -2,7 +2,7 @@
 // and in the expected direction on two coordination styles.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -119,4 +119,27 @@ test('scoreRunFile reads a run\'s event log file, prints the table and writes me
     assert.equal(JSON.parse(readFileSync(join(dir, 'run-1.metrics.json'), 'utf8')).completed_tasks, 1);
   } finally { rmSync(dir, { recursive: true, force: true }); }
   void fileURLToPath; void computeMetrics;
+});
+
+test('report.ts turns a results directory into the tables: sorted configurations, sample spread, an empty directory skipped', async () => {
+  const { reportTables } = await import('../eval/report.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'report-'));
+  try {
+    const metrics = (repetition: number, ok: boolean) => ({ config: 'zeta', repetition, success: ok ? 1 : 0, tasks: [{ task: 'sum-file', ok, status: ok ? 'done' : 'failed', ms: 1000 }],
+      wall_ms: 5000 + repetition * 1000, turns: { 'coder-1': 1 }, turns_mean: 1, tokens_in: 0, tokens_out: 0, cost_usd: null, messages: 0, room_posts: 0, reassignments: 0, interventions: 0, communication: 98 });
+    mkdirSync(join(dir, 'zeta'));
+    for (const r of [1, 2]) {
+      writeFileSync(join(dir, 'zeta', `run-${r}.metrics.json`), JSON.stringify(metrics(r, r === 1)));
+      writeFileSync(join(dir, 'zeta', `run-${r}.communication.json`), JSON.stringify({ lead: null, time_to_first_claim: { median_ms: 1000, p90_ms: 1000, n: 1 }, idle_fraction: { mean: 0.1, max: 0.1 }, lead_turns_per_completed_task: 0,
+        messages_per_task: { assignment: 0, report: 0, verdict: 0, nudge: 0, escalation: 0, other: 0, total: 0 }, stalls: { unowned_while_idle: 0, waiting_on_verdict: 0, lead_silent_with_work_unowned: 0 }, wasted: { double_claims: 0, redone: 0 }, rework_rate: 0, agents: [{ name: 'coder-1', turns: 1, idle_fraction: 0.1 }] }));
+      writeFileSync(join(dir, 'zeta', `run-${r}.events.json`), JSON.stringify({ timeline: [], log: [{ seq: 1, run: 'r', at: 0, kind: 'delivery', agent: 'hub', task_id: null, summary: 'to human about task 1' }] }));
+    }
+    mkdirSync(join(dir, 'alpha-empty')); // a configuration whose run never wrote files
+    const md = reportTables(dir);
+    assert.match(md, /\| zeta \| 2 \| 50% \| 6\.5 ± 0\.7 \| 1\.0 \| - \| 0\.0 \| 0\.0 \| 98\.0 \|/); // sample spread: 1 s either side of the mean over n-1
+    assert.ok(!md.includes('| alpha-empty |'));
+    assert.match(md, /\| zeta \| coder-1 \| 1 \| 10% \|/);
+    assert.match(md, /hub -- "1" --> human/);
+    assert.match(md, /\| zeta \| 1\/2 \|/); // one of two repetitions passed
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

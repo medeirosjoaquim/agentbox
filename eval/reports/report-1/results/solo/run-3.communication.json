@@ -1,0 +1,144 @@
+{
+  "tasks": [
+    {
+      "id": 1,
+      "created_at": 1798738192504,
+      "claimed_at": 1798738192881,
+      "claimed_by": [
+        "coder-1"
+      ],
+      "done_at": 1798738193402,
+      "done": true,
+      "redone": 0
+    },
+    {
+      "id": 2,
+      "created_at": 1798738192506,
+      "claimed_at": 1798738193448,
+      "claimed_by": [
+        "coder-1"
+      ],
+      "done_at": 1798738193555,
+      "done": true,
+      "redone": 0
+    },
+    {
+      "id": 3,
+      "created_at": 1798738192508,
+      "claimed_at": 1798738193612,
+      "claimed_by": [
+        "coder-1"
+      ],
+      "done_at": 1798738193715,
+      "done": true,
+      "redone": 0
+    },
+    {
+      "id": 4,
+      "created_at": 1798738192509,
+      "claimed_at": 1798738193774,
+      "claimed_by": [
+        "coder-1"
+      ],
+      "done_at": 1798738193878,
+      "done": true,
+      "redone": 0
+    },
+    {
+      "id": 5,
+      "created_at": 1798738192510,
+      "claimed_at": 1798738193935,
+      "claimed_by": [
+        "coder-1"
+      ],
+      "done_at": 1798738194051,
+      "done": true,
+      "redone": 0
+    },
+    {
+      "id": 6,
+      "created_at": 1798738192512,
+      "claimed_at": 1798738194093,
+      "claimed_by": [
+        "coder-1"
+      ],
+      "done_at": 1798738194196,
+      "done": true,
+      "redone": 0
+    },
+    {
+      "id": 7,
+      "created_at": 1798738192515,
+      "claimed_at": 1798738194207,
+      "claimed_by": [
+        "coder-1"
+      ],
+      "done_at": 1798738194302,
+      "done": true,
+      "redone": 0
+    },
+    {
+      "id": 8,
+      "created_at": 1798738192516,
+      "claimed_at": 1798738194314,
+      "claimed_by": [
+        "coder-1"
+      ],
+      "done_at": 1798738194412,
+      "done": true,
+      "redone": 0
+    }
+  ],
+  "agents": [
+    {
+      "name": "coder-1",
+      "first_at": 1798738192886,
+      "last_at": 1798738194415,
+      "busy_ms": 1251,
+      "pending_ms": 0,
+      "idle_fraction": 0.18181818181818177,
+      "turns": 8
+    }
+  ],
+  "lead": null,
+  "time_to_first_claim": {
+    "median_ms": 1345,
+    "p90_ms": 1798,
+    "n": 8
+  },
+  "idle_fraction": {
+    "mean": 0.18181818181818177,
+    "max": 0.18181818181818177
+  },
+  "lead_turns_per_completed_task": 0,
+  "messages_per_task": {
+    "assignment": 0,
+    "report": 0,
+    "verdict": 0,
+    "nudge": 0,
+    "escalation": 0,
+    "other": 0,
+    "total": 0
+  },
+  "stalls": {
+    "unowned_while_idle": 0,
+    "waiting_on_verdict": 0,
+    "lead_silent_with_work_unowned": 0
+  },
+  "wasted": {
+    "double_claims": 0,
+    "redone": 0
+  },
+  "rework_rate": 0,
+  "completed_tasks": 8,
+  "communication": 98,
+  "parts": {
+    "time_to_first_claim": 0.022416666666666668,
+    "idle_fraction": 0.18181818181818177,
+    "lead_turns_per_task": 0,
+    "messages_per_task": 0,
+    "stalls": 0,
+    "wasted": 0,
+    "rework": 0
+  }
+}

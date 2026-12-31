@@ -4,6 +4,8 @@
 // in `verify.timeoutMs` is ended by the hub, by the PID it recorded, never by a process name.
 import { spawn, execFile } from 'node:child_process';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { unlinkSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { execPrefix } from './agents.ts';
 import type { AgentConfig, HubConfig } from './config.ts';
@@ -81,7 +83,8 @@ export class Verify {
   private async execute(a: AgentConfig, command: string): Promise<VerifyResult> {
     const started = Date.now();
     // The shell writes its own PID, then becomes the command: that is the PID the hub ends, with its children.
-    const pidfile = join(a.cwd, '.agentbox-verify.pid');
+    // Write the pid file to a temp dir so it never lands in the agent's checkout.
+    const pidfile = join(tmpdir(), `.agentbox-verify-${process.pid}-${Date.now()}.pid`);
     const script = 'cd "$1"\necho $$ > "$2"\nexec sh -c "$3"';
     const [cmd, ...prefix] = [...execPrefix(a), 'sh', '-ec', script, 'sh', a.cwd, pidfile, command];
     const child = spawn(cmd!, prefix, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -118,6 +121,7 @@ export class Verify {
     }
     // The msb exec that waited for it: gone too, so the tool call returns.
     child.kill('SIGKILL');
+    try { unlinkSync(pidfile); } catch { /* ignore */ }
   }
 }
 

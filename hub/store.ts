@@ -5,6 +5,16 @@ import { parseCoordination, type Coordination } from './coordination.ts';
 import { oneLine } from './format.ts';
 import type { Monitor, SourceEvent } from './sources.ts';
 
+/**
+ * Whole seconds since the epoch, the unit the schema stores timestamps in (`DEFAULT (unixepoch())`). The team
+ * tables mixed this with `Date.now()` milliseconds, which put `formed_at` and `dissolved_at` three orders of
+ * magnitude apart in one row (#424).
+ */
+const now = (): number => Math.floor(Date.now() / 1000);
+
+/** A team name: lowercase, starting with a letter, dashes allowed (#403). */
+const TEAM_NAME = /^[a-z][a-z0-9-]{0,30}$/;
+
 export type Rule = { id: number; event: string; action: 'task' | 'wake' | 'unblock'; role: string | null; title: string | null; spec: string | null; agent: string | null };
 
 export type Task = {
@@ -16,6 +26,7 @@ export type Task = {
   coordination: Coordination | null;
   needs: string | null; nudged_at: number | null;
 };
+export type Decision = { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null; accepted_by: string | null; rejected_by: string | null; applied_at: number | null; outcome: string | null; created_at: number };
 export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
 export type TaskMetrics = {
   task_id: number; harness: string | null; agents: string | null; turns: number; active_ms: number | null;
@@ -758,6 +769,12 @@ export class Store {
   setPrUrl(id: number, url: string) { this.run('UPDATE pr_attempts SET url = ? WHERE task_id = ?', url, id); }
   prAttempt(id: number) { return this.get<{ branch: string }>('SELECT branch FROM pr_attempts WHERE task_id = ?', id)?.branch ?? null; }
   /** The PR attempt of a task: the branch pushed and, once opened, the pull request's url. */
+  /** The newest task outcomes, with when they finished: the last results of a run. */
+  lastOutcomes(limit = 3) { return this.all<{ task_id: number; finished_at: number; outcome: string | null }>('SELECT task_id, finished_at, outcome FROM task_outcomes ORDER BY finished_at DESC LIMIT ?', limit); }
+  /** Whether an event of `kind` about task `taskId` (with `part` in its summary) was logged at or after `since`, in any run. */
+  eventSince(kind: string, taskId: number, since: number, part = '') {
+    return !!this.get("SELECT 1 FROM event_log WHERE kind = ? AND task_id = ? AND at >= ? AND summary LIKE ? LIMIT 1", kind, taskId, since, `%${part}%`);
+  }
   prOf(id: number) { return this.get<{ branch: string; url: string | null }>('SELECT branch, url FROM pr_attempts WHERE task_id = ?', id) ?? null; }
   /** Turns already spent stay counted; only the outcome is cleared. */
   retry(id: number) {
@@ -1398,5 +1415,198 @@ export class Store {
       'INSERT INTO bot_cursors (bot_name, task_id, last_message_id, updated_at) VALUES (?, ?, ?, unixepoch()) ' +
       'ON CONFLICT(bot_name, task_id) DO UPDATE SET last_message_id = ?, updated_at = unixepoch()',
       botName, taskId, messageId, messageId);
+  }
+
+  // Cooperative governance (#407)
+
+  setTeamCharter(team: string, charter: string): void {
+    this.run(
+      'INSERT INTO team_charter (team, charter, updated_at) VALUES (?, ?, unixepoch()) ' +
+      'ON CONFLICT(team) DO UPDATE SET charter = ?, updated_at = unixepoch()',
+      team, charter, charter);
+  }
+
+  getTeamCharter(team: string): string | null {
+    const row = this.get<{ charter: string }>('SELECT charter FROM team_charter WHERE team = ?', team);
+    return row?.charter ?? null;
+  }
+
+  addTeamMember(team: string, member: string, role: 'lead' | 'member' = 'member'): void {
+    this.run(
+      'INSERT INTO team_roster_407 (team, member, role, joined_at) VALUES (?, ?, ?, unixepoch()) ' +
+      'ON CONFLICT(team, member) DO UPDATE SET role = ?',
+      team, member, role, role);
+  }
+
+  removeTeamMember(team: string, member: string): void {
+    this.run('DELETE FROM team_roster_407 WHERE team = ? AND member = ?', team, member);
+  }
+
+  getTeamMembers(team: string): { member: string; role: string }[] {
+    return this.all<{ member: string; role: string }>('SELECT member, role FROM team_roster_407 WHERE team = ?', team);
+  }
+  /** The teams an agent is a member of, oldest membership first (#407). */
+  teamsOf(member: string): string[] {
+    return this.all<{ team: string }>('SELECT team FROM team_roster_407 WHERE member = ? ORDER BY joined_at', member).map((r) => r.team);
+  }
+
+  /** The newest veto that applies to a team: one naming that team, or one naming no team (every team). */
+  latestVeto(team?: string): { id: number; by: string; team: string | null; reason: string | null } | null {
+    if (team) {
+      return this.get<{ id: number; by: string; team: string | null; reason: string | null }>(
+        'SELECT * FROM vetoes WHERE team = ? OR team IS NULL ORDER BY id DESC LIMIT 1', team) ?? null;
+    }
+    return this.get<{ id: number; by: string; team: string | null; reason: string | null }>(
+      'SELECT * FROM vetoes ORDER BY id DESC LIMIT 1') ?? null;
+  }
+
+  proposeDecision(team: string, proposal: string, createdBy: string, deadline?: number): number {
+    const result = this.run(
+      'INSERT INTO decisions (team, proposal, deadline, created_by, status) VALUES (?, ?, ?, ?, \'proposed\')',
+      team, proposal, deadline ?? null, createdBy);
+    return Number(result.lastInsertRowid);
+  }
+
+  /**
+   * One vote by one member. The tally is kept in the columns, as a list of who voted each way, and the status stays
+   * 'proposed': a vote does not decide the decision, the tally is read against the quorum when it is needed. A member
+   * may vote once per proposal, and only while it is proposed.
+   */
+  voteDecision(id: number, voter: string, accept: boolean): void {
+    const d = this.getDecision(id);
+    if (!d) throw new Error(`No decision ${id}`);
+    if (d.status !== 'proposed') throw new Error(`Decision ${id} is ${d.status}, not open for votes`);
+    const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]) : [];
+    const no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]) : [];
+    if (yes.includes(voter) || no.includes(voter)) throw new Error(`${voter} already voted on decision ${id}`);
+    const field = accept ? 'accepted_by' : 'rejected_by';
+    const tally = [...(accept ? yes : no), voter];
+    this.run(`UPDATE decisions SET ${field} = ? WHERE id = ?`, JSON.stringify(tally), id);
+  }
+
+  getDecision(id: number): Decision | null {
+    return this.get<Decision>('SELECT * FROM decisions WHERE id = ?', id) ?? null;
+  }
+  /** Every decision, oldest first; one team's decisions with `team`. */
+  decisionsFor(team?: string): { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null; accepted_by: string | null; rejected_by: string | null }[] {
+    return team
+      ? this.all('SELECT * FROM decisions WHERE team = ? ORDER BY id', team)
+      : this.all('SELECT * FROM decisions ORDER BY id');
+  }
+  /** The open proposal of a team, or null. */
+  openDecision(team: string) {
+    return this.get<{ id: number; team: string; proposal: string; created_by: string; status: string }>("SELECT * FROM decisions WHERE team = ? AND status = 'proposed' ORDER BY id", team) ?? null;
+  }
+
+  setTeamBudget(team: string, turnsLimit?: number, costLimit?: number): void {
+    this.run(
+      'INSERT INTO team_budgets (team, turns_limit, cost_limit) VALUES (?, ?, ?) ' +
+      'ON CONFLICT(team) DO UPDATE SET turns_limit = ?, cost_limit = ?',
+      team, turnsLimit ?? null, costLimit ?? null, turnsLimit ?? null, costLimit ?? null);
+  }
+
+  getTeamBudget(team: string): { turns_limit: number | null; cost_limit: number | null } | null {
+    return this.get<{ turns_limit: number | null; cost_limit: number | null }>('SELECT turns_limit, cost_limit FROM team_budgets WHERE team = ?', team) ?? null;
+  }
+
+  setMemberBudget(member: string, turnsLimit?: number, costLimit?: number): void {
+    this.run(
+      'INSERT INTO member_budgets (member, turns_limit, cost_limit) VALUES (?, ?, ?) ' +
+      'ON CONFLICT(member) DO UPDATE SET turns_limit = ?, cost_limit = ?',
+      member, turnsLimit ?? null, costLimit ?? null, turnsLimit ?? null, costLimit ?? null);
+  }
+
+  getMemberBudget(member: string): { turns_limit: number | null; cost_limit: number | null } | null {
+    return this.get<{ turns_limit: number | null; cost_limit: number | null }>('SELECT turns_limit, cost_limit FROM member_budgets WHERE member = ?', member) ?? null;
+  }
+
+  /** An owner veto: stops a team (all tasks of its members, no new claims), or cancels tasks. Said to the log too. */
+  addVeto(by: string, team?: string, reason?: string): number {
+    const id = Number(this.run('INSERT INTO vetoes (by, team, reason) VALUES (?, ?, ?)', by, team ?? null, reason ?? null).lastInsertRowid);
+    this.event('decision', by, `veto: ${team ? `team ${team}` : 'all teams'}${reason ? `, reason: ${reason}` : ''}`);
+    return id;
+  }
+
+  getVetoes(team?: string): { id: number; by: string; team: string | null; reason: string | null }[] {
+    if (team) {
+      return this.all('SELECT * FROM vetoes WHERE team = ? OR team IS NULL ORDER BY id', team);
+    }
+    return this.all('SELECT * FROM vetoes ORDER BY id');
+  }
+
+  // --- teams ---
+  createTeam(name: string, aim: string, charter: string | null, lead: string | null, createdBy: string | null = null): number {
+    if (!TEAM_NAME.test(name)) throw new Error(`bad team name ${name}: expected [a-z][a-z0-9-]{0,30}`);
+    const id = Number(this.run('INSERT INTO teams (name, aim, charter, lead, created_by) VALUES (?, ?, ?, ?, ?)', name, aim, charter, lead, createdBy).lastInsertRowid);
+    this.event('team.created', createdBy, `team ${name}: ${aim}`, null);
+    if (lead) this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, lead, 'lead', now());
+    if (createdBy) this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, createdBy, createdBy === lead ? 'lead' : 'member', now());
+    return id;
+  }
+  team(id: number) { return this.get<{ id: number; name: string; aim: string; charter: string | null; lead: string | null; state: string; created_by: string | null; formed_at: number; created_at: number; dissolved_at: number | null }>('SELECT * FROM teams WHERE id = ?', id); }
+  teamByName(name: string) { return this.get<{ id: number; name: string; aim: string; charter: string | null; lead: string | null; state: string; created_by: string | null; formed_at: number; created_at: number; dissolved_at: number | null }>('SELECT * FROM teams WHERE name = ?', name); }
+  /** Every team, dissolved ones last. */
+  teams(): Array<{ id: number; name: string; aim: string; lead: string | null; state: string }> {
+    return this.all<{ id: number; name: string; aim: string; lead: string | null; state: string }>('SELECT id, name, aim, lead, state FROM teams ORDER BY (state = \'dissolved\'), id');
+  }
+  joinTeam(teamId: number, agent: string, role: string): void {
+    const t = this.team(teamId);
+    if (!t) throw new Error(`no team ${teamId}`);
+    if (t.state === 'dissolved') throw new Error(`team ${t.name} is dissolved`);
+    this.run('INSERT OR IGNORE INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', teamId, agent, role, now());
+    this.event('member.joined', agent, `${agent} joined ${t.name} as ${role}`, null);
+  }
+  /** Remove a member; when the last one leaves, the team dissolves. */
+  leaveTeam(teamId: number, agent: string): void {
+    const t = this.team(teamId);
+    if (!t) return;
+    this.run('DELETE FROM team_members WHERE team_id = ? AND agent = ?', teamId, agent);
+    this.event('member.left', agent, `${agent} left ${t.name}`, null);
+    if (this.teamMembers(teamId).length === 0) this.setTeamState(teamId, 'dissolved');
+  }
+  /** Move a team through forming | active | done | dissolved; dissolving stamps dissolved_at. */
+  setTeamState(teamId: number, state: 'forming' | 'active' | 'done' | 'dissolved'): void {
+    const t = this.team(teamId);
+    if (!t) return;
+    this.run('UPDATE teams SET state = ?, dissolved_at = ? WHERE id = ?', state, state === 'dissolved' ? now() : t.dissolved_at, teamId);
+    this.event('team.state', null, `team ${t.name} is now ${state}`, null);
+  }
+  /** Appoint a lead, adding them to the team as a member with role lead. */
+  setTeamLead(teamId: number, lead: string | null): void {
+    const t = this.team(teamId);
+    if (!t) return;
+    this.run('UPDATE teams SET lead = ? WHERE id = ?', lead, teamId);
+    if (lead) this.run('INSERT OR IGNORE INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', teamId, lead, 'lead', now());
+    this.event('team.lead', null, `team ${t.name} lead is ${lead ?? 'none'}`, null);
+  }
+  teamMembers(teamId: number): Array<{ agent: string; role: string; joined_at: number }> {
+    return this.all<{ agent: string; role: string; joined_at: number }>('SELECT agent, role, joined_at FROM team_members WHERE team_id = ? ORDER BY joined_at', teamId);
+  }
+  createTeamCall(teamId: number, caller: string, aim: string, rolesNeeded: string[]): number {
+    return Number(this.run('INSERT INTO team_calls (team_id, caller, aim, roles_needed) VALUES (?, ?, ?, ?)',
+      teamId, caller, aim, JSON.stringify(rolesNeeded)).lastInsertRowid);
+  }
+  teamCall(id: number) {
+    return this.get<{ id: number; team_id: number; caller: string; aim: string; roles_needed: string; status: string; created_at: number; closed_at: number | null }>('SELECT * FROM team_calls WHERE id = ?', id);
+  }
+  closeTeamCall(id: number, status: 'filled' | 'withdrawn' | 'expired'): void {
+    this.run('UPDATE team_calls SET status = ?, closed_at = ? WHERE id = ?', status, now(), id);
+  }
+  /** Open calls older than the given age, in whole seconds, that no member has answered. */
+  staleTeamCalls(olderThanSec: number): Array<{ id: number; team_id: number; caller: string; aim: string }> {
+    return this.all<{ id: number; team_id: number; caller: string; aim: string }>(
+      `SELECT c.id, c.team_id, c.caller, c.aim FROM team_calls c
+       WHERE c.status = 'open' AND c.created_at <= ?
+         AND NOT EXISTS (SELECT 1 FROM team_members m WHERE m.team_id = c.team_id)`,
+      now() - olderThanSec);
+  }
+  openTeamCalls(): Array<{ id: number; team_id: number; caller: string; aim: string; roles_needed: string; created_at: number }> {
+    return this.all<{ id: number; team_id: number; caller: string; aim: string; roles_needed: string; created_at: number }>('SELECT * FROM team_calls WHERE status = ? ORDER BY created_at', 'open');
+  }
+  dissolveTeam(id: number): void {
+    const t = this.team(id);
+    if (!t) return;
+    this.run('UPDATE teams SET state = ?, dissolved_at = ? WHERE id = ?', 'dissolved', now(), id);
+    this.event('team.state', null, `team ${t.name} is now dissolved`, null);
   }
 }

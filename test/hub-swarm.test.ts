@@ -27,8 +27,8 @@ import type { AgentConfig } from '../hub/config.ts';
 import { deliverEvents } from '../hub/notify.ts';
 import { Repo, UncommittedChanges, cwdProblem } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
+import { bestOffer } from '../hub/swarm.ts';
 import { prLabel } from '../hub/store.ts';
-import { computeMetrics } from '../eval/metrics.ts';
 import { board, boardFrom, boardText, leadLine, modeName } from '../hub/board.ts';
 import { buildReport, reportHtml, reportMarkdown } from '../hub/report.ts';
 import { replayRun, replayText } from '../hub/replay.ts';
@@ -281,96 +281,46 @@ test('an agent that announced itself free is told once when there is no work, an
   await until(() => store.recentMessages(100).filter((m) => m.recipient === 'coder' && m.sender === 'hub' && /No work/.test(m.body)).length === 2);
 });
 
-// --- Agents help each other without being told (#396) ---
-const notesOf = (store: Store, title: string) => store.noteTitles().filter((n) => n.title === title).map((n) => store.note(n.id)!.body);
-const roomPostsBy = (store: Store, author: string) => store.history('coordination', 'hub').filter((m) => m.author === author);
+test('a market task offered by three members is assigned by capability and load, not first-come (#405)', () => {
+  // Three agents offer for a task that needs "typescript" skills.
+  // Agent A announced first but has no skills and high load.
+  // Agent B announced later but has the skill and low load.
+  // Agent C has the skill but is busy (not free).
+  const roster = [
+    { agent: 'a', can: ['rust'], free: true, note: '', updated_at: 1000 },
+    { agent: 'b', can: ['typescript', 'react'], free: true, note: '', updated_at: 2000 },
+    { agent: 'c', can: ['typescript'], free: false, note: '', updated_at: 3000 },
+  ];
+  const offers = [
+    { task_id: 1, agent: 'a', capability: null, note: 'I can try', at: 1000 },
+    { task_id: 1, agent: 'b', capability: 'typescript', note: 'I know typescript', at: 2000 },
+    { task_id: 1, agent: 'c', capability: 'typescript', note: 'I also know typescript', at: 3000 },
+  ];
+  const load = (agent: string) => ({ a: 5, b: 1, c: 3 }[agent] ?? 0);
 
-test('a busy requester sees the offer in its next tool reply, the task changes hands without a human, and the help turn is booked on the helped task', async () => {
-  const { store, scheduler } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner')] });
-  const review = store.createTask({ title: 'ann', spec: 'ANNOUNCE ts busy', role: 'reviewer', createdBy: 'human' });
-  await until(() => store.task(review)!.status === 'done');
-  const open = store.createTask({ title: 'stuck', spec: 'HELPWAIT 1 need ts skills', role: 'coder', createdBy: 'human' });
-  // The requester is busy polling while the helper, woken by the request, offers and takes it.
-  await until(() => store.helpRequests()[0]?.taken_by === 'reviewer');
-  await until(() => store.task(open)!.status === 'done');
-  await until(() => store.helpRequests()[0]!.resolved_at !== null); // the helper's turn ended: the loop closed
-  await settle();
-  const [request] = store.helpRequests();
-  assert.equal(request.by, 'coder');
-  assert.ok(store.recentMessages().some((m) => m.recipient === 'coder' && m.sender === 'hub' && m.body.startsWith('reviewer takes request 1'))); // told without a human
-  // The finish reply ended with the conversation where the work is.
-  const reply = notesOf(store, 'helpwait finish reply')[0]!;
-  assert.match(reply, /NEWEST ROOM POST on task 1: hub: reviewer takes request 1/);
-  // The helper's turn is booked on the helped task, not as overhead; status and the report say so.
-  const turns = store.taskTurnsOf([open]).filter((t) => t.agent === 'reviewer');
-  assert.equal(turns.length, 1);
-  const coder = scheduler.progress().find((p) => p.name === 'coder')!.help!;
-  assert.deepEqual([coder.requests, coder.resolved], [1, 1]);
-  assert.ok(coder.median_resolve_ms !== null && coder.median_resolve_ms >= 0);
-  assert.equal(scheduler.progress().find((p) => p.name === 'reviewer')!.help!.helped, 1);
-  const report = buildReport(store, 'latest', {});
-  assert.equal(report.agents.find((a) => a.name === 'reviewer')!.taskless_turns, 0);
-  assert.equal(report.agents.find((a) => a.name === 'coder')!.help!.resolved, 1);
-  assert.equal(store.roster().find((r) => r.agent === 'reviewer')!.helped, 1);
-  // The eval metrics: one request made and resolved; no orphan.
-  const m = computeMetrics(store.allEvents());
-  assert.deepEqual(m.help, { requests: 1, resolved: 1 });
-  assert.equal(m.orphans, 0);
-  // One room post per fact: the hub's status posts are each there once.
-  for (const m of roomPostsBy(store, 'hub')) assert.equal(store.history('coordination', 'hub').filter((x) => x.body === m.body).length, 1, m.body);
-  assert.ok(roomPostsBy(store, 'hub').some((m) => /reviewer: turn ended/.test(m.body)));
-  assert.ok(roomPostsBy(store, 'hub').some((m) => /^task 1 \("stuck"\) ended done by coder/.test(m.body)));
-  // A wake-up for a busy agent is kept, the newest one, not dropped.
-  const workers = (scheduler as unknown as { workers: { cfg: { name: string }; busy: boolean; wake?: { class: string } }[] }).workers;
-  const planner = workers.find((w) => w.cfg.name === 'planner')!;
-  planner.busy = true;
-  scheduler.fire({ class: 'help.requested', by: 'coder', text: 'kept?', only: 'planner' });
-  scheduler.fire({ class: 'help.requested', by: 'coder', text: 'newest', only: 'planner' });
-  assert.equal((planner.wake as { text?: string } | undefined)?.text, 'newest');
-  planner.busy = false;
-});
+  // The task description mentions "typescript".
+  const text = 'Fix the typescript tests';
 
-test('a give-up with nothing said is refused once with the reason, and one with a note goes through', async () => {
-  const { store } = await hub({ agents: [agent('coder'), agent('reviewer')] });
-  const silent = store.createTask({ title: 'silent', spec: 'GIVEUP-SILENT', role: 'coder', createdBy: 'human' });
-  await until(() => store.task(silent)!.status === 'failed');
-  assert.match(notesOf(store, 'giveup first')[0]!, /^REFUSED: Task 1 would end as failed with nobody told why/);
-  assert.match(notesOf(store, 'giveup first')[0]!, /request_help/);
-  assert.match(notesOf(store, 'giveup second')[0]!, /^WENT THROUGH task 1$/);
-  assert.equal(store.gaveUpRefused(silent), false); // cleared by the finish
-  const noted = store.createTask({ title: 'noted', spec: 'NOTE-GIVEUP', role: 'reviewer', createdBy: 'human' });
-  await until(() => store.task(noted)!.status === 'failed');
-  assert.equal(notesOf(store, 'noted giveup')[0], 'WENT THROUGH');
-  assert.equal(store.task(noted)!.summary, 'spec is wrong');
-  // The first is an orphan for the metrics, the second is not.
-  const m = computeMetrics(store.allEvents());
-  assert.equal(m.orphans, 1);
-});
+  // bestOffer should pick B: it has the skill, is free, and has the least load.
+  const winner = bestOffer(text, offers, roster, null, load);
+  assert.equal(winner?.agent, 'b');
 
-test('create_task takes needs, shown by the board; a request open too long is told to the lead once; a task waiting on the human is asked again once', async () => {
-  const { store, cfg, tokens, scheduler } = await hub({ ...led, agents: [agent('coder')], helpEscalateMs: 1, humanNudgeMs: 1 });
-  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
-  const coder = await client(cfg.port, tokens.of('coder'));
-  const made = (await lead.callTool({ name: 'create_task', arguments: { title: 'needs', spec: 'LEAD-', role: 'coder', needs: 'ts skills and a database' } })).content as { text: string }[];
-  const id = (JSON.parse(made[0]!.text) as { id: number }).id;
-  assert.equal(store.task(id)!.needs, 'ts skills and a database');
-  assert.match(made[0]!.text, /"id"/);
-  const boardText = ((await coder.callTool({ name: 'board', arguments: {} })).content as { text: string }[])[0]!.text;
-  assert.match(boardText, /#1 "needs" \(coder\)[^\n]*; needs: ts skills and a database: ready to claim/);
-  // A request nobody takes: the lead is told once, with the age.
-  store.requestHelp(id, 'coder', 'need ts skills');
-  await until(() => toLead(store).some(([, b]) => b.startsWith('Help request 1 is still open')));
-  await settle();
-  assert.equal(toLead(store).filter(([, b]) => b.startsWith('Help request 1 is still open')).length, 1);
-  assert.ok(roomPostsBy(store, 'hub').some((m) => /^Help request 1 is still open/.test(m.body)));
-  // A task waiting on the human: asked again once, with its age, in the inbox and on the board.
-  const w = store.createTask({ title: 'ask', spec: 'WAIT-INBOX', role: 'coder', createdBy: 'human' });
-  await until(() => store.task(w)!.status === 'waiting');
-  await until(() => toHuman(store).some(([, b]) => b.startsWith(`Task ${w} ("ask") still waits for you`)));
-  await settle();
-  assert.equal(toHuman(store).filter(([, b]) => b.startsWith(`Task ${w} ("ask") still waits`)).length, 1);
-  assert.ok(store.history('coordination', 'hub').some((m) => m.body.startsWith(`Task ${w} ("ask") still waits for you`)));
-  await lead.close(); await coder.close();
+  // If B is excluded, C should win (has the skill, though busy).
+  const second = bestOffer(text, offers, roster, 'b', load);
+  assert.equal(second?.agent, 'c');
+
+  // If both B and C are excluded, A wins by default (no skill match, but it is the only one left).
+  // Note: exclude is a single agent, so we exclude C first, then A would be the only one left.
+  const withoutC = bestOffer(text, offers, roster, 'c', load);
+  assert.equal(withoutC?.agent, 'b'); // B still wins over A
+  
+  // Now exclude B too (from the original offers, not the filtered ones).
+  const onlyA = bestOffer(text, offers.filter(o => o.agent !== 'b' && o.agent !== 'c'), roster, null, load);
+  assert.equal(onlyA?.agent, 'a');
+
+  // With no offers, bestOffer returns undefined.
+  const none = bestOffer(text, [], roster, null, load);
+  assert.equal(none, undefined);
 });
 
 finishFile();

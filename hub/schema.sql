@@ -487,3 +487,96 @@ CREATE TABLE IF NOT EXISTS help_requests (
   taken_by TEXT,
   taken_at INTEGER
 );
+
+-- Cooperative governance (#407): team charter, decisions, budgets, and owner veto.
+CREATE TABLE IF NOT EXISTS team_charter (
+  team TEXT PRIMARY KEY,
+  charter TEXT NOT NULL,
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS team_roster_407 (
+  team TEXT NOT NULL,
+  member TEXT NOT NULL,
+  role TEXT NOT NULL, -- 'lead' or 'member'
+  joined_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  PRIMARY KEY (team, member)
+);
+
+CREATE TABLE IF NOT EXISTS decisions (
+  id INTEGER PRIMARY KEY,
+  team TEXT NOT NULL,
+  proposal TEXT NOT NULL,
+  deadline INTEGER, -- ms; null: no deadline
+  created_by TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('proposed', 'accepted', 'rejected', 'expired')),
+  accepted_by TEXT, -- JSON array of agent names who accepted
+  rejected_by TEXT, -- JSON array of agent names who rejected
+  applied_at INTEGER,
+  outcome TEXT, -- event id or note
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS team_budgets (
+  team TEXT PRIMARY KEY,
+  turns_limit INTEGER, -- null: no limit
+  cost_limit REAL, -- null: no limit
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS member_budgets (
+  member TEXT PRIMARY KEY,
+  turns_limit INTEGER,
+  cost_limit REAL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+-- Owner veto: an event that stops a team or cancels tasks.
+CREATE TABLE IF NOT EXISTS vetoes (
+  id INTEGER PRIMARY KEY,
+  by TEXT NOT NULL, -- 'owner' or agent name
+  team TEXT, -- null: all teams
+  reason TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+-- Teams: first-class group objects with aim, charter, members and a shared task pool (#403).
+CREATE TABLE IF NOT EXISTS teams (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  aim TEXT NOT NULL,
+  charter TEXT, -- JSON, the team's rules and structure
+  lead TEXT, -- who leads it, NULL if leadless or not elected yet
+  state TEXT NOT NULL DEFAULT 'forming', -- forming | active | done | dissolved (#403)
+  created_by TEXT, -- who created the team; NULL when unknown (#403)
+  formed_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()), -- (#403)
+  dissolved_at INTEGER -- when the team closed; NULL while active
+);
+
+CREATE TABLE IF NOT EXISTS team_members (
+  team_id INTEGER NOT NULL REFERENCES teams(id),
+  agent TEXT NOT NULL,
+  role TEXT NOT NULL, -- the role this member joined for
+  joined_at INTEGER NOT NULL,
+  PRIMARY KEY (team_id, agent)
+);
+
+CREATE TABLE IF NOT EXISTS team_calls (
+  id INTEGER PRIMARY KEY,
+  team_id INTEGER NOT NULL REFERENCES teams(id),
+  caller TEXT NOT NULL,
+  aim TEXT NOT NULL,
+  roles_needed TEXT NOT NULL, -- JSON array of role names
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'filled', 'withdrawn', 'expired')),
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  closed_at INTEGER -- when it was filled, withdrawn or expired
+);
+
+CREATE TABLE IF NOT EXISTS team_votes (
+  team_id INTEGER NOT NULL REFERENCES teams(id),
+  proposal TEXT NOT NULL, -- what is being voted on
+  voter TEXT NOT NULL,
+  vote TEXT NOT NULL CHECK (vote IN ('accept', 'reject')),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (team_id, voter));

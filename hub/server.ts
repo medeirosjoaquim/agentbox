@@ -16,7 +16,7 @@ import { stripCoordination } from './coordination.ts';
 import { board, boardText, modeName } from './board.ts';
 import { EVENT_CLASSES, type EventClass } from './events.ts';
 import { accepts, newKey, OPERATOR_FILE, runOperator } from './operator.ts';
-import { UncommittedChanges } from './repo.ts';
+import { BehindBase, UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
 import { cancelRun, retryRun, reviseRun, runView, runsSummary, startRun, StepInput } from './runs.ts';
 import type { Scheduler } from './scheduler.ts';
@@ -29,28 +29,6 @@ const ok = (data: unknown) => ({
 const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
 
 export type HubDeps = { cfg: HubConfig; store: Store; tokens: Tokens; scheduler: Scheduler; fleet: Fleet; repo?: Repo; bots: Bots; verify?: Verify };
-
-/**
- * The conversation where the work is (#396): the tool replies of finish_task, verify and create_task end with the
- * open help requests that match the agent's announced skills, and the newest room post about its task. No wake-up.
- */
-function tailFor(store: Store, agent: string) {
-  const me = { name: agent };
-  /**
-   * The conversation where the work is (#396): the tool replies of finish_task, verify and create_task end with the
-   * open help requests that match this agent's announced skills, and the newest room post about its task. No wake-up.
-   */
-  return (r: Result, taskId?: number | null): Result => {
-    const can = (store.roster().find((x) => x.agent === me.name)?.can ?? []).map((c) => c.toLowerCase());
-    const open = store.helpRequests().filter((h) => h.taken_by === null && h.resolved_at === null && h.by !== me.name
-      && (can.length === 0 || can.some((c) => h.what.toLowerCase().includes(c))));
-    const lines: string[] = [];
-    if (open.length) lines.push(`OPEN HELP REQUESTS for your skills: ${open.slice(-3).map((h) => `#${h.id} task ${h.task_id} by ${h.by}: ${h.what.slice(0, 120)}`).join(' | ')}. Offer one with offer { task, note }.`);
-    const post = taskId ? store.newestPostAbout(taskId) : null;
-    if (post) lines.push(`NEWEST ROOM POST on task ${taskId}: ${post.author}: ${post.body.slice(0, 200)}`);
-    return lines.length ? { ...r, content: [{ ...r.content[0]!, text: `${r.content[0]!.text}\n\n${lines.join('\n')}` }] } : r;
-  };
-}
 
 /** The tools one agent sees. `me` comes from its token, never from tool input. */
 const OPERATION_ID = z.string().min(1).max(200).regex(/^[^\p{C}]*$/u, 'must be plain text');
@@ -70,11 +48,6 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   if (me.kit === 'chat') mcp.registerTool = ((name: string, config: object, cb: (args: never, extra: never) => unknown) =>
     CHAT_TOOLS.has(name) ? full(name, config, cb) : undefined) as unknown as McpServer['registerTool'];
   const once = operationOnce(store, tokens, me.name);
-  const withTail = tailFor(store, me.name);
-  /**
-   * The conversation where the work is (#396): the tool replies of finish_task, verify and create_task end with the
-   * open help requests that match this agent's announced skills, and the newest room post about its task. No wake-up.
-   */
 
   mcp.registerTool('list_agents', { description: 'List the agents and bots you can message, with their roles.' }, async () =>
     ok([...cfg.agents.map(({ name, role }) => ({ name, role })), ...bots.list().map(({ name, role }) => ({ name, role, bot: true })), { name: 'human', role: 'owner' }]));
@@ -111,7 +84,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     // pull (#319): the board is where such an agent gets its mail, read at once as the human's is.
     const own = scheduler.deliveryOf(me.name) === 'pull' ? store.takeUnread(me.name, null) : [];
     const communication = { agents: cfg.agents.map((a) => ({ name: a.name, mode: modeName(store.currentTask(a.name), a.profile ? cfg.profiles[a.profile]?.delivery : undefined) })), runs: store.openRuns().map((r) => ({ id: r.id, goal: r.goal, topology: r.topology })) };
-    const text = boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, ...(verify ? { verify: verify.counts() } : {}), ...(() => { const lead = scheduler.leadStatus(); return lead ? { lead } : {}; })(), communication }));
+    const text = boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, humanNudgeMs: cfg.humanNudgeMs, ...(verify ? { verify: verify.counts() } : {}), ...(() => { const lead = scheduler.leadStatus(); return lead ? { lead } : {}; })(), communication }));
     if (own.length) return ok(text + '\n\nYOUR MAIL (pull: your mail arrives here, ' + own.length + ' message' + (own.length === 1 ? '' : 's') + '):\n'
       + own.map((m) => `  ${m.id} from ${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}: ${JSON.stringify(m.body.slice(0, 200))}${m.reply_to ? ` (reply_to ${m.reply_to})` : ''}`).join('\n'));
     return ok(text);
@@ -123,8 +96,6 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     inputSchema: { command: z.string().min(1).max(1000) },
   }, async ({ command }) => {
     const r = await verify.run(me, command, (line) => console.log(`[${me.name}] ${line}`));
-    const current = store.currentTask(me.name);
-    scheduler.post(`${me.name}: verify "${command.slice(0, 80)}" exit ${'exitCode' in r ? r.exitCode : '?'}${current ? ` on task ${current.id}` : ''}`, `verify:${me.name}:${Date.now()}`);
     scheduler.fire({ class: 'verify.finished', by: me.name, text: `${me.name} ran \"${command.slice(0, 80)}\" in its VM: exit ${'exitCode' in r ? r.exitCode : '?'} (${'durationMs' in r ? Math.round(Number(r.durationMs) / 1000) : '?'} s). Its task, if any, says the result.` });
     return ok(r);
   });
@@ -224,7 +195,6 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     const text = `${me.name} offers to take task ${task} ("${t.title}")${note ? `: ${note}` : ''}.`;
     store.coordinationPost(me.name, text, `offer:${me.name}:${task}`);
     const settled = scheduler.settleOffers(task, me.name);
-    if (settled.accepted) scheduler.bookHelpTurn(me.name, task); // this turn is the help: booked on the helped task
     return { said: text, ...settled, ...(settled.accepted ? { outcome: `You take the help request: go to task ${task}.` } : settled.assigned ? { outcome: `Task ${task} is yours: claim it now.` } : {}) };
   }));
   mcp.registerTool('request_help', {
@@ -237,8 +207,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     store.coordinationPost(me.name, text, `help:${id}`);
     // Matching agents are woken, at most a few, by announced skill; the rest see the board.
     const suggested = scheduler.matchHelpers(what, me.name);
-    store.event('help', me.name, `help request ${id} for task ${task} by ${me.name}: ${what}`, task);
-    for (const name of suggested) scheduler.fire({ class: 'help.requested', by: me.name, text, only: name, task });
+    for (const name of suggested) scheduler.fire({ class: 'help.requested', by: me.name, text, only: name });
     return { request: id, said: text, suggested };
   }));
   mcp.registerTool('help_list', { description: 'Open help requests and offers, newest last.' }, () => inRoom(() => ({
@@ -477,20 +446,13 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     const task = store.currentTask(me.name);
     if (!task) return fail('You have no current task.');
     const tell = (body: string) => notify(cfg, store, body, task.id, { alsoHuman: true });
-    // Silence at the moment that matters (#396): a task is not given up on with nothing said. Refused once, like
-    // uncommitted changes; a help request, a finding or a note naming the task counts as said. A review's verdict is not a give-up.
-    if (status === 'failed' && !task.coordination?.review_of && !store.spokenFor(task.id) && !store.gaveUpRefused(task.id)) {
-      store.markGaveUpRefused(task.id);
-      return withTail(fail(`Task ${task.id} would end as failed with nobody told why. Before you give up: call request_help { task: ${task.id}, what: what you need } `
-        + `so a matching agent is woken, or note_add what is wrong with the task. Then finish again; this refusal comes once.`), task.id);
-    }
     let sha = repo ? null : commit ?? null; // with a repo, only a hash the hub has checked is stored
     try {
       // Already refused once and still uncommitted: the task ends without these changes, and whoever is in charge is told.
       if (repo) sha = await repo.collect(me, task.id, commit ?? null, status, (changes) =>
         tell(`Task ${task.id} "${task.title}" is done by ${me.name}, but it left uncommitted changes, which are not collected:\n${changes}\nThey stay in ${me.name}'s working tree.`));
     } catch (e) {
-      if (status === 'done') return fail(e instanceof UncommittedChanges ? e.message : `Could not collect your work: ${(e as Error).message}`);
+      if (status === 'done') return fail(e instanceof UncommittedChanges || e instanceof BehindBase ? e.message : `Could not collect your work: ${(e as Error).message}`);
     }
     if (store.currentTask(me.name)?.id !== task.id) return fail('This task was cancelled.');
     const c = task.coordination;
@@ -508,7 +470,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
       // Not told to anyone: the board shows the task waiting for its review, and the reviewer claims it from there.
       store.waitForReview(task.id, sha, review);
       scheduler.settle(me.name);
-      return withTail(ok(`Task ${task.id} is kept on hub/task/${task.id} and waits for its review, task ${review}. End your turn.`), task.id);
+      return ok(`Task ${task.id} is kept on hub/task/${task.id} and waits for its review, task ${review}. End your turn.`);
     }
     // Told in the same commit as the finish, so a crash in between cannot lose it or tell it twice (#58).
     // Not a pair's review: its verdict is the news, told below, once.
@@ -533,19 +495,16 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
         }
       }
     }
-    // The hub's status post for the task (#396).
-    scheduler.post(`task ${task.id} ("${task.title}") ended ${status} by ${me.name}: ${summary.slice(0, 200)}`, `finished:${task.id}:${status}:${Date.now()}`);
-    // The hub's status post for the task (#396).
-    scheduler.post(`task ${task.id} ("${task.title}") ended ${status} by ${me.name}: ${summary.slice(0, 200)}`, `finished:${task.id}:${status}:${Date.now()}`);
     if (repo && status === 'done' && task.role === cfg.github.autoPrAfter && !c?.review_of) {
       void openPr(cfg, store, repo, task.id).then(
         (url) => { console.log(`[hub] PR for task ${task.id}: ${url}`); tell(`PR ready: ${url}`); },
         (e: Error) => { console.error(`[hub] no PR for task ${task.id}: ${e.message}`); tell(`No PR for task ${task.id}: ${e.message}`); });
     }
-    return withTail(ok(`Task ${task.id} marked ${status}. End your turn.`), task.id);
+    return ok(`Task ${task.id} marked ${status}. End your turn.`);
   });
 
   if (me.orchestrator) leadTools(mcp, me, { cfg, store, scheduler, fleet, repo }, once);
+  teamTools(mcp, me, { cfg, store, scheduler, fleet }, once);
   const claimFilter = { label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional() };
   mcp.registerTool('task_claim', {
     description: 'Claim the oldest task that is open, has all dependencies done, matches your role (or is pinned to you) and has no claim. '
@@ -585,16 +544,24 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     profiles: profileSummaries(cfg), // id, name and mission; the rest is for the prompt
     // Urgent messages of the last hour: queued, or delivered with the time from sending to arriving.
     urgent: store.urgent(Date.now() - 3_600_000),
-    tasks: (() => {
+    tasks: await (async () => {
       const all = store.tasks().slice(-50);
       const ctx = all.some((t) => t.status === 'ready' || t.status === 'waiting') ? store.blockerContext(scheduler.progress(), Object.keys(cfg.harnesses)) : undefined;
-      return all.map((t) => ({
-        id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
-        depends_on: store.dependencies(t.id).map((d) => d.id), label: t.label ?? null, lane: t.lane ?? null,
-        claim: t.claimed_by ? { by: t.claimed_by, at: t.claimed_at, state: store.claimState(t, cfg.stallMs, scheduler.now) ?? 'held' } : null,
-        pr: (() => { const p = store.prOf(t.id); return p ? (p.url ? prLabel(p.url) : 'branch pushed') : null; })(),
-        blocked_by: ctx && (t.status === 'ready' || t.status === 'waiting') ? store.blockers(t, ctx) : null,
-      }));
+      const out = [];
+      for (const t of all) {
+        const pr = store.prOf(t.id);
+        // Behind today's base, for a finished branch that is not brought in yet (#392); one git call each, so only those.
+        const behind = repo && t.commit_sha && !pr ? await repo.mergeCheck(t.id).then((c) => c.behind).catch(() => null) : null;
+        out.push({
+          id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
+          depends_on: store.dependencies(t.id).map((d) => d.id), label: t.label ?? null, lane: t.lane ?? null,
+          claim: t.claimed_by ? { by: t.claimed_by, at: t.claimed_at, state: store.claimState(t, cfg.stallMs, scheduler.now) ?? 'held' } : null,
+          pr: pr ? (pr.url ? prLabel(pr.url) : 'branch pushed') : null,
+          behind_base: behind,
+          blocked_by: ctx && (t.status === 'ready' || t.status === 'waiting') ? store.blockers(t, ctx) : null,
+        });
+      }
+      return out;
     })(),
     findings: {
       current: store.openFindingCount(), archived: store.searchFindings().length - store.openFindingCount(),
@@ -609,20 +576,19 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
   });
 
   mcp.registerTool('create_task', {
-    description: 'Queue a task for a role. It starts once every task in depends_on is done. Set agent to give it to one specific agent. '
-      + 'Set needs to what the worker will need from others (a skill, an answer, access): the board shows it next to the task, so helpers find it.',
+    description: 'Queue a task for a role: any free agent with the role claims it. It starts once every task in depends_on is done. '
+      + 'The spec is written for a worker who has no other context and picks the task up by claiming it: the files, the expected behaviour as something that can be checked, how to test it, and what "done" means. '
+      + 'Set agent only when the task must go to that one agent.',
     inputSchema: {
       title: z.string().min(1).max(200), spec: z.string().min(1).max(20_000), role,
       agent: z.string().optional(), depends_on: z.array(id).default([]), operationId: OPERATION_ID.optional(),
       label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional(),
-      needs: z.string().max(300).optional(),
     },
-  }, ({ title, spec, role, agent, depends_on, operationId, label, lane, needs }) => once(operationId, 'create_task', { title, spec, role, agent, depends_on, label, lane, needs }, async () => {
+  }, ({ title, spec, role, agent, depends_on, operationId, label, lane }) => once(operationId, 'create_task', { title, spec, role, agent, depends_on, label, lane }, async () => {
     if (agent && !cfg.agents.some((a) => a.name === agent && a.role === role)) throw new Error(`No agent "${agent}" with role "${role}".`);
-    const task = store.createTask({ title, spec, role, assignee: agent, createdBy: me.name, dependsOn: depends_on, label, lane, needs });
-    const needs_ = store.task(task)!.needs;
-    if (!depends_on.length) scheduler.fire({ class: 'task.claimable', by: me.name, text: `Task ${task} "${title}" (${role})${agent ? ` is for ${agent}` : ' is open to claim'}${needs_ ? `; needs ${needs_}` : ''}. Details: get_task ${task}.` });
-    return tailFor(store, me.name)(ok({ id: task, needs: needs_, ...(cfg.agents.some((a) => a.role === role) ? {} : { warning: `No agent has the role "${role}" yet. Spawn one.` }) }));
+    const task = store.createTask({ title, spec, role, assignee: agent, createdBy: me.name, dependsOn: depends_on, label, lane });
+    if (!depends_on.length) scheduler.fire({ class: 'task.claimable', by: me.name, text: `Task ${task} "${title}" (${role})${agent ? ` is for ${agent}` : ' is open to claim'}. Details: get_task ${task}.` });
+    return ok({ id: task, ...(cfg.agents.some((a) => a.role === role) ? {} : { warning: `No agent has the role "${role}" yet. Spawn one.` }) });
   }));
 
   mcp.registerTool('cancel_task', {
@@ -814,4 +780,51 @@ function operationOnce(store: Store, tokens: Tokens, caller: string) {
     if (!('isError' in result && result.isError)) store.recordOperation(hash, operationId, action, input, JSON.stringify(value(result)));
     return result;
   };
+}
+
+// Team formation tools (#404).
+function teamTools(mcp: McpServer, me: { name: string }, deps: { cfg: HubConfig; store: Store; scheduler: Scheduler; fleet: Fleet }, once: ReturnType<typeof operationOnce>) {
+  mcp.registerTool('team_call', {
+    description: 'Post an aim and the roles it needs into a coordination room. The hub keeps the call open until filled or withdrawn.',
+    inputSchema: { name: z.string(), aim: z.string(), roles: z.array(z.string()) },
+  }, async ({ name, aim, roles }: { name: string; aim: string; roles: string[] }) => {
+    const teamId = deps.store.createTeam(name, aim, null, null);
+    const callId = deps.store.createTeamCall(teamId, me.name, aim, roles);
+    return ok({ team_id: teamId, call_id: callId, aim, roles });
+  });
+
+  mcp.registerTool('join_team', {
+    description: 'Join a team by answering its open call with your announced capability for a role.',
+    inputSchema: { call_id: z.number(), role: z.string() },
+  }, async ({ call_id, role }: { call_id: number; role: string }) => {
+    const call = deps.store.teamCall(call_id);
+    if (!call) return fail(`Call ${call_id} not found.`);
+    if (call.status !== 'open') return fail(`Call ${call_id} is ${call.status}, not open.`);
+    deps.store.joinTeam(call.team_id, me.name, role);
+    // The caller hears about the join on its next turn (#404: "the hub records the join and wakes the caller").
+    deps.store.send({ from: 'hub', to: call.caller, taskId: null,
+      body: `${me.name} joined your team call ${call_id} as ${role}.` });
+    return ok({ team_id: call.team_id, joined: me.name, role });
+  });
+
+  mcp.registerTool('team_roster', {
+    description: 'List a team: its members, their roles, and who leads it.',
+    inputSchema: { team_id: z.number() },
+  }, async ({ team_id }: { team_id: number }) => {
+    const team = deps.store.team(team_id);
+    if (!team) return fail(`Team ${team_id} not found.`);
+    const members = deps.store.teamMembers(team_id);
+    return ok({ team, members });
+  });
+
+  mcp.registerTool('team_dissolve', {
+    description: 'Close the team: when all tasks are done and the aim is met, the lead (or any member, if leadless) closes it.',
+    inputSchema: { team_id: z.number() },
+  }, async ({ team_id }: { team_id: number }) => {
+    const team = deps.store.team(team_id);
+    if (!team) return fail(`Team ${team_id} not found.`);
+    if (team.dissolved_at) return fail(`Team ${team_id} is already dissolved.`);
+    deps.store.dissolveTeam(team_id);
+    return ok({ dissolved: team_id });
+  });
 }

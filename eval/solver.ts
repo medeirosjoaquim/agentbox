@@ -5,6 +5,7 @@ import { execSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
@@ -20,8 +21,8 @@ async function call(name: string, args: Record<string, unknown> = {}) {
   return r;
 }
 
-/** The known solutions: files per task. */
-const FILES: Record<string, Record<string, string>> = {
+/** The known solutions: files per task. Exported so a test can run each against its check.sh, and so the harness can skip what the solver cannot do. */
+export const FILES: Record<string, Record<string, string>> = {
   'sum-file': { 'sum.js': 'console.log(Number(process.argv[2]) + Number(process.argv[3]));\n' },
   fizzbuzz: { 'fizzbuzz.js': `for (let i = 1; i <= Number(process.argv[2]); i++) console.log(i % 15 === 0 ? 'FizzBuzz' : i % 3 === 0 ? 'Fizz' : i % 5 === 0 ? 'Buzz' : i);\n` },
   reverse: { 'reverse.js': 'console.log([...process.argv[2]].reverse().join(""));\n' },
@@ -33,7 +34,7 @@ if (cmd === "add") write([...read(), arg]); else if (cmd === "done") write(read(
 ` },
   palindrome: { 'palindrome.js': 'const t = process.argv[2].toLowerCase().replace(/ /g, ""); console.log(t === [...t].reverse().join("") ? "yes" : "no");\n' },
 };
-const PARTS: Record<string, Record<string, Record<string, string>>> = {
+export const PARTS: Record<string, Record<string, Record<string, string>>> = {
   'api-and-docs': { api: { 'api.js': 'exports.add = (a, b) => a + b; exports.mul = (a, b) => a * b;\nif (require.main === module) console.log(exports.add(Number(process.argv[2]), Number(process.argv[3])), exports.mul(Number(process.argv[2]), Number(process.argv[3])));\n' },
     docs: { 'docs.md': '# API\n\n- `add(a, b)`: returns the sum of two numbers.\n- `mul(a, b)`: returns the product of two numbers.\n' } },
   'fix-and-test': { fix: { 'math.js': 'exports.sum = (xs) => xs.reduce((a, b) => a + b, 0);\nexports.average = (xs) => exports.sum(xs) / xs.length;\n' },
@@ -72,17 +73,47 @@ Object.assign(PARTS, {
 });
 
 async function act(prompt: string) {
+  const style = process.env.EVAL_STYLE ?? 'solo';
+  if (prompt.trimEnd().endsWith('You are idle: run task claim.')) {
+    // How work is found depends on the style. The message swarm announces what it can do and offers for a task it
+    // reads on the board; the board claim is the fallback everywhere.
+    const boardText = async () => { const r = await call('board', {}); return (r.content as { text: string }[])[0]!.text; };
+    if (style === 'message-swarm') {
+      await call('announce', { can: Object.keys(FILES).concat(Object.keys(PARTS)), free: true, note: 'solves the eval tasks by name' });
+      const board = await boardText();
+      const open = /#(\d+) "[^"]*" \(coder\)/.exec(board)?.[1];
+      if (open) await call('offer', { task: Number(open), note: 'I can take this one' });
+    }
+    await call('task_claim', {});
+    return;
+  }
+  if (/^Review the work of task \d+/m.test(prompt)) { // the pair's review: the solver's work is right by construction
+    const bad = prompt.includes('REVIEW-FAIL');
+    return void await call('finish_task', { status: bad ? 'failed' : 'done', summary: bad ? 'tests are missing' : 'looks right' });
+  }
   const name = /Eval task: ([a-z-]+)/.exec(prompt)?.[1];
-  const part = /Eval part: (\w+)/.exec(prompt)?.[1];
-  if (!name) return; // not an eval task: nothing to do
-  const files = part ? PARTS[name]?.[part] : FILES[name];
+  const part = /Eval part: (part-a|part-b)/.exec(prompt)?.[1]; // the harness cuts a two-part task into part-a and part-b
+  if (!name) return; // a wake-up or a notice: nothing to do
+  // One agent on a two-part task does both parts in order; with a part, the one named (the first, then the second).
+  const both = Object.values(PARTS[name] ?? {});
+  const files = part === 'part-a' ? both[0] : part === 'part-b' ? both[1] : (FILES[name] ?? Object.assign({}, ...both));
   if (!files) return;
   for (const [file, body] of Object.entries(files)) { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, body); }
-  execSync('git add -A && git -c user.name=solver -c user.email=solver@eval commit -qm "solve"');
+  // Only the solution's files: setup.sh leaves files around that are not the work (a buggy math.js, a todo.json).
+  execSync(`git add -- ${Object.keys(files).map((f) => JSON.stringify(f)).join(' ')} && git -c user.name=solver -c user.email=solver@eval commit -qm "solve"`);
   const sha = execSync('git rev-parse HEAD').toString().trim();
   await call('finish_task', { status: 'done', summary: `solved ${name}${part ? ` part ${part}` : ''}`, commit: sha });
 }
 
+/** The tasks the solver can do by name; a `--solver` run skips the others instead of waiting out its budget (#434). */
+export const CAN = [...new Set([...Object.keys(FILES), ...Object.keys(PARTS)])].sort();
+/** The files the solver writes for a task (all parts when it has several), or null when it has no solution. */
+export function solutionFor(name: string): Record<string, string> | null {
+  const both = Object.values(PARTS[name] ?? {});
+  return FILES[name] ?? (both.length ? Object.assign({}, ...both) : null);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
 createInterface({ input: process.stdin }).on('line', async (line) => {
   const { id, method, params } = JSON.parse(line);
   switch (method) {
