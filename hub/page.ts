@@ -18,7 +18,7 @@ export type Row = { text: string; action: Action | null };
 export type Page = {
   header: string[];
   counts: { waiting: number; stuck: number; inflight: number };
-  waiting: Row[]; stuck: Row[]; inflight: Row[];
+  waiting: Row[]; stuck: Row[]; results: Row[]; inflight: Row[];
 };
 
 const CLI = 'npm run cli --';
@@ -99,7 +99,7 @@ export function humanPage(deps: HubDeps, boardOpts?: Partial<BoardOptions>, now 
     `Goal: ${store.openRuns().map((r) => `${r.id}: ${r.goal}`).join('; ') || 'no goal run open'}.`,
   ];
   // The count is what the text lists too: the claimed tasks (every one; the text shows the first few and says how many more).
-  return { header, counts: { waiting: waiting.length, stuck: stuck.length, inflight: claimed.length }, waiting, stuck, inflight };
+  return { header, counts: { waiting: waiting.length, stuck: stuck.length, inflight: claimed.length }, waiting, stuck, results, inflight };
 }
 
 /** The page as text, for the terminal and for a client without MCP Apps: under 20 lines when little is on. */

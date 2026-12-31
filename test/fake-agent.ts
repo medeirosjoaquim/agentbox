@@ -374,6 +374,12 @@ async function act(prompt: string) {
     const r = await call('offer', { task: Number(OFFER[1]), note: OFFER[2] ?? '' });
     return void await call('finish_task', { status: r.isError ? 'failed' : 'done', summary: (r.content as { text: string }[])[0]!.text.slice(0, 200) });
   }
+  // COUNTER <task> <harness> <model>: one counter-offer on that task (#452); the reply is the summary.
+  const COUNTER = /^COUNTER (\d+) ([\w-]+) ([\w.-]+)$/m.exec(prompt);
+  if (COUNTER) {
+    const r = await call('counter_offer', { task: Number(COUNTER[1]), harness: COUNTER[2]!, model: COUNTER[3]! });
+    return void await call('finish_task', { status: r.isError ? 'failed' : 'done', summary: (r.content as { text: string }[])[0]!.text.slice(0, 300) });
+  }
   const HELP = /^HELP (\d+) (.+)$/m.exec(prompt);
   if (HELP) {
     const r = await call('request_help', { task: Number(HELP[1]), what: HELP[2]! });
@@ -492,7 +498,10 @@ async function act(prompt: string) {
     if (answered) await call('finish_task', { status: 'done', summary: 'answered' }); // only the answer does
     return;
   }
-  if (prompt.includes('ASKHUMAN')) return void await call('send_message', { to: 'human', body: 'which?', wait_for_reply: true });
+  if (prompt.includes('ASKHUMAN')) { // asks the human and waits; a taker of the re-offered task (#478) goes on instead
+    if (prompt.includes('left by') && prompt.includes('waits for the human')) return void await call('finish_task', { status: 'done', summary: 'went on without the answer' });
+    return void await call('send_message', { to: 'human', body: 'which?', wait_for_reply: true });
+  }
   if (prompt.includes('ASK')) return void await call('send_message', { to: 'reviewer', body: 'tabs or spaces?', wait_for_reply: true });
   if (prompt.includes('REVIEW-TO-LEAD')) {
     const sawCommit = prompt.includes('abc1234');

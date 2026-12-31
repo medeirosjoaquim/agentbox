@@ -81,7 +81,8 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
     const withRole = workers.filter((w) => w.role === t.role);
     // From the CLI the agents' state is unknown: only a role nobody has at all counts as missing.
     const roleMissing = !withRole.length;
-    const assigneeGone = !!t.assignee && !workers.some((w) => w.name === t.assignee);
+    // A task pinned to a team (#475) is gone only when no configured agent is a member any more.
+    const assigneeGone = !!t.assignee && !(t.assignee.startsWith('team:') ? workers.some((w) => store.assigneeAllows(t.assignee, w.name)) : workers.some((w) => w.name === t.assignee));
     const at = claimedAt(store, t);
     const since = at === null ? '' : `, claimed ${age(at, now)} ago`;
     if (t.owner) {

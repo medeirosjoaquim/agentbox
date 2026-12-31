@@ -101,7 +101,7 @@ test('the CLI with no arguments prints the three sections, and says when the hub
   assert.match(off.stdout, /^The hub is not running: start it with npm start\. BOARD:/);
   assert.doesNotMatch(off.stdout, /usage:/);
   // The page as text is under 20 lines when little is on.
-  assert.ok(pageText({ header: ['Run x, 5m', 'Tasks: 1 open (1 unowned, 0 claimed, 0 stalled).'], counts: { waiting: 0, stuck: 0, inflight: 0 }, waiting: [], stuck: [], inflight: [{ text: 'Spend: coder 0 turns, 0s', action: null }] }).split('\n').length < 20);
+  assert.ok(pageText({ header: ['Run x, 5m', 'Tasks: 1 open (1 unowned, 0 claimed, 0 stalled).'], counts: { waiting: 0, stuck: 0, inflight: 0 }, waiting: [], stuck: [], results: [], inflight: [{ text: 'Spend: coder 0 turns, 0s', action: null }] }).split('\n').length < 20);
 });
 
 finishFile();

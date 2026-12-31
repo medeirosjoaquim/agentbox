@@ -221,6 +221,27 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     if (settled.accepted) scheduler.bookHelpTurn(me.name, task); // this turn is the help: booked on the helped task
     return { said: text, ...settled, ...(settled.accepted ? { outcome: `You take the help request: go to task ${task}.` } : settled.assigned ? { outcome: `Task ${task} is yours: claim it now.` } : {}) };
   }));
+  mcp.registerTool('counter_offer', {
+    description: 'One-round negotiation (#452): answer an offer or a help request that matched you with a counter-offer, stated as a '
+      + 'harness and a model, never free text. The hub settles it at once into a board change (the task re-pinned to you, the help '
+      + 'request taken by you, or a split into two tasks when the request names two skills) or drops it. One per agent and task; a second round is dropped.',
+    inputSchema: { task: z.number().int(), harness: z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/), model: z.string().min(1).max(60).regex(/^[\w.:-]+$/) },
+  }, ({ task, harness, model }) => inRoom(() => {
+    if (!cfg.harnesses[harness]) return fail(`Unknown harness "${harness}". Known: ${Object.keys(cfg.harnesses).join(', ')}`);
+    const t = store.task(task);
+    if (!t) return fail(`No task ${task}.`);
+    // Only in reply to something on that task: an offer by another agent, or a help request whose text matched this agent.
+    const answered = store.offers().some((o) => o.task_id === task && o.agent !== me.name)
+      || store.helpRequests().some((h) => h.task_id === task && h.taken_by === null && scheduler.matchHelpers(h.what, h.by).includes(me.name));
+    if (!answered) return fail(`Nothing to counter on task ${task}: no offer by another agent, and no open help request that matched you.`);
+    const c = store.counterOffer(task, me.name, harness, model);
+    const settled = c.first ? scheduler.settleCounter(task, me.name, harness, model) : { outcome: 'dropped' as const, reason: 'one counter-offer per agent and task' };
+    if (settled.outcome !== 'dropped') store.setCounterOutcome(c.id, settled.outcome);
+    const said = `${me.name} counters task ${task} ("${t.title}") with ${harness}/${model}: ${settled.outcome}`;
+    // One post per fact: a repeated counter-offer by the same agent on the same task is not said again.
+    const posted = store.coordinationPost(me.name, said, `counter:${me.name}:${task}`);
+    return { said, posted, ...settled, ...(settled.outcome === 'repin' ? { outcome_note: `Task ${task} is yours: claim it now.` } : {}) };
+  }));
   mcp.registerTool('request_help', {
     description: 'Ask the group for help with a task you are on: say what is needed, in one line. Matching agents are woken with it; '
       + 'the board and the coordination room show it until someone takes it.',
@@ -584,10 +605,13 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
       const all = store.tasks().slice(-50);
       const ctx = all.some((t) => t.status === 'ready' || t.status === 'waiting') ? store.blockerContext(scheduler.progress(), Object.keys(cfg.harnesses)) : undefined;
       const out = [];
+      // Behind today's base, for a finished branch that is not brought in yet (#392): one refresh of the mirror for
+      // all of them, then one read-only git call each, so only those (#450).
+      const toCheck = all.filter((t) => t.commit_sha && !store.prOf(t.id)).map((t) => t.id);
+      const checks = repo && toCheck.length ? await repo.mergeChecks(toCheck).catch(() => new Map()) : new Map();
       for (const t of all) {
         const pr = store.prOf(t.id);
-        // Behind today's base, for a finished branch that is not brought in yet (#392); one git call each, so only those.
-        const behind = repo && t.commit_sha && !pr ? await repo.mergeCheck(t.id).then((c) => c.behind).catch(() => null) : null;
+        const behind = checks.get(t.id)?.behind ?? null;
         out.push({
           id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
           depends_on: store.dependencies(t.id).map((d) => d.id), label: t.label ?? null, lane: t.lane ?? null,
