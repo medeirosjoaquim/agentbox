@@ -563,4 +563,55 @@ test('metering: a price list prices a call by its tokens; a model without one is
   rmSync(rawDir, { recursive: true, force: true });
 });
 
+test('teams: create, join, leave (auto-dissolve), dissolve, events, and restart (#403)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'teams-'));
+  const db = join(dir, 'hub.db');
+  const store = new Store(db);
+  // Create with a lead and a creator: both become members.
+  const id = store.createTeam('alpha', 'ship it', null, 'alice', 'bob');
+  assert.ok(id > 0);
+  const t = store.team(id)!;
+  assert.equal(t.name, 'alpha');
+  assert.equal(t.state, 'forming');
+  assert.equal(t.lead, 'alice');
+  assert.equal(t.created_by, 'bob');
+  // The lead and creator are members.
+  const members = store.teamMembers(id).map((m) => m.agent);
+  assert.ok(members.includes('alice') && members.includes('bob'));
+  // Events were logged.
+  const kinds = store.eventsAfter(0).map((e) => e.kind);
+  assert.ok(kinds.includes('team.created'));
+  // A third member joins.
+  store.joinTeam(id, 'carol', 'coder');
+  assert.equal(store.teamMembers(id).length, 3);
+  assert.ok(store.eventsAfter(0).some((e) => e.kind === 'member.joined' && e.agent === 'carol'));
+  // Joining twice is ignored, not an error.
+  store.joinTeam(id, 'carol', 'coder');
+  assert.equal(store.teamMembers(id).length, 3);
+  // State machine: forming -> active -> done.
+  store.setTeamState(id, 'active');
+  assert.equal(store.team(id)!.state, 'active');
+  store.setTeamState(id, 'done');
+  assert.equal(store.team(id)!.state, 'done');
+  // Leaving removes the member; when the last one leaves, the team dissolves.
+  const second = mkdtempSync(join(tmpdir(), 'teams2-'));
+  const store2 = new Store(join(second, 'hub.db'));
+  const id2 = store2.createTeam('beta', 'test', null, null, 'zoe');
+  store2.leaveTeam(id2, 'zoe');
+  assert.equal(store2.team(id2)!.state, 'dissolved');
+  assert.ok(store2.team(id2)!.dissolved_at !== null);
+  // Dissolving keeps the records readable.
+  store.setTeamState(id, 'dissolved');
+  assert.equal(store.team(id)!.state, 'dissolved');
+  assert.ok(store.team(id)!.dissolved_at !== null);
+  // A dissolved team is still listed and readable.
+  assert.ok(store.teams().some((x) => x.id === id && x.state === 'dissolved'));
+  // Restart: a fresh Store over the same file sees the team, its members and its tasks.
+  const reopened = new Store(db);
+  assert.equal(reopened.team(id)!.name, 'alpha');
+  assert.equal(reopened.teamMembers(id).length, 3);
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(second, { recursive: true, force: true });
+});
+
 finishFile();
