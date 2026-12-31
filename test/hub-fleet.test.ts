@@ -1146,6 +1146,9 @@ test('concurrent commands: the capacity holds under a rush, names stay unique, a
   // Free for any agent with the role: the other reviewer, off its pause, may have taken it by now (a state, not a moment).
   assert.ok(store.task(queuedAfter)!.status === 'ready' || store.task(queuedAfter)!.owner === target, `${store.task(queuedAfter)!.status} ${store.task(queuedAfter)!.owner}`);
     assert.equal(store.task(pinned)!.owner, other); // finished work keeps its author
+    // The target may be working on the unpinned task: a busy agent is not removed.
+    await human.call('cancel_task', { id: queuedAfter, reason: 'done with it' }); // refused if it has ended already
+    await until(() => resting(scheduler, target));
     assert.equal((await human.call('remove_agent', { name: target })).text, `${target} removed.`);
     assert.deepEqual(store.spawned(), []);
     // The freed capacity is usable at once, under a name that was never used.
@@ -1222,7 +1225,7 @@ test('last activity: a turn that hangs goes stale while it keeps running, and ea
   await until(() => store.task(b)!.status === 'done');
   const tool = coder();
   assert.ok(tool.last_activity_at! > at);
-  assert.match(tool.last_progress, /^tool: (finish_task|send_message)$/); // its last hub tool call;
+  assert.match(tool.last_progress, /^tool: (finish_task|send_message|task_claim|note_add)$/); // its last hub tool call; an idle claim turn may have followed
   assert.ok(coder().last_progress.length <= ACTIVITY.progress);
 });
 
@@ -1390,9 +1393,13 @@ test('the cool-off outlives a restart: a hub that starts again finds the pause, 
   const one = agent('coder-one', { kind: 'pi', role: 'coder' });
   const other = agent('coder-mm', { kind: 'custom', role: 'coder' });
   const { store, cfg, tokens, scheduler } = await hub({ agents: [one, other], quotaCooldownMs: 20 * 60_000 }, c.now);
+  // coder-mm is kept busy until coder-one has hit the quota: whichever claims first is otherwise a race.
+  const busy = store.createTask({ title: 'hold', spec: 'HANG', role: 'coder', assignee: 'coder-mm', createdBy: 'human' });
+  await until(() => store.task(busy)!.status === 'running');
   const a = store.createTask({ title: 'x', spec: 'QUOTA', role: 'coder', createdBy: 'human' });
-  await until(() => store.task(a)!.status === 'done');
   await until(() => /over quota/.test(scheduler.progress().find((p) => p.name === 'coder-one')!.state));
+  await scheduler.cancel(busy, 'free');
+  await until(() => store.task(a)!.status === 'done');
   await advance(c, 5 * 60_000);
   const notices = toHuman(store).length;
   // The restart: a new scheduler over the same database, as `npm start` after a crash makes one.

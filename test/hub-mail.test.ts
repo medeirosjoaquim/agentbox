@@ -605,7 +605,8 @@ test('delivery turn_boundary: a message in a long turn is not steered and inbox 
   await until(() => existsSync(file('got.txt'))); // written between step 1 and step 2, after an inbox call
   assert.equal(readFileSync(file('got.txt'), 'utf8'), '|No new messages.'); // the turn began before both: inbox sees nothing newer
   await until(() => store.task(t)!.status === 'done');
-  await until(() => !store.hasUnread('coder')); // the next turn is the mail turn that brings both
+  // The next turn is the mail turn that brings both; they are claimed when it begins and read when it has ended.
+  await until(() => store.recentMessages(50).filter((m) => m.recipient === 'coder').every((m) => m.read_at !== null));
   assert.deepEqual(store.recentMessages(50).filter((m) => m.recipient === 'coder').map((m) => m.read_at !== null), [true, true]);
   // Delivered when the turn ended, not in it: each message was claimed by a turn after the task turn's end. (Whether the
   // test sees the moment between the two is a matter of timing on a loaded machine; the records are not.)

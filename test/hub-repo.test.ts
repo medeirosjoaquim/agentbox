@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import assert from 'node:assert/strict';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
 import { cpus, tmpdir } from 'node:os';
@@ -268,7 +269,7 @@ test('a failed collect that reads nothing new never lowers task/<id>: a retried 
   assert.equal(tip(id), first);
 
   // The retried task crashed and its VM was already stopped: nothing could be read.
-  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 });
+  await rm(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // async: node 22's rmSync gives up on ENOTEMPTY
   assert.equal(await collect(id, null, 'failed'), null);
   assert.equal(tip(id), first);
   assert.deepEqual(files(id), ['half', 'init']);
@@ -452,7 +453,7 @@ test('a cancelled task keeps what its agent committed on task/<id>; with its age
 
   const b = task('GITPART HANG'); // the cancelled agent takes new work
   await until(() => store.task(b)!.prepared === 1);
-  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // the VM is gone, with what was committed in it
+  await rm(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // async, so the retries hold on node 22; the VM is gone, with what was committed in it
   await scheduler.cancel(b, 'VM removed'); // resolves: it does not throw
   assert.equal(branch(b), main());
   assert.deepEqual(files(b), ['README']);
@@ -470,7 +471,7 @@ test('a task that is given up on keeps what its agent committed on task/<id>; wi
 
   const b = task('GITPART LAZY');
   await until(() => store.task(b)!.prepared === 1);
-  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // the VM is gone, with what was committed in it
+  await rm(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // async, so the retries hold on node 22; the VM is gone, with what was committed in it
   await until(() => branch(b) !== '');
   assert.equal(store.task(b)!.status, 'failed');
   assert.deepEqual(store.taskMetrics().map((m) => m.outcome), ['gave_up', 'gave_up']);
@@ -533,7 +534,7 @@ test('a retried task that is cancelled with its VM gone keeps on task/<id> what 
 
   assert.ok(store.retry(a)); // a clean branch in the VM, so the mirror is the only copy of the first run's commit
   await until(() => store.task(a)!.prepared === 1);
-  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // the VM is gone, with the second run
+  await rm(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // async, so the retries hold on node 22; the VM is gone, with the second run
   await scheduler.cancel(a, 'VM removed');
   assert.equal(branch(a), first); // the failed collect reads nothing, so it does not lower the branch
   assert.deepEqual(files(a), ['README', 'login.txt']);
@@ -572,7 +573,7 @@ test('a branch stays continuous across an interrupted and restarted run (#172)',
 
   // The VM is gone, with what the second run committed in it. The collect that follows reads nothing, so the
   // branch is left exactly where the last collected run left it: never moved back, never lost.
-  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 });
+  await rm(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // async: node 22's rmSync gives up on ENOTEMPTY
   await scheduler.cancel(a, 'VM removed');
   // The branch stays at the last collected commit (first), not reset to base or lost.
   assert.equal(branch(a), first);
@@ -789,7 +790,7 @@ test('mergeCheck: how far behind, clean or not, the files in conflict, and the t
   sh('echo other > other && git add other && git -c user.name=t -c user.email=t@t commit -qm other', 'src');
   assert.deepEqual(await repo.mergeCheck(a.id), { behind: 1, clean: true, conflicts: [], since: [] }); // behind, but clean
   const c = await start(); // task 3 starts now, before task 2 is brought into the base
-  sh('git fetch -q ../repo.git task/2 && git merge -q --no-edit FETCH_HEAD', 'src'); // task 2 is brought into the base
+  sh('git fetch -q ../repo.git task/2 && git -c user.name=t -c user.email=t@t merge -q --no-edit FETCH_HEAD', 'src'); // task 2 is brought into the base
   const afterMerge = await repo.mergeCheck(a.id);
   assert.equal(afterMerge.clean, true);
   assert.deepEqual(afterMerge.since, [{ task: b.id, title: 't' }]); // named as merged since task 1 started
