@@ -68,7 +68,11 @@ export async function evalReal(configFiles: string[], opts: { hubConfig?: string
       const before = readFileSync(path, 'utf8');
       const after = redact(before);
       if (after !== before) writeFileSync(path, after);
-      if (/sk-<redacted>|<redacted>/.test(after)) throw new Error(`${path} carried a credential-shaped string; removed it and refusing to leave the report.`);
+      // The guard looks for a credential-shaped string that SURVIVED redaction, not the `<redacted>` marker that
+      // `redact` inserts when it works. Testing for `<redacted>` here would fire on every successful redaction and
+      // refuse the report the command just wrote, which is the opposite of the intent.
+      const survivor = /Bearer\s+[A-Za-z0-9._~+/=-]{8,}|\bsk-[A-Za-z0-9_-]{6,}\b|\b[A-Za-z0-9+/_=-]{32,}\b/.exec(after);
+      if (survivor) throw new Error(`${path} carried a credential-shaped string that redaction did not remove; refusing to leave the report.`);
     }
   }
   return out.dir;
