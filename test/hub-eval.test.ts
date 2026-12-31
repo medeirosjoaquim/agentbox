@@ -209,6 +209,19 @@ test('kimi-live redact keeps diagnostics readable and drops credential-shaped st
   assert.equal(redact('commit 2d605ce, branch task/3'), 'commit 2d605ce, branch task/3');
 });
 
+test('eval: the stand-in msb keeps the env of `create` and applies it on every `exec`, as a real VM does', () => {
+  const dir = standInMsb(join(mkdtempSync(join(tmpdir(), 'eval-msb-')), 'msb'));
+  const msb = (args: string[], input?: string) => spawnSync(join(dir, 'msb'), args, { encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'pipe'] }).stdout.trim();
+  msb(['create', '--name', 'coder-1', '-w', '/work', '-e', 'EVAL_STYLE=message-swarm', '-e', 'HUB_URL=http://hub.host.microsandbox.internal:7777/mcp', '-e', 'AGENT_MODEL=a/b', 'image']);
+  // A different VM made without env has none; neither does one that was never created.
+  msb(['create', '--name', 'coder-2', 'image']);
+  assert.equal(msb(['exec', '-q', 'coder-1', '--', 'sh', '-c', 'echo "$EVAL_STYLE $AGENT_MODEL $HUB_URL"']), 'message-swarm a/b http://hub.127.0.0.1:7777/mcp');
+  assert.equal(msb(['exec', '-q', 'coder-2', '--', 'sh', '-c', 'echo "[$EVAL_STYLE]"']), '[]');
+  assert.equal(msb(['exec', '-q', 'coder-9', '--', 'sh', '-c', 'echo "[$EVAL_STYLE]"']), '[]');
+  // An `-e` of the exec itself is added to the VM's env, and wins for the same name.
+  assert.equal(msb(['exec', '-e', 'EVAL_STYLE=solo', '-q', 'coder-1', '--', 'sh', '-c', 'echo "$EVAL_STYLE $AGENT_MODEL"']), 'solo a/b');
+});
+
 test('eval: the harness runs one configuration on one task once, checks the work and writes events, metrics and a summary', async () => {
   const results = mkdtempSync(join(tmpdir(), 'eval-results-'));
   const path = process.env.PATH;

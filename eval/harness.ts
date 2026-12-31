@@ -54,16 +54,29 @@ export const tasksOfSplit = (which: string): string[] | null =>
 const sh = (cmd: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env) =>
   spawnSync(cmd, args, { cwd, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] });
 
-/** A stand-in msb that runs every exec on the host, so the real harnesses' command lines are used without a VM. */
+/**
+ * A stand-in msb that runs every exec on the host, so the real harnesses' command lines are used without a VM.
+ * `create` is remembered per VM: its `-e` settings are applied on every `exec` in that VM, as on a real one.
+ */
 export function standInMsb(dir: string): string {
   mkdirSync(dir, { recursive: true });
   const file = join(dir, 'msb');
   writeFileSync(file, `#!/bin/bash
-[ "$1" = exec ] || exit 0
-shift
-while [ "$1" != -- ]; do case "$1" in
-  -w) cd "$2"; shift 2;; -e) export "\${2/host.microsandbox.internal/127.0.0.1}"; shift 2;; *) shift;; esac; done
-shift; exec "$@"
+here=$(dirname "$0"); mkdir -p "$here/env"
+[ "$1" = exec ] || [ "$1" = create ] || exit 0
+what="$1"; shift
+name=; given=()
+while [ $# -gt 0 ]; do case "$1" in
+  --name) name="$2"; shift 2;; -w) cd "$2"; shift 2;;
+  -e) given+=("\${2/host.microsandbox.internal/127.0.0.1}"); shift 2;;
+  --) shift; break;; -*) shift;; *) if [ -z "$name" ]; then name="$1"; fi; shift;; esac; done # exec names its VM by position
+[ -n "$name" ] || { echo "msb: no --name" >&2; exit 2; }
+envs=()
+if [ "$what" = exec ] && [ -f "$here/env/$name" ]; then while IFS= read -r line; do envs+=("$line"); done < "$here/env/$name"; fi
+envs+=("\${given[@]}")
+if [ "$what" = create ]; then printf '%s\n' "\${envs[@]}" > "$here/env/$name"; exit 0; fi
+for e in "\${envs[@]}"; do export "$e"; done
+exec "$@"
 `);
   chmodSync(file, 0o755);
   return dir;
@@ -136,9 +149,6 @@ export type RunResult = {
 /** One run: a fresh hub, the task set once, the metrics from its records. */
 export async function runOnce(c: EvalConfig, tasks: string[], repetition: number, dir: string, opts: { command?: string[]; solverWork?: string }): Promise<RunResult> {
   const real = !opts.command; // real harnesses need the keys and the image of a real hub; the smoke test passes a command
-  // The stand-in msb has no `msb create`, so an agent's env never reaches it: the style goes into this process instead.
-  const styleBefore = process.env.EVAL_STYLE;
-  if (!real) process.env.EVAL_STYLE = c.coordination.pattern;
   const work = mkdtempSync(join(tmpdir(), `eval-${c.name}-`));
   const src = join(work, 'src'), mirror = join(work, 'repo.git');
   // git 2.25 has no `init -b`: the first branch is set by hand.
@@ -242,7 +252,6 @@ export async function runOnce(c: EvalConfig, tasks: string[], repetition: number
       ...({ timeline: store.timeline(), log } as object),
     } as RunResult;
   } finally {
-    if (!real) { if (styleBefore === undefined) delete process.env.EVAL_STYLE; else process.env.EVAL_STYLE = styleBefore; }
     await scheduler.stop().catch(() => {});
     for (const s of closers) { s.closeAllConnections(); s.close(); }
     store.close();
