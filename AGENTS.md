@@ -35,6 +35,7 @@ pull request and on every push to `main`.
 | `hub/secrets.ts` | References to keys in microsandbox's host secret store |
 | `hub/login.ts` | One sign-in strategy per provider |
 | `hub/tokens.ts` | In-memory hub tokens, one per agent |
+| `hub/cron.ts` | Five-field cron lines and the time formats of the `clock` tool |
 | `hub/repo.ts` | Bare git mirror that relays commits |
 | `hub/github.ts` | Opens PRs with the user's own `gh` login |
 | `hub/image.ts` | Builds the VM image and loads it into microsandbox |

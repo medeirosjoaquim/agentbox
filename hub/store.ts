@@ -67,6 +67,7 @@ export type RunStatus = 'active' | 'waiting' | 'blocked' | 'done' | 'cancelled';
 export type StepKind = 'work' | 'review' | 'decision' | 'timer';
 export type StepStatus = 'pending' | 'queued' | 'running' | 'waiting' | 'fixing' | 'done' | 'failed' | 'blocked' | 'cancelled';
 export type Run = { id: number; goal: string; created_by: string; created_at: number; version: number; status: RunStatus; result: string | null };
+export type Clock = { id: number; agent: string; kind: 'in' | 'at' | 'every'; at: number; cron: string | null; reason: string; created_at: number };
 export type Step = {
   run_id: number; n: number; version: number; title: string; spec: string; kind: StepKind; role: string | null; depends_on: string;
   status: StepStatus; task_id: number | null; fix_task_id: number | null; attempts: number; fixes: number; max_fixes: number;
@@ -1133,6 +1134,27 @@ export class Store {
       }
       this.run('INSERT INTO operations (caller, operation_id, action, input, result) VALUES (?, ?, ?, ?, ?)', caller, operationId, action, input, result);
     });
+  }
+
+  // --- clocks ---
+  /** A clock the agent set for itself. `at` is its next due time, ms. */
+  addClock(c: { agent: string; kind: 'in' | 'at' | 'every'; at: number; cron?: string; reason: string }): number {
+    return Number(this.run('INSERT INTO clocks (agent, kind, at, cron, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      c.agent, c.kind, c.at, c.cron ?? null, c.reason, Date.now()).lastInsertRowid);
+  }
+  clock(id: number) { return this.get<Clock>('SELECT * FROM clocks WHERE id = ?', id); }
+  clocksOf(agent: string) { return this.all<Clock>('SELECT * FROM clocks WHERE agent = ? ORDER BY at, id', agent); }
+  clockCount(agent?: string) {
+    return this.get<{ n: number }>(`SELECT count(*) n FROM clocks${agent ? ' WHERE agent = ?' : ''}`, ...(agent ? [agent] : []))!.n;
+  }
+  /** Deletes the clock when it is the agent's own. Returns whether there was one. */
+  cancelClock(id: number, agent: string) { return Number(this.run('DELETE FROM clocks WHERE id = ? AND agent = ?', id, agent).changes) > 0; }
+  /** Clocks due at or before `now` (ms), earliest first. */
+  dueClocks(now: number) { return this.all<Clock>('SELECT * FROM clocks WHERE at <= ? ORDER BY at, id', now); }
+  /** A clock fired: a one-off clock is gone; a recurring one waits for its next match (none: it is gone too). */
+  clockFired(id: number, next: number | null) {
+    if (next === null) this.run('DELETE FROM clocks WHERE id = ?', id);
+    else this.run('UPDATE clocks SET at = ? WHERE id = ?', next, id);
   }
 
   // --- bot cursors ---
