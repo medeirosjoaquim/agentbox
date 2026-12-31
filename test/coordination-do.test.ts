@@ -17,11 +17,11 @@ test('coordination directory exists with expected files', () => {
   }
 });
 
-test('schema.sql defines members, rooms, and teams tables', () => {
+test('schema.sql defines member, room, and team state tables', () => {
   const sql = readFileSync(join(COORD, 'schema.sql'), 'utf8');
-  assert.ok(sql.includes('members'), 'members table');
-  assert.ok(sql.includes('rooms'), 'rooms table');
-  assert.ok(sql.includes('teams'), 'teams table');
+  assert.ok(sql.includes('member_state'), 'member_state table');
+  assert.ok(sql.includes('room_state'), 'room_state table');
+  assert.ok(sql.includes('team_state'), 'team_state table');
 });
 
 test('wrangler.toml has a Durable Objects binding', () => {
