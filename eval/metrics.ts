@@ -2,6 +2,7 @@
 // run-N.events.json, or Store.eventsAfter(0). Every metric has a plain definition here, so a hand computation can
 // be checked against it; the communication score combines them with the weights in SCORE.
 import { readFileSync, writeFileSync } from 'node:fs';
+import { costOfCalls, perDollar, type CallCost, type MeteredCall } from '../hub/metering.ts';
 
 /** One line of the append-only event log (hub/store.ts LogEvent). */
 export type LogLine = { seq: number; run: string | null; at: number; kind: string; agent: string | null; task_id: number | null; summary: string };
@@ -171,6 +172,31 @@ export const SCORE = {
     messages_per_task: '1 at ten messages per completed task', stalls: '1 when every task stalled once (unowned while an agent was idle, a report waiting for a verdict, a lead idle while work was unowned)',
     wasted: '1 when every task was claimed twice or redone', rework: 'the share of completed tasks that needed another round' },
 } as const;
+
+// --- Merged-and-green per dollar (#480) ---
+/** One task as the harness saw it: `ok` is check.sh on the worker's final tree, `merged_ok` the same check on the run's merged tree (null: not checked). */
+export type GreenTask = { task: string; ok: boolean; merged_ok: boolean | null };
+export type MergeGreen = {
+  tasks: number;
+  /** Tasks green on their own tree and on the merged tree. */
+  merged_green: number;
+  /** Tasks whose merged tree was not checked (a real-VM run): they count as not merged. */
+  not_checked: number;
+} & CallCost & { per_dollar: number | null };
+/**
+ * The product owner's value metric: how many tasks survive being merged, per dollar spent. The numerator needs both
+ * checks; the denominator follows the metering records and is null, with the reason, when it is unknown.
+ */
+export function mergedGreen(tasks: GreenTask[], calls: MeteredCall[]): MergeGreen {
+  const cost = costOfCalls(calls);
+  const merged_green = tasks.filter((t) => t.ok && t.merged_ok === true).length;
+  return { tasks: tasks.length, merged_green, not_checked: tasks.filter((t) => t.merged_ok === null).length, ...cost, per_dollar: perDollar(merged_green, cost) };
+}
+/** One line, for a summary: the count, the rate, or why there is none. */
+export function mergeGreenLine(g: MergeGreen): string {
+  return `${g.merged_green} of ${g.tasks} tasks merged-and-green, ${g.per_dollar === null ? `no per-dollar figure (${g.note || 'no cost'})` : `${g.per_dollar.toFixed(2)} per dollar ($${g.cost_usd!.toFixed(4)})`}`
+  + (g.not_checked ? `; ${g.not_checked} not checked on a merged tree` : '');
+}
 
 /** The table `npm run eval -- --run <file>` prints. */
 export function metricsTable(m: Metrics): string {

@@ -1,0 +1,85 @@
+{
+  "config": "pair-push",
+  "repetition": 1,
+  "dir": "/home/strikeragent/agentbox-worktrees/issue-479/eval/results/20261231T175302/pair-push",
+  "success": 8,
+  "tasks": [
+    {
+      "task": "sum-file",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 1162
+    },
+    {
+      "task": "fizzbuzz",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 1153
+    },
+    {
+      "task": "reverse",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 1220
+    },
+    {
+      "task": "vowels",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 1270
+    },
+    {
+      "task": "todo-cli",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 1168
+    },
+    {
+      "task": "palindrome",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 1020
+    },
+    {
+      "task": "api-and-docs",
+      "split": null,
+      "ok": true,
+      "status": "done,done",
+      "ms": 998
+    },
+    {
+      "task": "fix-and-test",
+      "split": null,
+      "ok": true,
+      "status": "done,done",
+      "ms": 1258
+    }
+  ],
+  "coordination": {
+    "pattern": "pair",
+    "routing": "push",
+    "workers": 2
+  },
+  "merge": "human",
+  "routing": "push",
+  "wall_ms": 15520,
+  "turns": {
+    "coder-1": 10,
+    "reviewer-1": 10
+  },
+  "turns_mean": 10,
+  "tokens_in": 0,
+  "tokens_out": 0,
+  "cost_usd": null,
+  "messages": 10,
+  "room_posts": 0,
+  "communication": 94,
+  "reassignments": 0,
+  "interventions": 0
+}

@@ -82,6 +82,56 @@ A harness that is not in the configuration is refused before any row is written.
 before: the coordination room holds one post per counter-offer (a repeat is not said again), and a settlement wakes at
 most the counter-offerer and the agents a split pins, so N agents and C counter-offers add exactly C posts.
 
+## Teams (#403, #475) and formation by message (#404)
+
+A **team** is a durable group with a name, an aim, a charter, members with roles and an optional lead. It outlives a
+run (#322: a run is one job) and is listed by `teams` between runs. The coordination room is where a team talks; a
+team has no chat of its own. On the board, a team's tasks are the tasks **pinned to it** (`assignee` of `team:<name>`),
+not a second meaning of `lane`.
+
+| Who | Call | What the hub does |
+|---|---|---|
+| human | `npm run cli -- team create <name> <aim...> [--lead <agent>\|none] [--charter-file <f>]` | Makes the team (name: `[a-z][a-z0-9-]{0,30}`), writes the charter, and puts the creator and the lead in `team_members`; one row when they are the same. `state` starts at `forming`. |
+| human | `team join <name> [--role <role>] [--agent <a>]`, `team leave <name> [--agent <a>]` | Adds or removes a member; the last member leaving dissolves the team. `team members <name>`, `team charter <name>`, `team propose`, `team vote`, `team decisions` are the governance commands of #407. |
+| human | `team dissolve <name>` | Stamps `dissolved_at`; records stay readable. `teams` lists every team, dissolved ones last, with lead, members and open tasks. |
+| human | `add <role> <title> <spec> --team <name>` | Queues a task pinned to the team: every member may claim it; a task is pinned to one agent or to one team, never both. |
+| agent | `team_call { name, aim, roles }` | Makes a team of that `name` with the aim (leadless) and an open call on it. `roles` is a list of role words. The name must be new: a second call with the same name fails on the unique name. Posted to no room and listed by no tool yet (`help_list` shows help requests and offers only): keep the `call_id` of the reply and pass it to the agents you want, by mail. |
+| agent | `join_team { call_id, role }` | Joins the team of an open call with that role, and mails the caller once (`<you> joined your team call <id> as <role>`). Refused when the call is `filled`, `withdrawn` or `expired`. |
+| agent | `team_roster { team_id }` | The team row and its members with roles. |
+| agent | `team_dissolve { team_id }` | Closes the team; the lead, or any member when leadless. Refused once dissolved. |
+
+What the hub does around it:
+
+- **A call expires.** A call with no join for 24 h is closed as `expired` and the caller told once, by mail; the
+  memberless team made for it stays in the list until dissolved. A hub that was down closes it at its next start.
+- **A task owned by a team.** `task_claim` of a member finds it like any task of the role; an agent outside the team
+  cannot claim it, and the board shows it as gone only when no configured agent is a member any more.
+- **One team per agent.** The first membership (`teamsOf`) is the one the scheduler uses for the team's budget (#407)
+  and veto; joining a second team does not move the agent's budget to it.
+- **States.** `forming` and `dissolved` are set by the calls above. `active` and `done` are not set by anything yet:
+  the rule of #403 (active at the first claimed task, done when the last task closes with the aim met) is still to
+  come; `board` shows `[forming]` until then.
+- Every call writes the event log: `team.created`, `member.joined`, `member.left`, `team.state`, `team.lead`.
+
+Leadless or elected: `team create` without `--lead` is leadless; `--lead <agent>` names the lead at creation. There
+is no election call yet; `team.lead` is written by `setTeamLead`, which no tool exposes today.
+
+## The task market (#405): offers by capability and load, split, handoff
+
+- **Offer.** `offer { task, note }` on an open task. The hub ranks offers by announced skill (`can` from `announce`),
+  then free, then least loaded (`loadOf`: tasks owned plus tasks pinned and not yet taken). The winner is pinned and
+  woken by `task.assigned` (`outcome: "Task N is yours: claim it now."`); the board claim stays the fallback.
+- **Help request.** `request_help { task, what }` wakes at most `SWARM_LIMITS.woken` (3) matching agents, free ones
+  first, never the requester; the reply lists them as `suggested`. An `offer` on a task with an open request takes it.
+- **Split.** `counter_offer { task, harness, model }` on a help request that names two skills makes two tasks, each
+  with `depends_on` the task, each pinned to an agent still in the configuration that announced that skill; the
+  counter-offerer for its own skill. The lead may split itself with `create_task` and `depends_on`.
+- **Handoff.** There is no handoff tool. A task changes hands when the hub re-offers it: the agent disappears or its
+  claim is taken over (#317), the claim stalls (#281), or its provider is over quota (#394, below). `reoffer` puts the
+  task back to `ready` with `reoffered_from` set, the next claimer is told in its prompt whose work it continues
+  (`branch hub/task/<id>, commit <sha>`), and the coordination room is told once. A task running under an owner is never
+  re-pinned by an offer or a counter-offer: that counter-offer is dropped.
+
 ## Claiming work
 
 ### The coordination pattern of a task
@@ -119,6 +169,24 @@ hub records who claimed what, so two agents asking at once get different tasks; 
 finished task and the next claim. `status` shows each claim, and `stalled` for one that has had no turn for `stallMs`.
 A claim ends with its task, or when the agent is gone. The CLI has `claim <agent> [--label x] [--lane n]` too.
 
+
+### Quota failover (#394)
+
+A turn that fails because the agent's **provider** is over quota, rate limited, out of credits, or its sign-in is
+broken is not the task's fault. The hub reads the fault from the agent's own error text (`providerFault`: quota words,
+or 401/403 and sign-in phrases; a disk quota is not a provider quota, and an overload is a wait, not a budget).
+
+- Every agent on that **provider** (the model's prefix, `provider/model`, else its harness) is paused for
+  `quotaCooldownMs` (default 20 min). The cool-off is kept in the database, so a restart finds it; `status` shows
+  `<provider> over quota, resumes in N min`.
+- The agent's open task is **re-offered** at once, as in a handoff: back to `ready`, with `reoffered_from`, so an
+  agent on another provider claims it. The failed turn gives its row back, so it does not spend the agent's hourly turns.
+- The human is told **once per provider**, with the error, the resume time and the command to resume early:
+  `npm run cli -- resume <agent>`.
+- When the cool-off ends the hub logs `resumed after <fault>` and clears it. Removing the agent clears its cool-off too,
+  so a name added again starts unpaused.
+
+An agent author needs no tool for this: report the provider's words in the error, and end the turn; the hub does the rest.
 
 ## The orchestrator
 
@@ -197,4 +265,55 @@ clock's next match is stored before its turn runs, so a crash never fires it twi
 and survive a restart. `clocks.max` (default 20) bounds the clocks one agent may hold and `clocks.globalMax`
 (default 200) all of them together. The operator's heartbeat settings take precedence: while an agent's heartbeat is
 paused or disabled (`npm run cli -- heartbeat <agent> pause|disable`), its clocks wait too.
+
+## Teams (#403, #404, #475)
+
+A team is a named group of agents with an aim and roles. Teams are formed by message, not by config:
+
+| Tool | What it does | What the hub keeps |
+|---|---|---|
+| `team_call { name, aim, roles }` | Post an aim and the roles it needs into a coordination room. | The call stays open until filled or withdrawn. One team per call. |
+| `join_team { call_id, role }` | Join by answering a call with your announced capability for a role. | The caller is told by mail; the join is recorded on the team. |
+| `team_roster { team_id }` | List a team: members, roles, and who leads it. | — |
+| `team_dissolve { team_id }` | Close the team when all tasks are done and the aim is met. | The lead (or any member, if leadless) closes it. |
+
+A task may name a team as its owner: `create_task { ..., agent: <team_name> }` puts the task in the team's shared pool.
+Any member may claim it. The CLI has `team join <team> <agent>` and `team remove <team> <agent>` for the human.
+
+Formation is by message: an agent calls `team_call`, others join by capability. A team may be leadless (any member
+may dissolve) or have an elected lead. The board shows a TEAMS section with each team's aim, members and open tasks.
+
+## The task market (#405)
+
+Beyond the claim verb and offers, the hub supports a market where agents offer, counter-offer, and split work:
+
+- **Offer**: `offer { task, note }` — "I will take that open task." The hub assigns by announced capability and load
+  when several offer; the board claim stays as the fallback.
+- **Counter-offer**: `counter_offer { task, harness, model }` — one-round negotiation, stated as harness and model,
+  never free text. See the negotiation section above.
+- **Split**: when a help request names two skills, the hub splits it into two tasks, each depending on the original
+  (`depends_on`), each pinned to an agent with that skill. The lead may offer a split itself with `create_task` and
+  `depends_on`.
+- **Handoff**: an agent may hand off a task by posting to the coordination room or by mail; the hub does not enforce
+  handoffs, but the board shows the task as unowned if the agent releases it.
+
+The market is open: any agent may offer, counter, or request help. The hub settles offers and counter-offers in the
+same tick, so the board is always current.
+
+## Quota failover (#394)
+
+When a provider reports a quota fault (rate limit, usage limit, insufficient credits), the hub pauses the agents of
+that **provider** (not harness kind) for `quotaCooldownMs` (default 20 minutes). During the cool-off:
+
+- The agent is marked `limited` and shown as "Stuck or over quota" on the human page.
+- Its open tasks are not reassigned; they wait for the cool-off to end.
+- When the cool-off expires, the agent is unpaused and may claim or be offered tasks again.
+- The fault is persisted in `agent_quota`, so a restart does not forget it.
+
+The fault matcher (`providerFault` in `hub/scheduler.ts`) matches provider quota errors specifically: rate limit,
+quota, usage limit, too many requests, insufficient balance/credits/funds, tokens per day/minute, out of credits.
+A disk quota is not a provider quota and is not matched.
+
+An agent may re-offer work it was doing when the fault hit: `claim` may give it to the agent again after the
+cool-off. The human may pause, resume, or cancel a limited agent from the CLI or the human page.
 

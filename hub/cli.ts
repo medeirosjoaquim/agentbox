@@ -61,7 +61,6 @@ SEE STATE
   replay <run> --to-seq <n>              the board as it was at a sequence number
   runs                                  every goal run: current step, blockers, next action
   run <id>                              one run in full
-  profiles                              the profiles an agent can be given: id, name, mission
 
 BUDGET
   budget                                the budget of the run: turns and time used against the limits, cost, and whether it is paused
@@ -107,7 +106,8 @@ MAINTAIN
   team vote <id> yes|no                  cast your vote on a proposal
   team decisions [name]                  the team's decisions, or every team's
   veto [reason]                          stop every team; with --team <name>, that team only
-  veto list                              the vetoes recorded
+  veto list                              the vetoes recorded, with which still stand
+  veto lift <id>                        lift a veto: the teams it stopped may work again
   retry <id>                            requeue a failed task
   run decide <id> <answer>              answer the step that waits for you
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
@@ -343,7 +343,9 @@ switch (cmd) {
     if (agent && team) die('A task is pinned to one agent or to a team, not both.');
     if (team) {
       if (!store.teamByName(team)) die(`No team ${team}`);
-      if (!cfg.agents.some((a) => a.role === role)) die(`No agent has the role "${role}"`);
+      // The team needs a member with the role, or the task would wait for nobody.
+      const members = store.teamMembers(store.teamByName(team)!.id).map((m) => m.agent);
+      if (!cfg.agents.some((a) => a.role === role && members.includes(a.name))) die(`No member of team ${team} has the role "${role}". Add one: npm run cli -- team join ${team} --agent <name>`);
     } else if (agent ? !cfg.agents.some((a) => a.name === agent && a.role === role) : !cfg.agents.some((a) => a.role === role)) {
       die(agent ? `No agent "${agent}" with role "${role}"` : `No agent has the role "${role}"`);
     }
@@ -756,6 +758,7 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
     if (action === 'leave') {
       const agentFlag = rest.indexOf('--agent');
       const who = agentFlag >= 0 ? rest[agentFlag + 1]! : 'human';
+      if (agentFlag >= 0 && !cfg.agents.some((a) => a.name === who)) die(`No agent "${who}" in the config. Known: ${cfg.agents.map((a) => a.name).join(', ')}`);
       const t = store.teamByName(name);
       if (!t) die(`No team ${name}`);
       store.leaveTeam(t!.id, who);
@@ -826,7 +829,7 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
     if (action === 'list') {
       const vetoes = store.getVetoes();
       if (!vetoes.length) console.log('No vetoes.');
-      else console.table(vetoes.map((v) => ({ id: v.id, by: v.by, team: v.team ?? 'all', reason: v.reason ?? '' })));
+      else console.table(vetoes.map((v) => ({ id: v.id, by: v.by, team: v.team ?? 'all', reason: v.reason ?? '', state: v.lifted_at ? `lifted by ${v.lifted_by}` : 'standing' })));
       break;
     }
     if (action === 'help') { console.log(USAGE); break; }
@@ -834,6 +837,13 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
     const teamFlag = rest.indexOf('--team');
     const team = teamFlag >= 0 ? rest[teamFlag + 1] : undefined;
     const reason = rest.filter((_, i) => i !== teamFlag && i !== teamFlag + 1).join(' ') || undefined;
+    if (args[0] === 'lift') {
+      const id = Number(args[1]);
+      if (!Number.isInteger(id)) die(USAGE);
+      if (!store.liftVeto(id, 'owner')) die(`No standing veto ${id}.`);
+      console.log(`Veto ${id} lifted.`);
+      break;
+    }
     const id = store.addVeto('owner', team, reason);
     console.log(`Veto ${id} recorded${team ? ` for team ${team}` : ' for every team'}.`);
     break;
