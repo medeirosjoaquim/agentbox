@@ -443,6 +443,32 @@ configuration. Real harnesses need the image and stored keys of a real hub; `--s
 (`eval/solver.ts`) on the stand-in msb instead, which checks the harness and nothing about a model. The normal suite has a
 smoke test of the harness with one task and one repetition.
 
+The communication metrics of epic #370 are in `eval/metrics.ts`: from a run's event log alone, time to first claim, idle
+fraction, lead turns per completed task, messages per task by kind, stalls, wasted work and rework rate, combined into a
+`communication` score (0 to 100) with the weights in `eval/rubric.md`. Every run's `run-N.communication.json` holds them
+and the summary table shows the score; `npm run eval -- --run <run-N.events.json>` scores a recorded run.
+
+## Optimizing the communication layer with AutoSaddler
+
+The core of agentbox is inter-agent communication, so its text (the lead's system prompt, the task spec template, the tool
+descriptions, the coordination defaults, the board's format) is treated as a harness that an optimizer may improve. Under
+`tools/autosaddler/` lives `agentbox_scenario`, a plugin for [AutoSaddler](https://github.com/microsoft/AutoSaddler) V3
+(entry point group `autosaddler.v3.scenarios`, name `agentbox_fake`): the harness space is the prompt pack
+(`agentbox_scenario/prompt_pack/`, each file mirroring a repo source, named in its `index.json`); the evaluator scores
+task success through the eval harness and prompt alignment against phrases each case says a good prompt must contain;
+the evidence builder lists, per training case, the score and the phrases the candidate lacked; train and development cases
+are disjoint. Python 3.13 runs in a uv venv there, never globally:
+
+    cd tools/autosaddler
+    uv sync --extra dev && uv run --extra dev pytest            # the plugin's tests, including a full cycle
+    uv run python -m autosaddler.v3.cli --config agentbox_scenario/configs/agentbox_fake.yaml --run-id smoke-1
+    uv run python -m agentbox_scenario.patches outputs/agentbox_fake/smoke-1
+
+The smoke config uses the fake optimizer provider, whose diagnosis proposes the patch in the config's `fake_patch`; with
+real keys the provider is pi or opencode (#374) and the evaluator `solver` runs the eval harness per case. `patches.py`
+writes every candidate's changes as unified diffs from the repository root, so `git apply --check` tells whether one
+applies cleanly to the prompt pack; nothing is merged automatically.
+
 ## Event sources
 
 The hub itself polls GitHub and turns a change into an event; no agent polls. `npm run cli -- monitor add github-release OWNER/REPO [--tag-pattern v.*]`

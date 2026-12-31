@@ -1,0 +1,10 @@
+{
+  "_doc": "The agentbox prompt pack: the harness space the optimizer may change. Each key is a file here and names the repo source it mirrors; a candidate edits these texts, and patches/<candidate>.patch applies them back to this directory.",
+  "components": {
+    "lead_system.md": "hub/scheduler.ts LEAD_RULES",
+    "worker_rules.md": "hub/scheduler.ts RULES",
+    "task_spec_template.md": "hub/scheduler.ts taskPrompt",
+    "tool_descriptions.md": "hub/server.ts toolsFor/leadTools",
+    "coordination_defaults.md": "hub/config.ts routing, stallMs"
+  }
+}

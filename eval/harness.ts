@@ -15,6 +15,7 @@ import { Scheduler } from '../hub/scheduler.ts';
 import { startServer } from '../hub/server.ts';
 import { Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
+import { computeMetrics } from './metrics.ts';
 
 export const EVAL_ROOT = fileURLToPath(new URL('.', import.meta.url));
 
@@ -124,6 +125,8 @@ export type RunResult = {
   coordination: EvalConfig['coordination']; merge: EvalConfig['merge'];
   wall_ms: number; turns: Record<string, number>; turns_mean: number; tokens_in: number; tokens_out: number; cost_usd: number | null;
   messages: number; reassignments: number; interventions: number;
+  /** 0 to 100, from the event log; eval/metrics.ts says how. */
+  communication: number;
 };
 
 /** One run: a fresh hub, the task set once, the metrics from its records. */
@@ -207,12 +210,13 @@ export async function runOnce(c: EvalConfig, tasks: string[], repetition: number
     const calls = store.calls();
     const cost = calls.length && calls.every((x) => x.priced) ? calls.reduce((t, x) => t + (x.cost_usd ?? 0), 0) : null;
     const log = store.eventsAfter(0, 100_000);
+    const communication = computeMetrics(log).communication;
     return {
       config: c.name, repetition, dir, success: results.filter((r) => r.ok).length, tasks: results,
       coordination: c.coordination, merge: c.merge,
       wall_ms: Date.now() - startedAt, turns, turns_mean: metrics.reduce((n, m) => n + m.turns, 0) / Math.max(1, cfg.agents.length),
       tokens_in: calls.reduce((t, x) => t + x.tokens_in, 0), tokens_out: calls.reduce((t, x) => t + x.tokens_out, 0), cost_usd: cost,
-      messages: store.recentMessages(100_000).length,
+      messages: store.recentMessages(100_000).length, communication,
       reassignments: (() => { const per = new Map<number, number>(); for (const e of log) if (e.kind === 'dispatch' && e.task_id !== null) per.set(e.task_id, (per.get(e.task_id) ?? 0) + 1); return [...per.values()].reduce((n, c) => n + Math.max(0, c - 1), 0); })(), // claims beyond the first, per task
       interventions: log.filter((e) => e.kind === 'decision' || e.kind === 'operator').length,
       ...({ timeline: store.timeline(), log } as object),
@@ -231,10 +235,10 @@ const fmt = (xs: (number | null)[]) => (xs.every((x) => x === null) ? '-' : `${m
 
 /** The summary table of a results directory: one row per configuration. */
 export function summaryTable(rows: { config: string; results: RunResult[] }[]): string {
-  const head = '| configuration | runs | success (of tasks) | wall s | turns per agent | tokens in | tokens out | cost usd | messages | reassignments | interventions |\n|---|---|---|---|---|---|---|---|---|---|---|';
+  const head = '| configuration | runs | success (of tasks) | communication | wall s | turns per agent | tokens in | tokens out | cost usd | messages | reassignments | interventions |\n|---|---|---|---|---|---|---|---|---|---|---|---|';
   return [head, ...rows.map(({ config, results }) => {
     const per = results.map((r) => r.success / Math.max(1, r.tasks.length));
-    return `| ${config} | ${results.length} | ${(mean(per) * 100).toFixed(0)}% | ${fmt(results.map((r) => r.wall_ms / 1000))} | ${fmt(results.map((r) => r.turns_mean))} | ${fmt(results.map((r) => r.tokens_in))} | ${fmt(results.map((r) => r.tokens_out))} | ${fmt(results.map((r) => r.cost_usd))} | ${fmt(results.map((r) => r.messages))} | ${fmt(results.map((r) => r.reassignments))} | ${fmt(results.map((r) => r.interventions))} |`;
+    return `| ${config} | ${results.length} | ${(mean(per) * 100).toFixed(0)}% | ${fmt(results.map((r) => r.communication))} | ${fmt(results.map((r) => r.wall_ms / 1000))} | ${fmt(results.map((r) => r.turns_mean))} | ${fmt(results.map((r) => r.tokens_in))} | ${fmt(results.map((r) => r.tokens_out))} | ${fmt(results.map((r) => r.cost_usd))} | ${fmt(results.map((r) => r.messages))} | ${fmt(results.map((r) => r.reassignments))} | ${fmt(results.map((r) => r.interventions))} |`;
   })].join('\n');
 }
 
@@ -256,6 +260,7 @@ export async function runEval(configs0: EvalConfig[], opts: EvalOptions = {}): P
     for (let r = 1; r <= (opts.repetitions ?? c.repetitions); r++) {
       const run = await runOnce(c, tasks, r, join(dir, c.name), { command: opts.command });
       const { timeline, log, ...metrics } = run as RunResult & { timeline: unknown; log: unknown };
+      writeFileSync(join(dir, c.name, `run-${r}.communication.json`), JSON.stringify(computeMetrics(log as Parameters<typeof computeMetrics>[0]), null, 2)); // eval/metrics.ts, from the log alone
       writeFileSync(join(dir, c.name, `run-${r}.events.json`), JSON.stringify({ timeline, log }, null, 2));
       writeFileSync(join(dir, c.name, `run-${r}.metrics.json`), JSON.stringify(metrics, null, 2));
       results.push(run);
