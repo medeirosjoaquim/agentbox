@@ -760,7 +760,10 @@ Pull-request creation is off (the live plan has no `github` section). The run ne
 references (`AGENTBOX_CLAUDE_LIVE_STORE_SUBSCRIPTION`, default `claude`; `AGENTBOX_CLAUDE_LIVE_STORE_APIKEY`, default
 `anthropic`) and writes a sanitized report — pass/fail/blocked per check and configuration with the image, adapter and
 `msb` versions, no credentials and no transcripts — to `AGENTBOX_CLAUDE_LIVE_REPORT` (default
-`claude-live-results.json`). Exit code 0 means every check passed; 2 means skipped (not opted in).
+`claude-live-results.json`). Exit code 0 means every check passed; 2 means skipped (not opted in). The live hub
+starts with a fresh database and copies the records of the keys it runs, by name, from the project's `hub.db`
+(`AGENTBOX_CLAUDE_LIVE_PROVISION_FROM`, default the `db` of `hub.config.json`), so `login status` of the test hub
+agrees with the project hub for those keys (see the Pi check below).
 
 ## Live sign-in check
 
@@ -799,7 +802,9 @@ It is written for issue #78 and covers the model-selection regression of #39. Wi
 Pull-request creation is off (the live plan has no `github` section). The run needs an operator-provisioned store
 reference (`AGENTBOX_KIMI_STORE`, default `kimi`) and writes a sanitized report — pass/fail/blocked per check with
 the image, adapter and model versions, no credentials and no transcripts — to `AGENTBOX_KIMI_LIVE_REPORT`
-(default `kimi-live-results.json`). Exit code 0 means every check passed.
+(default `kimi-live-results.json`). Exit code 0 means every check passed. The live hub starts with a fresh database and
+copies the record of its key, by name, from the project's `hub.db` (`AGENTBOX_KIMI_LIVE_PROVISION_FROM`, default the
+`db` of `hub.config.json`), so `login status` of the test hub agrees with the project hub for that key (see the Pi check).
 
 ## Live Codex check
 
@@ -824,7 +829,9 @@ Pull-request creation is off (the live plan has no `github` section). The run ne
 reference (`AGENTBOX_CODEX_LIVE_STORE_APIKEY`, default `openai`) and writes a sanitized report — pass/fail/blocked per
 check with the image, adapter and `msb` versions, no credentials and no transcripts — to `AGENTBOX_CODEX_LIVE_REPORT`
 (default `codex-live-results.json`). Exit code 0 means every check passed; 2 means skipped (not opted in). The ChatGPT
-subscription sign-in is not covered here (tracked in #11).
+subscription sign-in is not covered here (tracked in #11). The live hub copies the records of the keys it runs, by name,
+from the project's `hub.db` (`AGENTBOX_CODEX_LIVE_PROVISION_FROM`, default the `db` of `hub.config.json`), so
+`login status` of the test hub agrees with the project hub for those keys (see the Pi check below).
 
 ## Live Pi check
 
@@ -854,6 +861,14 @@ references (`AGENTBOX_PI_LIVE_STORE_ZAI`, default `zai`; `AGENTBOX_PI_LIVE_STORE
 writes a sanitized report — pass/fail/blocked per check and configuration with the image, adapter and `msb` versions, no
 credentials and no transcripts — to `AGENTBOX_PI_LIVE_REPORT` (default `pi-live-results.json`). Exit code 0 means every
 check passed; 2 means skipped (not opted in).
+
+Each live hub starts with a fresh database, so before its setup check it copies the records of the keys it runs from the
+project's `hub.db`, the one `npm run cli -- login` records into: names only, the values stay in `msb`, and only the keys
+of that configuration, so it still stands alone. The source is `AGENTBOX_PI_LIVE_PROVISION_FROM=<hub.db>`, by default the
+`db` of `hub.config.json`: so from a clean checkout, `npm run cli -- login zai` is all it takes, and the records the
+test hub holds for those keys, the ones `login status` reads, are the project hub's. A BLOCKED setup check says how to
+provision: run the `login` above in the checkout, or point `AGENTBOX_PI_LIVE_PROVISION_FROM` at a `hub.db` that has the
+record.
 
 ## Runners
 

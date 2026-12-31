@@ -359,6 +359,19 @@ export class Store {
   recordSecret(name: string) { this.run('INSERT OR IGNORE INTO stored_secrets (name) VALUES (?)', name); }
   forgetSecret(name: string) { this.run('DELETE FROM stored_secrets WHERE name = ?', name); }
   storedSecrets() { return new Set(this.all<{ name: string }>('SELECT name FROM stored_secrets').map((r) => r.name)); }
+  /**
+   * The names recorded in the database at `path`, another hub's. Opened read-only and closed at once, so a hub writing
+   * to it goes undisturbed and a missing file is not made. Empty when it cannot be read: no such file, not a database,
+   * or one without the table. Names only, as in `stored_secrets`. (On a WAL database nobody has open, SQLite leaves an
+   * empty -wal and -shm beside it, which the next hub's open removes.)
+   */
+  static storedSecretsOf(path: string): Set<string> {
+    try {
+      const db = new DatabaseSync(path, { readOnly: true });
+      try { return new Set(db.prepare('SELECT name FROM stored_secrets').all().map((r) => (r as { name: string }).name)); }
+      finally { db.close(); }
+    } catch { return new Set(); }
+  }
 
   // --- metrics ---
   /** The caller decides the harness label: the kind for agents in the config, the harness name for spawned ones. */

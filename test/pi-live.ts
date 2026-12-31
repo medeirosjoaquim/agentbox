@@ -6,6 +6,7 @@
 //
 // Explicit opt-in only, it spends real model turns:  AGENTBOX_PI_LIVE=1 npm run test:pi-live
 // Needs the keys stored first (`npm run cli -- login zai` and `npm run cli -- login minimax`) and a built image.
+// Key records are copied, by name only, from the project's hub.db (AGENTBOX_PI_LIVE_PROVISION_FROM, default the db of hub.config.json; #327).
 // Not part of `npm test` (AGENTS.md: tests need no VM, key or network).
 import { pathToFileURL } from 'node:url';
 import { STRATEGIES } from '../hub/login.ts';
