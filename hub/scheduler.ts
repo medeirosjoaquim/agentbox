@@ -18,7 +18,7 @@ import type { Repo } from './repo.ts';
 import { advanceRuns } from './runs.ts';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, type Budget, type Delivery, type Store, type Task } from './store.ts';
+import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, type Budget, type Delivery, type Store, type Task, type Veto } from './store.ts';
 import type { Tokens } from './tokens.ts';
 import { nextCron, parseCron } from './cron.ts';
 
@@ -817,7 +817,9 @@ export class Scheduler {
       const paused = budget.paused_reason;
       if (paused) { w.runPaused = true; this.tellRunPaused(paused); this.maybeSleep(w); continue; }
       // A veto by the human stops the team's turns (#407): no claim, no work, until the veto is lifted.
-      if (this.vetoed(w)) { if (!w.vetoTold) { w.vetoTold = true; this.log(w, 'stopped by an owner veto; no turns until it is lifted'); } this.maybeSleep(w); continue; }
+      const veto = this.vetoed(w);
+      if (veto) { if (!w.vetoTold) { w.vetoTold = true; this.log(w, `stopped by an owner veto${veto.team ? ` on team ${veto.team}` : ' on every team'}; no turns until it is lifted`); } this.maybeSleep(w); continue; }
+      w.vetoTold = false; // no veto now: the next one is said again
       // Over its hourly limit is decided, and said, by nextJob: it takes nothing from the run.
       const over = this.store.countedTurnsLastHour(w.cfg.name) >= this.limit(w);
       if (!over && !this.hasWork(w)) {
@@ -1226,8 +1228,11 @@ export class Scheduler {
     return this.store.teamsOf(w.cfg.name)[0] ?? null;
   }
   /** Whether the human vetoed work for this agent's team, or for every team. */
-  private vetoed(w: Worker): boolean {
-    return this.store.latestVeto(this.teamOf(w) ?? undefined) !== null;
+  private vetoed(w: Worker): Veto | null {
+    const teams = this.store.teamsOf(w.cfg.name);
+    // A veto on any of its teams stops it; an agent in no team is stopped by an all-teams veto only.
+    for (const team of teams) { const v = this.store.latestVeto(team); if (v) return v; }
+    return teams.length ? null : this.store.latestVeto();
   }
   private overBudget(name: string): boolean {
     const w = this.workers.find((x) => x.cfg.name === name);
