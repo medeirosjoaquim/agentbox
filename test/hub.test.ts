@@ -27,9 +27,8 @@ import type { AgentConfig } from '../hub/config.ts';
 import { deliverEvents } from '../hub/notify.ts';
 import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
-import { board, boardFrom, boardText } from '../hub/board.ts';
+import { board, boardFrom, boardText, leadLine } from '../hub/board.ts';
 import { parseCoordination } from '../hub/coordination.ts';
-import { board, boardText, leadLine } from '../hub/board.ts';
 import { exportRun, scrub } from '../hub/export.ts';
 import { operator } from '../hub/operator.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
@@ -3461,7 +3460,7 @@ test('only the human gets through: agent tokens are refused on the operator rout
   // With the key, every command is checked before it runs: a wrong one is answered, never obeyed.
   const run = (cmd: string, args: unknown, method = 'POST') => post('/operator', key, { cmd, args }, method);
   assert.equal((await run('status', {}, 'GET')).status, 405);
-  assert.deepEqual(await (await run('fly', {})).json(), { ok: false, error: `Unknown command "fly". Known: ${['status', 'spawn', 'pause', 'resume', 'send', 'cancel', 'drain', 'remove'].join(', ')}.` });
+  assert.deepEqual(await (await run('fly', {})).json(), { ok: false, error: `Unknown command "fly". Known: ${['status', 'spawn', 'pause', 'resume', 'send', 'cancel', 'claim', 'drain', 'remove'].join(', ')}.` }); // claim since #304, in the operator's own order
   assert.match((await (await run('spawn', { role: 'coder' })).json()).error, /harness/);
   assert.match((await (await run('pause', { name: 'coder', now: 'yes' })).json()).error, /now/);
   assert.match((await (await run('send', { to: 'coder', body: 'x'.repeat(8001) })).json()).error, /8000/);
