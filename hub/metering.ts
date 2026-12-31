@@ -1,0 +1,79 @@
+// Metering (#320): every model call an agent makes is recorded with its cost, per agent and per task, and counted
+// against the run's budget. The hub sits between the agents and their model providers (it already limits the hosts a VM
+// may reach), so a call is reported to the hub as it happens; the hub prices it, keeps the record and adds it up.
+//
+// A call whose model has no price is flagged and never counted as free: its cost is unknown, not zero. The raw
+// request and response are kept only when the project asks for it (`metering.rawDir`); off by default.
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Store } from './store.ts';
+
+/** USD per million tokens. */
+export type Price = { input: number; output: number };
+export type Prices = Record<string, Price>;
+
+/** What one model call used. `agent` comes from the token that reported it, never from the body. */
+export type CallInput = { model: string; tokens_in: number; tokens_out: number; latency_ms?: number; raw?: { request?: unknown; response?: unknown } };
+export type Call = { id: number; budget_id: number; agent: string; task_id: number | null; model: string; tokens_in: number; tokens_out: number;
+  latency_ms: number | null; cost_usd: number | null; priced: 0 | 1; raw_path: string | null; created_at: number };
+
+/** The cost of a call, or null when the model has no price: then it is unpriced, never free. */
+export function costOf(prices: Prices, model: string, tokensIn: number, tokensOut: number): { usd: number | null; priced: boolean } {
+  const p = prices[model];
+  if (!p) return { usd: null, priced: false };
+  return { usd: (tokensIn * p.input + tokensOut * p.output) / 1_000_000, priced: true };
+}
+
+/** A whole number of tokens, not negative, not a fraction; anything else is refused. */
+export const tokens = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0;
+
+export const usd = (n: number | null) => (n === null ? 'unknown' : `$${n.toFixed(6)}`);
+
+/**
+ * Records calls in the store, prices them, adds them to the open run's budget and keeps the raw exchange when a
+ * directory is configured. One file per call, named by its id, so nothing is overwritten.
+ */
+export class Meter {
+  private store: Store;
+  private prices: Prices;
+  private rawDir: string | null;
+
+  constructor(store: Store, prices: Prices, rawDir: string | null = null) {
+    this.store = store; this.prices = prices; this.rawDir = rawDir;
+  }
+
+  record(agent: string, taskId: number | null, call: CallInput): Call {
+    const budget = this.store.openBudget({ turns: null, timeMs: null, cost: null });
+    const { usd: cost, priced } = costOf(this.prices, call.model, call.tokens_in, call.tokens_out);
+    const id = this.store.recordCall({ budget_id: budget.id, agent, task_id: taskId, model: call.model, tokens_in: call.tokens_in, tokens_out: call.tokens_out,
+      latency_ms: call.latency_ms ?? null, cost_usd: cost, priced: priced ? 1 : 0, raw_path: null });
+    if (this.rawDir && call.raw) {
+      // One file per call, named by its id, so nothing is overwritten; the index names every file, in order.
+      mkdirSync(this.rawDir, { recursive: true });
+      const file = join(this.rawDir, `call-${id}.json`);
+      writeFileSync(file, JSON.stringify({ id, agent, task_id: taskId, model: call.model, tokens_in: call.tokens_in, tokens_out: call.tokens_out,
+        latency_ms: call.latency_ms ?? null, cost_usd: cost, priced, request: call.raw.request ?? null, response: call.raw.response ?? null }, null, 2) + '\n', { mode: 0o600 });
+      appendFileSync(join(this.rawDir, 'index.jsonl'), JSON.stringify({ id, file }) + '\n');
+      this.store.setCallRawPath(id, file);
+    }
+    return this.store.call(id)!;
+  }
+
+  /** Per task and per agent, from the recorded calls; `unpriced` counts the calls with no price, whose cost is unknown. */
+  sums(sinceBudgetId?: number) {
+    const calls = this.store.calls(sinceBudgetId);
+    const by = (key: (c: Call) => string) => {
+      const m = new Map<string, { calls: number; tokens_in: number; tokens_out: number; cost_usd: number; unpriced: number }>();
+      for (const c of calls) {
+        const k = key(c);
+        const s = m.get(k) ?? { calls: 0, tokens_in: 0, tokens_out: 0, cost_usd: 0, unpriced: 0 };
+        s.calls++; s.tokens_in += c.tokens_in; s.tokens_out += c.tokens_out;
+        if (c.cost_usd === null || !c.priced) s.unpriced++; else s.cost_usd += c.cost_usd;
+        m.set(k, s);
+      }
+      return [...m].map(([k, s]) => ({ key: k, ...s }));
+    };
+    const total = calls.reduce((t, c) => t + (c.priced && c.cost_usd !== null ? c.cost_usd : 0), 0);
+    return { calls: calls.length, cost_usd: total, unpriced: calls.filter((c) => !c.priced).length, by_task: by((c) => String(c.task_id)), by_agent: by((c) => c.agent) };
+  }
+}

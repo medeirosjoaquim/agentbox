@@ -14,6 +14,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { agentFromHarness, parseConfig, budgetLimits, profileHash } from '../hub/config.ts';
+import { nextCron, parseAt, parseCron, parseDuration } from '../hub/cron.ts';
 import { runLoginLive, skippedLogin } from './login-live.ts';
 import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
@@ -29,10 +30,12 @@ import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
 import { board, boardFrom, boardText, leadLine } from '../hub/board.ts';
 import { replayRun, replayText } from '../hub/replay.ts';
+import { costOf, Meter } from '../hub/metering.ts';
 import { parseCoordination } from '../hub/coordination.ts';
 import { exportRun, scrub } from '../hub/export.ts';
 import { operator } from '../hub/operator.ts';
 import { pollSources } from '../hub/sources.ts';
+import { goalTasks, parseRoster, rosterAgents } from '../hub/lifecycle.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { gateConfig } from '../scripts/gate-isolation.ts';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
@@ -1140,6 +1143,144 @@ test('a profile chosen with spawn_agent is prompt text only, shown as id, name a
   assert.throws(() => parseConfig({ profiles: { p: { name: 'p', mission: 'm', command: ['sh'] } } }), /command/);
   assert.throws(() => parseConfig({ profiles: { p: { name: 'p', mission: 'm', secrets: {} } } }), /secrets/);
   assert.throws(() => parseConfig({ ...led, profiles, agents: [agent('coder', { profile: 'no-such-profile' })] }), /profile/);
+});
+
+test('cron lines, durations and clock times parse, or say why not', () => {
+  const at = new Date(2026, 0, 5, 9, 30).getTime(); // a Monday morning
+  const next = (line: string, after: number) => nextCron(parseCron(line), after)!;
+  assert.equal(next('0 9 * * 1-5', at), new Date(2026, 0, 6, 9, 0).getTime()); // after nine today: the next weekday nine
+  assert.equal(next('*/15 * * * *', at), at + 15 * 60_000); // 9:45
+  assert.equal(next('30 9 * * *', at - 60_000), at); // 9:30 itself, from a minute before
+  assert.equal(new Date(next('0 0 1 1 *', at)).getFullYear(), 2027);
+  assert.equal(nextCron(parseCron('0 0 30 2 *'), at), null); // February 30th never comes
+  assert.deepEqual([...parseCron('0 9 * * 7').dow], [0]); // 7 is Sunday
+  for (const bad of ['* * * *', '60 * * * *', '0 25 * * *', '0 9 * * 8', 'a * * * *', '*/0 * * * *', '1-5/0 * * * *', '5-1 * * * *']) assert.throws(() => parseCron(bad), /cron/i, bad);
+  assert.equal(parseDuration('5s'), 5000); assert.equal(parseDuration('10m'), 600_000); assert.equal(parseDuration('2h'), 7_200_000);
+  assert.equal(parseDuration('1d'), 86_400_000); assert.equal(parseDuration('7'), 420_000); // a bare number is minutes
+  assert.equal(parseDuration('in a while'), null); assert.equal(parseDuration('-5m'), null);
+  const noon = new Date(2026, 0, 5, 12, 0).getTime();
+  assert.equal(parseAt('09:30', noon), new Date(2026, 0, 6, 9, 30).getTime()); // passed today: tomorrow
+  assert.equal(parseAt('18:00', noon), new Date(2026, 0, 5, 18, 0).getTime());
+  assert.equal(parseAt('2026-01-06T09:30:00', noon), new Date(2026, 0, 6, 9, 30).getTime());
+  assert.equal(parseAt('sometime', noon), null);
+});
+
+test('clock tool: an agent sets, lists and cancels its own clocks; limits and refusals are named', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')], clocks: { max: 2, globalMax: 3 }, maxTurnsPerHour: 0 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const reviewer = await client(cfg.port, tokens.of('reviewer'));
+  const call = (c: Client, args: Record<string, unknown>) => c.callTool({ name: 'clock', arguments: args });
+  const text = async (c: Client, args: Record<string, unknown>) => ((await call(c, args)).content as { text: string }[])[0]!.text;
+
+  assert.equal(await text(coder, { action: 'list' }), 'No clocks.');
+  const set = JSON.parse(await text(coder, { action: 'set', in: '10m', reason: 'wake me when the verify budget frees a slot' }));
+  assert.ok(set.id > 0 && Date.parse(set.next) > Date.now() + 9 * 60_000);
+  assert.equal(store.clock(set.id)!.kind, 'in');
+  const at = JSON.parse(await text(coder, { action: 'set', at: new Date(Date.now() + 86_400_000).toISOString(), reason: 'check the release' }));
+  assert.equal(store.clock(at.id)!.kind, 'at');
+  const list = JSON.parse(await text(coder, { action: 'list' })) as { id: number; reason: string; in_seconds: number }[];
+  assert.deepEqual(list.map((c) => [c.id, c.reason]), [[set.id, 'wake me when the verify budget frees a slot'], [at.id, 'check the release']]);
+  assert.ok(list.every((c) => c.in_seconds > 0));
+  // Each clock is its owner's: the other agent neither sees nor cancels it.
+  assert.equal(await text(reviewer, { action: 'list' }), 'No clocks.');
+  assert.match(await text(reviewer, { action: 'cancel', id: set.id }), new RegExp(`No clock ${set.id} of yours`));
+  assert.ok(store.clock(set.id));
+  // Limits: two per agent, three in all.
+  assert.match(await text(coder, { action: 'every', cron: '0 * * * *', reason: 'hourly check' }), /You hold 2 clocks already/);
+  await text(reviewer, { action: 'set', in: '1h', reason: 'one' });
+  assert.match(await text(reviewer, { action: 'set', in: '1h', reason: 'too many in all' }), /The hub holds 3 clocks already/);
+  assert.equal(await text(coder, { action: 'cancel', id: at.id }), `Clock ${at.id} cancelled.`);
+  assert.equal(store.clock(at.id), undefined);
+  // Refusals: nothing is stored, and the reason is said.
+  for (const args of [{ action: 'set', in: '10m' }, { action: 'set', reason: 'r' }, { action: 'set', in: '10m', at: '10:00', reason: 'r' },
+    { action: 'set', in: 'soon', reason: 'r' }, { action: 'set', at: 'now', reason: 'r' }, { action: 'set', in: '0s', reason: 'r' },
+    { action: 'every', reason: 'r' }, { action: 'every', cron: '* * *', reason: 'r' }, { action: 'every', cron: '0 0 30 2 *', reason: 'r' }, { action: 'cancel' }]) {
+    const r = await call(coder, args);
+    assert.ok(r.isError, JSON.stringify(args));
+    assert.ok(((r.content as { text: string }[])[0]!.text).length > 10, JSON.stringify(args));
+  }
+  assert.equal(store.clockCount(), 2);
+  // A recurring one is a clock too, and lists its cron and its next match.
+  const every = JSON.parse(await text(coder, { action: 'every', cron: '0 9 * * 1-5', reason: 'weekday standup' }));
+  assert.equal(store.clock(every.id)!.cron, '0 9 * * 1-5');
+  const listed = JSON.parse(await text(coder, { action: 'list' })).find((c: { id: number }) => c.id === every.id);
+  assert.equal(new Date(listed.next).getHours(), 9);
+  assert.notEqual([0, 6].includes(new Date(listed.next).getDay()), true);
+  assert.equal(listed.cron, '0 9 * * 1-5');
+});
+
+test('a clock fires: the agent ends its turn, and the hub starts a new one with the reason within seconds', async () => {
+  const { store } = await hub({ agents: [agent('coder')] });
+  // The spec tells the scripted agent to set a clock for two seconds ahead, with this reason.
+  const t = store.createTask({ title: 'x', spec: 'CLOCKSET retry the flaky pair', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(t)!.status === 'done');
+  assert.deepEqual(store.clocksOf('coder').map((c) => [c.kind, c.reason]), [['in', 'retry the flaky pair']]);
+  // The turn that set it is over. The clock's turn comes by itself, with the reason as its input.
+  const started = Date.now();
+  await until(() => toHuman(store).some(([, body]) => /^clock \d+ fired: retry the flaky pair$/.test(body)));
+  assert.ok(Date.now() - started < 15_000, `${Date.now() - started} ms`);
+  assert.deepEqual(store.clocksOf('coder'), []); // a one-off clock is spent
+  const turns = store.turnsLastHour('coder');
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(store.turnsLastHour('coder'), turns); // and it fires once
+});
+
+test('clocks survive a restart: still listed, and they still fire', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'clocks-'));
+  const db = join(dir, 'hub.db');
+  let s = new Store(db);
+  const soon = s.addClock({ agent: 'coder', kind: 'at', at: Date.now() + 3000, reason: 'check the release' });
+  const hourly = s.addClock({ agent: 'coder', kind: 'every', at: Date.now() + 3_600_000, cron: '0 * * * *', reason: 'hourly check' });
+  s.close();
+  const { cfg, store, scheduler, tokens } = await hub({ ...led, db, agents: [agent('coder')], tickMs: 20 });
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const list = JSON.parse(((await coder.callTool({ name: 'clock', arguments: { action: 'list' } })).content as { text: string }[])[0]!.text) as { id: number; reason: string; cron?: string }[];
+  assert.deepEqual(list.map((c) => [c.id, c.reason, c.cron]), [[soon, 'check the release', undefined], [hourly, 'hourly check', '0 * * * *']]);
+  // The scheduler restarted on the same database: the clock due in three seconds still fires, once.
+  await scheduler.stop();
+  const next = new Scheduler(cfg, store, tokens, undefined);
+  next.start();
+  after(() => next.stop());
+  await until(() => toHuman(store).some(([, body]) => body === `clock ${soon} fired: check the release`));
+  assert.equal(store.clock(soon), undefined);
+  assert.ok(store.clock(hourly)); // the far one is untouched
+});
+
+test('a recurring clock fires at every match and waits for the next one; a paused or disabled heartbeat holds the clocks too', async () => {
+  const clockTime = fakeClock();
+  const minute = 60_000;
+  const { store, scheduler, tokens, cfg } = await hub({ ...led, agents: [agent('coder')], tickMs: 20 }, clockTime.now);
+  const every = store.addClock({ agent: 'coder', kind: 'every', at: clockTime.now() + minute, cron: '* * * * *', reason: 'check the release' });
+  const fired = () => toHuman(store).filter(([, body]) => body.includes('fired: check the release')).length;
+  // Not due yet: nothing fires.
+  clockTime.set(clockTime.now() + minute - 1000);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(fired(), 0);
+  // Due: one turn, and the next match is stored before it, so a crash cannot fire it twice.
+  clockTime.set(clockTime.now() + 1000);
+  await until(() => fired() === 1);
+  const dueNow = clockTime.now();
+  assert.equal(store.clock(every)!.at, nextCron(parseCron('* * * * *'), dueNow)); // the next whole minute
+  const idle = async (s: Scheduler) => until(() => ['idle', 'sleeping VM'].includes(s.progress().find((p) => p.name === 'coder')!.state));
+  await idle(scheduler);
+  // The operator's pause takes precedence (what `npm run cli -- heartbeat <agent> pause|disable` writes): a clock that falls due waits.
+  store.setHeartbeatControl('coder', 'paused', clockTime.now() + 10 * minute);
+  clockTime.set(dueNow + minute);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(fired(), 1);
+  assert.ok(store.clock(every)!.at <= clockTime.now()); // due, and held
+  // Disabled holds it too; enabled lets it go at once.
+  store.setHeartbeatControl('coder', 'disabled', null);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(fired(), 1);
+  store.setHeartbeatControl('coder', 'on', null);
+  await until(() => fired() === 2);
+  // Cancelled, it fires no more.
+  const coder = await client(cfg.port, tokens.of('coder'));
+  await coder.callTool({ name: 'clock', arguments: { action: 'cancel', id: every } });
+  clockTime.set(clockTime.now() + 5 * minute);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(fired(), 2);
 });
 
 test('auth, per-agent tools and message limits', async () => {
@@ -4368,6 +4509,62 @@ test('inspect --wait-idle returns once the fleet has nothing in hand, with every
   const human = await humanClient(file);
   assert.match((await human.call('inspect', { after_seq: cursor, wait_idle: true })).text, /turn ended\\nnext: \d+/);
   await human.close();
+test('the board and the activity feed are MCP Apps on the human client: same data as the text, and the feed follows a claim and a merge without a restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'app-'));
+  const file = join(dir, 'c.json');
+  writeFileSync(file, JSON.stringify({ db: 'hub.db', agents: [agent('coder'), agent('reviewer')] }));
+  const store = new Store(join(dir, 'hub.db'));
+  const a = store.createTask({ title: 'fix login', spec: 'x', role: 'coder', createdBy: 'human', lane: 1 });
+  const b = store.createTask({ title: 'review it', spec: 'x', role: 'reviewer', createdBy: 'human' });
+  store.claim('coder', 'coder', { lane: 1 });
+  store.startTaskTurn(a, 'coder', 'fake'); // the claim is the first turn on the task
+  store.finish(a, 'done', 'ok', 'abc1234');
+  store.recordPrAttempt(a, 'task/1');
+  store.send({ from: 'hub', to: 'human', body: 'lead stalled', taskId: null });
+
+  const c = new Client({ name: 'human', version: '0' });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [MCP], stderr: 'ignore', env: { ...process.env as Record<string, string>, HUB_CONFIG: file } }));
+  // Both tools point at a `ui` resource, and the resources are the page for each.
+  const tools = (await c.listTools()).tools;
+  assert.deepEqual(tools.filter((t) => t.name === 'board' || t.name === 'activity').map((t) => [t.name, (t._meta as { ui?: { resourceUri?: string } })?.ui?.resourceUri]),
+    [['board', 'ui://agentbox/board'], ['activity', 'ui://agentbox/activity']]);
+  const resources = (await c.listResources()).resources.map((r) => r.uri).sort();
+  assert.deepEqual(resources, ['ui://agentbox/activity', 'ui://agentbox/board']);
+  const page = await c.readResource({ uri: 'ui://agentbox/board' });
+  const html = (page.contents[0] as { text: string }).text;
+  assert.match(html, /tools\/call/);
+  assert.match(html, /ui\/initialize/);
+  assert.match((await c.readResource({ uri: 'ui://agentbox/activity' })).contents[0]!.mimeType ?? 'text/html', /text\/html/);
+  // The structured data is what the page renders; the text is what every other client reads.
+  const board = await c.callTool({ name: 'board', arguments: {} });
+  const structured = board.structuredContent as { counts: { open: number; stalled: number }; sections: { title: string; lines: string[] }[] };
+  assert.equal(structured.counts.open, 1);
+  assert.ok((board.content as { text: string }[])[0]!.text.startsWith('BOARD: 1 open task'));
+  assert.deepEqual(structured.sections.map((sec) => sec.lines.length), [1, 0, 0, 0, 0, 0]); // the review is UNOWNED: ready to claim
+  // The feed, newest first, before and after more happened, with the same client (no restart).
+  const feed = async (args: Record<string, unknown> = {}) => {
+    const r = await c.callTool({ name: 'activity', arguments: args });
+    return { items: (r.structuredContent as { items: { kind: string; at: number; agent: string | null; lane: number | null; task: number | null; text: string }[] }).items,
+      text: (r.content as { text: string }[])[0]!.text };
+  };
+  const first = await feed();
+  assert.deepEqual(first.items.map((i) => [i.kind, i.task]).sort(), [['claim', 1], ['escalation', null], ['merge', 1]].sort());
+  assert.match(first.items.find((i) => i.kind === 'escalation')!.text, /told the human/);
+  assert.ok(first.items.every((i, n) => n === 0 || first.items[n - 1]!.at >= i.at)); // newest first
+  assert.match(first.text, /^ACTIVITY: 3 items, newest first\.\n/);
+  const late = store.createTask({ title: 'more', spec: 'x', role: 'coder', createdBy: 'human', lane: 2 });
+  store.claim('coder', 'coder', { lane: 2 });
+  store.startTaskTurn(late, 'coder', 'fake');
+  store.finish(late, 'done', 'ok', 'def5678');
+  store.recordPrAttempt(late, 'task/3');
+  const second = await feed();
+  assert.deepEqual(second.items.map((i) => [i.kind, i.task]), [['merge', late], ['claim', late], ...first.items.map((i) => [i.kind, i.task])]);
+  assert.deepEqual((await feed({ lane: 2 })).items.map((i) => [i.kind, i.task]), [['merge', late], ['claim', late]]);
+  assert.deepEqual((await feed({ lane: 1 })).items.length, 2);
+  assert.deepEqual((await feed({ agent: 'coder' })).items.map((i) => i.kind), ['merge', 'claim', 'merge', 'claim']);
+  assert.equal((await feed({ limit: 1 })).items.length, 1);
+  await c.close();
+  store.close();
 });
 
 test('the human answers by message id from the CLI and the MCP client; without it the wait stays and the hint says how', async () => {
@@ -4683,7 +4880,7 @@ test('a profile is in the first prompt of a new session only: a changed one appl
 
 // --- Run-wide limits: one budget for every agent, with a saved pause ---
 
-test('the config takes run limits; the budget is reported with cost as unknown, and no limits means none', async () => {
+test('the config takes run limits; the budget is reported with the cost the meter measured, and no limits means none', async () => {
   const none = parseConfig({ agents: [agent('coder')] });
   assert.deepEqual(budgetLimits(none), { turns: null, timeMs: null, cost: null });
   const some = parseConfig({ agents: [agent('coder')], limits: { turns: 10, minutes: 1.5, cost: 5 } });
@@ -4698,8 +4895,8 @@ test('the config takes run limits; the budget is reported with cost as unknown, 
   await lead.close();
   run.turns.used = 0; run.time_ms.used = 0; // whatever turns the lead itself has had by now
   assert.deepEqual(run, { turns: { used: 0, limit: 10 }, time_ms: { used: 0, limit: 90_000 },
-    cost: { limit: 5, used: null, note: 'unknown: the hub cannot measure cost' }, paused: null, started_at: run.started_at });
-  assert.equal(scheduler.budget().cost.used, null);
+    cost: { limit: 5, used: 0, unpriced_calls: 0, note: 'spent of 5 USD' }, paused: null, started_at: run.started_at });
+  assert.equal(scheduler.budget().cost.used, 0);
 });
 
 test('workers do not share the last turn: the budget is taken atomically, the limit pauses the run once, and the human overrides', async () => {
@@ -4769,7 +4966,7 @@ test('a time limit counts what turns took, its pause outlives a restart, and the
   // The CLI shows it, raising the limits alone does not start it, and resuming does.
   const shown = cli('budget');
   assert.equal(shown.status, 0, shown.stderr);
-  assert.match(shown.stdout, /'2'\s+│\s*'\d+\.\ds of 1\.5s'\s+│ '-'\s+│\s*'Run limit reached: time limit\. The run is paused\.'/);
+  assert.match(shown.stdout, /'2'\s+│\s*'\d+\.\ds of 1\.5s'\s+│ '\$0\.000000 of no limit'\s+│\s*'Run limit reached: time limit\. The run is paused\.'/);
   const raised = cli('budget', 'limits', '--minutes', '5');
   assert.equal(raised.status, 0, raised.stderr);
   assert.match(raised.stdout, /Limits set\. The run is still paused/);
@@ -6609,6 +6806,61 @@ test('a bad coordination block is refused when the task is made', () => {
   assert.throws(() => parseCoordination('x\ncoordination:\n  reviewer: reviewer'), /pattern:/);
 });
 
+// --- Push wake-ups (hub/events.ts, #314): a subscribed idle agent is woken at once; a pull agent is not ---
+
+test('events: a verdict wakes a subscribed idle agent within a second, a pull agent sees nothing, an agent is never woken by its own event, and mail is one turn', async () => {
+  const { cfg, store, tokens, scheduler } = await hub(); // coder, reviewer, planner
+  const turns = (who: string) => store.turnsLastHour(who);
+  const notes = () => store.noteTitles().map((n) => n.title);
+  const sub = store.createTask({ title: 'sub', spec: 'SUBSCRIBE task.verdict, mail.arrived', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(sub)!.status === 'done');
+  assert.equal(store.task(sub)!.summary, 'subscribed: ok'); // the token owner subscribed, from its own spec
+  assert.deepEqual([...store.eventSubs().keys()], ['coder']);
+  const base = { coder: turns('coder'), reviewer: turns('reviewer'), planner: turns('planner') };
+
+  // A verdict by the reviewer: the push agent starts a turn at once; the pull agents do not.
+  const verdict = store.createTask({ title: 'review', spec: 'LEAD-OK', role: 'reviewer', createdBy: 'human' });
+  const started = Date.now();
+  await until(() => notes().includes('event task.verdict'), 1500);
+  assert.ok(Date.now() - started < 1500, 'woken within a second or two of the verdict');
+  assert.equal(turns('coder'), base.coder + 1);
+  assert.equal(turns('reviewer'), base.reviewer + 1); // only its own task turn
+  assert.equal(turns('planner'), base.planner); // never subscribed: nothing extra
+  assert.match(store.note(store.noteTitles().find((n) => n.title === 'event task.verdict')!.id)!.body,
+    new RegExp(`^Event task\\.verdict: Task ${verdict} "review" \\(reviewer\\) ended done by reviewer\\.`));
+
+  // No loop: the coder's own verdict does not wake the coder, though it is subscribed and idle.
+  await until(() => !scheduler.progress().find((p) => p.name === 'coder')!.state.includes('working'));
+  const own = store.createTask({ title: 'own', spec: 'LEAD-OK', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(own)!.status === 'done');
+  await pause(1200);
+  assert.equal(turns('coder'), base.coder + 2); // its task turn, and no event turn after it
+  assert.equal(notes().filter((t) => t === 'event task.verdict').length, 1);
+
+  // Mail to the subscriber is one turn, the mail turn: the wake-up adds no second.
+  const before = turns('coder');
+  store.send({ from: 'human', to: 'coder', body: 'a note for you', taskId: null });
+  await until(() => turns('coder') === before + 1);
+  await pause(800);
+  assert.equal(turns('coder'), before + 1);
+  assert.equal(store.hasUnread('coder'), false);
+
+  // The board shows who is push and who is pull; an empty subscription makes the agent a pull agent again.
+  const boardNow = () => boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20 }));
+  assert.match(boardNow(), /Push \(woken by events\): coder \[task\.verdict, mail\.arrived\]\. Pull \(next turn\): planner, reviewer\./);
+  const c = await client(cfg.port, tokens.of('coder'));
+  const r = await c.callTool({ name: 'events_subscribe', arguments: { classes: [] } });
+  assert.match((r.content as { text: string }[])[0]!.text, /pull agent again/);
+  await c.close();
+  assert.equal(store.eventSubs().size, 0);
+  assert.match(boardNow(), /Push \(woken by events\): none\. Pull \(next turn\): coder, planner, reviewer\./);
+  // A class that does not exist is refused by the tool's schema.
+  const c2 = await client(cfg.port, tokens.of('coder'));
+  const bad = await c2.callTool({ name: 'events_subscribe', arguments: { classes: ['task.exploded'] } });
+  assert.equal(!!bad.isError, true);
+  await c2.close();
+});
+
 // --- Event sources (#316): the hub polls, a change is an event, a rule says what it does ---
 test('a fake CI source that turns red creates one task from the template with the link in its spec and wakes the lead; green emits one event and no second task', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sources-'));
@@ -6675,4 +6927,157 @@ test('a GitHub source is read with gh, one poll per interval, and a source that 
   console.log = (l: string) => { lines.push(l); };
   try { assert.equal((await pollSources(cfg, store, now + 5000, standIn)).length, 0); } finally { console.log = logged; }
   assert.ok(lines.some((l) => l.includes('monitor 2 (file ') && l.includes('not read')));
+});
+
+// --- Metering (#320): every model call recorded with cost, per agent and per task, against the run's budget ---
+const near = (a: number, b: number) => Math.abs(a - b) < 1e-9;
+
+test('metering: a price list prices a call by its tokens; a model without one is flagged, never counted as free', () => {
+  const prices = { 'm-mini': { input: 1, output: 2 } }; // USD per million tokens
+  assert.deepEqual(costOf(prices, 'm-mini', 1_000_000, 500_000), { usd: 2, priced: true });
+  assert.deepEqual(costOf(prices, 'nomodel', 10, 10), { usd: null, priced: false });
+  const store = new Store(join(mkdtempSync(join(tmpdir(), 'meter-')), 'hub.db'));
+  after(() => store.close());
+  const rawDir = join(mkdtempSync(join(tmpdir(), 'meter-raw-')), 'llm_calls');
+  const meter = new Meter(store, prices, rawDir);
+  const priced = meter.record('coder', null, { model: 'm-mini', tokens_in: 2_000_000, tokens_out: 0, latency_ms: 12, raw: { request: { q: 1 }, response: { a: 2 } } });
+  const unknown = meter.record('reviewer', null, { model: 'nomodel', tokens_in: 10, tokens_out: 10 });
+  assert.ok(near(priced.cost_usd!, 2) && priced.priced === 1);
+  assert.equal(unknown.cost_usd, null); // unknown, not zero
+  assert.equal(unknown.priced, 0);
+  // The raw exchange is kept in the run directory, one file per call, with an index; only when a directory is configured.
+  assert.ok(priced.raw_path!.startsWith(rawDir) && existsSync(priced.raw_path!) && existsSync(join(rawDir, 'index.jsonl')));
+  assert.deepEqual(JSON.parse(readFileSync(priced.raw_path!, 'utf8')).request, { q: 1 });
+  assert.equal(unknown.raw_path, null); // no raw given: nothing to keep
+  assert.equal(new Meter(store, prices).record('coder', null, { model: 'm-mini', tokens_in: 1, tokens_out: 1, raw: { request: 'x' } }).raw_path, null);
+  // What was spent is the priced calls only; the unpriced ones are counted, as unknown.
+  const sums = meter.sums();
+  assert.equal(sums.calls, 3);
+  assert.ok(near(sums.cost_usd, 2.000003) && sums.unpriced === 1);
+  assert.ok(near(store.currentBudget()!.cost_used, 2.000003));
+  rmSync(rawDir, { recursive: true, force: true });
+});
+
+test('metering: after a run with two agents and three tasks, the per-task and per-agent totals equal the sum of the recorded calls', async () => {
+  const prices = { 'm-mini': { input: 1, output: 2 } };
+  const { store, cfg, tokens, scheduler } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')], prices });
+  const a = store.createTask({ title: 'a', spec: 'METER:m-mini:1000000:500000 LEAD-', role: 'coder', createdBy: 'human' }); // 2.00
+  const b = store.createTask({ title: 'b', spec: 'METER:m-mini:1000000:0 LEAD-', role: 'coder', createdBy: 'human' }); // 1.00
+  const c = store.createTask({ title: 'c', spec: 'METER:fake-provider:10:10 LEAD-', role: 'reviewer', createdBy: 'human' }); // no price list: flagged
+  await until(() => [a, b, c].every((id) => store.task(id)!.status === 'done'));
+  const calls = store.calls();
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls.map((x) => [x.agent, x.task_id, x.model, x.priced]).sort((p, q) => Number(p[1]) - Number(q[1])), [['coder', a, 'm-mini', 1], ['coder', b, 'm-mini', 1], ['reviewer', c, 'fake-provider', 0]]);
+  const sums = scheduler.meter.sums();
+  const task = (id: number) => sums.by_task.find((t) => t.key === String(id))!;
+  assert.ok(near(task(a).cost_usd, 2) && task(a).calls === 1);
+  assert.ok(near(task(b).cost_usd, 1) && near(task(c).cost_usd, 0) && task(c).unpriced === 1);
+  const agentSum = (name: string) => sums.by_agent.find((x) => x.key === name)!;
+  // Per task and per agent, each total is the sum of the recorded calls.
+  assert.ok(near(sums.by_task.reduce((t, x) => t + x.cost_usd, 0), sums.cost_usd));
+  assert.ok(near(sums.by_agent.reduce((t, x) => t + x.cost_usd, 0), sums.cost_usd));
+  assert.ok(near(sums.cost_usd, calls.reduce((t, x) => t + (x.priced ? x.cost_usd! : 0), 0)));
+  assert.ok(near(agentSum('coder').cost_usd, 3) && near(agentSum('reviewer').cost_usd, 0) && agentSum('reviewer').unpriced === 1);
+  assert.ok(near(store.currentBudget()!.cost_used, 3));
+  // The fake provider's answer said so too: priced false and no cost, never zero.
+  const answers = readFileSync(join(tmpdir(), `agentbox-meter-${cfg.port}`), 'utf8').trim().split('\n').map((l) => JSON.parse(l.slice(4)));
+  assert.deepEqual(answers.map((x: { priced: boolean }) => x.priced).sort(), [false, true, true]);
+  assert.equal(answers.find((x: { priced: boolean }) => !x.priced).cost_usd, null);
+  unlinkSync(join(tmpdir(), `agentbox-meter-${cfg.port}`));
+  // The lead's status shows the spend per task and per agent, and the budget's cost as measured.
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const status = JSON.parse(((await lead.callTool({ name: 'status', arguments: {} })).content as { text: string }[])[0]!.text);
+  await lead.close();
+  assert.equal(status.spend.calls, 3);
+  assert.ok(near(status.spend.cost_usd, 3) && status.spend.unpriced === 1);
+  assert.ok(near(status.budget.cost.used, 3) && status.budget.cost.unpriced_calls === 1);
+});
+
+test('metering: a run with a tiny cost budget stops before starting a new turn and reports which budget ended it', async () => {
+  const prices = { 'm-mini': { input: 1, output: 0 } };
+  const { store, cfg, scheduler } = await hub({ agents: [agent('coder')], prices, limits: { cost: 1.5 } });
+  const first = store.createTask({ title: 'dear', spec: 'METER:m-mini:2000000:0 LEAD-', role: 'coder', createdBy: 'human' }); // 2.00 of a 1.50 budget
+  const second = store.createTask({ title: 'never started', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(first)!.status === 'done' && store.currentBudget()!.paused_reason !== null);
+  // The running turn finished; the next one is not started.
+  assert.equal(store.task(first)!.status, 'done');
+  assert.equal(store.task(second)!.status, 'ready');
+  assert.equal(store.task(second)!.owner, null);
+  await pause(200);
+  assert.equal(store.task(second)!.status, 'ready');
+  assert.match(store.currentBudget()!.paused_reason!, /Run limit reached: cost limit\. The run is paused\./);
+  assert.equal(store.recentMessages().filter((m) => m.recipient === 'human' && m.body.startsWith('Run limit reached: cost limit')).length, 1);
+  assert.ok(near(store.currentBudget()!.cost_used, 2));
+  // The board and the budget report it.
+  const text = boardText(boardFrom(store, cfg));
+  assert.match(text, /SPEND: 1 model calls, \$2\.0000 of \$1\.5 budget; coder \$2\.0000\. Run limit reached: cost limit\. The run is paused\./);
+  const b = scheduler.budget();
+  assert.ok(near(b.cost.used, 2) && b.cost.limit === 1.5 && /cost limit/.test(b.paused!));
+  // Raising the limit alone leaves it paused; resuming lets the waiting task run.
+  store.setBudgetLimits({ turns: null, timeMs: null, cost: 5 });
+  assert.equal(store.task(second)!.status, 'ready');
+  store.resumeBudget();
+  await until(() => store.task(second)!.status === 'done');
+});
+
+// --- Live runs (#322): one call, one run directory, a kit; a run ends by itself when everything is parked ---
+test('a run with two fake agents and a three-task goal finishes by itself with the stop-when-idle summary', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'live-'));
+  const { cfg, store, scheduler } = await hub({ agents: [agent('coder-1', { role: 'coder', routing: 'claim', kit: 'team' }), agent('coder-2', { role: 'coder', routing: 'claim', kit: 'team' })],
+    stopWhenIdleMs: 400, runDir: dir });
+  const ended = new Promise<unknown>((r) => { scheduler.onRunFinished = r; });
+  // The scripted agent finishes a task whose spec says LEAD-ok.
+  for (const t of goalTasks('LEAD-ok: build the login form\nLEAD-ok: build the logout button\nLEAD-ok: write the docs')) await operator(cfg, 'goal', { ...t, role: 'coder' });
+  const summary = await ended as { reason: string; outcomes: { done: number; failed: number; open: number }; open_tasks: unknown[]; cost: { turns: number; usd: string }; tasks: { title: string; status: string }[] };
+  assert.equal(summary.reason, 'everything parked');
+  assert.deepEqual(summary.outcomes, { done: 3, failed: 0, open: 0 });
+  assert.deepEqual(summary.open_tasks, []);
+  assert.equal(summary.tasks.length, 3);
+  assert.equal(summary.cost.turns, 3); // one turn per task, no lead turn between them
+  assert.equal(summary.cost.usd, 'unknown');
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'summary.json'), 'utf8')).outcomes, summary.outcomes);
+  assert.ok(scheduler.runFinished);
+  await assert.rejects(operator(cfg, 'goal', { title: 'late', spec: 'x', role: 'coder' }), /already ended/);
+});
+
+test('run_agent restart on a wedged agent keeps its claims and notes and shows them on the board; run_inspect reads the run', async () => {
+  const { cfg, store, tokens, scheduler } = await hub({ agents: [agent('coder', { role: 'coder', routing: 'claim', kit: 'team' })] });
+  const a = store.createTask({ title: 'wedged', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.owner === 'coder' && scheduler.progress()[0]!.state === 'active'); // it has the task and is stuck in it
+  const coder = await client(cfg.port, tokens.of('coder'));
+  const coderText = async (name: string, args: Record<string, unknown> = {}) => ((await coder.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
+  await coderText('note_add', { title: 'found it', body: 'the lock file is stale' });
+  const noteCount = store.noteTitles().length;
+  // Restarted: a new process, the claim and the note still there, on the board.
+  const r = await operator(cfg, 'run_agent', { action: 'restart', agent: 'coder' }) as { name: string; state: string };
+  assert.equal(r.name, 'coder');
+  assert.equal(store.task(a)!.claimed_by, 'coder');
+  assert.equal(store.noteTitles().length, noteCount);
+  const board = await coderText('board', {});
+  assert.match(board, /wedged/);
+  // The run in one read.
+  const inspect = await operator(cfg, 'run_inspect', {}) as { agents: { name: string; state: string }[]; tasks: { id: number; claim: string | null }[]; notes: unknown[]; ended: boolean };
+  assert.deepEqual(inspect.agents.map((x) => x.name), ['coder']);
+  assert.equal(inspect.tasks[0]!.claim, 'coder');
+  assert.equal(inspect.notes.length, noteCount);
+  assert.equal(inspect.ended, false);
+  await coder.close();
+  await assert.rejects(operator(cfg, 'run_agent', { action: 'restart', agent: 'nobody' }), /No agent "nobody"/);
+  assert.equal(await operator(cfg, 'run_steer', { agent: 'coder', text: 'go on' }), 'Sent to coder.');
+});
+
+test('a roster names the agents of a kit, and the chat kit leaves an agent rooms and mail only', async () => {
+  const roster = parseRoster('codex:gpt-5=2,claude');
+  assert.deepEqual(roster, [{ harness: 'codex', model: 'gpt-5', count: 2 }, { harness: 'claude', model: null, count: 1 }]);
+  assert.deepEqual(rosterAgents(roster, 'review').map((a) => [a.name, a.kit, a.routing]), [['codex-1', 'review', 'claim'], ['codex-2', 'review', 'claim'], ['claude-1', 'review', 'claim']]);
+  assert.throws(() => parseRoster('codex:'), /Bad agent/);
+  assert.deepEqual(goalTasks('a\n\n b \n'), [{ title: 'a', spec: 'a' }, { title: 'b', spec: 'b' }]);
+  const { cfg, tokens } = await hub({ agents: [agent('chatter', { kit: 'chat' }), agent('coder')] });
+  const chatter = await client(cfg.port, tokens.of('chatter'));
+  const names = (await chatter.listTools()).tools.map((t) => t.name);
+  assert.ok(names.includes('room_post') && names.includes('send_message') && names.includes('inbox'));
+  assert.ok(!names.includes('finish_task') && !names.includes('task_claim') && !names.includes('board'), names.join(','));
+  const coder = await client(cfg.port, tokens.of('coder'));
+  assert.ok((await coder.listTools()).tools.some((t) => t.name === 'finish_task'));
+  await chatter.close(); await coder.close();
 });

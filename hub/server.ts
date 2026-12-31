@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { canSteer } from './agents.ts';
+import { nextCron, parseAt, parseCron, parseDuration } from './cron.ts';
 import { Verify } from './verify.ts';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -13,6 +14,7 @@ import type { Fleet } from './fleet.ts';
 import { deliverEvents, notify } from './notify.ts';
 import { stripCoordination } from './coordination.ts';
 import { board, boardText } from './board.ts';
+import { EVENT_CLASSES, type EventClass } from './events.ts';
 import { accepts, newKey, OPERATOR_FILE, runOperator } from './operator.ts';
 import { UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
@@ -30,6 +32,8 @@ export type HubDeps = { cfg: HubConfig; store: Store; tokens: Tokens; scheduler:
 
 /** The tools one agent sees. `me` comes from its token, never from tool input. */
 const OPERATION_ID = z.string().min(1).max(200).regex(/^[^\p{C}]*$/u, 'must be plain text');
+/** What the chat kit leaves an agent: conversation, no work. */
+export const CHAT_TOOLS = new Set(['list_agents', 'list_profiles', 'note_add', 'note_list', 'room_open', 'room_post', 'room_history', 'room_join', 'room_leave', 'room_list', 'inbox', 'send_message', 'message_status', 'finding_promote', 'finding_search']);
 type Result = ReturnType<typeof ok> | ReturnType<typeof fail>;
 const value = (r: Result) => { const t = r.content[0]!.text; try { return JSON.parse(t); } catch { return t; } };
 
@@ -39,6 +43,10 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   const register = mcp.registerTool.bind(mcp) as unknown as (name: string, config: object, cb: (args: never, extra: never) => unknown) => unknown;
   mcp.registerTool = ((name: string, config: object, cb: (args: never, extra: never) => unknown) =>
     register(name, config, (args: never, extra: never) => { scheduler.tooled(me.name, name); return cb(args, extra); })) as unknown as McpServer['registerTool'];
+  // A kit limits what an agent gets: chat is rooms and mail only.
+  const full = register;
+  if (me.kit === 'chat') mcp.registerTool = ((name: string, config: object, cb: (args: never, extra: never) => unknown) =>
+    CHAT_TOOLS.has(name) ? full(name, config, cb) : undefined) as unknown as McpServer['registerTool'];
   const once = operationOnce(store, tokens, me.name);
 
   mcp.registerTool('list_agents', { description: 'List the agents and bots you can message, with their roles.' }, async () =>
@@ -80,7 +88,19 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     inputSchema: { command: z.string().min(1).max(1000) },
   }, async ({ command }) => {
     const r = await verify.run(me, command, (line) => console.log(`[${me.name}] ${line}`));
+    scheduler.fire({ class: 'verify.finished', by: me.name, text: `${me.name} ran \"${command.slice(0, 80)}\" in its VM: exit ${'exitCode' in r ? r.exitCode : '?'} (${'durationMs' in r ? Math.round(Number(r.durationMs) / 1000) : '?'} s). Its task, if any, says the result.` });
     return ok(r);
+  });
+
+  mcp.registerTool('events_subscribe', {
+    description: 'Be woken at once, with a new turn, when an event of these classes fires for you: ' + EVENT_CLASSES.join(', ')
+      + '. Without a subscription you are a pull agent and see things on your next turn. An empty list takes it back. '
+      + 'You are never woken by an event you caused, nor while you are busy, paused or gone. The wake-up is one short line with the id to act on.',
+    inputSchema: { classes: z.array(z.enum(EVENT_CLASSES)).max(EVENT_CLASSES.length) },
+  }, ({ classes }) => {
+    const list = [...new Set(classes)];
+    store.subscribeEvents(me.name, list);
+    return ok(list.length ? `Subscribed to ${list.join(', ')}. The board shows you as push.` : 'Subscription removed: you are a pull agent again.');
   });
 
   mcp.registerTool('note_list', {
@@ -232,6 +252,46 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
       latency_ms: reached && m.sent_ms !== null && m.delivered_ms !== null ? m.delivered_ms - m.sent_ms : null });
   });
 
+  mcp.registerTool('clock', {
+    description: 'Set an alarm for yourself, and the hub wakes you with its reason as your next input. ' +
+      'action "set": once, in <time> (such as "10m", "1h", "30s") or at <time> ("HH:MM" local time, or a date); ' +
+      'action "every": a recurring schedule, cron with five fields (minute hour day-of-month month day-of-week), such as "0 * * * *" for hourly; ' +
+      'action "list": your clocks; action "cancel": by id. Use for "wake me in 10 minutes", "check the release every hour", ' +
+      '"retry in 5 minutes". A clock is a turn like any other: it waits while you are busy or paused.',
+    inputSchema: {
+      action: z.enum(['set', 'every', 'list', 'cancel']),
+      in: z.string().optional(), at: z.string().optional(), cron: z.string().optional(),
+      reason: z.string().min(1).max(2000).optional(), id: z.number().int().optional(),
+    },
+  }, ({ action, in: within, at, cron, reason, id }) => {
+    const mine = () => store.clocksOf(me.name);
+    if (action === 'list') {
+      const now = Date.now();
+      return ok(mine().length ? mine().map((c) => ({ id: c.id, reason: c.reason, kind: c.kind, cron: c.cron ?? undefined,
+        next: new Date(c.at).toISOString(), in_seconds: Math.max(0, Math.round((c.at - now) / 1000)) })) : 'No clocks.');
+    }
+    if (action === 'cancel') {
+      if (id === undefined) return fail('cancel needs the id of a clock from clock list.');
+      return store.cancelClock(id, me.name) ? ok(`Clock ${id} cancelled.`) : fail(`No clock ${id} of yours.`);
+    }
+    if (!reason) return fail('A clock needs a reason: it becomes your next input when the clock fires.');
+    if (store.clockCount() >= cfg.clocks.globalMax) return fail(`The hub holds ${cfg.clocks.globalMax} clocks already. Cancel one first.`);
+    if (store.clockCount(me.name) >= cfg.clocks.max) return fail(`You hold ${cfg.clocks.max} clocks already, the most one agent may. Cancel one first.`);
+    if (action === 'every') {
+      if (!cron) return fail('every needs cron with five fields: minute hour day-of-month month day-of-week.');
+      let next: number | null;
+      try { next = nextCron(parseCron(cron), Date.now()); } catch (e) { return fail((e as Error).message); }
+      if (next === null) return fail('That cron line matches no time within a year.');
+      return ok({ id: store.addClock({ agent: me.name, kind: 'every', at: next, cron, reason }), next: new Date(next).toISOString(), cron, reason });
+    }
+    if (!within && !at) return fail('set needs either in <time> ("10m", "1h", "30s") or at <time> ("HH:MM").');
+    if (within && at) return fail('Give either in or at, not both.');
+    const ms = within ? Date.now() + parseDuration(within)! : parseAt(at!, Date.now());
+    if (ms === null || Number.isNaN(ms)) return fail(within ? `Not a duration: "${within}". Use "30s", "10m", "1h" or "2d".` : `Not a time: "${at}". Use "HH:MM" or a full date.`);
+    if (ms < Date.now() + 1000) return fail('That time is already past. Give a time in the future.');
+    return ok({ id: store.addClock({ agent: me.name, kind: within ? 'in' : 'at', at: ms!, reason }), next: new Date(ms!).toISOString(), reason });
+  });
+
   mcp.registerTool('inbox', {
     description: `Read your unread messages, oldest first: one page of at most ${cfg.inboxPage.messages} messages and ${cfg.inboxPage.bytes} bytes. `
       + 'Each has an id, a delivery_id (the same whenever it is delivered again), and reply_to names a question to answer. '
@@ -293,9 +353,12 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     }
     if (wait_for_reply && task) {
       const id = store.ask(task.id, to, body);
+      scheduler.fire({ class: 'mail.arrived', by: me.name, only: to, text: `Message ${id} from ${me.name} to you (task ${task.id}).` });
       return ok(`Sent as message ${id}. End your turn now; you will be resumed when a reply to it arrives.`);
     }
-    return ok(`Sent as message ${store.send({ from: me.name, to, body, taskId: task?.id ?? null, replyTo: reply_to ?? null })}.`);
+    const plain = store.send({ from: me.name, to, body, taskId: task?.id ?? null, replyTo: reply_to ?? null });
+    scheduler.fire({ class: 'mail.arrived', by: me.name, only: to, text: `Message ${plain} from ${me.name} to you${task ? ` (task ${task.id})` : ''}.` });
+    return ok(`Sent as message ${plain}.`);
   }));
 
   mcp.registerTool('finish_task', {
@@ -337,6 +400,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     }
     // Told in the same commit as the finish, so a crash in between cannot lose it or tell it twice (#58).
     // Not a pair's review: its verdict is the news, told below, once.
+    scheduler.fire({ class: 'task.verdict', by: me.name, text: `Task ${task.id} "${task.title}" (${task.role}) ended ${status} by ${me.name}${c?.review_of ? ` as the review of task ${c.review_of}` : ''}. Read it with get_task ${task.id}.` });
     store.finish(task.id, status, summary, sha, status, cfg.orchestrator && !c?.review_of ? { body: `Task ${task.id} "${task.title}" ${status} by ${me.name}: ${summary}` } : undefined);
     scheduler.settle(me.name);
     deliverEvents(cfg, store);
@@ -400,6 +464,7 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
     capacity: fleet.capacity(),
     budget: scheduler.budget(),
+    spend: scheduler.meter.sums(), // the meter (#320): per task and per agent, with the unpriced calls flagged
     harnesses: Object.entries(cfg.harnesses).map(([name, h]) => ({ name, kind: h.kind, steer: canSteer(h) })),
     profiles: profileSummaries(cfg), // id, name and mission; the rest is for the prompt
     // Urgent messages of the last hour: queued, or delivered with the time from sending to arriving.
@@ -436,6 +501,7 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
   }, ({ title, spec, role, agent, depends_on, operationId, label, lane }) => once(operationId, 'create_task', { title, spec, role, agent, depends_on, label, lane }, async () => {
     if (agent && !cfg.agents.some((a) => a.name === agent && a.role === role)) throw new Error(`No agent "${agent}" with role "${role}".`);
     const task = store.createTask({ title, spec, role, assignee: agent, createdBy: me.name, dependsOn: depends_on, label, lane });
+    if (!depends_on.length) scheduler.fire({ class: 'task.claimable', by: me.name, text: `Task ${task} "${title}" (${role})${agent ? ` is for ${agent}` : ' is open to claim'}. Details: get_task ${task}.` });
     return ok({ id: task, ...(cfg.agents.some((a) => a.role === role) ? {} : { warning: `No agent has the role "${role}" yet. Spawn one.` }) });
   }));
 
@@ -552,9 +618,15 @@ export function startServer(deps: HubDeps): Promise<Server> {
     const reject = (code: number) => res.writeHead(code, { 'content-type': 'text/plain' }).end(code === 401 ? 'Unauthorized: unknown token' : '');
     try {
       if (req.url === '/operator') return await operatorRoute(req, res, deps, key);
-      if (req.url !== '/mcp') return reject(404);
       const name = tokens.agentFor(/^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '');
       const me = cfg.agents.find((a) => a.name === name);
+      // The meter (#320): an agent reports a model call as it happens; its token names the agent, never the body.
+      if (req.url === '/meter') {
+        if (!me) return reject(401);
+        if (req.method !== 'POST') return reject(405);
+        return await meterRoute(req, res, deps, me);
+      }
+      if (req.url !== '/mcp') return reject(404);
       if (!me) return reject(401);
       if (req.method !== 'POST') return reject(405);
       deps.scheduler.activity(me.name); // a hub tool call is a sign of life
@@ -581,6 +653,28 @@ export function startServer(deps: HubDeps): Promise<Server> {
     http.on('close', () => { try { if (readFileSync(file, 'utf8') === key) rmSync(file, { force: true }); } catch { /* gone already */ } });
   });
 }
+
+/** `POST /meter`: one model call, priced and recorded for the agent whose token sent it and its current task. */
+async function meterRoute(req: IncomingMessage, res: ServerResponse, deps: HubDeps, me: AgentConfig) {
+  const json = (code: number, body: unknown) => res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+  try {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const raw = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    const parsed = MeterCall.safeParse(raw);
+    if (!parsed.success) return json(400, { error: parsed.error.issues.map((i) => i.message).join('; ') });
+    deps.scheduler.activity(me.name);
+    const call = deps.scheduler.meter.record(me.name, deps.store.currentTask(me.name)?.id ?? null, parsed.data);
+    return json(200, { id: call.id, cost_usd: call.cost_usd, priced: !!call.priced });
+  } catch (e) {
+    return json(400, { error: (e as Error).message });
+  }
+}
+const MeterCall = z.object({
+  model: z.string().min(1).max(200), tokens_in: z.number().int().nonnegative(), tokens_out: z.number().int().nonnegative(),
+  latency_ms: z.number().int().nonnegative().optional(),
+  raw: z.object({ request: z.unknown().optional(), response: z.unknown().optional() }).optional(),
+});
 
 /**
  * With an operation id, a call acts once per hub run: a repeated one returns what the first returned, and the id

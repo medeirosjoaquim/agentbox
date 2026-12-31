@@ -90,6 +90,10 @@ try {
     process.exit(1);
   }
 }
+scheduler.onRunFinished = () => {
+  console.log('run finished; stopping the hub');
+  void scheduler.stop(Promise.allSettled([created, fleet.settled()])).finally(() => process.exit(0));
+};
 if (!stopping) {
   scheduler.start();
   console.log(`hub on 127.0.0.1:${cfg.port}: ${cfg.agents.map((a) => a.name).join(', ')}`);

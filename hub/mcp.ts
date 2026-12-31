@@ -13,6 +13,8 @@ import { NOT_RUNNING, operator, operatorTools, type OperatorStatus } from './ope
 import { tellLead } from './notify.ts';
 import { Repo } from './repo.ts';
 import { exportRun } from './export.ts';
+import { appHtml, appMeta, appUri, viewOf } from './app.ts';
+import { activity, activityText, ACTIVITY_LIMIT } from './activity.ts';
 import { boardFrom, boardText } from './board.ts';
 import { inspect, inspectText } from './inspect.ts';
 import { replayRun, replayText } from './replay.ts';
@@ -29,6 +31,16 @@ const hubRunning = (port: number) => new Promise<boolean>((resolve) => {
   const end = (up: boolean) => { s.destroy(); resolve(up); };
   s.once('connect', () => end(true)).once('error', () => end(false)).once('timeout', () => end(false));
 });
+
+/** A tool that is also an MCP App: the same data as JSON for the page, and as text for every other client. */
+const appAttempt = async (fn: () => unknown, text: (data: unknown) => string) => {
+  try {
+    const data = await fn();
+    return { content: [{ type: 'text' as const, text: text(data) }], structuredContent: data as Record<string, unknown> };
+  } catch (e) {
+    return { content: [{ type: 'text' as const, text: (e as Error).message }], isError: true };
+  }
+};
 
 const attempt = async (fn: () => unknown) => {
   try {
@@ -186,8 +198,26 @@ mcp.registerTool('runs', { description: 'Every run of a goal: its current step, 
     return all.length ? all : 'No runs.';
   }));
 
-mcp.registerTool('board', { description: 'One read of where everything is, from the database: open tasks as UNOWNED, CLAIMED and STALLED (with the reason), then active findings, the newest note titles and the decisions. '
-    + 'The hub is not asked for agent states, so only a role nobody has counts as missing.' }, () => attempt(() => boardText(boardFrom(store, config()))));
+// The board and the activity feed are MCP Apps too: a client that supports them shows the page from the `ui` resource
+// beside the chat, and the page calls the same tool for its data. The text stays for every other client.
+const app = (view: 'board' | 'activity') => ({ _meta: appMeta(view) });
+mcp.registerTool('board', {
+  description: 'One read of where everything is, from the database: open tasks as UNOWNED, CLAIMED and STALLED (with the reason), then active findings, the newest note titles and the decisions. '
+    + 'The hub is not asked for agent states, so only a role nobody has counts as missing.',
+  ...app('board'),
+}, () => appAttempt(() => boardFrom(store, config()), (b) => boardText(b as ReturnType<typeof boardFrom>)));
+mcp.registerResource('board', appUri('board'), { title: 'agentbox board', mimeType: 'text/html' },
+  (uri) => ({ contents: [{ uri: uri.href, mimeType: 'text/html', text: appHtml('board') }] }));
+
+mcp.registerTool('activity', {
+  description: `What happened, newest first: events, claims, merges and escalations, from the database (the hub need not be running). `
+    + 'Filter by agent or by lane. At most 50 unless limit says more, never more than ' + ACTIVITY_LIMIT + '.',
+  inputSchema: { agent: z.string().optional(), lane: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(ACTIVITY_LIMIT).default(50) },
+  ...app('activity'),
+}, ({ agent, lane, limit }) => appAttempt(() => ({ items: activity(store, { agent, lane, limit }), agent: agent ?? null, lane: lane ?? null }),
+  (d) => activityText((d as { items: ReturnType<typeof activity> }).items, { agent, lane })));
+mcp.registerResource('activity', appUri('activity'), { title: 'agentbox activity', mimeType: 'text/html' },
+  (uri) => ({ contents: [{ uri: uri.href, mimeType: 'text/html', text: appHtml('activity') }] }));
 
 mcp.registerTool('inspect', { description: 'What happened after a sequence number of the append-only event log, oldest first, with the cursor for the next call: '
     + 'two calls with that cursor return disjoint, complete ranges. wait_idle first lets the running hub finish its turns. The hub need not be running.',

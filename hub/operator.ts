@@ -8,6 +8,9 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { HubConfig } from './config.ts';
 import type { HubDeps } from './server.ts';
+import { boardFrom, boardText } from './board.ts';
+import { runsSummary } from './runs.ts';
+import { notify } from './notify.ts';
 import { DEFAULT_INTERVAL_MS, EVENTS, SOURCES, SOURCE_NAMES } from './sources.ts';
 import type { Monitor } from './sources.ts';
 
@@ -33,6 +36,11 @@ export const OPERATOR = {
     title: z.string().min(1).max(200).optional(), spec: z.string().min(1).max(20_000).optional(), agent: name.optional() }),
   rule_list: z.strictObject({}),
   rule_remove: z.strictObject({ id: z.number().int() }),
+  goal: z.strictObject({ title: z.string().min(1).max(200), spec: z.string().min(1).max(20_000), role }),
+  run_inspect: z.strictObject({}),
+  run_steer: z.strictObject({ agent: name, text: z.string().min(1).max(8000) }),
+  run_agent: z.strictObject({ action: z.enum(['add', 'restart', 'remove']), agent: name.optional(), harness: name.optional(), role: role.optional() }),
+  run_stop: z.strictObject({ reason: z.string().min(1).max(200).default('stopped by the operator') }),
 };
 export type OperatorCommand = keyof typeof OPERATOR;
 type Parsed<C extends OperatorCommand> = z.output<(typeof OPERATOR)[C]>;
@@ -117,6 +125,38 @@ const commands = {
     if (!store.removeRule(id)) throw new Error(`No rule ${id}.`);
     return `Rule ${id} removed.`;
   },
+
+  goal: ({ cfg, store, scheduler }: HubDeps, { title, spec, role }: Parsed<'goal'>) => {
+    if (scheduler.runFinished) throw new Error('The run already ended.');
+    const id = store.createTask({ title, spec, role, createdBy: 'human' });
+    notify(cfg, store, `The human posted task ${id} "${title}".`, id);
+    return { id };
+  },
+  run_inspect: ({ cfg, store, scheduler }: HubDeps) => ({
+    agents: scheduler.progress().map((a) => ({ name: a.name, state: a.state, task: a.task ?? null, last_error: a.last_error })),
+    tasks: store.tasks().map((t) => ({ id: t.id, title: t.title, status: t.status, owner: t.owner, claim: t.claimed_by, summary: t.summary, commit: t.commit_sha })),
+    board: boardText(boardFrom(store, cfg)),
+    notes: store.noteTitles(), runs: runsSummary(store).filter((r) => r.status !== 'done' && r.status !== 'cancelled'),
+    ended: scheduler.runFinished,
+  }),
+  run_steer: ({ cfg, store }: HubDeps, { agent, text }: Parsed<'run_steer'>) => {
+    if (!cfg.agents.some((a) => a.name === agent)) throw new Error(`No agent "${agent}".`);
+    store.send({ from: 'human', to: agent, body: text, taskId: store.currentTask(agent)?.id ?? null });
+    return `Sent to ${agent}.`;
+  },
+  run_agent: async ({ cfg, store, scheduler, fleet }: HubDeps, { action, agent, harness, role }: Parsed<'run_agent'>) => {
+    if (action === 'add') {
+      if (!harness) throw new Error('run_agent add needs a harness.');
+      const name = fleet.spawn(harness, role ?? 'coder');
+      return { name, state: 'being created' };
+    }
+    if (!agent) throw new Error(`run_agent ${action} needs an agent.`);
+    if (!cfg.agents.some((a) => a.name === agent)) throw new Error(`No agent "${agent}".`);
+    if (action === 'restart') { await scheduler.restart(agent); return { name: agent, state: scheduler.state(scheduler.worker(agent)) }; }
+    const unpinned = await fleet.remove(agent);
+    return { name: agent, state: 'removed', unpinned };
+  },
+  run_stop: ({ scheduler }: HubDeps, { reason }: Parsed<'run_stop'>) => scheduler.finishRun(reason),
 
   remove: async ({ fleet }: HubDeps, { name: agent }: Parsed<'remove'>) => {
     const unpinned = await fleet.remove(agent);
@@ -214,6 +254,13 @@ export function operatorTools(mcp: McpServer, cfg: () => HubConfig) {
     ['monitor_list', 'monitor_list', 'Every event source and the last state it read.'], ['monitor_remove', 'monitor_remove', 'Remove an event source.'],
     ['rule_add', 'rule_add', 'What an event does: create a task (role, title, spec template with {url}, {repo}, {branch}, {detail}), wake a named agent, or unblock one.'],
     ['rule_list', 'rule_list', 'Every rule.'], ['rule_remove', 'rule_remove', 'Remove a rule.'],
+  ] as const) mcp.registerTool(tool, { description, inputSchema: OPERATOR[cmd].shape }, (args: Record<string, unknown>) => run(cmd as OperatorCommand, args));
+  for (const [tool, cmd, description] of [
+    ['goal', 'goal', 'Post a task for a role yourself, as the run\'s goal: title, spec and role.'],
+    ['run_inspect', 'run_inspect', 'The run in one read: agents, tasks with claims and outcomes, the board, notes and open goal runs.'],
+    ['run_steer', 'run_steer', 'Guide one agent directly: a message it reads before its next step.'],
+    ['run_agent', 'run_agent', 'add (harness, role): spawn an agent; restart (agent): a wedged agent gets a new VM, its claims and notes stay; remove (agent).'],
+    ['run_stop', 'run_stop', 'End the run: its summary is written and the hub stops.'],
   ] as const) mcp.registerTool(tool, { description, inputSchema: OPERATOR[cmd].shape }, (args: Record<string, unknown>) => run(cmd as OperatorCommand, args));
   mcp.registerTool('remove_agent', {
     description: 'Delete a spawned agent and its VM. Only when it is idle: cancel or drain it first. Finished tasks are kept. ' + link,

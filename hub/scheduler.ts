@@ -2,22 +2,28 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AcpAgent, type AgentChannel } from './acp.ts';
 import { DurableAgent } from './durable.ts';
-import { canSteer, hubLabel, hubUrl, launchSpec, listVms, startVm, stopVm, vmsToStop } from './agents.ts';
+import { canSteer, ensureVm, hubLabel, hubUrl, launchSpec, listVms, removeVm, startVm, stopVm, vmsToStop } from './agents.ts';
 import { age, leadStatus, type LeadStatus } from './board.ts';
+import { eventPrompt, type HubEvent } from './events.ts';
 import { budgetLimits, type AgentConfig, type HubConfig } from './config.ts';
+import { Meter } from './metering.ts';
 import { oneLine, tail } from './format.ts';
 import { checkBlockers } from './blockers.ts';
 import { pollSources } from './sources.ts';
+import { runSummary } from './lifecycle.ts';
 import { deliverEvents, notify } from './notify.ts';
 import type { Repo } from './repo.ts';
 import { advanceRuns } from './runs.ts';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, type Budget, type Delivery, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
+import { nextCron, parseCron } from './cron.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number };
 type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number;
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
-    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
+    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** The event that wakes an idle agent on its next tick (#314). */ wake?: HubEvent; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
 
 /** A duration for a message to the human: seconds to a tenth, minutes from 90 s. */
 const lasted = (ms: number) => (ms >= 90_000 ? `${(ms / 60_000).toFixed(1)}min` : `${(ms / 1000).toFixed(1)}s`);
@@ -26,6 +32,9 @@ const lasted = (ms: number) => (ms >= 90_000 ? `${(ms / 60_000).toFixed(1)}min` 
 const SIGNAL_LAG_MS = 2000;
 
 /** The prompt of a heartbeat turn: the purpose, and that nothing may come of it. */
+/** The input of a turn a clock starts: the reason the agent gave, as its own instruction. */
+const CLOCK_PROMPT = (c: { id: number; reason: string }) => `${RULES}\n\nClock ${c.id} fired: ${c.reason}\nThis is a clock you set for yourself. Do what it asks, then end your turn.`;
+
 const HEARTBEAT_PROMPT = (purpose: string) => `${RULES}\n\nHeartbeat check: ${purpose}\nThis is a scheduled check, not a task. If there is nothing to do, end your turn without sending anything.`;
 
 /** How often findings past the retention window are archived. */
@@ -151,14 +160,23 @@ export class Scheduler {
   private cfg: HubConfig;
   private store: Store;
   private repo: Repo | undefined;
+  /** A live run: when everything was first parked, and how it ends. */
+  private parkedSince: number | null = null;
+  private startedAt = Date.now();
+  runFinished = false;
+  /** Called with the summary when a live run ends by itself or by run_stop. */
+  onRunFinished: ((summary: ReturnType<typeof runSummary>) => void) | undefined;
   /** The time the heartbeat works with. Tests pass a clock of their own. */
   private now: () => number;
+  /** The meter (#320): prices and records the model calls agents report. */
+  readonly meter: Meter;
 
   constructor(cfg: HubConfig, store: Store, tokens: Tokens, repo?: Repo, now: () => number = Date.now) {
     this.cfg = cfg;
     this.repo = repo;
     this.store = store;
     this.tokens = tokens;
+    this.meter = new Meter(store, cfg.prices, cfg.metering.rawDir);
     this.now = now;
     for (const a of cfg.agents) this.add(a);
   }
@@ -255,11 +273,12 @@ export class Scheduler {
       : w.paused ? 'paused' : w.busy ? 'working' : w.acp ? 'idle' : 'asleep';
   }
 
-  /** The budget for the orchestrator. Cost is a ceiling it cannot measure, so what was spent is unknown. */
+  /** The budget for the orchestrator. Cost is the sum of the priced calls the meter recorded; unpriced ones are unknown. */
   budget() {
     const run = this.store.openBudget(budgetLimits(this.cfg));
     return { turns: { used: run.turns_used, limit: run.turns_limit }, time_ms: { used: run.active_ms, limit: run.time_limit_ms },
-      cost: { limit: run.cost_limit, used: null, note: run.cost_limit === null ? 'no limit' : 'unknown: the hub cannot measure cost' },
+      cost: { limit: run.cost_limit, used: run.cost_used, unpriced_calls: this.meter.sums().unpriced,
+        note: run.cost_limit === null ? 'no limit' : `spent of ${run.cost_limit} USD` },
       paused: run.paused_reason, started_at: run.started_at };
   }
 
@@ -405,6 +424,44 @@ export class Scheduler {
   }
 
   /** Kill the agent and everything it left running. Its files and saved session stay for the next turn. */
+  /** Ends a wedged agent's processes and VM and makes it a new one. Its claims, notes and mail are the hub's, so they stay. */
+  async restart(name: string): Promise<void> {
+    const w = this.workers.find((x) => x.cfg.name === name);
+    if (!w) throw new Error(`No agent "${name}".`);
+    if (w.busy) { w.cancelled = true; w.acp?.kill(); }
+    await this.halt(w);
+    if (w.cfg.runner === 'msb') await removeVm(name).catch((e: Error) => this.log(w, `old VM not removed: ${e.message}`));
+    if (this.stopped) return;
+    await ensureVm(w.cfg, this.cfg, this.store, this.abort.signal);
+    this.log(w, 'restarted with a new VM');
+  }
+
+  /** --stop-when-idle: every agent parked, nothing open, nothing waiting to wake one; or the run's time limit. */
+  private checkRunEnd() {
+    if (this.runFinished || (!this.cfg.stopWhenIdleMs && !this.cfg.runSeconds)) return;
+    const now = Date.now();
+    if (this.cfg.runSeconds && now - this.startedAt >= this.cfg.runSeconds * 1000) return this.finishRun('time limit');
+    if (!this.cfg.stopWhenIdleMs) return;
+    const open = this.store.tasks().some((t) => ['ready', 'running', 'waiting'].includes(t.status));
+    const busy = this.workers.some((w) => w.busy || w.prompting || this.store.hasUnread(w.cfg.name));
+    const runs = this.store.openRuns().length;
+    if (open || busy || runs > 0) { this.parkedSince = null; return; }
+    if (this.parkedSince === null) { this.parkedSince = now; return; }
+    if (now - this.parkedSince < this.cfg.stopWhenIdleMs) return;
+    this.finishRun('everything parked');
+  }
+
+  /** Writes the summary of a live run where the run directory is, then hands it to the hub, which stops. */
+  finishRun(reason: string): ReturnType<typeof runSummary> {
+    if (this.runFinished) throw new Error('The run already ended.');
+    this.runFinished = true;
+    const summary = runSummary(this.store, reason, this.startedAt);
+    console.log(`[hub] run ended: ${reason}; ${summary.outcomes.done} done, ${summary.outcomes.failed} failed, ${summary.outcomes.open} open`);
+    if (this.cfg.runDir) writeFileSync(join(this.cfg.runDir, 'summary.json'), JSON.stringify(summary, null, 2) + '\n');
+    this.onRunFinished?.(summary);
+    return summary;
+  }
+
   private halt(w: Worker): Promise<void> {
     w.acp?.kill();
     w.acp = null;
@@ -452,6 +509,7 @@ export class Scheduler {
       + `${l.pending} message${l.pending === 1 ? '' : 's'} wait for the lead. npm run cli -- board shows all.`;
     this.store.send({ from: 'hub', to: 'human', body, taskId: null });
     this.store.event('decision', null, `lead ${lead.cfg.name} stalled ${age(0, l.idleMs!)}: told the human about ${open.length} unowned task(s)`);
+    this.fire({ class: 'lead.stalled', by: null, text: `The lead ${lead.cfg.name} has had no turn for ${age(0, l.idleMs!)}; ${open.length} task${open.length === 1 ? ' is' : 's are'} unowned: ${open.slice(0, 5).map((t) => `#${t.id} (${t.role})`).join(', ')}${open.length > 5 ? ', …' : ''}. The board lists them.` });
     this.log(lead, `stalled ${age(0, l.idleMs!)}: the human was told`);
     if (!this.cfg.lead.autoReassign) return;
     for (const w of this.workers) {
@@ -483,6 +541,7 @@ export class Scheduler {
     try { checkBlockers(this.cfg, this.store); } catch (e) { console.log(`[hub] blockers not checked: ${(e as Error).message}`); }
     try { advanceRuns(this.cfg, this.store); } catch (e) { console.log(`[hub] runs not advanced: ${(e as Error).message}`); }
     try { this.checkLeadStall(); } catch (e) { console.log(`[hub] lead stall not checked: ${(e as Error).message}`); }
+    try { this.checkRunEnd(); } catch (e) { console.log(`[hub] run end not checked: ${(e as Error).message}`); }
     try { this.takeoverStale(); } catch (e) { console.log(`[hub] stale claims not checked: ${(e as Error).message}`); }
     // Event sources: one poll per monitor per interval, by the hub. Slow reads never hold the tick.
     void pollSources(this.cfg, this.store).catch((e) => console.log(`[hub] sources not polled: ${(e as Error).message}`));
@@ -511,6 +570,13 @@ export class Scheduler {
           continue;
         }
         if (wake === 'checkin') continue; // the orchestrator was waked: its check-in ran
+        // A clock the agent set for itself goes first: it asked for exactly this minute.
+        const clock = this.clockDue(w);
+        if (clock) {
+          try { this.launch(w, clock, this.store.reserveTurn(w.cfg.name), this.now()); }
+          catch (e) { w.runPaused = true; this.tellRunPaused((e as Error).message); }
+          continue;
+        }
         // A heartbeat turn is a turn like any other: it takes from the run's budget, and waits while that is spent.
         if (this.heartbeatDue(w)) {
           try { this.launch(w, { prompt: HEARTBEAT_PROMPT(w.cfg.heartbeat!.purpose) }, this.store.reserveTurn(w.cfg.name), this.now()); }
@@ -562,6 +628,26 @@ export class Scheduler {
         .finally(() => { w.turnId = undefined; w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); w.collecting = undefined;
           try { this.store.endTurn(reserved!.id, Date.now() - spentAt); } catch (e) { this.log(w, `run time not saved: ${(e as Error).message}`); }
         }); // a later turn must not wait on this one's collection
+  }
+
+  /**
+   * The earliest clock of the agent that is due, as the job to run. A one-off clock is spent; a recurring one waits
+   * for its next match, both before the turn, so a crash in the turn does not fire it twice. The operator's heartbeat
+   * settings take precedence: while the agent's heartbeat is paused or disabled, its clocks wait too.
+   */
+  private clockDue(w: Worker): Job | null {
+    const now = this.now();
+    const due = this.store.dueClocks(now).find((c) => c.agent === w.cfg.name);
+    if (!due) return null;
+    const ctl = this.store.heartbeatControl(w.cfg.name);
+    if (ctl?.state === 'disabled' || ctl?.state === 'paused') return null;
+    let next: number | null = null;
+    if (due.kind === 'every') {
+      try { next = nextCron(parseCron(due.cron!), now); } catch { next = null; } // a cron that no longer parses ends the clock
+    }
+    this.store.clockFired(due.id, next);
+    this.store.event('decision', w.cfg.name, `clock ${due.id} fired: ${due.reason}`);
+    return { prompt: CLOCK_PROMPT(due) };
   }
 
   /** A heartbeat turn fell due while the agent was busy: it is rescheduled, never queued. Returns whether it did. */
@@ -740,6 +826,22 @@ export class Scheduler {
     return { turn, prompt: `${RULES}\n\nHeartbeat turn: ${h.purpose}. Do what the purpose asks, then end your turn.` };
   }
 
+  /**
+   * Wake the agents that subscribed to this event class (#314). The agent that caused it is never woken, and a busy,
+   * paused or absent agent is left for its next turn, as a pull agent is. Mail to its own reader changes nothing: the
+   * mail turn already carries it.
+   */
+  fire(e: HubEvent) {
+    for (const name of this.store.eventSubscribers(e.class)) {
+      if (name === e.by || (e.only !== undefined && name !== e.only)) continue;
+      const w = this.workers.find((x) => x.cfg.name === name);
+      if (!w || w.paused || !w.acp || w.acp.exited) continue;
+      if (w.busy) { this.log(w, `event ${e.class} not delivered: busy; the next turn reads the board`); continue; }
+      if (e.only !== undefined && this.store.hasUnread(name)) continue; // its mail turn is the delivery
+      w.wake = e;
+    }
+  }
+
   private nextJob(w: Worker): Job | null {
     const { name, role } = w.cfg;
     const over = this.store.turnsLastHour(name) >= this.cfg.maxTurnsPerHour;
@@ -749,6 +851,13 @@ export class Scheduler {
     const task = this.store.currentTask(name);
     // Read for every job, so it cannot excuse a later turn.
     const cutOff = !!task && this.store.takeInterrupted(task.id);
+    if (w.wake && !this.store.hasUnread(name)) { // mail goes first and carries the wake-up
+      const e = w.wake;
+      w.wake = undefined;
+      this.log(w, `woken by event ${e.class}`);
+      return { turn: this.store.recordTurn(name), prompt: eventPrompt(e) };
+    }
+    w.wake = undefined;
     if (this.store.hasUnread(name)) {
       const turn = this.store.recordTurn(name); // before the claim, so the claim names this turn
       // Only the answer to what the task waits for resumes it; other mail leaves the wait and its deadline as they are.
@@ -799,6 +908,7 @@ export class Scheduler {
   /** Whether `nextJob` would hand this worker a turn, looked up without taking anything. */
   private hasWork(w: Worker): boolean {
     const { name, role } = w.cfg;
+    if (w.wake) return true; // an event is waiting to wake it (#314)
     if (this.store.hasUnread(name)) return true;
     if (w.cfg.orchestrator) return false; // led by messages, not tasks
     const task = this.store.currentTask(name);
