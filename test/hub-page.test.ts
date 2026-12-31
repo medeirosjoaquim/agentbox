@@ -65,7 +65,7 @@ test('a human wait of 16 minutes is put before the human once more in the inbox 
   const ask = store.createTask({ title: 'decide', spec: 'ASKHUMAN', role: 'coder', createdBy: 'human' });
   await until(() => store.task(ask)!.status === 'waiting');
   const q = store.task(ask)!.waiting_for!;
-  const nudges = () => store.recentMessages(500).filter((m) => m.recipient === 'human' && m.sender === 'hub' && /has waited .* for your answer to message/.test(m.body));
+  const nudges = () => store.recentMessages(500).filter((m) => m.recipient === 'human' && m.sender === 'hub' && /has waited \d+m for your answer to message \d+\. Reply:/.test(m.body) /* the nudge only, not the escalation (#478) */);
   c.advance(14 * 60_000);
   await new Promise((r) => setTimeout(r, 150));
   assert.equal(nudges().length, 0); // not yet
