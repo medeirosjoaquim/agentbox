@@ -1,5 +1,6 @@
 // The cli area of the hub's tests, moved from test/hub.test.ts (#369) onto the shared harness.
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
+import { accessSync, constants } from 'node:fs';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
@@ -17,6 +18,7 @@ import { nextCron, parseAt, parseCron, parseDuration } from '../hub/cron.ts';
 import { runLoginLive, skippedLogin } from './login-live.ts';
 import { heartbeatStatus, nextHeartbeat, Scheduler } from '../hub/scheduler.ts';
 import { Fleet, restoreSpawned } from '../hub/fleet.ts';
+import { doctor } from '../hub/doctor.ts';
 import { duration, oneLine, tail } from '../hub/format.ts';
 import { buildImage } from '../hub/image.ts';
 import { startServer } from '../hub/server.ts';
@@ -331,6 +333,87 @@ test('a time limit counts what turns took, its pause outlives a restart, and the
   await until(() => again.store.task(tasks[2]!)!.status === 'done');
   assert.equal(again.store.currentBudget()!.paused_reason, null);
   assert.equal(again.store.currentBudget()!.turns_used, 3);
+});
+
+
+// --- doctor: one preflight before any VM is made (#395) ---
+test('doctor: every check runs once, each red line names its fix, and nothing is red once the setup is right', async () => {
+  const msb = fakeMsb();
+  const bin = mkdtempSync(join(tmpdir(), 'bin-'));
+  const gh = (ok: boolean) => { writeFileSync(join(bin, 'gh'), `#!/bin/sh\n${ok ? 'echo "Logged in to github.com as t"' : 'echo "not logged in" >&2; exit 1'}\n`); chmodSync(join(bin, 'gh'), 0o755); };
+  gh(false);
+  const PATH = `${msb.dir}:${bin}:${process.env.PATH}`;
+  const dir = mkdtempSync(join(tmpdir(), 'doctor-'));
+  const file = join(dir, 'hub.config.json');
+  const key = { store: 'openai-doctor', hosts: ['api.openai.com'] };
+  const github = { repo: 'me/app', autoPrAfter: 'coder' };
+  const write = (repo?: string) => writeFileSync(file, JSON.stringify({ db: 'hub.db', harnesses: { codex: { kind: 'codex', secrets: { OPENAI_API_KEY: key } } },
+    agents: [{ name: 'coder', kind: 'codex', harness: 'codex', role: 'coder', runner: 'msb', cwd: '/work', orchestrator: false, ports: [], secrets: { OPENAI_API_KEY: key } }],
+    ...(repo ? { repo: { path: repo, mirror: join(dir, 'repo.git') }, github } : {}) }));
+  mkdirSync(join(dir, 'not-git'));
+  write(join(dir, 'not-git'));
+  const cli = () => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'doctor'],
+    { env: { ...process.env, PATH, HUB_CONFIG: file }, encoding: 'utf8' });
+  // console.table pads each first column inside its quotes: `'git    '`. The kvm line is whatever this machine gives.
+  const by = (out: string, check: string) => out.split('\n').find((l) => new RegExp(`'${check.replace(/[.$*+?()[\]{}|/\\]/g, '\\$&')} *'`).test(l)) ?? '';
+
+  // This machine may or may not let this user at /dev/kvm; it is the one check the test cannot arrange.
+  let kvm = true;
+  try { accessSync('/dev/kvm', constants.R_OK | constants.W_OK); } catch { kvm = false; }
+  const reds = (n: number) => `${n + (kvm ? 0 : 1)} red line${n + (kvm ? 0 : 1) === 1 ? '' : 's'}: fix the first, then run doctor again.`;
+  // A new machine: the repository path is wrong, the key is not stored, no image, gh not signed in.
+  const first = cli();
+  assert.equal(first.status, 1, first.stderr);
+  assert.match(by(first.stdout, 'git'), /'ok'/);
+  assert.match(by(first.stdout, 'repo.path'), /'red'/);
+  assert.match(by(first.stdout, 'keys'), /'red'/);
+  assert.match(by(first.stdout, 'msb'), /'ok'/);
+  assert.match(by(first.stdout, 'image'), /'red'/);
+  assert.match(by(first.stdout, 'gh'), /'red'/);
+  assert.match(first.stdout, /image: Run: npm run cli -- build/);
+  assert.match(first.stdout, /gh: Run: gh auth login/);
+  assert.match(first.stdout, /repo\.path: Fix "repo\.path" in the config/);
+  assert.match(first.stdout, /keys: Run the "npm run cli -- login/);
+  assert.ok(first.stdout.includes(reds(4)), first.stdout);
+
+  // Fixed one by one: the path, then the image; the key and gh remain, each with its fix.
+  const repo = join(dir, 'repo');
+  mkdirSync(repo);
+  execSync('git init -q -b main . && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init', { cwd: repo });
+  write(repo);
+  writeFileSync(join(msb.dir, 'images'), 'agentbox-base\nagentbox:latest\n');
+  const second = cli();
+  assert.equal(second.status, 1, second.stderr);
+  assert.match(by(second.stdout, 'repo.path'), /'ok'/);
+  assert.match(by(second.stdout, 'image'), /'ok'/);
+  assert.match(by(second.stdout, 'keys'), /'red'/);
+  assert.match(by(second.stdout, 'gh'), /'red'/);
+  assert.match(second.stdout, /keys: Run the "npm run cli -- login/);
+  assert.ok(second.stdout.includes(reds(2)), second.stdout);
+
+  // Signed in and the key stored: nothing is red. A checkout with no remote has nothing to push to.
+  gh(true);
+  const db = new Store(join(dir, 'hub.db'));
+  db.recordSecret('openai-doctor');
+  db.close();
+  const third = cli();
+  // Nothing is red but the kvm device, when this machine does not give it.
+  assert.equal(third.status, kvm ? 0 : 1, third.stdout + third.stderr);
+  assert.equal(third.stdout.split('\n').filter((l) => /'red'/.test(l)).length, kvm ? 0 : 1);
+  assert.ok(third.stdout.includes(kvm ? 'All green.' : '1 red line: fix the first, then run doctor again.'));
+  assert.match(by(third.stdout, 'git push'), /'skipped'/); // a checkout with no remote
+});
+
+test('doctor: npm start names the first red line of the preflight when it refuses to start', async () => {
+  const msb = fakeMsb();
+  const dir = mkdtempSync(join(tmpdir(), 'doctor-start-'));
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ db: 'hub.db', port: ports.take(), agents: [agent('coder')], repo: { path: join(dir, 'gone'), mirror: join(dir, 'repo.git') } }));
+  const run = hubProcess(dir, msb.PATH);
+  await run.exited;
+  assert.equal(run.code(), 1);
+  assert.match(run.stderr(), /did not start/);
+  assert.match(run.stderr(), /npm run cli -- doctor says: repo\.path: repo\.path does not exist/);
+  assert.match(run.stderr(), /fix: Fix "repo\.path" in the config/);
 });
 
 finishFile();
