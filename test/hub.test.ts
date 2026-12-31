@@ -1538,7 +1538,9 @@ test('an idle agent can send only so many messages per hour; the human still can
   assert.ok(!(await send(lead, 'coder', 'a reply')).isError); // each sender is counted on its own
   // The human sends through the real path (the CLI), and is never counted against the taskless cap.
   const cfgFile = join(mkdtempSync(join(tmpdir(), 'hub-human-')), 'hub.config.json');
-  writeFileSync(cfgFile, JSON.stringify({ db: cfg.db, agents: [agent('coder')] }));
+  // The CLI takes its store path here, so its port must be closed: a default of 7777 may be a real hub on this machine,
+  // and this hub's own port would deadlock (the hub runs in this process, which spawnSync blocks).
+  writeFileSync(cfgFile, JSON.stringify({ db: cfg.db, port: await freePort(), agents: [agent('coder')] }));
   const cliSend = spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'send', 'coder', 'human can still send'],
     { env: { ...process.env, HUB_CONFIG: cfgFile }, encoding: 'utf8' });
   assert.equal(cliSend.status, 0, cliSend.stderr);
@@ -2627,7 +2629,7 @@ test('every message from the human gets an answer, and only then', async () => {
 });
 
 test('the human is told once when the orchestrator is paused and something waits for it', async () => {
-  const { store } = await hub({ ...led, maxTurnsPerHour: 1 });
+  const { store } = await hub({ ...led, maxTurnsPerHour: 1, orchestratorMaxTurnsPerHour: 1 }); // the lead has a limit of its own since #345
   const send = (body: string) => store.send({ from: 'human', to: 'orchestrator-fake', body, taskId: null });
   send('ANSWERED-GOAL');
   await until(() => toHuman(store).length === 1);
@@ -4645,8 +4647,9 @@ test('the board and the activity feed are MCP Apps on the human client: same dat
 test('the human answers by message id from the CLI and the MCP client; without it the wait stays and the hint says how', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'reply-cli-'));
   const file = join(dir, 'c.json');
-  writeFileSync(file, JSON.stringify({ ...led, db: 'hub.db', agents: [agent('coder')] }));
-  const { store } = await hub({ db: join(dir, 'hub.db'), agents: [agent('coder')] });
+  const { store, cfg } = await hub({ db: join(dir, 'hub.db'), agents: [agent('coder')] });
+  // The CLI takes its store path here (the wait must stay), so its port is a closed one, never the default 7777 or this hub's own.
+  writeFileSync(file, JSON.stringify({ ...led, db: 'hub.db', port: await freePort(), agents: [agent('coder')] }));
   const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args], {
     env: { ...process.env, HUB_CONFIG: file }, encoding: 'utf8', cwd: dir });
   const a = store.createTask({ title: 'x', spec: 'WAIT-INBOX', role: 'coder', createdBy: 'human' });
