@@ -108,10 +108,6 @@ MAINTAIN
   team decisions [name]                  the team's decisions, or every team's
   veto [reason]                          stop every team; with --team <name>, that team only
   veto list                              the vetoes recorded
-  budget                                the budget of the run: turns and time used against the limits, cost, and whether it is paused
-  budget resume                            let a run paused at a limit go on
-  budget limits [--turns N] [--minutes N] [--cost X]   raise or lower the limits; what you leave out stays
-  budget new                               end this run; the next turn opens one with a fresh budget
   retry <id>                            requeue a failed task
   run decide <id> <answer>              answer the step that waits for you
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
@@ -392,7 +388,7 @@ switch (cmd) {
         const probe = createServer(); probe.listen(0, '127.0.0.1'); await new Promise((r) => probe.once('listening', r));
         const { port } = probe.address() as AddressInfo; probe.close(); return port;
       })() });
-    console.log(`${r.id}\n  directory: ${r.dir}\n  hub pid:   ${r.pid}\n  summary:   ${join(r.dir, 'summary.json')} once the run ends\n  stop it:   npm run cli -- run-stop` + (args.includes('--stop-when-idle') ? '' : ' (or wait: it does not stop by itself)'));
+    console.log(`${r.id}\n  directory: ${r.dir}\n  hub pid:   ${r.pid}\n  summary:   ${join(r.dir, 'summary.json')} once the run ends\n  stop it:   npm run cli -- run cancel ${r.id}` + (args.includes('--stop-when-idle') ? '' : ' (or wait: it does not stop by itself)'));
     break;
   }
   case 'monitor': {
@@ -578,10 +574,6 @@ switch (cmd) {
     break;
   case 'inbox':
     showInbox();
-    break;
-  case 'profiles':
-    if (!Object.keys(cfg.profiles).length) console.log('No profiles in the config. Add them under "profiles" to give agents a mission besides their role.');
-    console.table(profileSummaries(cfg));
     break;
   case 'notes': {
     const notes = store.noteTitles();
