@@ -126,7 +126,7 @@ const STEP_FIELDS = new Set(['version', 'title', 'spec', 'kind', 'role', 'depend
 export const NOTE_LIMITS = { title: 100, body: 4000, count: 100, perAuthor: 20, promptTitles: 20 };
 
 /** Columns a later version added to `messages`, with their type as in schema.sql. */
-const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER'], ['acknowledged_ms', 'INTEGER'], ['delivery_id', 'TEXT'], ['msg_id', 'TEXT UNIQUE'], ['body_summary', 'TEXT']] as const;
+const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER'], ['acknowledged_ms', 'INTEGER'], ['delivery_id', 'TEXT'], ['msg_id', 'TEXT'], ['body_summary', 'TEXT']] as const;
 
 /** `PR #12` from a GitHub pull request url, else the url as it is (#340). */
 export const prLabel = (url: string | null | undefined) => (url ? (/pull\/(\d+)/.exec(url) ? `PR #${/pull\/(\d+)/.exec(url)![1]}` : url) : '');
@@ -154,6 +154,8 @@ export class Store {
     for (const [column, type] of ADDED) {
       if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
     }
+    // Create unique index for msg_id (SQLite doesn't allow UNIQUE on ALTER TABLE ADD COLUMN, so we use an index instead)
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS messages_msg_id_unique ON messages (msg_id)');
     // The governance tables (#407) on a database from before them, or one whose schema file failed midway
     // (#414 review): created one by one here, so each is there whatever the rest of the file did.
     {
@@ -1344,8 +1346,8 @@ export class Store {
     // Who wrote to whom is the timeline's business; what was written is not.
     this.event('delivery', m.from, `to ${m.to}${m.urgent ? ' (urgent)' : ''}${m.taskId ? ` about task ${m.taskId}` : ''}${m.replyTo ? ` (reply ${m.replyTo})` : ''}`, m.taskId);
     if (m.from === 'human') this.run('DELETE FROM reply_stops WHERE a = ? OR b = ?', m.to, m.to);
-    const msgId = Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to, urgent, sent_ms, body_summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      m.from, m.to, m.taskId, m.body, m.replyTo ?? null, m.urgent ? 1 : 0, m.urgent ? Date.now() : null, body_summary).lastInsertRowid);
+    const msgId = Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to, urgent, sent_ms, msg_id, body_summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      m.from, m.to, m.taskId, m.body, m.replyTo ?? null, m.urgent ? 1 : 0, m.urgent ? Date.now() : null, m.msgId ?? null, body_summary).lastInsertRowid);
     // Store the result for idempotency (#512)
     if (m.msgId) this.storeIdempotency('send', m.from, m.msgId, msgId);
     return msgId;
