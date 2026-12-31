@@ -1105,15 +1105,16 @@ export class Scheduler {
 
   private onError(w: Worker, e: Error) {
     if (w.cancelled) return this.retryLater(w, 10 * this.cfg.tickMs);
+    // Every failed turn is said in the log and shown in status, whatever kind of turn it was.
+    const same = w.lastError === e.message.slice(0, 500);
+    w.lastError = e.message.slice(0, 500);
+    this.log(w, `error: ${e.message}`);
     // A task turn is retried under the task's own attempts, as before. It is the taskless turns, the orchestrator's
     // mail and heartbeat turns, that looped on one failing step and ate the hourly budget.
     if (w.turnTask !== undefined) return this.retryLater(w, 10 * this.cfg.tickMs);
     // The same error as the turn before (#339): a retry, not work. It is not counted against the hourly budget, it backs
     // off, and after maxErrorRetries the agent is paused and the human told once, with the command to resume it.
-    const same = w.lastError === e.message.slice(0, 500);
     w.sameError = same ? w.sameError + 1 : 1;
-    w.lastError = e.message.slice(0, 500);
-    this.log(w, `error: ${e.message}`);
     if (w.sameError > this.cfg.maxErrorRetries) {
       this.store.event('turn', w.cfg.name, `turn failed ${w.sameError} times with the same error: ${e.message}`);
       this.store.setPaused(w.cfg.name);
