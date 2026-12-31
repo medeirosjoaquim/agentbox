@@ -893,9 +893,10 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
     }
     if (action === 'help') { console.log(USAGE); break; }
     if (!action) die(USAGE);
-    const teamFlag = rest.indexOf('--team');
-    const team = teamFlag >= 0 ? rest[teamFlag + 1] : undefined;
-    const reason = rest.filter((_, i) => i !== teamFlag && i !== teamFlag + 1).join(' ') || undefined;
+    const teamFlag = args.indexOf('--team');
+    const team = teamFlag >= 0 ? args[teamFlag + 1] : undefined;
+    if (teamFlag >= 0 && !team) die(USAGE); // never widen a veto to every team by mistake
+    const reason = args.filter((_, i) => teamFlag < 0 || (i !== teamFlag && i !== teamFlag + 1)).join(' ') || undefined;
     if (args[0] === 'lift') {
       const id = Number(args[1]);
       if (!Number.isInteger(id)) die(USAGE);

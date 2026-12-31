@@ -75,13 +75,12 @@ test('team budgets are set, read, and left unset when no limit is given', () => 
 test('the owner veto is recorded, said to the log, and read back per team', () => {
   const store = new Store(join(dir(), 'hub.db'));
   const id = store.addVeto('owner', 'alpha', 'too much churn');
-  const global = store.addVeto('owner');
-  assert.ok(id > 0 && global > id);
-  const vetoes = store.getVetoes('alpha');
-  assert.deepEqual(vetoes.map((v) => v.id), [id, global]);
   assert.equal(store.latestVeto('alpha')!.id, id);
   assert.equal(store.latestVeto('beta'), null); // a veto on alpha stops alpha only (#440)
   assert.equal(store.latestVeto(), null); // nor an agent in no team
+  const global = store.addVeto('owner');
+  assert.ok(id > 0 && global > id);
+  assert.deepEqual(store.getVetoes('alpha').map((v) => v.id), [id, global]);
   assert.equal(store.latestVeto('beta')!.id, global); // an all-teams veto stops everyone
   assert.equal(store.latestVeto('alpha')!.id, global); // the newest standing one wins
   assert.match(store.decisions().map((d) => d.text).join('\n'), /veto: team alpha, reason: too much churn/);
@@ -93,6 +92,7 @@ test('the hub stops turns of a vetoed team; removing the veto lets them resume',
   const path = cfg.db;
   store.addTeamMember('alpha', 'coder');
   store.addVeto('owner', 'alpha', 'hold everything');
+  store.send({ from: 'human', to: 'coder', body: 'work to do', taskId: null });
   // The hub reads the veto every tick: while it stands, no turn of the member is taken, whatever it has to do.
   for (let i = 0; i < 5; i++) {
     await new Promise((r) => setTimeout(r, 60));
@@ -123,7 +123,7 @@ test('the CLI sets a charter, lists members, proposes and votes, and records a v
   const id = Number(/Proposal (\d+)/.exec(proposal)![1]);
   assert.match(run('team', 'vote', String(id), 'yes'), /Vote recorded on \d+: 1 yes, 0 no/);
   assert.throws(() => run('team', 'vote', String(id), 'yes'), /already voted/);
-  assert.match(run('team', 'decisions', 'alpha'), /\| 1\s+\| 'alpha' \|/);
+  assert.match(run('team', 'decisions', 'alpha'), /│ 1\s+│ 'alpha'/);
   assert.match(run('veto', 'stop everything'), /Veto \d+ recorded for every team/);
   assert.match(run('veto', 'stop everything'), /Veto \d+ recorded for every team/);
   assert.match(run('veto', '--team', 'alpha', 'churn'), /Veto \d+ recorded for team alpha/);
