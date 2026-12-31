@@ -10,5 +10,6 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["hub", "scripts", "test", "eval"]
+  "include": ["hub", "scripts", "test", "eval", "coordination"],
+  "types": ["node", "@cloudflare/workers-types"]
 }
