@@ -600,7 +600,7 @@ switch (cmd) {
       const idOrMsgId = /^\d+$/.test(msgIdOrId) ? Number(msgIdOrId) : msgIdOrId;
       const message = store.mailRead('human', idOrMsgId);
       if (!message) die(`Message "${msgIdOrId}" not found or already read.`);
-      console.log(`[${message.id}] from ${message.sender}${message.task_id ? ` (task ${message.task_id})` : ''}:\n${printable(message.body)}`);
+      console.log(`[${message!.id}] from ${message!.sender}${message!.task_id ? ` (task ${message!.task_id})` : ''}:\n${printable(message!.body)}`);
     } else {
       die(USAGE);
     }
