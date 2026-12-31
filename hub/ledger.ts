@@ -25,41 +25,55 @@ export type TeamCredit = {
 export function buildLedger(store: Store): Map<string, MemberCredit> {
   const ledger = new Map<string, MemberCredit>();
   
-  // Read all events from the log (no run filter, get everything)
+  // Read events in bounded batches (no run filter, get everything)
   const lastSeq = store.lastSeq();
-  const events = store.eventsAfter(0, lastSeq + 1);
+  let seq = 0;
+  const BATCH_SIZE = 500;
   
-  for (const event of events) {
-    const { kind, agent, task_id, summary } = event;
+  while (seq <= lastSeq) {
+    const events = store.eventsAfter(seq, BATCH_SIZE);
+    if (events.length === 0) break;
     
-    if (!agent) continue; // hub events without agent attribution
-    
-    // Get or create member credit
-    if (!ledger.has(agent)) {
-      ledger.set(agent, {
-        member: agent,
-        tasksClaimed: 0,
-        tasksCompleted: 0,
-        reviewsGiven: 0,
-        fixesAfterChanges: 0,
-        handoffsTaken: 0,
-      });
+    for (const event of events) {
+      const { kind, agent, task_id, summary } = event;
+      
+      if (!agent) continue; // hub events without agent attribution
+      
+      // Get or create member credit
+      if (!ledger.has(agent)) {
+        ledger.set(agent, {
+          member: agent,
+          tasksClaimed: 0,
+          tasksCompleted: 0,
+          reviewsGiven: 0,
+          fixesAfterChanges: 0,
+          handoffsTaken: 0,
+        });
+      }
+      
+      const credit = ledger.get(agent)!;
+      
+      // Use event kind fields instead of parsing summary
+      if (kind === 'claim') {
+        credit.tasksClaimed++;
+      } else if (kind === 'result') {
+        // Check if task completed successfully
+        if (summary.includes(' done') || summary.includes(' done (')) {
+          credit.tasksCompleted++;
+        }
+      } else if (kind === 'review') {
+        // Review events: check verdict
+        if (summary.includes('APPROVE')) {
+          credit.reviewsGiven++;
+        } else if (summary.includes('CHANGES')) {
+          credit.fixesAfterChanges++;
+        }
+      } else if (kind === 'handoff') {
+        credit.handoffsTaken++;
+      }
     }
     
-    const credit = ledger.get(agent)!;
-    
-    // Parse summary to extract contribution
-    if (kind === 'claim' && summary.includes('claimed')) {
-      credit.tasksClaimed++;
-    } else if (kind === 'result' && summary.includes('done')) {
-      credit.tasksCompleted++;
-    } else if (kind === 'review' && summary.includes('APPROVE')) {
-      credit.reviewsGiven++;
-    } else if (kind === 'review' && summary.includes('CHANGES')) {
-      credit.fixesAfterChanges++;
-    } else if (kind === 'handoff') {
-      credit.handoffsTaken++;
-    }
+    seq = events[events.length - 1].seq + 1;
   }
   
   return ledger;
