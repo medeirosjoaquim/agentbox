@@ -152,6 +152,24 @@ export class Store {
     this.run('INSERT INTO timeline (run, agent, kind, at, summary) VALUES (?, ?, ?, ?, ?)', this.runId, agent, kind, Date.now(), oneLine(summary).slice(0, EVENT_SUMMARY));
   }
   /** The events of `run`, or the newest run, in order. */
+  /** The newest `limit` events of every run, newest first: the human's activity feed. */
+  recentTimeline(limit: number): TimelineEvent[] {
+    return this.all<TimelineEvent>('SELECT * FROM timeline ORDER BY id DESC LIMIT ?', limit);
+  }
+  /** What reached the human and wants its attention, newest first: the hub's notices and urgent mail. Bodies stay out of the feed. */
+  escalations(limit: number) {
+    return this.all<Pick<Message, 'id' | 'sender' | 'task_id' | 'created_at' | 'sent_ms'>>(`SELECT id, sender, task_id, created_at, sent_ms FROM messages
+      WHERE recipient = 'human' AND (sender = 'hub' OR urgent = 1) ORDER BY id DESC LIMIT ?`, limit);
+  }
+  /** The first turn spent on each task: who claimed it and when, in ms. One row per task that ever ran. */
+  firstTurns() {
+    return this.all<{ task_id: number; agent: string; started_at: number }>('SELECT task_id, agent, min(started_at) started_at FROM task_turns GROUP BY task_id');
+  }
+  /** When the task of a pull request attempt ended, in ms: the moment of the merge. Null without an attempt. */
+  prAttemptAt(id: number) {
+    return this.get<{ finished_at: number }>(`SELECT o.finished_at FROM task_outcomes o JOIN pr_attempts p ON p.task_id = o.task_id
+      WHERE o.task_id = ?`, id)?.finished_at ?? null;
+  }
   /** The timeline of `run`, or the newest hub run, in order. */
   timeline(run?: string): TimelineEvent[] {
     const id = run ?? this.get<{ id: string }>('SELECT id FROM hub_runs ORDER BY started_at DESC LIMIT 1')?.id;
