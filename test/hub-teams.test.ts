@@ -8,6 +8,8 @@ import { Store } from '../hub/store.ts';
 
 const store = (dir: string) => new Store(join(dir, 'hub.db'));
 
+const fail = (what: string): never => { throw new Error(what); };
+
 /** The epoch-second value the schema's own DEFAULT (unixepoch()) puts in a column. */
 function schemaSeconds(file: string, sql: string): number {
   const db = new DatabaseSync(file);
@@ -26,15 +28,20 @@ test('team timestamps are epoch seconds on both sides, not milliseconds', (t) =>
 
   const team = s.team(teamId)!;
   const call = s.teamCall(callId)!;
+  // Both columns are nullable on the row type but were just written, so a null here is a bug, not a state.
+  const formedAt = team.formed_at;
+  const dissolvedAt = team.dissolved_at ?? fail('dissolved_at was not written');
+  const callCreated = call.created_at;
+  const callClosed = call.closed_at ?? fail('closed_at was not written');
   // Every timestamp the store writes has to land in the same unit as the schema defaults, or a duration
   // computed from the pair is wrong by a factor of ~1000 (#424).
-  for (const [what, v] of [['formed_at', team.formed_at], ['dissolved_at', team.dissolved_at],
-    ['call.created_at', call.created_at], ['call.closed_at', call.closed_at]] as Array<[string, number]>) {
+  for (const [what, v] of [['formed_at', formedAt], ['dissolved_at', dissolvedAt],
+    ['call.created_at', callCreated], ['call.closed_at', callClosed]] as Array<[string, number]>) {
     assert.ok(v > 1_000_000_000 && v < 100_000_000_000, `${what} is ${v}, which is not epoch seconds`);
   }
   // A team that formed and dissolved seconds apart must not read as 1000x that apart.
-  assert.ok(Math.abs(team.dissolved_at - team.formed_at) < 60, 'formed_at and dissolved_at are in different units');
-  assert.ok(Math.abs(call.closed_at - call.created_at) < 60, 'created_at and closed_at are in different units');
+  assert.ok(Math.abs(dissolvedAt - formedAt) < 60, 'formed_at and dissolved_at are in different units');
+  assert.ok(Math.abs(callClosed - callCreated) < 60, 'created_at and closed_at are in different units');
 
   const member = s.teamMembers(teamId)[0];
   assert.ok(member.joined_at > 1_000_000_000 && member.joined_at < 100_000_000_000, 'joined_at is not epoch seconds');
@@ -55,7 +62,8 @@ test('a call the schema filled itself agrees with the unit the store writes', (t
   assert.ok(Math.abs(row.created_at - created) < 5, `schema wrote ${row.created_at}, unixepoch() says ${created}`);
   s.closeTeamCall(callId, 'withdrawn');
   const call = s.teamCall(callId)!;
-  assert.ok(Math.abs(call.closed_at - row.created_at) < 60, 'the store and the schema disagree on units');
+  const closed = call.closed_at ?? fail('closed_at was not written');
+  assert.ok(Math.abs(closed - row.created_at) < 60, 'the store and the schema disagree on units');
   s.close();
 });
 
