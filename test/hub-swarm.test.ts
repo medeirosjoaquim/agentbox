@@ -27,6 +27,7 @@ import type { AgentConfig } from '../hub/config.ts';
 import { deliverEvents } from '../hub/notify.ts';
 import { Repo, UncommittedChanges, cwdProblem } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
+import { bestOffer } from '../hub/swarm.ts';
 import { prLabel } from '../hub/store.ts';
 import { board, boardFrom, boardText, leadLine, modeName } from '../hub/board.ts';
 import { buildReport, reportHtml, reportMarkdown } from '../hub/report.ts';
@@ -278,6 +279,48 @@ test('an agent that announced itself free is told once when there is no work, an
   const work = store.createTask({ title: 'x', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
   await until(() => store.task(work)!.status === 'done');
   await until(() => store.recentMessages(100).filter((m) => m.recipient === 'coder' && m.sender === 'hub' && /No work/.test(m.body)).length === 2);
+});
+
+test('a market task offered by three members is assigned by capability and load, not first-come (#405)', () => {
+  // Three agents offer for a task that needs "typescript" skills.
+  // Agent A announced first but has no skills and high load.
+  // Agent B announced later but has the skill and low load.
+  // Agent C has the skill but is busy (not free).
+  const roster = [
+    { agent: 'a', can: ['rust'], free: true, note: '', updated_at: 1000 },
+    { agent: 'b', can: ['typescript', 'react'], free: true, note: '', updated_at: 2000 },
+    { agent: 'c', can: ['typescript'], free: false, note: '', updated_at: 3000 },
+  ];
+  const offers = [
+    { task_id: 1, agent: 'a', capability: null, note: 'I can try', at: 1000 },
+    { task_id: 1, agent: 'b', capability: 'typescript', note: 'I know typescript', at: 2000 },
+    { task_id: 1, agent: 'c', capability: 'typescript', note: 'I also know typescript', at: 3000 },
+  ];
+  const load = (agent: string) => ({ a: 5, b: 1, c: 3 }[agent] ?? 0);
+
+  // The task description mentions "typescript".
+  const text = 'Fix the typescript tests';
+
+  // bestOffer should pick B: it has the skill, is free, and has the least load.
+  const winner = bestOffer(text, offers, roster, null, load);
+  assert.equal(winner?.agent, 'b');
+
+  // If B is excluded, C should win (has the skill, though busy).
+  const second = bestOffer(text, offers, roster, 'b', load);
+  assert.equal(second?.agent, 'c');
+
+  // If both B and C are excluded, A wins by default (no skill match, but it is the only one left).
+  // Note: exclude is a single agent, so we exclude C first, then A would be the only one left.
+  const withoutC = bestOffer(text, offers, roster, 'c', load);
+  assert.equal(withoutC?.agent, 'b'); // B still wins over A
+  
+  // Now exclude B too (from the original offers, not the filtered ones).
+  const onlyA = bestOffer(text, offers.filter(o => o.agent !== 'b' && o.agent !== 'c'), roster, null, load);
+  assert.equal(onlyA?.agent, 'a');
+
+  // With no offers, bestOffer returns undefined.
+  const none = bestOffer(text, [], roster, null, load);
+  assert.equal(none, undefined);
 });
 
 finishFile();
