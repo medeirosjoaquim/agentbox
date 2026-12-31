@@ -22,7 +22,7 @@ database, so the CLI, your MCP client and the board always agree.
 | `npm start` (`hub/main.ts`) | the hub: scheduler, store, VMs, git mirror, meter, limits | runs on the host |
 | agent MCP endpoint (`hub/server.ts`, HTTP) | the agent tools: tasks, mail, rooms, claims, finish | agents in VMs, each with its own token |
 | `hub/mcp.ts` | the operator tools, as an MCP server over stdio | you, from any MCP client |
-| `npm run cli` (`hub/cli.ts`) | the same operator route as text | you, in a terminal |
+| `agentbox` (`hub/cli.ts`) or `agentbox` | the same operator route as text | you, in a terminal |
 | board and activity (`hub/app.ts`) | two MCP App pages on the same tools | you |
 
 Two doors look separate only because clients need it: MCP Apps binds one page to one tool, and MCP clients launch
@@ -53,10 +53,10 @@ It runs on your machine without isolation, so use it only with that script. From
     export HUB_CONFIG="$D/hub.config.json"
     node hub/main.ts &                    # the hub
     sleep 1
-    npm run cli -- ask "LOGIN GOAL"       # the goal the script understands
+    agentbox ask "LOGIN GOAL"       # the goal the script understands
     sleep 8
-    npm run cli -- status                 # tasks "build" and "check", both done
-    npm run cli -- log                    # ends with: orchestrator-fake -> human: all 2 done
+    agentbox status                 # tasks "build" and "check", both done
+    agentbox log                    # ends with: orchestrator-fake -> human: all 2 done
     kill %1; unset HUB_CONFIG
 
 ## Quick start with a real model
@@ -65,26 +65,26 @@ It runs on your machine without isolation, so use it only with that script. From
 KVM for the VMs) to two agents working on one task. In short:
 
     npm install -g microsandbox && npm install && npm test
-    npm run cli -- login        # sign in to each harness in hub.config.json, or remove it there
-    npm run cli -- build
+    agentbox login        # sign in to each harness in hub.config.json, or remove it there
+    agentbox build
     npm start                   # creates the orchestrator's VM on first run
 
 ## The ten commands you use
 
-`npm run cli -- help` lists all of them with their options; your MCP client has the same ones as tools.
+`agentbox help` (or `agentbox help`) lists all commands with their options; your MCP client has the same ones as tools.
 
 | command | what |
 |---|---|
 | `npm start` | run the hub; Ctrl-C stops every agent's VM |
-| `npm run cli -- chat` or `ask "<goal>"` | talk to the orchestrator, or send it one message |
-| `npm run cli -- status` | the tasks, what each cost, and why one is not running |
-| `npm run cli -- board` | one read: unowned, claimed and stalled tasks, findings, notes, decisions |
-| `npm run cli -- add <role> "<title>" "<spec>"` | queue a task without the orchestrator |
-| `npm run cli -- send <agent> "<text>"` | guide one agent directly; it reads this before its next step |
-| `npm run cli -- cancel <id> "<reason>"` | stop an open task; what its agent committed is kept |
-| `npm run cli -- inbox` | replies, questions, PR links, failures |
-| `npm run cli -- run decide <run> "<answer>"` | answer a run's step that waits for you |
-| `npm run cli -- pr <id>` | push a finished task and open a PR with your own `gh` login |
+| `agentbox chat` or `ask "<goal>"` | talk to the orchestrator, or send it one message |
+| `agentbox status` | the tasks, what each cost, and why one is not running |
+| `agentbox board` | one read: unowned, claimed and stalled tasks, findings, notes, decisions |
+| `agentbox add <role> "<title>" "<spec>"` | queue a task without the orchestrator |
+| `agentbox send <agent> "<text>"` | guide one agent directly; it reads this before its next step |
+| `agentbox cancel <id> "<reason>"` | stop an open task; what its agent committed is kept |
+| `agentbox inbox` | replies, questions, PR links, failures |
+| `agentbox run decide <run> "<answer>"` | answer a run's step that waits for you |
+| `agentbox pr <id>` | push a finished task and open a PR with your own `gh` login |
 
 The other commands: [running the team yourself](docs/operator.md), [secrets](docs/secrets.md), [budgets](docs/metering.md),
 [event sources](docs/event-sources.md), [goal runs](docs/runs.md).
