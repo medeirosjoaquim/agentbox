@@ -542,19 +542,19 @@ test('run_agent restart on a wedged agent keeps its claims and notes and shows t
   const coder = await client(cfg.port, tokens.of('coder'));
   const coderText = async (name: string, args: Record<string, unknown> = {}) => ((await coder.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
   await coderText('note_add', { title: 'found it', body: 'the lock file is stale' });
-  const noteCount = store.noteTitles().length;
-  // Restarted: a new process, the claim and the note still there, on the board.
+  // Restarted: a new process, the claim and the note still there, on the board. (The restarted agent may take an idle
+  // claim turn and record a `claim` note of its own, so the count is not what is checked.)
   const r = await operator(cfg, 'run_agent', { action: 'restart', agent: 'coder' }) as { name: string; state: string };
   assert.equal(r.name, 'coder');
   assert.equal(store.task(a)!.claimed_by, 'coder');
-  assert.equal(store.noteTitles().length, noteCount);
+  assert.ok(store.noteTitles().some((n) => n.title === 'found it'));
   const board = await coderText('board', {});
   assert.match(board, /wedged/);
   // The run in one read.
   const inspect = await operator(cfg, 'run_inspect', {}) as { agents: { name: string; state: string }[]; tasks: { id: number; claim: string | null }[]; notes: unknown[]; ended: boolean };
   assert.deepEqual(inspect.agents.map((x) => x.name), ['coder']);
   assert.equal(inspect.tasks[0]!.claim, 'coder');
-  assert.equal(inspect.notes.length, noteCount);
+  assert.ok(JSON.stringify(inspect.notes).includes('found it'));
   assert.equal(inspect.ended, false);
   await coder.close();
   await assert.rejects(operator(cfg, 'run_agent', { action: 'restart', agent: 'nobody' }), /No agent "nobody"/);

@@ -43,7 +43,7 @@ import { gateConfig } from '../scripts/gate-isolation.ts';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 import { Verify } from '../hub/verify.ts';
-import { WAIT_MS, SETTLE_MS, fake, agent, led, clock, test, finishFile, freePort, hub, until, settle, client, toHuman, toLead, ports, pause, after, hubProcess, MSB, fakeMsb, untilHub, ownTmp, exitsSoon, withPath, assertInterrupted, collecting, gitProject, gitHub, stateOf, resting, cliWith, humanClient, filedHub, solo, failedTask, CLI, MCP, advance, ticks } from './hub-helpers.ts';
+import { WAIT_MS, PROCESS_WAIT_MS, SETTLE_MS, fake, agent, led, clock, test, finishFile, freePort, hub, until, settle, client, toHuman, toLead, ports, pause, after, hubProcess, MSB, fakeMsb, untilHub, ownTmp, exitsSoon, withPath, assertInterrupted, collecting, gitProject, gitHub, stateOf, resting, cliWith, humanClient, filedHub, solo, failedTask, CLI, MCP, advance, ticks } from './hub-helpers.ts';
 
 /** The ports of hubs this file starts as their own process: above the counter's start, so parallel area files never share one. */
 ports.next += 1000;
@@ -971,7 +971,7 @@ test('a pause outlives a hub restart, and nothing it was sent is read until it i
   const cli = cliWith(join(dir, 'hub.config.json'));
   const up = async () => {
     const run = hubProcess(dir, process.env.PATH!);
-    await until(() => existsSync(join(dir, 'hub.db.operator')) && run.code() === null);
+    await until(() => existsSync(join(dir, 'hub.db.operator')) && run.code() === null, PROCESS_WAIT_MS, () => run.stderr());
     return run;
   };
   const first = await up();
