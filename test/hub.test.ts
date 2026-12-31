@@ -6259,8 +6259,10 @@ async function ctlHub() {
   const dir = mkdtempSync(join(tmpdir(), 'hbctl-'));
   const file = join(dir, 'c.json');
   const agents = [agent('triage', { heartbeat: { intervalMinutes: 1, purpose: 'triage new issues' } })];
-  writeFileSync(file, JSON.stringify({ db: 'hub.db', agents }));
   const { store, cfg, scheduler } = await hub({ db: join(dir, 'hub.db'), agents });
+  // The CLI and the human's MCP client reach the running hub on its port, with the key next to its database. The hub
+  // listens on a free port, never the default: another hub there would refuse this one's key.
+  writeFileSync(file, JSON.stringify({ db: 'hub.db', port: cfg.port, agents }));
   const env = { ...process.env as Record<string, string>, HUB_CONFIG: file };
   const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args], { env, encoding: 'utf8' });
   const c = new Client({ name: 't', version: '0' });
