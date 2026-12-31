@@ -8,3 +8,4 @@ repo.git/
 # eval runs (eval/results/<timestamp>/) and the stand-in msb of --solver
 eval/results/
 .eval-msb/
+*.pid

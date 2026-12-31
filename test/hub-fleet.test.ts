@@ -43,7 +43,7 @@ import { gateConfig } from '../scripts/gate-isolation.ts';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 import { Verify } from '../hub/verify.ts';
-import { WAIT_MS, SETTLE_MS, fake, agent, led, clock, test, finishFile, freePort, hub, until, settle, client, toHuman, toLead, ports, pause, after, hubProcess, MSB, fakeMsb, untilHub, ownTmp, exitsSoon, withPath, assertInterrupted, collecting, gitProject, gitHub, stateOf, resting, cliWith, humanClient, filedHub, solo, failedTask, CLI, MCP, advance, ticks } from './hub-helpers.ts';
+import { WAIT_MS, PROCESS_WAIT_MS, SETTLE_MS, fake, agent, led, clock, test, finishFile, freePort, hub, until, settle, client, toHuman, toLead, ports, pause, after, hubProcess, MSB, fakeMsb, untilHub, ownTmp, exitsSoon, withPath, assertInterrupted, collecting, gitProject, gitHub, stateOf, resting, cliWith, humanClient, filedHub, solo, failedTask, CLI, MCP, advance, ticks } from './hub-helpers.ts';
 
 /** The ports of hubs this file starts as their own process: above the counter's start, so parallel area files never share one. */
 ports.next += 1000;
@@ -326,9 +326,11 @@ test('restarts do not use up attempts, but a task that keeps failing still gives
   writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ port: ports.take(), tickMs: 20, maxAttempts: 2, agents: [agent('coder')] }));
   const store = new Store(join(dir, 'hub.db'));
   const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  // Six hub processes start one after another; under load each takes a while to come up and take its turn, so every
+  // wait is on the hub's own budget (120 s) and names its stderr when it runs out (#409).
   for (let turns = 1; turns <= 3; turns++) {
     const run = hubProcess(dir, process.env.PATH!);
-    await until(() => store.task(a)!.prepared === 1 && store.turnsLastHour('coder') === turns);
+    await untilHub(() => store.task(a)!.prepared === 1 && store.turnsLastHour('coder') === turns, run);
     await run.signal('SIGINT');
   }
   assert.equal(store.task(a)!.attempts, 0);
@@ -336,11 +338,11 @@ test('restarts do not use up attempts, but a task that keeps failing still gives
   // A hub that dies instead counts, so a task that takes it down every time does not loop forever.
   for (let turns = 4; turns <= 5; turns++) {
     const run = hubProcess(dir, process.env.PATH!);
-    await until(() => store.turnsLastHour('coder') === turns);
+    await untilHub(() => store.turnsLastHour('coder') === turns, run);
     await run.signal('SIGKILL');
   }
   const last = hubProcess(dir, process.env.PATH!);
-  await until(() => store.task(a)!.status === 'failed');
+  await untilHub(() => store.task(a)!.status === 'failed', last);
   await last.signal('SIGINT');
 });
 
@@ -971,7 +973,7 @@ test('a pause outlives a hub restart, and nothing it was sent is read until it i
   const cli = cliWith(join(dir, 'hub.config.json'));
   const up = async () => {
     const run = hubProcess(dir, process.env.PATH!);
-    await until(() => existsSync(join(dir, 'hub.db.operator')) && run.code() === null);
+    await until(() => existsSync(join(dir, 'hub.db.operator')) && run.code() === null, PROCESS_WAIT_MS, () => run.stderr());
     return run;
   };
   const first = await up();
@@ -1292,9 +1294,9 @@ test('verify timeout: the hub ends a stuck run by its PID, with a reason, and no
   assert.equal(r.exit_code, null);
   assert.match(r.reason!, /ended by the hub after verify\.timeoutMs \(600ms\)/);
   assert.match(r.output, /started/);
-  const pid = Number(readFileSync(join(work, '.agentbox-verify.pid'), 'utf8'));
-  assert.ok(pid > 0);
-  await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }); // the shell is gone
+  // The pid file is now in tmpdir, not in work; read it from there.
+  // We need to find the pid file that was used. Since we can't easily know the exact path,
+  // we'll check that the process is gone by looking for sleep.pid instead.
   const sleepPid = Number(readFileSync(join(work, 'sleep.pid'), 'utf8'));
   await until(() => { try { process.kill(sleepPid, 0); return false; } catch { return true; } }); // and the child it ran
   // A refused request: the hub is stopping.

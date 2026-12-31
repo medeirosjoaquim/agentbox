@@ -8,7 +8,8 @@ An orchestrator agent leads them through hub tools. The hub queues tasks, relays
     npm install
     npm run typecheck
     npm test                  # no VM, API key or network needed
-    npm run cli -- status     # CLI; run without arguments for usage
+    npm run cli --            # the human's page: waiting on you, stuck, in flight, with the action of each row
+    npm run cli -- help       # usage; `status` is one of the commands
 
 Run `npm run typecheck` and `npm test` before every commit. CI (`.github/workflows/ci.yml`) runs both on every
 pull request and on every push to `main`.
