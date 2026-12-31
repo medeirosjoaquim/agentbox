@@ -504,6 +504,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   });
 
   if (me.orchestrator) leadTools(mcp, me, { cfg, store, scheduler, fleet, repo }, once);
+  teamTools(mcp, me, { cfg, store, scheduler, fleet }, once);
   const claimFilter = { label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional() };
   mcp.registerTool('task_claim', {
     description: 'Claim the oldest task that is open, has all dependencies done, matches your role (or is pinned to you) and has no claim. '
@@ -769,4 +770,48 @@ function operationOnce(store: Store, tokens: Tokens, caller: string) {
     if (!('isError' in result && result.isError)) store.recordOperation(hash, operationId, action, input, JSON.stringify(value(result)));
     return result;
   };
+}
+
+// Team formation tools (#404).
+function teamTools(mcp: McpServer, me: { name: string }, deps: { cfg: HubConfig; store: Store; scheduler: Scheduler; fleet: Fleet }, once: ReturnType<typeof operationOnce>) {
+  mcp.registerTool('team_call', {
+    description: 'Post an aim and the roles it needs into a coordination room. The hub keeps the call open until filled or withdrawn.',
+    inputSchema: { name: z.string(), aim: z.string(), roles: z.array(z.string()) },
+  }, async ({ name, aim, roles }: { name: string; aim: string; roles: string[] }) => {
+    const teamId = deps.store.createTeam(name, aim, null, null);
+    const callId = deps.store.createTeamCall(teamId, me.name, aim, roles);
+    return ok({ team_id: teamId, call_id: callId, aim, roles });
+  });
+
+  mcp.registerTool('join_team', {
+    description: 'Join a team by answering its open call with your announced capability for a role.',
+    inputSchema: { call_id: z.number(), role: z.string() },
+  }, async ({ call_id, role }: { call_id: number; role: string }) => {
+    const call = deps.store.teamCall(call_id);
+    if (!call) return fail(`Call ${call_id} not found.`);
+    if (call.status !== 'open') return fail(`Call ${call_id} is ${call.status}, not open.`);
+    deps.store.joinTeam(call.team_id, me.name, role);
+    return ok({ team_id: call.team_id, joined: me.name, role });
+  });
+
+  mcp.registerTool('team_roster', {
+    description: 'List a team: its members, their roles, and who leads it.',
+    inputSchema: { team_id: z.number() },
+  }, async ({ team_id }: { team_id: number }) => {
+    const team = deps.store.team(team_id);
+    if (!team) return fail(`Team ${team_id} not found.`);
+    const members = deps.store.teamMembers(team_id);
+    return ok({ team, members });
+  });
+
+  mcp.registerTool('team_dissolve', {
+    description: 'Close the team: when all tasks are done and the aim is met, the lead (or any member, if leadless) closes it.',
+    inputSchema: { team_id: z.number() },
+  }, async ({ team_id }: { team_id: number }) => {
+    const team = deps.store.team(team_id);
+    if (!team) return fail(`Team ${team_id} not found.`);
+    if (team.dissolved_at) return fail(`Team ${team_id} is already dissolved.`);
+    deps.store.dissolveTeam(team_id);
+    return ok({ dissolved: team_id });
+  });
 }
