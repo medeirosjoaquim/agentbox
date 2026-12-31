@@ -63,10 +63,8 @@ const within = (p: Promise<unknown>, ms: number) => {
  */
 export function providerFault(text: string): 'over quota' | 'sign-in error' | null {
   const t = text.replace(/disk quota/gi, '');
-  const quotaWords = /rate.?limit|quota\b|usage limit|too many requests|insufficient[\w ]*(balance|credits|funds|quota)|tokens? per (day|minute)|out of (credits|balance)|billing/i;
+  const quotaWords = /rate.?limit|quota\b|usage limit|too many requests|insufficient[\w ]*(balance|credits|funds|quota)|tokens? per (day|minute)|out of (credits|balance)/i;
   if (quotaWords.test(t)) return 'over quota';
-  // An HTTP 429 counts only with a quota word near it: the provider's own message carries one.
-  if (/\b429\b/.test(t) && quotaWords.test(t.replace(/\b429\b/g, ''))) return 'over quota';
   if (/(?:status|http|error|code)\s*[:=]?\s*40[13]\b|\b40[13]\s+(?:unauthori[sz]ed|forbidden)|unauthori[sz]ed|authentication|invalid api key|not (logged|signed) in|sign[ -]in (required|failed|expired)|login (required|expired)|token (has )?expired/i.test(t)) return 'sign-in error';
   return null;
 }
