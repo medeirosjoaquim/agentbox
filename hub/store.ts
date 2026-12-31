@@ -985,6 +985,12 @@ export class Store {
     since = Math.floor(since / 1000) * 1000; until = Math.floor(until / 1000) * 1000 + 999;
     return this.all<import('./metering.ts').Call>('SELECT * FROM llm_calls WHERE created_at * 1000 >= ? AND created_at * 1000 <= ? ORDER BY id', since, until);
   }
+
+  /** Cost in USD for an agent's calls in the last hour. Returns 0 if no priced calls exist. */
+  agentCostLastHour(agent: string): number {
+    const row = this.get<{ cost: number | null }>('SELECT SUM(cost_usd) cost FROM llm_calls WHERE agent = ? AND cost_usd IS NOT NULL AND created_at > unixepoch() - 3600', agent);
+    return row?.cost ?? 0;
+  }
   calls(budgetId?: number) {
     const id = budgetId ?? this.currentBudget()?.id;
     return id === undefined ? [] : this.all<import('./metering.ts').Call>('SELECT * FROM llm_calls WHERE budget_id = ? ORDER BY id', id);
@@ -1690,6 +1696,41 @@ export class Store {
   /** The open proposal of a team, or null. */
   openDecision(team: string) {
     return this.get<{ id: number; team: string; proposal: string; created_by: string; status: string }>("SELECT * FROM decisions WHERE team = ? AND status = 'proposed' ORDER BY id", team) ?? null;
+  }
+
+  /**
+   * Resolve a proposed decision (#440). The lead's vote, or the human's, decides alone. Otherwise two thirds of the
+   * members (rounded up) accept it; it is rejected once that is out of reach, or when its deadline (ms) has passed.
+   * The outcome is an event and a note.
+   */
+  resolveDecision(id: number): { status: string; accepted: number; rejected: number; members: string[] } {
+    const d = this.getDecision(id);
+    if (!d) throw new Error(`No decision ${id}`);
+    const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]) : [];
+    const no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]) : [];
+    const roster = this.getTeamMembers(d.team);
+    const team = this.teamByName(d.team);
+    const lead = team?.lead ?? roster.find((m) => m.role === 'lead')?.member ?? null;
+    const members = [...new Set([...roster.map((m) => m.member), ...this.teamMembersByName(d.team).map((m) => m.agent), ...(lead ? [lead] : [])])];
+    const inFavour = yes.filter((v) => members.includes(v)).length;
+    const against = no.filter((v) => members.includes(v)).length;
+    const result = (status: string) => ({ status, accepted: yes.length, rejected: no.length, members });
+    if (d.status !== 'proposed') return result(d.status);
+    const decider = [lead, 'human'].find((v) => v !== null && (yes.includes(v) || no.includes(v)));
+    const need = Math.ceil((members.length * 2) / 3);
+    let status: 'accepted' | 'rejected';
+    let why: string;
+    if (decider) [status, why] = [yes.includes(decider) ? 'accepted' : 'rejected', `decided by ${decider}`];
+    else if (members.length && inFavour >= need) [status, why] = ['accepted', 'two thirds in favour'];
+    else if (members.length && against > members.length - need) [status, why] = ['rejected', 'two thirds out of reach'];
+    else if (d.deadline !== null && Date.now() >= d.deadline) [status, why] = ['rejected', 'expired'];
+    else return result('proposed');
+    const outcome = `${status}, ${why} (${yes.length} yes, ${no.length} no)`;
+    this.run('UPDATE decisions SET status = ?, outcome = ?, applied_at = ? WHERE id = ?', status, outcome, Date.now(), id);
+    this.event('decision', 'hub', `decision ${id} of team ${d.team}: ${outcome}`);
+    try { this.addNote('hub', `Decision ${id} (${d.team}): ${status}`, `${d.proposal}\n\n${outcome}`); }
+    catch (e) { console.log(`[hub] decision ${id}: no note, ${(e as Error).message}`); }
+    return result(status);
   }
 
   setTeamBudget(team: string, turnsLimit?: number, costLimit?: number): void {

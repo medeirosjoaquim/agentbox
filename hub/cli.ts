@@ -104,6 +104,7 @@ MAINTAIN
   team members <name> [agent ...]        the team's members, listed or set (role 'lead' with --lead <agent>)
   team propose <name> <title> <spec> [--deadline <iso>]  propose a decision the team votes on
   team vote <id> yes|no                  cast your vote on a proposal
+  team budget <name> [--turns N] [--cost X]  show or set the team's hourly budget
   team decisions [name]                  the team's decisions, or every team's
   veto [reason]                          stop every team; with --team <name>, that team only
   veto list                              the vetoes recorded, with which still stand
@@ -751,7 +752,7 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
   }
   case 'team': {
     const [action, name, ...rest] = args;
-    if (!action || !name || !['create', 'join', 'leave', 'dissolve', 'charter', 'members', 'propose', 'vote', 'decisions'].includes(action)) die(USAGE);
+    if (!action || !name || !['create', 'join', 'leave', 'dissolve', 'charter', 'members', 'propose', 'vote', 'decisions', 'budget'].includes(action)) die(USAGE);
     if (action === 'create') {
       const kitFlag = rest.indexOf('--kit');
       const kit = kitFlag >= 0 ? rest[kitFlag + 1] : null;
@@ -854,6 +855,27 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
       const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]).length : 0;
       const no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]).length : 0;
       console.log(`Vote recorded on ${id}: ${yes} yes, ${no} no.`);
+      break;
+    }
+    if (action === 'budget') {
+      const flag = (name: string) => {
+        const i = rest.indexOf(name);
+        if (i < 0) return undefined;
+        const n = Number(rest[i + 1]);
+        if (!rest[i + 1] || !Number.isFinite(n) || n < 0) die(`${name} needs a number of 0 or more`);
+        return n;
+      };
+      const turns = flag('--turns');
+      const cost = flag('--cost');
+      if (turns !== undefined || cost !== undefined) {
+        const now = store.getTeamBudget(name);
+        store.setTeamBudget(name, turns ?? now?.turns_limit ?? undefined, cost ?? now?.cost_limit ?? undefined);
+      }
+      const teamBudget = store.getTeamBudget(name);
+      if (!teamBudget) { die(`No budget set for team ${name}.`); break; }
+      console.log(`Team ${name} budget:`);
+      console.log(`  Turns limit: ${teamBudget.turns_limit ?? 'unlimited'}`);
+      console.log(`  Cost limit: $${teamBudget.cost_limit ?? 'unlimited'}`);
       break;
     }
     const list = name === 'all' ? store.decisionsFor() : store.decisionsFor(name);
