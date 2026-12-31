@@ -7731,3 +7731,21 @@ test('no message storm: with N agents announcing, requesting, offering and repea
   const seen = new Set(store.history('coordination', 'coder').map((m) => m.body));
   assert.equal(seen.size, roomSize(store)); // nothing twice
 });
+
+test('no git init -b anywhere: vps1 has git 2.25, where the flag does not exist', () => {
+  // #259 replaced them once; later branches brought them back and three tests failed on vps1 only (#361).
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const offenders: string[] = [];
+  const walk = (dir: string) => {
+    for (const e of readdirSync(join(root, dir), { withFileTypes: true })) {
+      if (e.name === 'node_modules' || e.name === '.git' || e.name === 'results') continue;
+      const rel = join(dir, e.name);
+      if (e.isDirectory()) { walk(rel); continue; }
+      if (!/\.(ts|sh|mjs|md)$/.test(e.name)) continue;
+      // The command in a shell string, or the argument array; this test's own pattern is skipped.
+      if (readFileSync(join(root, rel), 'utf8').split('\n').some((l) => !l.includes('*-b ') && !l.includes('init -b anywhere') && /git init (\S+ )*-b |'init', \[[^\]]*'-b'/.test(l))) offenders.push(rel);
+    }
+  };
+  walk('.');
+  assert.deepEqual(offenders, []);
+});
