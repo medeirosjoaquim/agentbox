@@ -1,6 +1,6 @@
 import { ensureVm, listVms, removeVm } from './agents.ts';
 import { CONFIG_PATH, budgetLimits, loadConfig, profileSummaries } from './config.ts';
-import { KITS, startLiveRun } from './lifecycle.ts';
+import { KITS, MAINFRAME_ROLES, startLiveRun } from './lifecycle.ts';
 import { createServer, type AddressInfo } from 'node:net';
 import { join, resolve } from 'node:path';
 import { duration, oneLine } from './format.ts';
@@ -730,17 +730,31 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
     const [action, name, ...rest] = args;
     if (!action || !name || !['create', 'join', 'leave', 'dissolve', 'charter', 'members', 'propose', 'vote', 'decisions'].includes(action)) die(USAGE);
     if (action === 'create') {
+      const kitFlag = rest.indexOf('--kit');
+      const kit = kitFlag >= 0 ? rest[kitFlag + 1] : null;
       const charterFlag = rest.indexOf('--charter-file');
       const charter = charterFlag >= 0 ? readFileSync(rest[charterFlag + 1]!, 'utf8') : null;
       const leadFlag = rest.indexOf('--lead');
       const leadRaw = leadFlag >= 0 ? rest[leadFlag + 1] : undefined;
       const lead = leadRaw === 'none' ? null : leadRaw ?? null;
       const skip = new Set<number>();
+      if (kitFlag >= 0) { skip.add(kitFlag); skip.add(kitFlag + 1); }
       if (charterFlag >= 0) { skip.add(charterFlag); skip.add(charterFlag + 1); }
       if (leadFlag >= 0) { skip.add(leadFlag); skip.add(leadFlag + 1); }
       const aim = printable(rest.filter((_, i) => !skip.has(i)).join(' '));
       const id = store.createTeam(name, aim, charter, lead, 'human');
-      console.log(`Team ${name} created (#${id}).`);
+      // Mainframe kit (#514): spawn one member per role, supervisor is lead.
+      if (kit === 'mainframe') {
+        const supervisor = `mainframe-supervisor`;
+        store.setTeamLead(id, supervisor);
+        for (const r of MAINFRAME_ROLES) {
+          const agentName = `mainframe-${r.role}`;
+          store.joinTeam(id, agentName, r.role);
+        }
+        console.log(`Team ${name} created (#${id}) with mainframe kit: ${MAINFRAME_ROLES.map(r => r.role).join(', ')}. Supervisor ${supervisor} is lead.`);
+      } else {
+        console.log(`Team ${name} created (#${id}).`);
+      }
       break;
     }
     if (action === 'join') {
