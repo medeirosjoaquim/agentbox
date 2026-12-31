@@ -3,6 +3,9 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { parseCoordination, type Coordination } from './coordination.ts';
 import { oneLine } from './format.ts';
+import type { Monitor, SourceEvent } from './sources.ts';
+
+export type Rule = { id: number; event: string; action: 'task' | 'wake' | 'unblock'; role: string | null; title: string | null; spec: string | null; agent: string | null };
 
 export type Task = {
   id: number; title: string; spec: string; role: string; assignee: string | null;
@@ -882,6 +885,30 @@ export class Store {
   archiveFindingsBefore(before: number) {
     return Number(this.run('UPDATE findings SET archived_at = unixepoch() WHERE archived_at IS NULL AND created_at < ?', before).changes);
   }
+
+  // --- event sources (#316) ---
+  monitors(): Monitor[] { return this.all<Monitor>('SELECT id, source, repo, branch, tag_pattern, interval_ms, last_state, last_poll FROM monitors ORDER BY id'); }
+  monitor(id: number) { return this.get<Monitor>('SELECT id, source, repo, branch, tag_pattern, interval_ms, last_state, last_poll FROM monitors WHERE id = ?', id); }
+  addMonitor(m: { source: string; repo: string; branch?: string | null; tag_pattern?: string | null; interval_ms: number }, by: string): number {
+    return Number(this.run('INSERT INTO monitors (source, repo, branch, tag_pattern, interval_ms, added_by) VALUES (?, ?, ?, ?, ?, ?)',
+      m.source, m.repo, m.branch ?? null, m.tag_pattern ?? null, m.interval_ms, by).lastInsertRowid);
+  }
+  removeMonitor(id: number) { this.run('DELETE FROM source_events WHERE monitor = ?', id); return Number(this.run('DELETE FROM monitors WHERE id = ?', id).changes) > 0; }
+  setMonitorPolled(id: number, at: number) { this.run('UPDATE monitors SET last_poll = ? WHERE id = ?', at, id); }
+  setMonitorState(id: number, state: string) { this.run('UPDATE monitors SET last_state = ? WHERE id = ?', state, id); }
+  addSourceEvent(e: Omit<SourceEvent, 'id'>): SourceEvent {
+    const id = Number(this.run('INSERT INTO source_events (event, monitor, url, detail) VALUES (?, ?, ?, ?)', e.event, e.monitor, e.url, e.detail).lastInsertRowid);
+    this.event('source', null, `${e.event} from monitor ${e.monitor}: ${e.url ?? ''}`);
+    return { ...e, id };
+  }
+  sourceEvents(limit = 50) { return this.all<SourceEvent>('SELECT * FROM source_events ORDER BY id DESC LIMIT ?', limit).reverse(); }
+  rules(): Rule[] { return this.all<Rule>('SELECT * FROM rules ORDER BY id'); }
+  rule(id: number) { return this.get<Rule>('SELECT * FROM rules WHERE id = ?', id); }
+  addRule(r: { event: string; action: string; role?: string | null; title?: string | null; spec?: string | null; agent?: string | null }, by: string): number {
+    return Number(this.run('INSERT INTO rules (event, action, role, title, spec, agent, added_by) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      r.event, r.action, r.role ?? null, r.title ?? null, r.spec ?? null, r.agent ?? null, by).lastInsertRowid);
+  }
+  removeRule(id: number) { return Number(this.run('DELETE FROM rules WHERE id = ?', id).changes) > 0; }
 
   // --- messages ---
   /** Returns the new message's id. `urgent` asks for delivery during the recipient's turn, where its harness allows that.
