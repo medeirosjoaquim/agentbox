@@ -59,13 +59,15 @@ export type Budget = { id: number; turns_limit: number | null; time_limit_ms: nu
 /** A message as delivered: the same delivery_id each time it is delivered again to the same recipient. */
 export type Delivery = Message & { delivery_id: string };
 
-/** Envelope for mail inbox display: sender, subject (msg_id or empty), and body summary. Full body fetched on demand. */
+/** Envelope for mail inbox display: sender, subject (msg_id or empty), kind, length, and body summary. Full body fetched on demand. */
 export type Envelope = {
   msg_id: string | null;
   sender: string;
   recipient: string;
   task_id: number | null;
   subject: string; // msg_id or empty string
+  kind: string; // message kind (e.g., 'text', 'urgent')
+  length: number; // body length in chars
   body_summary: string; // first 80 chars
   created_at: number;
   urgent: 0 | 1;
@@ -1333,6 +1335,10 @@ export class Store {
       const cached = this.checkIdempotency('send', m.from, m.msgId);
       if (cached !== null) return JSON.parse(cached) as number;
     }
+    // Size limit: body over 32 KB is refused (refs #511).
+    if (m.body.length > 32768) {
+      throw new Error(`Message body exceeds 32 KB limit (${m.body.length} chars). Refusing to send.`);
+    }
     // Envelope: store body_summary with first 80 chars (refs #511).
     const body_summary = m.body.slice(0, 80);
     // Who wrote to whom is the timeline's business; what was written is not.
@@ -1513,11 +1519,13 @@ export class Store {
     return this.all<Message>('SELECT * FROM messages ORDER BY id DESC LIMIT ?', limit).reverse();
   }
 
-  /** Envelope list for mail inbox: sender, subject (msg_id or empty), and body summary; full body fetched on demand (refs #511). */
+  /** Envelope list for mail inbox: sender, subject (msg_id or empty), kind, length, and body summary; full body fetched on demand (refs #511). */
   envelopes(to: string, limit = 20): Envelope[] {
     return this.all<Envelope>(
       `SELECT msg_id, sender, recipient, task_id,
         coalesce(msg_id, '') as subject,
+        coalesce(msg_id, '') as kind,
+        length(body) as length,
         coalesce(body_summary, substr(body, 1, 80)) as body_summary,
         created_at, urgent
       FROM messages
