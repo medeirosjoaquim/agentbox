@@ -323,4 +323,75 @@ test('a market task offered by three members is assigned by capability and load,
   assert.equal(none, undefined);
 });
 
+// --- One-round negotiation with a counter-offer stated as harness and model (#452) ---
+test('counter-offer: accepted as a re-pin of the offered task; a second round and a repeat are dropped, each fact said once', async () => {
+  const { store } = await hub({ ...led, agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const run = async (role: string, spec: string) => {
+    const id = store.createTask({ title: spec.split(' ')[0]!, spec, role, createdBy: 'human' });
+    await until(() => ['done', 'failed'].includes(store.task(id)!.status));
+    return store.task(id)!;
+  };
+  await run('coder', 'ANNOUNCE ts busy');
+  await run('reviewer', 'ANNOUNCE git busy');
+  const open = store.createTask({ title: 'x', spec: 'LEAD-', role: 'planner', createdBy: 'human' });
+  const offered = await run('reviewer', `OFFER ${open} I can try`);
+  assert.equal(offered.status, 'done'); // held: reviewer's skill is not in the task, so nothing is assigned yet
+  assert.equal(store.task(open)!.assignee, null);
+  const room = store.roomSize('coordination');
+
+  const counter = await run('coder', `COUNTER ${open} fake m-mini`);
+  assert.equal(counter.status, 'done', counter.summary!);
+  assert.match(counter.summary!, /counters task \d+ \([^)]*"x"[^)]*\) with fake\/m-mini: repin/);
+  assert.match(counter.summary!, /Task \d+ is yours: claim it now\./);
+  assert.equal(store.task(open)!.assignee, 'coder'); // the board change, in the same tick
+  assert.deepEqual(store.countersOf(open).map((c) => [c.agent, c.harness, c.model, c.outcome]), [['coder', 'fake', 'm-mini', 'repin']]);
+  assert.match(store.history('coordination', 'coder').at(-1)!.body, /counters task \d+ \("x"\) with fake\/m-mini: repin/);
+  assert.ok(store.history('coordination', 'hub').some((m) => m.author === 'hub' && m.body === `coder counters with fake/m-mini: task ${open} ("x") is re-pinned from its offer to coder`));
+
+  // A second round: the task was settled by a counter-offer, so another agent's is dropped; a repeat by coder is dropped too.
+  const second = await run('reviewer', `COUNTER ${open} fake other`);
+  assert.equal(second.status, 'done', second.summary!);
+  assert.match(second.summary!, /: dropped/);
+  assert.match(second.summary!, /second round/);
+  assert.equal(store.task(open)!.assignee, 'coder');
+  const repeat = await run('coder', `COUNTER ${open} fake again`);
+  assert.match(repeat.summary!, /one counter-offer per agent and task/);
+  assert.equal(store.countersOf(open).length, 2); // one per agent, never more
+  assert.equal(store.task(open)!.assignee, 'coder');
+
+  // No storm: one post per fact. Since the offer: the hub's assignment, coder's counter-offer and reviewer's; coder's repeat said nothing.
+  assert.equal(store.roomSize('coordination') - room, 3);
+  const nothing = await run('planner', `COUNTER ${open} fake m`); // planner was not matched and nobody offered against it: nothing to counter
+  assert.equal(nothing.status, 'failed');
+});
+
+test('counter-offer: a help request that names two skills is split into two tasks that depend on the task, each pinned to a skill', async () => {
+  const { store } = await hub({ ...led, agents: [agent('coder'), agent('reviewer'), agent('planner'), agent('planner2', { role: 'planner' })] });
+  const run = async (role: string, spec: string) => {
+    const id = store.createTask({ title: spec.split(' ')[0]!, spec, role, createdBy: 'human' });
+    await until(() => ['done', 'failed'].includes(store.task(id)!.status));
+    return store.task(id)!;
+  };
+  await run('coder', 'ANNOUNCE ts busy');
+  await run('reviewer', 'ANNOUNCE git busy');
+  const slow = store.createTask({ title: 'slow', spec: 'SLOW 2500 LEAD-', role: 'planner', createdBy: 'human' });
+  await until(() => store.task(slow)!.status === 'running');
+  // Asked straight to the hub, so no helper is woken to offer before the counter-offer.
+  const request = store.requestHelp(slow, 'planner', 'need ts and git skills for the tests');
+  store.coordinationPost('planner', `planner needs help with task ${slow}: need ts and git skills for the tests (request ${request}).`, `help:${request}`);
+
+  const counter = await run('coder', `COUNTER ${slow} fake m-mini`);
+  assert.equal(counter.status, 'done', counter.summary!);
+  assert.match(counter.summary!, /: split/);
+  assert.equal(store.countersOf(slow)[0]!.outcome, 'split');
+  assert.equal(store.helpRequests().find((h) => h.id === request)!.taken_by, 'coder');
+  const made = store.tasks().filter((t) => (store.dependencies(t.id)).some((d) => d.id === slow));
+  assert.equal(made.length, 2, JSON.stringify(store.tasks().map((t) => [t.id, t.title, t.role, t.assignee])));
+  assert.deepEqual(made.map((t) => [t.role, t.assignee, t.status]).sort(), [['coder', 'coder', 'ready'], ['reviewer', 'reviewer', 'ready']]);
+  assert.ok(made.every((t) => new RegExp(`^for task ${slow}`).test(t.title) === false && new RegExp(`^(ts|git) for task ${slow}: need ts and git skills`).test(t.title)));
+  assert.ok(store.history('coordination', 'hub').some((m) => new RegExp(`^coder counters with fake/m-mini: request ${request} is split into task \\d+ \\(ts, coder\\) and task \\d+ \\(git, reviewer\\), both after task ${slow}`).test(m.body)), JSON.stringify(store.history('coordination', 'hub').map((m) => m.body)));
+  await until(() => store.task(slow)!.status === 'done');
+  assert.equal(store.tasks().filter((t) => store.dependencies(t.id).some((d) => d.id === slow)).length, 2); // nothing else was created
+});
+
 finishFile();

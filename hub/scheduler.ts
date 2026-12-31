@@ -5,7 +5,7 @@ import { DurableAgent } from './durable.ts';
 import { canSteer, ensureVm, hubLabel, hubUrl, launchSpec, listVms, removeVm, startVm, stopVm, vmsToStop } from './agents.ts';
 import { age, leadStatus, type LeadStatus } from './board.ts';
 import { eventPrompt, type HubEvent } from './events.ts';
-import { bestOffer, matchHelpers, skillsIn } from './swarm.ts';
+import { bestOffer, matchHelpers, skillsIn, words } from './swarm.ts';
 import { proxyEnv } from './llm.ts';
 import { budgetLimits, deliveryOf, type AgentConfig, type DeliveryMode, type HubConfig } from './config.ts';
 import { Meter } from './metering.ts';
@@ -578,6 +578,52 @@ export class Scheduler {
       return { assigned: win.agent };
     }
     return {};
+  }
+
+  /**
+   * Settle one counter-offer (#452) in the same tick, into a board change or a drop. In reply to an open help request:
+   * a request that names two skills is split into two tasks that depend on the task, each pinned to an agent with that
+   * skill (the counter-offerer for its own skill); one skill, and the counter-offerer takes the request. In reply to
+   * an offer: the task is re-pinned to the counter-offerer. A second round, after one was settled, is dropped.
+   */
+  settleCounter(taskId: number, by: string, harness: string, model: string):
+    { outcome: 'repin' | 'accepted' | 'split' | 'dropped'; tasks?: number[]; reason?: string } {
+    const task = this.store.task(taskId)!;
+    const request = this.store.helpRequests().find((h) => h.task_id === taskId && h.taken_by === null);
+    const offers = this.store.offers().filter((o) => o.task_id === taskId && o.agent !== by);
+    if (!request && !offers.length) return { outcome: 'dropped', reason: 'nothing to counter: no offer and no open help request' };
+    if (this.store.countersOf(taskId).some((c) => c.agent !== by && c.outcome !== 'dropped')) return { outcome: 'dropped', reason: 'second round: the task was already settled by a counter-offer' };
+    const stated = `${by} counters with ${harness}/${model}`;
+    if (request) {
+      // The skills the request names, each once; never one only the requester announced.
+      const wanted = words(request.what);
+      const skilled = this.store.roster().filter((r) => r.agent !== request.by && r.can.some((c) => wanted.has(c.toLowerCase())));
+      const skills = [...new Set(skilled.flatMap((r) => r.can.filter((c) => wanted.has(c.toLowerCase()))))];
+      if (skills.length >= 2) {
+        const made = skills.slice(0, 2).map((skill) => {
+          const who = skilled.find((r) => r.can.includes(skill) && r.agent === by)?.agent ?? skilled.find((r) => r.can.includes(skill))!.agent;
+          const id = this.store.createTask({ title: `${skill} for task ${taskId}: ${request.what}`.slice(0, 120), spec: `Part of the help ${request.by} asked for task ${taskId} (request ${request.id}): ${request.what}.\nThe task is done first; this part follows it.`, role: this.cfg.agents.find((a) => a.name === who)!.role, assignee: who, createdBy: 'hub', dependsOn: [taskId] });
+          return { id, skill, who };
+        });
+        this.store.takeHelp(request.id, by);
+        const text = `${stated}: request ${request.id} is split into ${made.map((m) => `task ${m.id} (${m.skill}, ${m.who})`).join(' and ')}, both after task ${taskId}`;
+        this.store.coordinationPost('hub', text, `split:${request.id}`);
+        this.store.send({ from: 'hub', to: request.by, taskId, body: text });
+        for (const m of made) this.fire({ class: 'task.assigned', by, text: `Task ${m.id} ("${m.skill}" part of task ${taskId}) is yours after task ${taskId}.`, only: m.who });
+        return { outcome: 'split', tasks: made.map((m) => m.id) };
+      }
+      this.store.takeHelp(request.id, by);
+      const text = `${stated}: takes request ${request.id}, helping ${request.by} with task ${taskId}: ${request.what}`;
+      this.store.coordinationPost('hub', text, `accepted:${request.id}`);
+      this.store.send({ from: 'hub', to: request.by, taskId, body: text });
+      this.fire({ class: 'help.accepted', by, text, only: by });
+      return { outcome: 'accepted' };
+    }
+    this.store.assign(taskId, by);
+    const text = `${stated}: task ${taskId} ("${task.title}") is re-pinned from its offer to ${by}`;
+    this.store.coordinationPost('hub', text, `assigned:${taskId}`);
+    this.fire({ class: 'task.assigned', by, text, only: by });
+    return { outcome: 'repin' };
   }
 
   private log(w: Worker, text: string) { console.log(`[${w.cfg.name}] ${oneLine(text)}`); }
