@@ -656,6 +656,10 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
       return text || '(nothing yet)';
     }));
 
+  // --- Per-room MCP endpoint (#493): room-scoped tools for external agents ---
+  // External agents (pi, opencode) connect to a specific room with just an MCP URL + token.
+  // The room name comes from the URL path /room/:name/mcp, not from tool input.
+
   // --- goal runs: a plan of steps that the hub carries along, whatever happens to your session ---
   const step = StepInput;
   mcp.registerTool('start_run', {
@@ -718,6 +722,101 @@ async function operatorRoute(req: IncomingMessage, res: ServerResponse, deps: Hu
   }
 }
 
+/** Room-scoped MCP tools for external agents (#493). The room name comes from the URL, not tool input. */
+function roomToolsFor(me: AgentConfig, room: string, { cfg, store, scheduler }: HubDeps) {
+  const mcp = new McpServer({ name: `hub-room-${room}`, version: '0.1.0' });
+  const register = mcp.registerTool.bind(mcp) as unknown as (name: string, config: object, cb: (args: never, extra: never) => unknown) => unknown;
+  mcp.registerTool = ((name: string, config: object, cb: (args: never, extra: never) => unknown) =>
+    register(name, config, (args: never, extra: never) => { scheduler.tooled(me.name, name); return cb(args, extra); })) as unknown as McpServer['registerTool'];
+
+  const inRoom = (fn: () => unknown) => { try { return ok(fn()); } catch (e) { return fail((e as Error).message); } };
+  const roomBody = z.string().min(1).max(ROOM_LIMITS.body);
+
+  // send: post a message to the room
+  mcp.registerTool('send', {
+    description: 'Post a message to this room. Set reply_to to the id of a message to thread a reply. Set key for idempotent posting.',
+    inputSchema: { body: roomBody, reply_to: z.number().int().optional(), key: z.string().min(1).max(100).optional() },
+  }, ({ body, reply_to, key }) => inRoom(() => {
+    const id = store.post(room, me.name, body, reply_to ?? null, key ?? null);
+    const woken: string[] = [];
+    for (const [, , mentioned] of body.matchAll(/(^|[^\w-])@([a-z0-9][a-z0-9-]*)/g)) {
+      const to = mentioned!;
+      if (to === me.name || woken.includes(to) || !store.isMember(room, to)) continue;
+      woken.push(to);
+      store.send({ from: me.name, to, body: `(room "${room}", post ${id}) ${body}`, taskId: null });
+    }
+    return { id, woken };
+  }));
+
+  // read_since: read room history after a message id
+  mcp.registerTool('read_since', {
+    description: 'Read room history after message `since`, oldest first. Pass the last id you read to go on.',
+    inputSchema: { since: z.number().int().min(0).default(0) },
+  }, ({ since }) => inRoom(() => {
+    const messages = store.history(room, me.name, since);
+    return { messages: messages.map(({ id, author, thread, body, created_at }) => ({ id, author, thread, body, created_at })), more: messages.length === ROOM_LIMITS.page };
+  }));
+
+  // announce: say what you can do
+  const cap = z.string().min(1).max(40).regex(/^[^\p{C}\p{Z}]+$/u, 'one word or short phrase');
+  const announceArgs = { can: z.array(cap).min(1).max(20), free: z.boolean().default(true), note: z.string().max(300).default('') };
+  mcp.registerTool('announce', {
+    description: 'Say what you can do, and whether you are free. The hub keeps a roster and matches offers by it.',
+    inputSchema: announceArgs,
+  }, (args) => inRoom(() => {
+    store.announce(me.name, args.can, args.free, args.note);
+    const text = `${me.name} ${args.free ? 'is free and can do' : 'is busy, but can do'} ${args.can.join(', ')}${args.note ? `: ${args.note}` : ''}.`;
+    return { said: text, posted: store.coordinationPost(me.name, text, `announce:${me.name}:${JSON.stringify([args.can, args.free, args.note])}`) };
+  }));
+
+  // roster: who is in this room and what they can do
+  mcp.registerTool('roster', { description: 'What every agent in this room has announced it can do, and who is free.' }, () => inRoom(() => {
+    const members = store.room(room)?.members ?? [];
+    const allRoster = store.roster();
+    return allRoster.filter((r: any) => members.includes(r.agent));
+  }));
+
+  // help: list open help requests and offers
+  mcp.registerTool('help', { description: 'Open help requests and offers, newest last.' }, () => inRoom(() => ({
+    help: store.helpRequests(), offers: store.offers(),
+  })));
+
+  // claim: claim a task
+  mcp.registerTool('claim', {
+    description: 'Claim the oldest task that is open, has all dependencies done, matches your role and has no claim.',
+    inputSchema: {},
+  }, () => inRoom(() => {
+    const t = store.claim(me.name, me.role, {});
+    return t ? { id: t.id, title: t.title, claimed_at: t.claimed_at, said: `Task ${t.id} "${t.title}" is yours. End your turn; it starts next.` } : 'No task to claim.';
+  }));
+
+  // release: release a claimed task
+  mcp.registerTool('release', {
+    description: 'Release a task you have claimed, making it open again.',
+    inputSchema: { task: z.number().int() },
+  }, ({ task }) => inRoom(() => {
+    const t = store.task(task);
+    if (!t) throw new Error(`No task ${task}.`);
+    if (t.claimed_by !== me.name) throw new Error(`Task ${task} is not claimed by you.`);
+    const released = store.reoffer(task, 'released by claimant');
+    if (!released) throw new Error(`Task ${task} could not be released.`);
+    const text = `${me.name} released task ${task} ("${t.title}").`;
+    store.coordinationPost(me.name, text, `release:${me.name}:${task}`);
+    return { said: text, task: store.task(task) };
+  }));
+
+  // board: show the board
+  mcp.registerTool('board', { description: 'The current board: open tasks, claims, and recent activity.' }, () => inRoom(() => {
+    // Simplified board for room-scoped MCP: just tasks and claims
+    const tasks = store.tasks().slice(-20).map(t => ({ id: t.id, title: t.title, status: t.status, claimed_by: t.claimed_by }));
+    const myTask = store.currentTask(me.name);
+    const profile = me.profile ? cfg.profiles[me.profile] : undefined;
+    return { tasks, mode: modeName(myTask, profile?.delivery) };
+  }));
+
+  return mcp;
+}
+
 export function startServer(deps: HubDeps): Promise<Server> {
   const { cfg, tokens } = deps;
   // Written before anything listens, so a client that connects finds it. A new key per run: one of an earlier run is useless.
@@ -744,6 +843,20 @@ export function startServer(deps: HubDeps): Promise<Server> {
         if (!me) return reject(401);
         if (req.method !== 'POST') return reject(405);
         return await meterRoute(req, res, deps, me);
+      }
+      // Per-room MCP endpoint (#493): /room/:name/mcp
+      const roomMatch = /^\/room\/([a-z0-9][a-z0-9-]{0,30})\/mcp$/.exec(new URL(req.url!, 'http://x').pathname);
+      if (roomMatch) {
+        const room = roomMatch[1]!;
+        if (!me) return reject(401);
+        if (req.method !== 'POST') return reject(405);
+        if (!deps.store.isMember(room, me.name)) return reject(403);
+        deps.scheduler.activity(me.name);
+        const mcp = roomToolsFor(me, room, deps);
+        const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+        res.on('close', () => { void transport.close(); void mcp.close(); });
+        await mcp.connect(transport);
+        return await transport.handleRequest(req, res);
       }
       if (req.url !== '/mcp') return reject(404);
       if (!me) return reject(401);
