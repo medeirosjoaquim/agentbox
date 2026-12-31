@@ -647,26 +647,26 @@ export class Store {
     // One statement, so two agents claiming at once get different tasks: the second finds the first's task taken.
     const task = this.get<Task>(`
       UPDATE tasks SET status = 'running', owner = ?, claimed_by = ?, claimed_at = ? WHERE id = (
-        SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
+        SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND (coalesce(t.assignee, ?) = ? OR (${this.teamAssigneeSql('t')})) AND NOT EXISTS (
           SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on
           WHERE d.task_id = t.id AND p.status <> 'done')
           ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'}
           ${!filter.fullLanes?.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${filter.fullLanes.map(() => '?').join(',')}))`}
           AND (? OR t.reoffered_from IS NULL OR t.reoffered_from <> ?)
         ORDER BY t.id LIMIT 1)
-      RETURNING *`, agent, agent, Date.now(), role, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? []), filter.byLead ? 1 : 0, agent);
+      RETURNING *`, agent, agent, Date.now(), role, agent, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? []), filter.byLead ? 1 : 0, agent);
     if (task) this.event(task.claimed_by === agent ? 'claim' : 'dispatch', agent, `task ${task.id} (${role})${task.claimed_by === agent ? ' claimed' : ' resumed'}`, task.id);
     return task && this.withCoordination(task as unknown as Omit<Task, 'coordination'> & { coordination: string | null });
   }
   /** Tasks an agent with `role` could claim now, newest last: open, dependencies done, nobody's claim. */
-  claimableCount(role: string, filter: { label?: string; lane?: number; fullLanes?: number[] } = {}) {
+  claimableCount(role: string, filter: { label?: string; lane?: number; fullLanes?: number[]; agent?: string } = {}) {
     return this.all<Pick<Task, 'id'>>(`
-      SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND t.assignee IS NULL AND NOT EXISTS (
+      SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND (t.assignee IS NULL${filter.agent ? ` OR (${this.teamAssigneeSql('t')})` : ''}) AND NOT EXISTS (
         SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on
         WHERE d.task_id = t.id AND p.status <> 'done')
         ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'}
         ${!filter.fullLanes?.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${filter.fullLanes.map(() => '?').join(',')}))`} ORDER BY t.id`,
-      role, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? [])).length;
+      role, ...(filter.agent ? [filter.agent] : []), ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? [])).length;
   }
   /** A claimed task with no turn since its claim for longer than `stallMs` is stalled; null otherwise. */
   claimState(t: Task, stallMs: number, now: () => number = Date.now): 'stalled' | null {
@@ -709,11 +709,21 @@ export class Store {
   /** The task `claim` refuses `agent` only because its claim was taken over: then the message that says so. */
   takeoverRefusal(agent: string, role: string, filter: { label?: string; lane?: number } = {}): Task | null {
     const t = this.get<Task & { coordination: string | null }>(`
-      SELECT t.* FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND t.reoffered_from = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
+      SELECT t.* FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND t.reoffered_from = ? AND (coalesce(t.assignee, ?) = ? OR (${this.teamAssigneeSql('t')})) AND NOT EXISTS (
         SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done')
         ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'} ORDER BY t.id LIMIT 1`,
       role, agent, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]));
     return t ? (this.withCoordination(t) as unknown as Task) : null;
+  }
+  /** A task pinned to a team ("team:<name>", #475) is every member's to claim: the fragment binds the agent's name once more. */
+  private teamAssigneeSql(alias: string) {
+    return `${alias}.assignee LIKE 'team:%' AND EXISTS (SELECT 1 FROM team_members m JOIN teams tm ON tm.id = m.team_id WHERE tm.name = substr(${alias}.assignee, 6) AND m.agent = ?)`;
+  }
+  /** Whether `agent` may take a task pinned to `assignee`: itself, nobody's, or a team it belongs to. */
+  assigneeAllows(assignee: string | null, agent: string): boolean {
+    if (!assignee) return true;
+    if (assignee.startsWith('team:')) return !!this.get('SELECT 1 FROM team_members m JOIN teams tm ON tm.id = m.team_id WHERE tm.name = ? AND m.agent = ?', assignee.slice(5), agent);
+    return assignee === agent;
   }
   releaseClaims(agent: string) {
     this.run("UPDATE tasks SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ? AND status IN ('running', 'waiting')", agent);
@@ -721,9 +731,9 @@ export class Store {
   /** Whether `claim` would find a task for this agent now, without giving it one. */
   /** `fullLanes`: lanes at their swarm concurrency, which no claim may add to this pass. */
   claimable(role: string, agent: string, fullLanes: number[] = []) {
-    return !!this.get(`SELECT 1 FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
+    return !!this.get(`SELECT 1 FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND (coalesce(t.assignee, ?) = ? OR (${this.teamAssigneeSql('t')})) AND NOT EXISTS (
       SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done')
-      ${!fullLanes.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${fullLanes.map(() => '?').join(',')}))`} LIMIT 1`, role, agent, agent, ...fullLanes);
+      ${!fullLanes.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${fullLanes.map(() => '?').join(',')}))`} LIMIT 1`, role, agent, agent, agent, ...fullLanes);
   }
   /** `profileText` is kept with the task, so a profile changed later never reaches a session that is under way. */
   markPrepared(id: number, profileText: string | null = null) { this.run('UPDATE tasks SET prepared = 1, profile_text = ? WHERE id = ?', profileText, id); }
@@ -1603,8 +1613,9 @@ export class Store {
     // created_at is written here, not left to the column default: on a database migrated in the constructor that default is 0.
     const id = Number(this.run('INSERT INTO teams (name, aim, charter, lead, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)', name, aim, charter, lead, createdBy, now()).lastInsertRowid);
     this.event('team.created', createdBy, `team ${name}: ${aim}`, null);
-    if (lead) this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, lead, 'lead', now());
-    if (createdBy) this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, createdBy, createdBy === lead ? 'lead' : 'member', now());
+    // The lead and the creator are members; when they are the same agent, one row, the lead's (#475: the pair is the primary key).
+    if (lead) this.run('INSERT OR IGNORE INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, lead, 'lead', now());
+    if (createdBy) this.run('INSERT OR IGNORE INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, createdBy, 'member', now());
     return id;
   }
   team(id: number) { return this.get<{ id: number; name: string; aim: string; charter: string | null; lead: string | null; state: string; created_by: string | null; formed_at: number; created_at: number; dissolved_at: number | null }>('SELECT * FROM teams WHERE id = ?', id); }
