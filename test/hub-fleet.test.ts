@@ -1185,12 +1185,12 @@ test('only the human gets through: agent tokens are refused on the operator rout
   assert.equal((await run('status', {}, 'GET')).status, 405);
   // The unknown-command answer names every command there is: the base ones and those of #316 and #322.
   for (const c of ['status', 'spawn', 'pause', 'resume', 'send', 'cancel', 'claim', 'drain', 'remove', 'monitor_add', 'monitor_list', 'monitor_remove', 'rule_add', 'rule_list', 'rule_remove', 'goal', 'run_inspect', 'run_steer', 'run_agent', 'run_stop']) assert.ok(c in OPERATOR, c);
-  assert.deepEqual(await (await run('fly', {})).json(), { ok: false, error: `Unknown command "fly". Known: ${Object.keys(OPERATOR).join(', ')}.` }); // in the operator's own order
-  assert.match((await (await run('spawn', { role: 'coder' })).json()).error, /harness/);
-  assert.match((await (await run('pause', { name: 'coder', now: 'yes' })).json()).error, /now/);
-  assert.match((await (await run('send', { to: 'coder', body: 'x'.repeat(8001) })).json()).error, /8000/);
-  assert.deepEqual(await (await run('pause', { name: 'nope' })).json(), { ok: false, error: 'No agent "nope".' });
-  const fine = await (await run('status', {})).json();
+  assert.deepEqual(await (await run('fly', {})).json() as { ok: boolean; error: string }, { ok: false, error: `Unknown command "fly". Known: ${Object.keys(OPERATOR).join(', ')}.` }); // in the operator's own order
+  assert.match((await (await run('spawn', { role: 'coder' })).json() as { error: string }).error, /harness/);
+  assert.match((await (await run('pause', { name: 'coder', now: 'yes' })).json() as { error: string }).error, /now/);
+  assert.match((await (await run('send', { to: 'coder', body: 'x'.repeat(8001) })).json() as { error: string }).error, /8000/);
+  assert.deepEqual(await (await run('pause', { name: 'nope' })).json() as { ok: boolean; error: string }, { ok: false, error: 'No agent "nope".' });
+  const fine = await (await run('status', {})).json() as { ok: boolean; data: { agents: Array<{ name: string }> } };
   assert.equal(fine.ok, true);
   assert.deepEqual(fine.data.agents.map((a: { name: string }) => a.name), ['orchestrator-fake', 'coder', 'reviewer']);
   assert.equal(store.tasks().length, 0);

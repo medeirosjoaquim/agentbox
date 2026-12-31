@@ -9,7 +9,8 @@
     "erasableSyntaxOnly": true,
     "skipLibCheck": true,
     "types": [
-      "node"
+      "node",
+      "@cloudflare/workers-types"
     ]
   },
   "include": [
@@ -19,12 +20,7 @@
     "eval",
     "coordination"
   ],
-  "types": [
-    "node",
-    "@cloudflare/workers-types"
-  ],
   "exclude": [
-    "coordination",
     "node_modules"
   ]
 }
