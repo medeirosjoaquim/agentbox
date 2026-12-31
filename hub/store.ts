@@ -1354,4 +1354,33 @@ export class Store {
       'ON CONFLICT(bot_name, task_id) DO UPDATE SET last_message_id = ?, updated_at = unixepoch()',
       botName, taskId, messageId, messageId);
   }
+
+  // --- teams ---
+  createTeam(name: string, aim: string, charter: string | null, lead: string | null): number {
+    return Number(this.run('INSERT INTO teams (name, aim, charter, lead) VALUES (?, ?, ?, ?)', name, aim, charter, lead).lastInsertRowid);
+  }
+  team(id: number) { return this.get<{ id: number; name: string; aim: string; charter: string | null; lead: string | null; formed_at: number; dissolved_at: number | null }>('SELECT * FROM teams WHERE id = ?', id); }
+  teamByName(name: string) { return this.get<{ id: number; name: string; aim: string; charter: string | null; lead: string | null; formed_at: number; dissolved_at: number | null }>('SELECT * FROM teams WHERE name = ?', name); }
+  joinTeam(teamId: number, agent: string, role: string): void {
+    this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', teamId, agent, role, Date.now());
+  }
+  teamMembers(teamId: number): Array<{ agent: string; role: string; joined_at: number }> {
+    return this.all<{ agent: string; role: string; joined_at: number }>('SELECT agent, role, joined_at FROM team_members WHERE team_id = ?', teamId);
+  }
+  createTeamCall(teamId: number, caller: string, aim: string, rolesNeeded: string[]): number {
+    return Number(this.run('INSERT INTO team_calls (team_id, caller, aim, roles_needed) VALUES (?, ?, ?, ?)',
+      teamId, caller, aim, JSON.stringify(rolesNeeded)).lastInsertRowid);
+  }
+  teamCall(id: number) {
+    return this.get<{ id: number; team_id: number; caller: string; aim: string; roles_needed: string; status: string; created_at: number; closed_at: number | null }>('SELECT * FROM team_calls WHERE id = ?', id);
+  }
+  closeTeamCall(id: number, status: 'filled' | 'withdrawn' | 'expired'): void {
+    this.run('UPDATE team_calls SET status = ?, closed_at = ? WHERE id = ?', status, Date.now(), id);
+  }
+  openTeamCalls(): Array<{ id: number; team_id: number; caller: string; aim: string; roles_needed: string; created_at: number }> {
+    return this.all<{ id: number; team_id: number; caller: string; aim: string; roles_needed: string; created_at: number }>('SELECT * FROM team_calls WHERE status = ? ORDER BY created_at', 'open');
+  }
+  dissolveTeam(id: number): void {
+    this.run('UPDATE teams SET dissolved_at = ? WHERE id = ?', Date.now(), id);
+  }
 }
