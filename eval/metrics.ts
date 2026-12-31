@@ -20,6 +20,10 @@ export type Metrics = {
   wasted: { double_claims: number; redone: number };
   rework_rate: number | null;
   completed_tasks: number;
+  /** Help that closed a loop (#396): requests made and resolved in the run. */
+  help: { requests: number; resolved: number };
+  /** Tasks that ended gave_up with no help request posted for them (#396): lower is better. */
+  orphans: number;
   communication: number;
   parts: Record<string, number>;
 };
@@ -118,6 +122,9 @@ export function computeMetrics(log: LogLine[], opts: { lead?: string | null } = 
     if (lead) { const x = agentRows.find((a) => a.name === lead); if (x && idleOf(x).some((idle) => overlaps(unowned, idle))) leadSilent++; }
   }
 
+  // Help (#396): the tasks a help request was posted for, and those that ended gave_up.
+  const helpRequests = new Set(log.filter((e) => e.kind === 'help' && /^help request \d+ for task/.test(e.summary)).map((e) => taskId(e)));
+  const gaveUp = new Set(log.filter((e) => e.kind === 'result' && /gave_up/.test(e.summary)).map((e) => taskId(e)));
   // The lead's turns per completed task: turns by the lead over completed tasks.
   const leadTurns = lead ? turners.get(lead) ?? 0 : 0;
   const leadPerTask = completed.length ? leadTurns / completed.length : null;
@@ -140,6 +147,8 @@ export function computeMetrics(log: LogLine[], opts: { lead?: string | null } = 
     lead_turns_per_completed_task: leadPerTask, messages_per_task: { ...kinds, total: perTask(kinds.assignment + kinds.report + kinds.verdict + kinds.nudge + kinds.escalation + kinds.other) },
     stalls: { unowned_while_idle: unownedWhileIdle, waiting_on_verdict: verdictWaits, lead_silent_with_work_unowned: leadSilent },
     wasted: { double_claims: doubleClaims, redone }, rework_rate: rework, completed_tasks: completed.length, communication, parts,
+    help: { requests: helpRequests.size, resolved: log.filter((e) => e.kind === 'help' && /resolved/.test(e.summary)).length },
+    orphans: [...tasks.values()].filter((t) => !t.done && gaveUp.has(t.id) && !helpRequests.has(t.id)).length,
   };
 }
 
@@ -163,6 +172,8 @@ export function metricsTable(m: Metrics): string {
     `stalls:               unowned while an agent idle ${m.stalls.unowned_while_idle}; waiting on a verdict ${m.stalls.waiting_on_verdict}; lead silent with work unowned ${m.stalls.lead_silent_with_work_unowned}`,
     `wasted work:          double claims ${m.wasted.double_claims}; redone ${m.wasted.redone}`,
     `rework rate:          ${m.rework_rate === null ? '-' : (m.rework_rate * 100).toFixed(0) + '%'}`,
+    `help requests:        ${m.help.requests} made, ${m.help.resolved} resolved`,
+    `orphans:              ${m.orphans} task${m.orphans === 1 ? '' : 's'} gave up with no help request`,
     `parts (0 to 1):       ${Object.entries(m.parts).map(([k, v]) => `${k} ${v.toFixed(2)}`).join(', ')}`,
   ].join('\n');
 }

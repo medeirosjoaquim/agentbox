@@ -14,6 +14,9 @@ export const EVENT_CLASSES = ['task.claimable', 'task.verdict', 'mail.arrived', 
   'help.requested', 'task.assigned', 'help.accepted'] as const;
 export type EventClass = (typeof EVENT_CLASSES)[number];
 
+/** Pushed to every agent that is not on pull (#396), subscribed or not. */
+export const DEFAULT_PUSH: EventClass[] = ['help.requested', 'task.assigned', 'task.verdict'];
+
 export type HubEvent = {
   class: EventClass;
   /** One short line: what happened and the id to act on. No body, prompt or secret. */
@@ -22,6 +25,8 @@ export type HubEvent = {
   by: string | null;
   /** When set, only this agent is woken (mail: its reader). */
   only?: string;
+  /** The task the woken agent helps with: its turn is booked on that task, not as overhead (#396). */
+  task?: number;
 };
 
 /** What the woken agent reads first. */

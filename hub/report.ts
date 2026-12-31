@@ -6,8 +6,7 @@ import { age } from './board.ts';
 import { Meter } from './metering.ts';
 import type { LogEvent, Store } from './store.ts';
 
-export type ReportAgent = { name: string; role: string | null; turns: number; active_ms: number; taskless_turns: number; tasks_done: number; tasks_failed: number; stalls: number; retries: number; messages_sent: number; cost_usd: number | null };
-export type ReportTask = { id: number; title: string; role: string; status: string; owner: string | null; claimed_by: string | null; claims: number; started_at: number | null; ended_at: number | null; turns: number; retries: number; outcome: string | null };
+export type ReportAgent = { name: string; role: string | null; turns: number; active_ms: number; taskless_turns: number; tasks_done: number; tasks_failed: number; stalls: number; retries: number; messages_sent: number; cost_usd: number | null; help: { requests: number; resolved: number; median_resolve_ms: number | null; helped: number } }; export type ReportTask = { id: number; title: string; role: string; status: string; owner: string | null; claimed_by: string | null; claims: number; started_at: number | null; ended_at: number | null; turns: number; retries: number; outcome: string | null };
 export type ReportEdge = { from: string; to: string; kind: 'dm' | 'room'; room: string | null; urgent: number; count: number };
 export type RunReport = {
   run: { id: string; started_at: number | null; stopped_at: number | null; events: number; first_seq: number | null; last_seq: number | null };
@@ -71,11 +70,12 @@ export function buildReport(store: Store, run: string | 'latest' | null, prices:
   const agents: ReportAgent[] = [...names].sort().map((name) => {
     const own = tasks.filter((t) => t.owner === name);
     const turns = allTurns.filter((x) => x.agent === name);
-    const taskless = events.filter((e) => e.kind === 'turn' && e.agent === name && /turn started: (new messages|no task)/.test(e.summary)).length;
+    const taskless = events.filter((e) => e.kind === 'turn' && e.agent === name && /turn started: (new messages|no task)/.test(e.summary)).length; // a help turn is booked on the helped task (#396), never overhead
     return { name, role: own[0]?.role ?? store.agentRole(name), turns: turns.length + taskless, active_ms: turns.reduce((n, x) => n + Math.max(0, x.ended_at - x.started_at), 0), taskless_turns: taskless,
       tasks_done: own.filter((t) => t.status === 'done').length, tasks_failed: own.filter((t) => t.status === 'failed').length,
       stalls: events.filter((e) => e.agent === name && e.kind === 'decision' && /stall/i.test(e.summary)).length, retries: events.filter((e) => e.agent === name && e.kind === 'retry').length,
-      messages_sent: rows.filter((m) => m.sender === name && m.room_id === null).length, cost_usd: costBy.get(name) ? usdOf(costBy.get(name)!) : null };
+      messages_sent: rows.filter((m) => m.sender === name && m.room_id === null).length, cost_usd: costBy.get(name) ? usdOf(costBy.get(name)!) : null,
+      help: store.helpStats(name) };
   });
 
   const claims = reportTasks.filter((t) => t.claims > 0 || t.claimed_by).map((t) => ({ task: t.id, title: t.title, agent: t.claimed_by, changes: t.claims }));

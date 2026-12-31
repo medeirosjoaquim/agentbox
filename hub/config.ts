@@ -178,6 +178,10 @@ const Config = z.object({
   }).default({ stallMinutes: 15, autoReassign: false }),
   /** Wake the orchestrator if work is open and nothing has happened for this long. */
   checkInMs: z.number().default(20 * 60_000),
+  /** A help request still open after this long is told to the lead once (ms; 0 never). */
+  helpEscalateMs: z.number().int().min(0).default(15 * 60_000),
+  /** A task waiting on the human is told again, with its age, after this long, once (ms; 0 never). */
+  humanNudgeMs: z.number().int().min(0).default(15 * 60_000),
   /** Operators may define personality profiles here. Each agent may reference one by id. */
   profiles: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]*$/), Profile).default({}),
   /** Agents that always exist, besides the orchestrator. */

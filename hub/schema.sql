@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   created_by TEXT NOT NULL,
   summary TEXT,
   commit_sha TEXT
+  needs TEXT, -- what the worker will need from others (create_task), shown by the board
+  nudged_at INTEGER -- ms, when the human was asked again about the task's question (#396)
 );
 
 CREATE TABLE IF NOT EXISTS task_deps (
@@ -447,7 +449,14 @@ CREATE TABLE IF NOT EXISTS help_requests (
   what TEXT NOT NULL,
   at INTEGER NOT NULL,
   taken_by TEXT,
-  taken_at INTEGER
+  taken_at INTEGER,
+  resolved_at INTEGER, -- ms, when the helper's turn on the helped task ended
+  escalated_at INTEGER -- ms, when the lead was told it was still open
+);
+
+-- A `finish_task` as failed that was refused once for silence (#396): no help request and no note for the task.
+CREATE TABLE IF NOT EXISTS gave_up_refused (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id)
 );
 
 -- Message-based self-organization (#354). The roster is what agents say they can do; offers and help requests are
