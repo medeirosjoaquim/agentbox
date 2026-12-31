@@ -33,6 +33,23 @@ export const tokens = (n: unknown): n is number => typeof n === 'number' && Numb
 
 export const usd = (n: number | null) => (n === null ? 'unknown' : `$${n.toFixed(6)}`);
 
+/** What a per-dollar metric needs from the metering records. */
+export type MeteredCall = Pick<Call, 'task_id' | 'cost_usd' | 'priced'>;
+export type CallCost = { calls: number; cost_usd: number | null; unpriced: number; note: string };
+/**
+ * The denominator of a per-dollar metric, from the metering records. The total is null and said why when the records
+ * are empty or when any call is unpriced: an unknown cost is never counted as zero. `taskIds` keeps only the calls of
+ * those tasks; omitted means every call.
+ */
+export function costOfCalls(calls: MeteredCall[], taskIds?: number[]): CallCost {
+  const kept = taskIds ? calls.filter((c) => c.task_id !== null && taskIds.includes(c.task_id)) : calls;
+  const unpriced = kept.filter((c) => !c.priced || c.cost_usd === null).length;
+  const cost_usd = kept.length === 0 ? null : unpriced ? null : kept.reduce((t, c) => t + c.cost_usd!, 0);
+  return { calls: kept.length, cost_usd, unpriced, note: kept.length === 0 ? 'no metered calls' : unpriced ? `${unpriced} unpriced call${unpriced === 1 ? '' : 's'}, cost unknown` : '' };
+}
+/** `count` per dollar; null when the cost is unknown or zero, so it is never shown as infinite or free. */
+export const perDollar = (count: number, cost: { cost_usd: number | null }) => (cost.cost_usd !== null && cost.cost_usd > 0 ? count / cost.cost_usd : null);
+
 /**
  * Records calls in the store, prices them, adds them to the open run's budget and keeps the raw exchange when a
  * directory is configured. One file per call, named by its id, so nothing is overwritten.
