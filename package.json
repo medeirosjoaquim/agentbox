@@ -1,10 +1,6 @@
 {
   "name": "agentbox",
   "private": true,
-  "bin": {
-    "agentbox": "./bin/agentbox.ts",
-    "ab": "./bin/agentbox.ts"
-  },
   "type": "module",
   "engines": {
     "node": ">=22.18"
