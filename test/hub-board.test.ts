@@ -702,7 +702,7 @@ test('offers for an unowned task are held until one names a skill the task asks 
   assert.equal(store.task(open)!.status, 'ready'); // still behind its dependency
   await until(() => store.task(open)!.status === 'running');
   assert.equal(store.task(open)!.owner, 'coder'); // woken by task.assigned, it claimed
-  assert.deepEqual(store.offers().map((o) => o.agent), ['coder2', 'coder']); // the board keeps both until the task ends
+  assert.deepEqual(store.offers().map((o) => o.agent), ['coder']); // the board keeps the winner until the task ends
   await until(() => store.task(open)!.status === 'done');
   assert.deepEqual(store.offers(), []);
 });
