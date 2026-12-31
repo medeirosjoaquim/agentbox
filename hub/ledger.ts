@@ -67,7 +67,7 @@ export function buildLedger(store: Store): Map<string, MemberCredit> {
       }
     }
     
-    seq = events[events.length - 1].seq + 1;
+    seq = events[events.length - 1].seq; // eventsAfter is exclusive
   }
   
   return ledger;

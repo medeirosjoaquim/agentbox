@@ -426,7 +426,7 @@ test('doctor: the catalog-ancestor and secret-service rows are checked, and a br
     agents: [{ name: 'coder', kind: 'codex', harness: 'codex', role: 'coder', runner: 'msb', cwd: '/work', orchestrator: false, ports: [], secrets: {} }] }));
   const repo = join(dir, 'repo');
   mkdirSync(repo);
-  execSync('git init -q -b main . && git remote add origin https://example.invalid/x.git && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init', { cwd: repo });
+  execSync('git init -q . && git symbolic-ref HEAD refs/heads/main && git remote add origin https://example.invalid/x.git && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init', { cwd: repo });
   writeFileSync(file, JSON.stringify({ db: 'hub.db', agents: [{ name: 'coder', kind: 'codex', harness: 'codex', role: 'coder', runner: 'msb', cwd: '/work', orchestrator: false, ports: [], secrets: {} }],
     repo: { path: repo, mirror: join(dir, 'repo.git') } }));
   writeFileSync(join(msb.dir, 'images'), 'agentbox:latest\n');

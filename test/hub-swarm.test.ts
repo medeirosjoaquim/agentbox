@@ -117,7 +117,7 @@ test('a bad coordination block is refused when the task is made', () => {
 });
 
 test('events: a verdict wakes a subscribed idle agent within a second, a pull agent sees nothing, an agent is never woken by its own event, and mail is one turn', async () => {
-  const { cfg, store, tokens, scheduler } = await hub(); // coder, reviewer, planner
+  const { cfg, store, tokens, scheduler } = await hub({ coordination: { routing: 'push' } }); // coder, reviewer, planner
   const turns = (who: string) => store.turnsLastHour(who);
   const notes = () => store.noteTitles().map((n) => n.title);
   const sub = store.createTask({ title: 'sub', spec: 'SUBSCRIBE task.verdict, mail.arrived', role: 'coder', createdBy: 'human' });
@@ -441,15 +441,14 @@ test('counter-offer: accepted as a re-pin of the offered task; a second round an
   assert.match(store.history('coordination', 'coder').at(-1)!.body, /counters task \d+ \("x"\) with fake\/m-mini: repin/);
   assert.ok(store.history('coordination', 'hub').some((m) => m.author === 'hub' && m.body === `coder counters with fake/m-mini: task ${open} ("x") is re-pinned from its offer to coder`));
 
-  // A second round: the task was settled by a counter-offer, so another agent's is dropped; a repeat by coder is dropped too.
-  const second = await run('reviewer', `COUNTER ${open} fake other`);
-  assert.equal(second.status, 'done', second.summary!);
-  assert.match(second.summary!, /: dropped/);
-  assert.match(second.summary!, /second round/);
-  assert.equal(store.task(open)!.assignee, 'coder');
-  const repeat = await run('coder', `COUNTER ${open} fake again`);
-  assert.match(repeat.summary!, /one counter-offer per agent and task/);
-  assert.equal(store.countersOf(open).length, 2); // one per agent, never more
+  // A second round: the task was settled by a counter-offer and the other offers are withdrawn, so there is nothing
+  // left to counter, for another agent or for coder again, and nothing more is recorded.
+  for (const [role, model] of [['reviewer', 'other'], ['coder', 'again']] as const) {
+    const late = await run(role, `COUNTER ${open} fake ${model}`);
+    assert.match(late.summary!, /Nothing to counter/);
+    assert.equal(store.task(open)!.assignee, 'coder');
+  }
+  assert.equal(store.countersOf(open).length, 1);
   assert.equal(store.task(open)!.assignee, 'coder');
 
   // No storm: one post per fact. Since the offer: the hub's assignment, coder's counter-offer and reviewer's; coder's repeat said nothing.
