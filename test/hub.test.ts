@@ -27,6 +27,8 @@ import type { AgentConfig } from '../hub/config.ts';
 import { deliverEvents } from '../hub/notify.ts';
 import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
+import { board, boardFrom, boardText } from '../hub/board.ts';
+import { parseCoordination } from '../hub/coordination.ts';
 import { board, boardText, leadLine } from '../hub/board.ts';
 import { exportRun, scrub } from '../hub/export.ts';
 import { operator } from '../hub/operator.ts';
@@ -6404,4 +6406,84 @@ test('verify config: the budget defaults to half the host\'s cores (at least one
   const set = parseConfig({ agents: [agent('coder')], verify: { concurrency: 3, timeoutMs: 1000 } });
   assert.deepEqual(set.verify, { concurrency: 3, timeoutMs: 1000 });
   assert.throws(() => parseConfig({ agents: [agent('coder')], verify: { concurrency: 0 } }));
+});
+
+// --- The coordination pattern of a task, declared in its spec and enforced by the hub (#279) ---
+
+const pairSpec = (work: string, merge?: string) => work + '\n\ncoordination:\n  pattern: pair\n  reviewer: reviewer' + (merge ? `\n  merge: ${merge}` : '');
+
+test('a coordination block in the spec is parsed when the task is made, kept on the task, and shown by the board', async () => {
+  assert.deepEqual(parseCoordination('do it\ncoordination:\n  pattern: swarm\n  lane: 1\n  max_concurrency: 3\n  merge: human'), { pattern: 'swarm', lane: 1, max_concurrency: 3, merge: 'human' });
+  assert.equal(parseCoordination('no block'), null);
+  const { store, cfg } = await hub({ agents: [agent('coder')] });
+  const a = store.createTask({ title: 'x', spec: pairSpec('LEAD-'), role: 'coder', createdBy: 'human' });
+  assert.deepEqual(store.task(a)!.coordination, { pattern: 'pair', reviewer: 'reviewer' });
+  const text = boardText(boardFrom(store, cfg));
+  assert.match(text, /#1 "x" \(coder\) \[pair, reviewed by reviewer\]/);
+  const b = store.createTask({ title: 'y', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
+  assert.equal(store.task(b)!.coordination, null); // no block: today's behaviour
+  assert.doesNotMatch(boardText(boardFrom(store, cfg)), /#2 "y" \(coder\) \[/);
+});
+
+test('a pair task: the worker\'s done opens a review for the named reviewer, the verdict completes it, and the lead hears of the merge only', async () => {
+  const { store, cfg, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')] });
+  const a = store.createTask({ title: 'login', spec: pairSpec('LEAD-'), role: 'coder', createdBy: 'human' });
+  assert.equal(store.task(a)!.coordination?.pattern, 'pair');
+  await until(() => store.task(a)!.status === 'waiting');
+  const review = store.reviewOf(a)!;
+  assert.equal(review.role, 'reviewer');
+  assert.equal(store.task(a)!.waiting_on, `review ${review.id}`);
+  assert.match(review.spec, /^Review the work of task \d+ \("login", branch hub\/task\/\d+\)\./);
+  assert.doesNotMatch(review.spec, /coordination:/); // the worker's block is not passed on as a prompt rule
+  assert.deepEqual(toLead(store), []); // nobody relays the hand-off
+  await until(() => store.task(a)!.status === 'done');
+  assert.equal(store.task(review.id)!.status, 'done');
+  assert.match(store.task(a)!.summary!, /^ok — reviewed by reviewer, may go in: looks right$/);
+  assert.deepEqual(toLead(store), [['hub', 'Task 1 "login" is reviewed by reviewer and done.']]);
+});
+
+test('a pair with merge: lead: the verdict tells the lead to open the PR, the lead\'s tool opens it, and the human\'s path is refused', async () => {
+  const { store, cfg, tokens } = await hub({ ...led, agents: [agent('coder'), agent('reviewer')] });
+  const a = store.createTask({ title: 'login', spec: pairSpec('SUMMARY built it', 'lead'), role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'done');
+  // No repo here, so there is nothing to open: the lead is told, and the human is not.
+  assert.deepEqual(toLead(store).map(([, body]) => body), ['Task 1 "login" is reviewed by reviewer and may go in (merge: lead).']);
+  await assert.rejects(openPr(cfg, store, {} as Repo, a), /says merge: lead: the lead opens its pull request/);
+  const lead = await client(cfg.port, tokens.of('orchestrator-fake'));
+  const names = (await lead.listTools()).tools.map((t) => t.name);
+  assert.ok(names.includes('open_pr'));
+  const other = store.createTask({ title: 'plain', spec: 'LEAD-', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(other)!.status === 'done');
+  assert.match(((await lead.callTool({ name: 'open_pr', arguments: { id: other } })).content as { text: string }[])[0]!.text, /does not say merge: lead/);
+  await lead.close();
+});
+
+test('a pair whose review fails: the task fails with the verdict, and the human is told', async () => {
+  const { store } = await hub({ agents: [agent('coder'), agent('reviewer')] });
+  const a = store.createTask({ title: 'login', spec: pairSpec('LEAD- REVIEW-FAIL'), role: 'coder', createdBy: 'human' });
+  try { await until(() => store.task(a)!.status === 'failed'); } catch (e) { console.error("DBG-TASKS", JSON.stringify(store.tasks().map((x) => [x.id, x.role, x.owner, x.status, x.waiting_on, x.summary, x.coordination])), JSON.stringify(store.recentMessages(20).map((m) => [m.sender, m.recipient, m.body.slice(0, 80)]))); throw e; }
+  assert.match(store.task(a)!.summary!, /^ok — reviewed by reviewer, may not go in: tests are missing$/);
+  assert.equal(store.reviewOf(a)!.status, 'failed');
+  assert.ok(toHuman(store).some(([, body]) => /failed its review by reviewer: tests are missing/.test(body!)));
+});
+
+test('a swarm lane with max_concurrency 2 never runs three turns at once, and the third goes when one ends', async () => {
+  const { store, scheduler } = await hub({ agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('coder3', { role: 'coder' })] });
+  const swarm = 'SLOW 600 LEAD-\n\ncoordination:\n  pattern: swarm\n  lane: 0\n  max_concurrency: 2';
+  const ids = [1, 2, 3].map(() => store.createTask({ title: 'x', spec: swarm, role: 'coder', createdBy: 'human' }));
+  assert.ok(ids.every((id) => store.task(id)!.coordination?.max_concurrency === 2));
+  let most = 0;
+  while (ids.some((id) => store.task(id)!.status !== 'done')) {
+    most = Math.max(most, store.tasks().filter((x) => x.status === 'running').length); // what the cap bounds: tasks with a turn
+    await pause(20);
+  }
+  assert.equal(most, 2); // two at a time, never three
+  assert.equal(store.turnsLastHour('coder') + store.turnsLastHour('coder2') + store.turnsLastHour('coder3'), 3);
+});
+
+test('a bad coordination block is refused when the task is made', () => {
+  assert.throws(() => parseCoordination('x\ncoordination:\n  pattern: pair'), /pair needs a reviewer/);
+  assert.throws(() => parseCoordination('x\ncoordination:\n  pattern: swarm\n  lane: 0'), /swarm needs max_concurrency/);
+  assert.throws(() => parseCoordination('x\ncoordination:\n  pattern: mob'), /pattern:/);
+  assert.throws(() => parseCoordination('x\ncoordination:\n  reviewer: reviewer'), /pattern:/);
 });

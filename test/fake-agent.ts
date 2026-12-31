@@ -314,7 +314,12 @@ async function act(prompt: string) {
     const id = text.startsWith('{') ? (JSON.parse(text) as { id: number }).id : null;
     return void await call('note_add', { title: 'claim', body: id === null ? 'none' : `task ${id}` });
   }
+  if (/^Review the work of task \d+/m.test(prompt)) { // the verdict of a pair's review (#279): from what the worker reported
+    const bad = prompt.includes("REVIEW-FAIL"); // the worker's spec says the work is not what was asked
+    return void await call('finish_task', { status: bad ? 'failed' : 'done', summary: bad ? 'tests are missing' : 'looks right' });
+  }
   if (prompt.includes('LEAD-')) return void await call('finish_task', { status: 'done', summary: 'ok' });
+  if (/^SUMMARY (.+)$/m.test(prompt)) return void await call('finish_task', { status: 'done', summary: /^SUMMARY (.+)$/m.exec(prompt)![1]! });
   if (prompt.includes('REDELIVERED')) return void await call('finish_task', { status: 'done', summary: 'got the mail again' });
   if (prompt.includes('POLL')) {
     while ((await call('inbox') as any).content[0].text === 'No new messages.') await new Promise((r) => setTimeout(r, 20));

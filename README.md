@@ -351,6 +351,27 @@ not count that as an attempt.
 
 ## Claiming work
 
+### The coordination pattern of a task
+
+A task spec may end with a `coordination` block. It is a property of the task, enforced by the hub, never by a prompt:
+
+    add login\n\ncoordination:
+      pattern: pair
+      reviewer: reviewer
+      merge: lead
+
+- `pattern: solo` is today's behaviour. `pair` needs `reviewer` (a role, or an agent): the worker's done is kept on
+  `hub/task/<id>` and waits; the hub makes the review task, and the review's verdict completes or fails the original.
+  Nobody relays it: the board shows the wait, and the reviewer claims the review from there.
+- `merge: lead` or `merge: human` says who brings the reviewed work in: the lead is told to use its `open_pr` tool (which
+  works for these tasks only, and the human's `cli pr` is refused for them), or the human is told the command.
+  Without it, a done review opens the PR as `github.autoPrAfter` says.
+- `pattern: swarm` needs `max_concurrency: <k>`, with `lane: <n>` as for claiming: never more than `k` claimed tasks of
+  that lane run a turn at once. Agents that try to exceed it simply find nothing to claim until one ends.
+
+The pattern is stored on the task and shown by `board` in brackets. A block that does not parse is refused when the task
+is made.
+
 By default the hub gives an idle agent its next task itself (`"routing": "push"` on an agent or harness). With
 `"routing": "claim"` the agent claims work for itself: when a task it could take is open, its next turn ends with
 `You are idle: run task claim.`, and `task_claim` (optional `label` and `lane` filters; `create_task` takes the same

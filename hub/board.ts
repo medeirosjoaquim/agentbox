@@ -3,6 +3,7 @@
 // Read-only, from the database alone: the CLI works while the hub is down (it then cannot see what agents are doing,
 // and says so), the agent tool and the human's MCP client show the same text.
 import type { Store, Task, WorkerState } from './store.ts';
+import { describeCoordination } from './coordination.ts';
 
 export type BoardOptions = {
   /** A claim older than this, with the task still open, is stalled. The hub's turnTimeoutMs. */
@@ -78,7 +79,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       const waits = t.status === 'waiting' ? `, waiting for ${t.waiting_on}${t.waiting_since ? ` since ${age(t.waiting_since, now)} ago` : ''}` : '';
       if (slow || (t.status === 'waiting' && t.waiting_since !== null && now - t.waiting_since > opts.stalledMs)) {
         stalled.push(`#${t.id} "${t.title}" (${t.role}): ${t.owner} has held it for ${age(at, now)}${waits}, past the limit of ${age(opts.stalledMs, 0)}. Ask ${t.owner}, or cancel and requeue.`);
-      } else claimed.push(`#${t.id} "${t.title}" (${t.role}): ${t.owner}, ${t.status}${since}${waits}`);
+      } else claimed.push(`#${t.id} "${t.title}" (${t.role})${t.coordination ? ` [${describeCoordination(t.coordination)}]` : ''}: ${t.owner}, ${t.status}${since}${waits}`);
       continue;
     }
     if (depsNotDone.length) {
@@ -87,7 +88,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       stalled.push(`#${t.id} "${t.title}" (${t.role}) is pinned to ${t.assignee}, which is gone. Cancel it and queue it for the role.`);
     } else if (roleMissing) {
       stalled.push(`#${t.id} "${t.title}" (${t.role}): no agent has the role. Spawn one.`);
-    } else unowned.push(`#${t.id} "${t.title}" (${t.role})${t.assignee ? `, for ${t.assignee}` : ''}: ready to claim`);
+    } else unowned.push(`#${t.id} "${t.title}" (${t.role})${t.coordination ? ` [${describeCoordination(t.coordination)}]` : ''}${t.assignee ? `, for ${t.assignee}` : ''}: ready to claim`);
   }
   const findings = store.activeFindings();
   const notes = store.noteTitles(opts.notes);

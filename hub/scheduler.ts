@@ -750,7 +750,7 @@ export class Scheduler {
     }
     if (w.cfg.orchestrator) return null; // led by messages, not tasks
     if (task?.status === 'waiting') {
-      if (task.waiting_on === 'human' || Date.now() - task.waiting_since! < this.cfg.replyTimeoutMs) return null;
+      if (task.waiting_on === 'human' || (task.waiting_on ?? '').startsWith('review ') || Date.now() - task.waiting_since! < this.cfg.replyTimeoutMs) return null; // a pair waits for its verdict
       this.store.resume(name);
       return { task, prompt: `${task.waiting_on} has not replied. Continue task ${task.id} without an answer, or ask "human".` };
     }
@@ -764,10 +764,11 @@ export class Scheduler {
       this.store.event('retry', name, `task ${task.id} still open, attempt ${attempt + 1}`);
       return { task, prompt: `Task ${task.id} is still open.\n\n${this.taskPrompt(task, w)}` };
     }
-    const claimed = w.cfg.routing === 'claim' ? undefined : this.store.claim(name, role); // push, or the agent claims for itself
-    if (claimed) { w.claimableSeen = this.store.claimableCount(role); return { task: claimed, prompt: this.taskPrompt(claimed, w) }; }
+    const full = this.fullLanes();
+    const claimed = w.cfg.routing === 'claim' ? undefined : this.store.claim(name, role, { fullLanes: full }); // push, or the agent claims for itself
+    if (claimed) { w.claimableSeen = this.store.claimableCount(role, { fullLanes: full }); return { task: claimed, prompt: this.taskPrompt(claimed, w) }; }
     // Idle, and work it could claim has appeared (or it just finished a task): one turn to claim for itself, without a lead.
-    const open = this.store.claimableCount(role);
+    const open = this.store.claimableCount(role, { fullLanes: full });
     if (open > w.claimableSeen) { w.claimableSeen = open; return { prompt: IDLE_PROMPT }; }
     // No task work: check opt-in heartbeat.
     return this.heartbeatJob(w);
@@ -779,9 +780,26 @@ export class Scheduler {
     if (this.store.hasUnread(name)) return true;
     if (w.cfg.orchestrator) return false; // led by messages, not tasks
     const task = this.store.currentTask(name);
-    if (task) return task.status !== 'waiting' || (task.waiting_on !== 'human' && Date.now() - task.waiting_since! >= this.cfg.replyTimeoutMs);
-    return this.store.claimable(role, name);
+    if (task) return task.status !== 'waiting' || (task.waiting_on !== 'human' && !(task.waiting_on ?? '').startsWith('review ') && Date.now() - task.waiting_since! >= this.cfg.replyTimeoutMs);
+    return this.store.claimable(role, name, this.fullLanes());
   }
+
+  /**
+   * Swarm (#279): the lanes at their `max_concurrency`. A busy worker's task names a lane and its cap; once as many
+   * tasks of that lane run a turn as the cap allows, nothing of that lane is claimed until one of them ends.
+   */
+  fullLanes(): number[] {
+    const running = new Map<number, { n: number; cap: number }>();
+    for (const w of this.workers) {
+      if (!w.busy) continue;
+      const c = this.store.currentTask(w.cfg.name)?.coordination;
+      if (!c || c.lane === undefined) continue;
+      const soFar = running.get(c.lane);
+      running.set(c.lane, { n: (soFar?.n ?? 0) + 1, cap: Math.min(soFar?.cap ?? Infinity, c.max_concurrency ?? Infinity) });
+    }
+    return [...running].filter(([, { n, cap }]) => Number.isFinite(cap) && n >= cap).map(([lane]) => lane);
+  }
+
 
   /** A paused orchestrator would be silent. Say so once something waits for it, at most once an hour. */
   private tellPaused(w: Worker) {
