@@ -22,3 +22,14 @@ configuration, and the success count over tasks. Nothing here grades the quality
 stricter `check.sh` to a task rather than a score.
 
 The scripted solver (`eval/solver.ts`) solves the tasks by name on the stand-in msb; it checks the harness, not a model.
+
+## The task set and its splits (#375)
+
+`eval/tasks/manifest.json` is data, not code: one entry per task of the set with its `id` (1 to 24, fixed), `name`,
+`kind` (docs, test, fix, tools, board), `split` (`train` or `dev`: 16 and 8, every third id is dev) and whether it has
+two parts. A configuration's `tasks` may be `all`, `train`, `dev` or a list of names. The eight tasks of #352 stay
+usable by name and are in neither split.
+
+Each run's `metrics.json` carries the `coordination` setting and the `merge` mode it ran under, and each task result
+its `split`, so the same task can be compared across settings. The scripted solver solves every task of the set, so
+`npm run eval -- eval/configs/example.json --tasks all --solver` checks the harness, not a model.

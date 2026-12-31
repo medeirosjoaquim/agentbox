@@ -21,7 +21,7 @@ export const EVAL_ROOT = fileURLToPath(new URL('.', import.meta.url));
 export const EvalConfig = z.object({
   name: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
   repetitions: z.number().int().min(1).max(20).default(3),
-  /** "all", or task names separated by commas. */
+  /** "all", "train", "dev", or task names separated by commas. The splits are fixed in eval/tasks/manifest.json. */
   tasks: z.string().default('all'),
   coordination: z.object({ pattern: z.enum(['solo', 'pair', 'swarm']), routing: z.enum(['push', 'claim']).default('push'), workers: z.number().int().min(2).max(8).default(3) }),
   /** lead: the orchestrator merges (autoPrAfter the reviewer); human: nobody merges, work stays on task branches. */
@@ -39,6 +39,16 @@ export const loadEvalConfig = (file: string): EvalConfig => EvalConfig.parse(JSO
 
 /** Every task folder under eval/tasks, by name. */
 export const allTasks = () => readdirSync(join(EVAL_ROOT, 'tasks'), { withFileTypes: true }).filter((d) => d.isDirectory() && existsSync(join(EVAL_ROOT, 'tasks', d.name, 'check.sh'))).map((d) => d.name);
+
+/** One task of the fixed task set (#375): its id, its split for the optimization, and what kind of work it is. */
+export type TaskInfo = { id: number; name: string; kind: string; split: 'train' | 'dev'; parts: boolean };
+/** The manifest is data: which task is in which split, fixed by id, so runs and settings stay comparable. */
+export const MANIFEST: { tasks: TaskInfo[] } = JSON.parse(readFileSync(join(EVAL_ROOT, 'tasks', 'manifest.json'), 'utf8'));
+export const taskInfo = (name: string) => MANIFEST.tasks.find((t) => t.name === name);
+export const splitOf = (name: string) => taskInfo(name)?.split ?? null;
+/** The task names of a split, in id order; any other input is a list of names. */
+export const tasksOfSplit = (which: string): string[] | null =>
+  which === 'train' || which === 'dev' ? MANIFEST.tasks.filter((t) => t.split === which).map((t) => t.name) : null;
 
 const sh = (cmd: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env) =>
   spawnSync(cmd, args, { cwd, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -109,7 +119,9 @@ export function evalRoster(c: EvalConfig, command?: string[]): { agents: AgentCo
 
 export type RunResult = {
   config: string; repetition: number; dir: string;
-  success: number; tasks: { task: string; ok: boolean; status: string; ms: number | null }[];
+  success: number; tasks: { task: string; split: 'train' | 'dev' | null; ok: boolean; status: string; ms: number | null }[];
+  /** The coordination setting the set ran under, so the same tasks can be compared across settings. */
+  coordination: EvalConfig['coordination']; merge: EvalConfig['merge'];
   wall_ms: number; turns: Record<string, number>; turns_mean: number; tokens_in: number; tokens_out: number; cost_usd: number | null;
   messages: number; reassignments: number; interventions: number;
 };
@@ -187,7 +199,7 @@ export async function runOnce(c: EvalConfig, tasks: string[], repetition: number
       }
       void where;
       const ms = mine.map((x) => store.taskMetrics().find((m) => m.task_id === x.id)?.wall_ms ?? null)[0] ?? null;
-      return { task, ok, status: mine.map((x) => store.task(x.id)!.status).join(','), ms };
+      return { task, split: splitOf(task), ok, status: mine.map((x) => store.task(x.id)!.status).join(','), ms };
     });
     const metrics = store.taskMetrics();
     const turns: Record<string, number> = {};
@@ -197,6 +209,7 @@ export async function runOnce(c: EvalConfig, tasks: string[], repetition: number
     const log = store.eventsAfter(0, 100_000);
     return {
       config: c.name, repetition, dir, success: results.filter((r) => r.ok).length, tasks: results,
+      coordination: c.coordination, merge: c.merge,
       wall_ms: Date.now() - startedAt, turns, turns_mean: metrics.reduce((n, m) => n + m.turns, 0) / Math.max(1, cfg.agents.length),
       tokens_in: calls.reduce((t, x) => t + x.tokens_in, 0), tokens_out: calls.reduce((t, x) => t + x.tokens_out, 0), cost_usd: cost,
       messages: store.recentMessages(100_000).length,
@@ -233,7 +246,8 @@ export async function runEval(configs0: EvalConfig[], opts: EvalOptions = {}): P
   const dir = join(opts.resultsRoot ?? join(EVAL_ROOT, 'results'), stamp);
   mkdirSync(dir, { recursive: true });
   const all = allTasks();
-  const tasks = opts.tasks ?? (configs0.some((c) => c.tasks !== 'all') ? configs0[0]!.tasks.split(',').map((s) => s.trim()) : all);
+  const named = (s: string) => (tasksOfSplit(s) ?? s.split(',').map((x) => x.trim()));
+  const tasks = opts.tasks ?? (configs0.some((c) => c.tasks !== 'all') ? named(configs0[0]!.tasks) : all);
   for (const t of tasks) if (!all.includes(t)) throw new Error(`No eval task "${t}". Have: ${all.join(', ')}`);
   const results: RunResult[] = [];
   for (const c of configs0) {

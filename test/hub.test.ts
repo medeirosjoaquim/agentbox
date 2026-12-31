@@ -38,7 +38,7 @@ import { exportRun, scrub } from '../hub/export.ts';
 import { OPERATOR, operator } from '../hub/operator.ts';
 import { pollSources } from '../hub/sources.ts';
 import { goalTasks, parseRoster, rosterAgents } from '../hub/lifecycle.ts';
-import { evalRoster, loadEvalConfig, partsOf, runEval, standInMsb } from '../eval/harness.ts';
+import { allTasks, evalRoster, loadEvalConfig, MANIFEST, partsOf, runEval, standInMsb } from '../eval/harness.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { gateConfig } from '../scripts/gate-isolation.ts';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
@@ -7489,6 +7489,36 @@ test('eval: the harness runs one configuration on one task once, checks the work
     assert.equal(evalRoster({ ...config, coordination: { pattern: 'swarm', routing: 'claim', workers: 3 } }).agents.length, 3);
     assert.equal(evalRoster({ ...config, merge: 'lead', roles: { ...config.roles, lead: { harness: 'codex', model: null } } }).orchestrator, 'eval-lead');
     assert.throws(() => evalRoster({ ...config, coordination: { pattern: 'pair', routing: 'push', workers: 3 } }), /role "reviewer"/);
+  } finally { process.env.PATH = path; rmSync(results, { recursive: true, force: true }); }
+});
+
+// --- Task set (#375): 24 small tasks, 16 train and 8 dev, fixed by id in the manifest ---
+test('task set: the manifest holds every task folder and only those, 16 train and 8 dev, and a run records its coordination setting', async () => {
+  const names = MANIFEST.tasks.map((t) => t.name).sort();
+  assert.equal(names.length, 24);
+  // The eight tasks of #352 stay usable by name; the manifest is the split set of #375 on top of them.
+  assert.deepEqual([...allTasks()].filter((n) => !names.includes(n)).sort(), ['api-and-docs', 'fix-and-test', 'fizzbuzz', 'palindrome', 'reverse', 'sum-file', 'todo-cli', 'vowels']);
+  assert.equal(MANIFEST.tasks.filter((t) => t.split === 'train').length, 16);
+  assert.equal(MANIFEST.tasks.filter((t) => t.split === 'dev').length, 8);
+  assert.deepEqual(MANIFEST.tasks.map((t) => t.id), Array.from({ length: 24 }, (_, i) => i + 1)); // fixed by id
+  assert.ok(MANIFEST.tasks.every((t) => /^[a-z-]+$/.test(t.name)));
+  for (const t of MANIFEST.tasks) assert.equal(partsOf(t.name).length, t.parts ? 2 : 0, t.name);
+
+  // Two of the tasks end to end on the stand-in msb with the scripted solver, under a recorded coordination setting.
+  const results = mkdtempSync(join(tmpdir(), 'eval-results-'));
+  const path = process.env.PATH;
+  process.env.PATH = `${standInMsb(join(results, 'msb'))}:${path}`;
+  try {
+    const config = loadEvalConfig(fileURLToPath(new URL('../eval/configs/example.json', import.meta.url)));
+    const out = await runEval([{ ...config, repetitions: 1, tasks: 'docs-quickstart,board-group', coordination: { pattern: 'swarm', routing: 'push', workers: 2 } }],
+      { resultsRoot: results, command: [process.execPath, fileURLToPath(new URL('../eval/solver.ts', import.meta.url))] });
+    const run = out.results[0]!;
+    assert.equal(run.success, 2); // one of each split, end to end
+    assert.deepEqual(run.tasks.map((t) => [t.task, t.split, t.ok]), [['docs-quickstart', 'train', true], ['board-group', 'dev', true]]);
+    assert.deepEqual(run.coordination, { pattern: 'swarm', routing: 'push', workers: 2 }); // the setting, with the run
+    assert.equal(run.merge, 'human');
+    const saved = JSON.parse(readFileSync(join(out.dir, config.name, 'run-1.metrics.json'), 'utf8'));
+    assert.deepEqual(saved.coordination, { pattern: 'swarm', routing: 'push', workers: 2 });
   } finally { process.env.PATH = path; rmSync(results, { recursive: true, force: true }); }
 });
 
