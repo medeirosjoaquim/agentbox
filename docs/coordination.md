@@ -4,7 +4,7 @@ How agents organize by message in agentbox (#354), on top of mail, rooms, the cl
 patterns (#279), wake-up events (#314) and liveness (#281). State lives in the hub and is shown by `board`; the
 **coordination room** is the conversation about it. A real agent needs only the tools below.
 
-## The tools
+### The tools
 
 | Tool | What it says | What the hub keeps |
 |---|---|---|
@@ -16,20 +16,20 @@ patterns (#279), wake-up events (#314) and liveness (#281). State lives in the h
 
 `board` shows a ROSTER section and an OFFERS AND HELP section, so a pull agent sees the same state without a wake-up.
 
-## The rules of politeness
+### The rules of politeness
 
 - One post per fact. The room never carries a repeat of an announcement, an offer or a request.
 - Help requests wake at most 3 matching agents (part 2); an offer wakes at most the one offerer who wins.
 - Urgent is for blockers only (`send_message` with `urgent`), never for an offer.
 
-## A run, in order
+### A run, in order
 
 1. An idle agent calls `announce` with its skills and `free: true`.
 2. A working agent that is stuck calls `request_help` for its task.
 3. Another agent calls `offer` for a task it could take.
 4. The board shows all three; the lead, or the matching that follows, assigns.
 
-## Matching and wake-ups (part 2)
+### Matching and wake-ups (part 2)
 
 - `request_help` wakes the agents whose announced skill is named in `what`, the free ones first, then the least
   loaded: never the requester, never more than `SWARM_LIMITS.woken` (3). The tool reply lists them as `suggested`.
@@ -43,7 +43,7 @@ patterns (#279), wake-up events (#314) and liveness (#281). State lives in the h
   `help.accepted` with `events_subscribe`, and never while busy, paused or gone. A busy agent's wake-up is not
   replayed: the board holds the same state.
 
-## Re-announcement, out of work, and no storms (part 3)
+### Re-announcement, out of work, and no storms (part 3)
 
 - When an agent **disappears** (removed, or its claim is taken over because it is gone, #317), what it left in the
   group's hands is said again, once: its offers are withdrawn and the tasks posted as open again (with a
@@ -58,3 +58,114 @@ patterns (#279), wake-up events (#314) and liveness (#281). State lives in the h
   has exactly `N + R + O + T + A` posts; repeats, wake-ups and re-announcements add nothing beyond that.
 
 The protocol is complete: announce, request help, offer, and the hub matches, wakes, re-announces and tells.
+
+## Claiming work
+
+### The coordination pattern of a task
+
+A task spec may end with a `coordination` block. It is a property of the task, enforced by the hub, never by a prompt:
+
+    add login\n\ncoordination:
+      pattern: pair
+      reviewer: reviewer
+      merge: lead
+
+- `pattern: solo` is today's behaviour. `pair` needs `reviewer` (a role, or an agent): the worker's done is kept on
+  `hub/task/<id>` and waits; the hub makes the review task, and the review's verdict completes or fails the original.
+  Nobody relays it: the board shows the wait, and the reviewer claims the review from there.
+- `merge: lead` or `merge: human` says who brings the reviewed work in: the lead is told to use its `open_pr` tool (which
+  works for these tasks only, and the human's `cli pr` is refused for them), or the human is told the command.
+  Without it, a done review opens the PR as `github.autoPrAfter` says.
+- `pattern: swarm` needs `max_concurrency: <k>`, with `lane: <n>` as for claiming: never more than `k` claimed tasks of
+  that lane run a turn at once. Agents that try to exceed it simply find nothing to claim until one ends.
+
+The pattern is stored on the task and shown by `board` in brackets. A block that does not parse is refused when the task
+is made.
+
+By default the hub gives an idle agent its next task itself (`"routing": "push"` on an agent or harness). With
+`"routing": "claim"` the agent claims work for itself: when a task it could take is open, its next turn ends with
+`You are idle: run task claim.`, and `task_claim` (optional `label` and `lane` filters; `create_task` takes the same
+`label` and `lane`) gives it the oldest open task of its role whose dependencies are done and that nobody holds. The
+hub records who claimed what, so two agents asking at once get different tasks; no lead turn is needed between a
+finished task and the next claim. `status` shows each claim, and `stalled` for one that has had no turn for `stallMs`.
+A claim ends with its task, or when the agent is gone. The CLI has `claim <agent> [--label x] [--lane n]` too.
+
+
+## The orchestrator
+
+`"orchestrator": "codex"` puts that harness in charge. Switching later gives it a new VM and a fresh session.
+
+It can create, assign, cancel and retry tasks, and spawn or remove agents. It cannot choose keys, network access
+or VM size: those come from `harnesses` in your config. The hub also enforces `maxSpawned`, `maxTurnsPerHour`
+(per agent), `maxAttempts` and `turnTimeoutMs`, whatever the orchestrator decides.
+
+Its `status` shows each agent as active, suspect, waiting, paused, idle or sleeping VM. Suspect means a turn is open
+but the agent has said nothing and run no tool for `stallMs` (5 minutes): a sign to look, never a reason to stop it.
+An urgent message (`urgent: true` on `send_message`) is brought into the recipient's open turn when its harness can be
+steered (`steer: true` on the agent or harness in the config); the orchestrator's `status` lists urgent messages as queued
+or delivered, with the time from sending to arriving. No built-in harness is known to support steering yet, so this was
+only tested with the scripted test agent. Everywhere else an urgent message waits for the next turn or inbox call, like any mail.
+
+It wakes when you write, a task ends or an agent is ready, and after `checkInMs` if work is open but quiet.
+It is also told when you queue or retry a task yourself.
+
+
+### Heartbeat turns
+
+An agent in `agents` may have `heartbeat: { intervalMinutes, purpose }`: every so often, when it has no task and no
+mail, it gets a turn with that purpose as its prompt and nothing else. Such a turn that sends nothing is a fine
+no-op: the hub notifies nobody about it, in either case. `maxTurnsPerRun` (default 0, no limit) caps how many
+heartbeat turns one hub run spends on the agent. A heartbeat that falls due while the agent is busy, paused by
+`maxTurnsPerHour`, waiting on the human, or out of its run budget is skipped and rescheduled; a heartbeat turn
+counts as a turn like any other. `status` shows when the next one is due. Due times are kept in memory for now, so
+they restart with the hub. An agent without `heartbeat` never gets one.
+You can turn an agent's heartbeat off and on, pause it, or wake it by hand:
+`npm run cli -- heartbeat <agent> disable|enable|pause <minutes>|wake`, or the `heartbeat` tool of the human MCP
+server (`action` disable, enable, pause with `minutes`, wake). A paused or disabled agent never gets a scheduled
+turn; a pause ends on its own. A wake runs one heartbeat turn as soon as the agent is free, even while paused or
+disabled, without moving the schedule.
+When a turn is cut off (cancel, `turnTimeoutMs`) or fails, the hub stops the agent's VM, so no command it
+started keeps running; Ctrl-C on the hub stops every agent's VM. Files and the saved session stay
+on the VM's disk, and the next turn starts it again. Background processes, such as a dev server, do not come back.
+Ctrl-C waits at most `shutdownTimeoutMs` (30 s) for a VM that is being created or started, then ends that and stops
+the VMs; a second Ctrl-C quits at once and can leave VMs running.
+A turn cut off by Ctrl-C does not count against `maxAttempts`; one cut off by a hub crash does.
+A VM whose creation or setup was interrupted is removed, at once or at the next start, and created again.
+
+Without `orchestrator`, list fixed `agents` yourself and queue work with `npm run cli -- add`.
+
+
+## Heartbeat
+
+An agent with a `heartbeat` block in its config gets turns of its own between tasks. The block requires
+`intervalMinutes` and `purpose`; `quietHours` and `timezone` are optional.
+
+**Quiet hours.** No heartbeat turn starts between `from` and `to` (clock times in the configured `timezone`;
+the host's zone when omitted). A due time inside the window moves to `to`. A window that passes midnight
+wraps (e.g. `from: "22:00", to: "07:00"`). When `from` equals `to`, the window covers the whole day: the
+next due time is the end of the window the next day.
+
+**DST changes.** A due time that falls in a skipped hour (spring forward) moves to the first valid local
+time. A due time that falls in a repeated hour (fall back) keeps the earlier local time.
+
+**Disabling.** There is no `disabled` flag. The only way to disable heartbeat is to remove the `heartbeat`
+block from the agent's config. The status line shows `disabled` for an agent without heartbeat config.
+
+
+### Clocks
+
+An agent can set alarms for itself with the `clock` tool, and the hub wakes it with the reason it gave as its next
+input: "wake me in 10 minutes", "retry the flaky pair in 5 minutes", "check the release every hour".
+
+    clock set in 10m "the verify budget may have freed a slot"     once, from now: 30s, 10m, 2h, 1d
+    clock set at 18:00 "check the release"                        once, at a local time today (tomorrow when passed) or a date
+    clock every "0 9 * * 1-5" "weekday standup"                   a five-field cron line, at every match
+    clock list                                                     its clocks, with the next due time
+    clock cancel <id>
+
+A clock is a turn like any other: it waits while the agent is busy, paused or out of hourly budget, and a recurring
+clock's next match is stored before its turn runs, so a crash never fires it twice. Clocks are kept in the hub database
+and survive a restart. `clocks.max` (default 20) bounds the clocks one agent may hold and `clocks.globalMax`
+(default 200) all of them together. The operator's heartbeat settings take precedence: while an agent's heartbeat is
+paused or disabled (`npm run cli -- heartbeat <agent> pause|disable`), its clocks wait too.
+
