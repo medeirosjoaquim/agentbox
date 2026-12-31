@@ -54,7 +54,30 @@ export class Member extends DurableObject<Env> {
       return this.announceCapabilities(request);
     }
     
+    if (url.pathname === '/stream') {
+      return this.handleWebSocket(request);
+    }
+    
     return new Response('Not found', { status: 404 });
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    // Client can acknowledge messages or send responses
+    const data = JSON.parse(message as string);
+    if (data.type === 'ack' && data.messageId) {
+      await this.markMessageRead(data.messageId);
+    }
+  }
+
+  async webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean): Promise<void> {
+    // Mark member as disconnected
+    await this.ensureInitialized();
+    this.state!.connectionState = 'disconnected';
+    await this.persistState();
+  }
+
+  async webSocketError(ws: WebSocket, error: unknown): Promise<void> {
+    console.error('WebSocket error in Member:', error);
   }
 
   private async getState(): Promise<Response> {
@@ -137,6 +160,42 @@ export class Member extends DurableObject<Env> {
       .prepare('INSERT OR REPLACE INTO member_state (name, state) VALUES (?, ?)')
       .bind(this.state!.name, JSON.stringify(this.state))
       .run();
+  }
+
+  private async handleWebSocket(request: Request): Promise<Response> {
+    const upgradeHeader = request.headers.get('Upgrade');
+    if (!upgradeHeader || upgradeHeader !== 'websocket') {
+      return new Response('Expected WebSocket upgrade', { status: 426 });
+    }
+
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+
+    // Accept the connection
+    this.ctx.acceptWebSocket(server);
+
+    // Mark as connected
+    await this.ensureInitialized();
+    this.state!.connectionState = 'connected';
+    await this.persistState();
+
+    // Send unread messages (FIFO)
+    const unread = this.state!.inbox.filter(m => !m.read);
+    server.send(JSON.stringify({
+      type: 'init',
+      messages: unread,
+    }));
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  private async markMessageRead(messageId: string): Promise<void> {
+    await this.ensureInitialized();
+    const msg = this.state!.inbox.find(m => m.id === messageId);
+    if (msg) {
+      msg.read = true;
+      await this.persistState();
+    }
   }
 
   private get name(): string {

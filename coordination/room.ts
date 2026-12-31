@@ -55,7 +55,30 @@ export class Room extends DurableObject<Env> {
       return this.updatePresence(request);
     }
     
+    if (url.pathname === '/stream') {
+      return this.handleWebSocket(request);
+    }
+    
     return new Response('Not found', { status: 404 });
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    // Handle client message: broadcast to all subscribers
+    const data = JSON.parse(message as string) as { from: string; body: string };
+    await this.postMessage(new Request('http://localhost/post', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }));
+    await this.broadcastToSubscribers(data);
+  }
+
+  async webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean): Promise<void> {
+    // Remove from subscribers on close
+    // (implementation detail: track which socket belongs to which agent)
+  }
+
+  async webSocketError(ws: WebSocket, error: unknown): Promise<void> {
+    console.error('WebSocket error in Room:', error);
   }
 
   private async getState(): Promise<Response> {
@@ -146,6 +169,49 @@ export class Room extends DurableObject<Env> {
       .prepare('INSERT OR REPLACE INTO room_state (name, state) VALUES (?, ?)')
       .bind(this.state!.name, JSON.stringify(this.state))
       .run();
+  }
+
+  private async handleWebSocket(request: Request): Promise<Response> {
+    const upgradeHeader = request.headers.get('Upgrade');
+    if (!upgradeHeader || upgradeHeader !== 'websocket') {
+      return new Response('Expected WebSocket upgrade', { status: 426 });
+    }
+
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+
+    // Accept the connection and store it for broadcasting
+    this.ctx.acceptWebSocket(server);
+
+    // Send initial state: last few messages and current lastSeq
+    await this.ensureInitialized();
+    const recentMessages = this.state!.messages.slice(-10);
+    server.send(JSON.stringify({
+      type: 'init',
+      messages: recentMessages,
+      lastSeq: this.state!.lastSeq,
+    }));
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  private async broadcastToSubscribers(data: { from: string; body: string }): Promise<void> {
+    // Broadcast to all connected WebSocket sessions
+    const webSockets = this.ctx.getWebSockets();
+    const message = JSON.stringify({
+      type: 'message',
+      from: data.from,
+      body: data.body,
+    });
+    
+    for (const ws of webSockets) {
+      try {
+        ws.send(message);
+      } catch (error) {
+        // Connection failed, remove from active sockets
+        console.error('Failed to send to WebSocket:', error);
+      }
+    }
   }
 
   private get roomName(): string {
