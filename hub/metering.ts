@@ -48,8 +48,10 @@ export class Meter {
 
   record(agent: string, taskId: number | null, call: CallInput): Call {
     const budget = this.store.openBudget({ turns: null, timeMs: null, cost: null });
-    const { usd: cost } = costOf(this.prices, call.model, call.tokens_in, call.tokens_out);
-    const priced = call.unpriced ? false : cost !== null;
+    const { usd: listed } = costOf(this.prices, call.model, call.tokens_in, call.tokens_out);
+    const priced = call.unpriced ? false : listed !== null;
+    const cost = priced ? listed : null; // an unpriced call has no cost to add, whatever the price list says
+
     const id = this.store.recordCall({ budget_id: budget.id, agent, task_id: taskId, model: call.model, tokens_in: call.tokens_in, tokens_out: call.tokens_out,
       latency_ms: call.latency_ms ?? null, cost_usd: cost, priced: priced ? 1 : 0, raw_path: null, status: call.status ?? null });
     if (this.rawDir && call.raw) {

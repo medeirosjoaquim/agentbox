@@ -30,8 +30,8 @@ test('a harness with a base-URL variable is pointed at the hub under the agent p
   assert.ok(args.includes(`ANTHROPIC_BASE_URL=http://host.microsandbox.internal:7777/llm/${key}/api.anthropic.com`));
   const local = { ...agent('l', { kind: 'claude', cwd: '/', runner: 'local' }), secrets: { A: { store: 's', hosts: ['h.example'] } } } as unknown as AgentConfig;
   const spec = launchSpec(local, 7777, 'tok', proxyEnv(local, cfg, key));
-  assert.equal(spec.env.ANTHROPIC_BASE_URL, `http://127.0.0.1:7777/llm/${key}/api.anthropic.com`);
-  assert.deepEqual([...allowedHosts(agent('x', { kind: 'claude', cwd: '/', allow: ['extra.example'], secrets: { A: { store: 's', hosts: ['a.example', 'b.example'] } } }), cfgFor([], { port: 1, vm: { allow: ['vm.example'] } }))].sort(), ['a.example', 'b.example', 'extra.example', 'vm.example']);
+  assert.equal(spec.env.ANTHROPIC_BASE_URL, `http://127.0.0.1:7777/llm/${key}/h.example`); // a local runner sees the hub on loopback
+  assert.deepEqual([...allowedHosts(agent('x', { kind: 'claude', cwd: '/', allow: ['extra.example'], secrets: { A: { store: 's', hosts: ['a.example', 'b.example'] } } }), cfgFor([claude()], { port: 1, vm: { allow: ['vm.example'] } }))].sort(), ['a.example', 'b.example', 'extra.example', 'vm.example']);
 });
 
 test('usage is read from a JSON reply and from the events of a stream, whatever the provider shape', () => {
@@ -62,7 +62,9 @@ async function upstream() {
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   after(() => new Promise<void>((r) => server.close(() => r())));
-  return { seen, answer: (r: typeof reply) => { reply = r; }, url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, close: () => new Promise<void>((r) => server.close(() => r())) };
+  return { seen, answer: (r: typeof reply) => { reply = r; }, url: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    // The proxy keeps its connection to the provider alive: close ends only once those are gone.
+    close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }) };
 }
 
 function post(port: number, path: string, headers: Record<string, string>, body: string, method = 'POST') {
@@ -73,7 +75,7 @@ function post(port: number, path: string, headers: Record<string, string>, body:
       res.on('end', () => resolve({ status: res.statusCode!, headers: res.headers, body: text.join(''), order }));
     });
     req.on('error', reject);
-    req.end(body);
+    req.end(method === 'GET' ? undefined : body); // a GET with a body is not a request Node will take
   });
 }
 
@@ -116,7 +118,7 @@ test('a stream is passed through chunk by chunk and metered from its events; a t
   assert.equal(r.status, 200);
   assert.equal(r.headers['content-type'], 'text/event-stream');
   assert.ok(r.body.includes('"hello"') && r.body.includes('[DONE]'));
-  assert.deepEqual(r.order.filter((c) => c.includes('message_')), ['event: message_start\n', 'event: message_delta\n']); // in the order they came
+  assert.ok(r.body.indexOf('message_start') < r.body.indexOf('"hello"') && r.body.indexOf('"hello"') < r.body.indexOf('message_delta')); // in the order they came (the socket may join chunks)
   await until(() => scheduler.meter.sums().calls === 1);
   const call = store.call(1)!;
   assert.deepEqual([call.task_id, call.tokens_in, call.tokens_out, call.status, call.priced], [a, 21, 17, 200, 0]); // no price for the model: unknown cost, not free

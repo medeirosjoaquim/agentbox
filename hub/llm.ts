@@ -82,6 +82,13 @@ export function usageOf(contentType: string, body: string): Usage | null {
   return any ? { model, tokens_in, tokens_out } : null;
 }
 
+/** Reads a request to its end before it is refused: a server that answers while the client is still sending resets the connection. */
+export async function drain(req: IncomingMessage) {
+  if (req.readableEnded) return;
+  req.resume();
+  await new Promise<void>((r) => { req.once('end', r); req.once('close', r); setTimeout(r, 2000).unref(); });
+}
+
 /** Request and response size the proxy reads for usage; beyond it the stream still flows, only the reading stops. */
 const READ_CAP = 8 * 1024 * 1024;
 const HOP = new Set(['connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'proxy-authorization', 'proxy-authenticate']);
@@ -92,7 +99,7 @@ const forwardable = (headers: Record<string, unknown>) => Object.fromEntries(Obj
  * may reach that host, and recorded. The provider's key travels in the request's own headers, as the harness sent it.
  */
 export async function llmRoute(req: IncomingMessage, res: ServerResponse, deps: HubDeps, agent: ProxyAgent & { name: string }, host: string, path: string) {
-  const refuse = (code: number, text: string) => res.writeHead(code, { 'content-type': 'text/plain' }).end(text);
+  const refuse = async (code: number, text: string) => { await drain(req); res.writeHead(code, { 'content-type': 'text/plain' }).end(text); };
   if (req.method !== 'POST') return refuse(405, 'POST only.');
   if (!allowedHosts(agent, deps.cfg).has(host)) return refuse(403, `${agent.name} may not reach ${host}.`);
   const started = Date.now();

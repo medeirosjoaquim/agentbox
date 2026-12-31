@@ -16,7 +16,7 @@ import { stripCoordination } from './coordination.ts';
 import { board, boardText, modeName } from './board.ts';
 import { EVENT_CLASSES, type EventClass } from './events.ts';
 import { accepts, newKey, OPERATOR_FILE, runOperator } from './operator.ts';
-import { llmRoute } from './llm.ts';
+import { drain, llmRoute } from './llm.ts';
 import { UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
 import { cancelRun, retryRun, reviseRun, runView, runsSummary, startRun, StepInput } from './runs.ts';
@@ -699,7 +699,7 @@ export function startServer(deps: HubDeps): Promise<Server> {
       const llm = /^\/llm\/([0-9a-f]{32})\/([^/]+)(\/.*)?$/.exec(new URL(req.url!, 'http://x').pathname);
       if (llm) {
         const me = cfg.agents.find((a) => deps.store.agentForProxyKey(llm[1]!) === a.name);
-        if (!me) return reject(401);
+        if (!me) { await drain(req); return reject(401); }
         return await llmRoute(req, res, deps, me, decodeURIComponent(llm[2]!), llm[3] ?? '/');
       }
       const name = tokens.agentFor(/^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '');
