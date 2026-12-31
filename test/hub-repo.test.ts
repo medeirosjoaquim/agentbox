@@ -788,6 +788,7 @@ test('mergeCheck: how far behind, clean or not, the files in conflict, and the t
   assert.deepEqual(await repo.mergeCheck(a.id), { behind: 0, clean: true, conflicts: [], since: [] }); // nothing moved
   sh('echo other > other && git add other && git -c user.name=t -c user.email=t@t commit -qm other', 'src');
   assert.deepEqual(await repo.mergeCheck(a.id), { behind: 1, clean: true, conflicts: [], since: [] }); // behind, but clean
+  const c = await start(); // task 3 starts now, before task 2 is brought into the base
   sh('git fetch -q ../repo.git task/2 && git merge -q --no-edit FETCH_HEAD', 'src'); // task 2 is brought into the base
   const afterMerge = await repo.mergeCheck(a.id);
   assert.equal(afterMerge.clean, true);
@@ -797,8 +798,7 @@ test('mergeCheck: how far behind, clean or not, the files in conflict, and the t
   assert.equal(conflicted.clean, false);
   assert.deepEqual(conflicted.conflicts, ['first']);
   assert.ok(conflicted.behind >= afterMerge.behind + 1);
-  // A done refused for it names what moved; the refusal is the same on a second try.
-  const c = await start();
+  // A done refused for it names what moved: task 2, merged after task 3 started. The refusal is the same on a second try.
   commit('mine');
   sh('echo changed > mine && git add mine && git -c user.name=t -c user.email=t@t commit -qm "touch mine"', 'src');
   const head = sh('git rev-parse HEAD');
@@ -814,6 +814,7 @@ test('a pull request is refused while the branch does not merge into today\'s ba
   await collect(id, mine); // done while the base was still the task's own
   sh('echo other > a && git add a && git -c user.name=t -c user.email=t@t commit -qm "main moved"', 'src');
   const { store } = await mirrorOf(dir);
+  assert.equal(store.claim('w', 'w')?.id, id); // as in the hub: the task has its agent
   store.finish(id, 'done', 'ok', mine, 'done');
   const cfg = parseConfig({ port: 17990, db: join(dir, 'hub.db'), repo: { path: join(dir, 'src'), mirror: join(dir, 'repo.git'), branch: 'main' }, github: { repo: 'owner/name' }, agents: [agent('x')] });
   const repo = new Repo(cfg.repo!, store);

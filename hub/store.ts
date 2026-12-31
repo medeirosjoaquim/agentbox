@@ -12,6 +12,9 @@ import type { Monitor, SourceEvent } from './sources.ts';
  */
 const now = (): number => Math.floor(Date.now() / 1000);
 
+/** A team name: lowercase, starting with a letter, dashes allowed (#403). */
+const TEAM_NAME = /^[a-z][a-z0-9-]{0,30}$/;
+
 export type Rule = { id: number; event: string; action: 'task' | 'wake' | 'unblock'; role: string | null; title: string | null; spec: string | null; agent: string | null };
 
 export type Task = {
@@ -144,6 +147,11 @@ export class Store {
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'runs'")
       && !this.all<{ name: string }>('PRAGMA table_info(runs)').some((c) => c.name === 'topology')) {
       this.db.exec("ALTER TABLE runs ADD COLUMN topology TEXT NOT NULL DEFAULT 'mesh'");
+    }
+    // Calls from before the proxy (#393) have no status; a NULL is a call the agent reported itself.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'llm_calls'")
+      && !this.all<{ name: string }>('PRAGMA table_info(llm_calls)').some((c) => c.name === 'status')) {
+      this.db.exec('ALTER TABLE llm_calls ADD COLUMN status INTEGER');
     }
     // Tasks from before takeover (#317) get their two columns the same way.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'tasks'")) {
@@ -821,10 +829,21 @@ export class Store {
   endTurn(runId: number, activeMs: number) { this.run('UPDATE budgets SET active_ms = active_ms + ? WHERE id = ?', activeMs, runId); }
   // --- metering (#320) ---
   /** One model call, added to its run's spend in the same transaction. */
+  /** The proxy key of an agent (#393), made on first use and kept: a VM's environment outlives a hub restart. */
+  proxyKey(agent: string): string {
+    const has = this.get<{ key: string }>('SELECT key FROM proxy_keys WHERE agent = ?', agent)?.key;
+    if (has) return has;
+    const key = randomBytes(16).toString('hex');
+    this.run('INSERT OR IGNORE INTO proxy_keys VALUES (?, ?)', agent, key);
+    return this.get<{ key: string }>('SELECT key FROM proxy_keys WHERE agent = ?', agent)!.key;
+  }
+  /** The agent a proxy key belongs to, or undefined. */
+  agentForProxyKey(key: string) { return this.get<{ agent: string }>('SELECT agent FROM proxy_keys WHERE key = ?', key)?.agent; }
+
   recordCall(c: Omit<import('./metering.ts').Call, 'id' | 'created_at'>): number {
     return this.tx(() => {
-      const id = Number(this.run('INSERT INTO llm_calls (budget_id, agent, task_id, model, tokens_in, tokens_out, latency_ms, cost_usd, priced, raw_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        c.budget_id, c.agent, c.task_id, c.model, c.tokens_in, c.tokens_out, c.latency_ms, c.cost_usd, c.priced, c.raw_path).lastInsertRowid);
+      const id = Number(this.run('INSERT INTO llm_calls (budget_id, agent, task_id, model, tokens_in, tokens_out, latency_ms, cost_usd, priced, raw_path, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        c.budget_id, c.agent, c.task_id, c.model, c.tokens_in, c.tokens_out, c.latency_ms, c.cost_usd, c.priced, c.raw_path, c.status).lastInsertRowid);
       if (c.priced && c.cost_usd !== null) this.run('UPDATE budgets SET cost_used = cost_used + ? WHERE id = ?', c.cost_usd, c.budget_id);
       return id;
     });
@@ -1491,16 +1510,52 @@ export class Store {
   }
 
   // --- teams ---
-  createTeam(name: string, aim: string, charter: string | null, lead: string | null): number {
-    return Number(this.run('INSERT INTO teams (name, aim, charter, lead) VALUES (?, ?, ?, ?)', name, aim, charter, lead).lastInsertRowid);
+  createTeam(name: string, aim: string, charter: string | null, lead: string | null, createdBy: string | null = null): number {
+    if (!TEAM_NAME.test(name)) throw new Error(`bad team name ${name}: expected [a-z][a-z0-9-]{0,30}`);
+    const id = Number(this.run('INSERT INTO teams (name, aim, charter, lead, created_by) VALUES (?, ?, ?, ?, ?)', name, aim, charter, lead, createdBy).lastInsertRowid);
+    this.event('team.created', createdBy, `team ${name}: ${aim}`, null);
+    if (lead) this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, lead, 'lead', now());
+    if (createdBy) this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, createdBy, createdBy === lead ? 'lead' : 'member', now());
+    return id;
   }
-  team(id: number) { return this.get<{ id: number; name: string; aim: string; charter: string | null; lead: string | null; formed_at: number; dissolved_at: number | null }>('SELECT * FROM teams WHERE id = ?', id); }
-  teamByName(name: string) { return this.get<{ id: number; name: string; aim: string; charter: string | null; lead: string | null; formed_at: number; dissolved_at: number | null }>('SELECT * FROM teams WHERE name = ?', name); }
+  team(id: number) { return this.get<{ id: number; name: string; aim: string; charter: string | null; lead: string | null; state: string; created_by: string | null; formed_at: number; created_at: number; dissolved_at: number | null }>('SELECT * FROM teams WHERE id = ?', id); }
+  teamByName(name: string) { return this.get<{ id: number; name: string; aim: string; charter: string | null; lead: string | null; state: string; created_by: string | null; formed_at: number; created_at: number; dissolved_at: number | null }>('SELECT * FROM teams WHERE name = ?', name); }
+  /** Every team, dissolved ones last. */
+  teams(): Array<{ id: number; name: string; aim: string; lead: string | null; state: string }> {
+    return this.all<{ id: number; name: string; aim: string; lead: string | null; state: string }>('SELECT id, name, aim, lead, state FROM teams ORDER BY (state = \'dissolved\'), id');
+  }
   joinTeam(teamId: number, agent: string, role: string): void {
-    this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', teamId, agent, role, now());
+    const t = this.team(teamId);
+    if (!t) throw new Error(`no team ${teamId}`);
+    if (t.state === 'dissolved') throw new Error(`team ${t.name} is dissolved`);
+    this.run('INSERT OR IGNORE INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', teamId, agent, role, now());
+    this.event('member.joined', agent, `${agent} joined ${t.name} as ${role}`, null);
+  }
+  /** Remove a member; when the last one leaves, the team dissolves. */
+  leaveTeam(teamId: number, agent: string): void {
+    const t = this.team(teamId);
+    if (!t) return;
+    this.run('DELETE FROM team_members WHERE team_id = ? AND agent = ?', teamId, agent);
+    this.event('member.left', agent, `${agent} left ${t.name}`, null);
+    if (this.teamMembers(teamId).length === 0) this.setTeamState(teamId, 'dissolved');
+  }
+  /** Move a team through forming | active | done | dissolved; dissolving stamps dissolved_at. */
+  setTeamState(teamId: number, state: 'forming' | 'active' | 'done' | 'dissolved'): void {
+    const t = this.team(teamId);
+    if (!t) return;
+    this.run('UPDATE teams SET state = ?, dissolved_at = ? WHERE id = ?', state, state === 'dissolved' ? now() : t.dissolved_at, teamId);
+    this.event('team.state', null, `team ${t.name} is now ${state}`, null);
+  }
+  /** Appoint a lead, adding them to the team as a member with role lead. */
+  setTeamLead(teamId: number, lead: string | null): void {
+    const t = this.team(teamId);
+    if (!t) return;
+    this.run('UPDATE teams SET lead = ? WHERE id = ?', lead, teamId);
+    if (lead) this.run('INSERT OR IGNORE INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', teamId, lead, 'lead', now());
+    this.event('team.lead', null, `team ${t.name} lead is ${lead ?? 'none'}`, null);
   }
   teamMembers(teamId: number): Array<{ agent: string; role: string; joined_at: number }> {
-    return this.all<{ agent: string; role: string; joined_at: number }>('SELECT agent, role, joined_at FROM team_members WHERE team_id = ?', teamId);
+    return this.all<{ agent: string; role: string; joined_at: number }>('SELECT agent, role, joined_at FROM team_members WHERE team_id = ? ORDER BY joined_at', teamId);
   }
   createTeamCall(teamId: number, caller: string, aim: string, rolesNeeded: string[]): number {
     return Number(this.run('INSERT INTO team_calls (team_id, caller, aim, roles_needed) VALUES (?, ?, ?, ?)',
@@ -1524,6 +1579,9 @@ export class Store {
     return this.all<{ id: number; team_id: number; caller: string; aim: string; roles_needed: string; created_at: number }>('SELECT * FROM team_calls WHERE status = ? ORDER BY created_at', 'open');
   }
   dissolveTeam(id: number): void {
-    this.run('UPDATE teams SET dissolved_at = ? WHERE id = ?', now(), id);
+    const t = this.team(id);
+    if (!t) return;
+    this.run('UPDATE teams SET state = ?, dissolved_at = ? WHERE id = ?', 'dissolved', now(), id);
+    this.event('team.state', null, `team ${t.name} is now dissolved`, null);
   }
 }

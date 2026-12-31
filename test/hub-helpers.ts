@@ -165,7 +165,7 @@ export async function botClient(p: number, token: string) {
 }
 export const toHuman = (store: Store) => store.recentMessages().filter((m) => m.recipient === 'human').map((m) => [m.sender, m.body] as [string, string]);
 export const toLead = (store: Store) => store.recentMessages().filter((m) => m.recipient === 'orchestrator-fake').map((m) => [m.sender, m.body] as [string, string]);
-export { assert };
+export { assert, parseConfig };
 
 // --- Helpers that moved with their tests ---
 
@@ -226,6 +226,8 @@ export function hubProcess(dir: string, PATH: string, env = {}, script = ['main.
 export const MSB = `#!/bin/bash
 d=$(dirname "$0"); cmd=$1; shift; mkdir -p "$d/vms"
 case $cmd in
+  --version) echo 'msb 0.30.0';;
+  image) [ "$1" = list ] && cat "$d/images" 2>/dev/null; [ ! -e "$d/images-fail" ] || { echo 'msb: image list failed' >&2; exit 1; };;
   create) while [ $# -gt 0 ]; do case $1 in --name) n=$2; shift;; --label) l="$l$2 "; shift;; esac; shift; done
     mkdir "$d/vms/$n" && echo "$l" | tr ' ' '\\n' > "$d/vms/$n/labels" && : > "$d/vms/$n/up"
     [ ! -e "$d/hang" ] || exec sleep 60;;
@@ -532,3 +534,8 @@ export const escalation = (store: Store) => store.recentMessages(500).filter((m)
 export const pairSpec = (work: string, merge?: string) => work + '\n\ncoordination:\n  pattern: pair\n  reviewer: reviewer' + (merge ? `\n  merge: ${merge}` : '');
 
 export const near = (a: number, b: number) => Math.abs(a - b) < 1e-9;
+
+// --- For the metering proxy tests (#393) ---
+export { createArgs, launchSpec } from '../hub/agents.ts';
+export { PROXY_ENV, proxyEnv, usageOf, allowedHosts, type ProxyAgent } from '../hub/llm.ts';
+export type { AgentConfig } from '../hub/config.ts';

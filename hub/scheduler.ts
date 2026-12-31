@@ -6,6 +6,7 @@ import { canSteer, ensureVm, hubLabel, hubUrl, launchSpec, listVms, removeVm, st
 import { age, leadStatus, type LeadStatus } from './board.ts';
 import { eventPrompt, type HubEvent } from './events.ts';
 import { bestOffer, matchHelpers, skillsIn } from './swarm.ts';
+import { proxyEnv } from './llm.ts';
 import { budgetLimits, deliveryOf, type AgentConfig, type DeliveryMode, type HubConfig } from './config.ts';
 import { Meter } from './metering.ts';
 import { oneLine, tail } from './format.ts';
@@ -1281,7 +1282,7 @@ export class Scheduler {
     if (w.cfg.orchestrator) await this.repo?.view(w.cfg);
     if (this.stopped) throw new Error('the hub is shutting down');
     if (!w.acp || !running) {
-      const { argv, env, stdin } = launchSpec(w.cfg, this.cfg.port, w.token);
+      const { argv, env, stdin } = launchSpec(w.cfg, this.cfg.port, w.token, proxyEnv(w.cfg, this.cfg, this.store.proxyKey(w.cfg.name)));
       const spec = { argv, env, stdin, spawnCwd: w.cfg.runner === 'local' ? w.cfg.cwd : undefined };
       w.acp = w.cfg.durable
         ? new DurableAgent(spec)

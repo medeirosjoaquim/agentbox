@@ -16,6 +16,7 @@ import { startServer } from '../hub/server.ts';
 import { Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 import { computeMetrics } from './metrics.ts';
+import { CAN } from './solver.ts';
 
 export const EVAL_ROOT = fileURLToPath(new URL('.', import.meta.url));
 
@@ -54,16 +55,29 @@ export const tasksOfSplit = (which: string): string[] | null =>
 const sh = (cmd: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env) =>
   spawnSync(cmd, args, { cwd, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] });
 
-/** A stand-in msb that runs every exec on the host, so the real harnesses' command lines are used without a VM. */
+/**
+ * A stand-in msb that runs every exec on the host, so the real harnesses' command lines are used without a VM.
+ * `create` is remembered per VM: its `-e` settings are applied on every `exec` in that VM, as on a real one.
+ */
 export function standInMsb(dir: string): string {
   mkdirSync(dir, { recursive: true });
   const file = join(dir, 'msb');
   writeFileSync(file, `#!/bin/bash
-[ "$1" = exec ] || exit 0
-shift
-while [ "$1" != -- ]; do case "$1" in
-  -w) cd "$2"; shift 2;; -e) export "\${2/host.microsandbox.internal/127.0.0.1}"; shift 2;; *) shift;; esac; done
-shift; exec "$@"
+here=$(dirname "$0"); mkdir -p "$here/env"
+[ "$1" = exec ] || [ "$1" = create ] || exit 0
+what="$1"; shift
+name=; given=()
+while [ $# -gt 0 ]; do case "$1" in
+  --name) name="$2"; shift 2;; -w) cd "$2"; shift 2;;
+  -e) given+=("\${2/host.microsandbox.internal/127.0.0.1}"); shift 2;;
+  --) shift; break;; -*) shift;; *) if [ -z "$name" ]; then name="$1"; fi; shift;; esac; done # exec names its VM by position
+[ -n "$name" ] || { echo "msb: no --name" >&2; exit 2; }
+envs=()
+if [ "$what" = exec ] && [ -f "$here/env/$name" ]; then while IFS= read -r line; do envs+=("$line"); done < "$here/env/$name"; fi
+envs+=("\${given[@]}")
+if [ "$what" = create ]; then printf '%s\n' "\${envs[@]}" > "$here/env/$name"; exit 0; fi
+for e in "\${envs[@]}"; do export "$e"; done
+exec "$@"
 `);
   chmodSync(file, 0o755);
   return dir;
@@ -136,9 +150,6 @@ export type RunResult = {
 /** One run: a fresh hub, the task set once, the metrics from its records. */
 export async function runOnce(c: EvalConfig, tasks: string[], repetition: number, dir: string, opts: { command?: string[]; solverWork?: string }): Promise<RunResult> {
   const real = !opts.command; // real harnesses need the keys and the image of a real hub; the smoke test passes a command
-  // The stand-in msb has no `msb create`, so an agent's env never reaches it: the style goes into this process instead.
-  const styleBefore = process.env.EVAL_STYLE;
-  if (!real) process.env.EVAL_STYLE = c.coordination.pattern;
   const work = mkdtempSync(join(tmpdir(), `eval-${c.name}-`));
   const src = join(work, 'src'), mirror = join(work, 'repo.git');
   // git 2.25 has no `init -b`: the first branch is set by hand.
@@ -242,7 +253,6 @@ export async function runOnce(c: EvalConfig, tasks: string[], repetition: number
       ...({ timeline: store.timeline(), log } as object),
     } as RunResult;
   } finally {
-    if (!real) { if (styleBefore === undefined) delete process.env.EVAL_STYLE; else process.env.EVAL_STYLE = styleBefore; }
     await scheduler.stop().catch(() => {});
     for (const s of closers) { s.closeAllConnections(); s.close(); }
     store.close();
@@ -263,6 +273,16 @@ export function summaryTable(rows: { config: string; results: RunResult[] }[]): 
   })].join('\n');
 }
 
+/**
+ * Which of `tasks` a run uses: with a solver (`can` = the names it answers to), those it can do; the others are
+ * skipped, with their names, so a solver run never waits out its budget on them (#434). Without a solver, all.
+ */
+export function splitSolvable(tasks: string[], can: readonly string[] | null): { runnable: string[]; skipped: string[] } {
+  if (can === null) return { runnable: [...tasks], skipped: [] };
+  const runnable = tasks.filter((t) => can.includes(t));
+  return { runnable, skipped: tasks.filter((t) => !runnable.includes(t)) };
+}
+
 export type EvalOptions = { tasks?: string[]; repetitions?: number; resultsRoot?: string; command?: string[]; configs?: string[] };
 
 /** Runs every configuration N times; writes events, metrics and summary.md under eval/results/<timestamp>/. */
@@ -273,13 +293,16 @@ export async function runEval(configs0: EvalConfig[], opts: EvalOptions = {}): P
   const all = allTasks();
   const named = (s: string) => (tasksOfSplit(s) ?? s.split(',').map((x) => x.trim()));
   const tasks = opts.tasks ?? (configs0.some((c) => c.tasks !== 'all') ? named(configs0[0]!.tasks) : all);
+  // The scripted solver answers by name: a task it has no solution for would only wait out the budget (#434).
+  const { runnable, skipped } = splitSolvable(tasks, opts.command ? CAN : null);
+  if (skipped.length) console.log(`solver has no scripted solution for ${skipped.length} task(s); skipped: ${skipped.join(', ')}`);
   for (const t of tasks) if (!all.includes(t)) throw new Error(`No eval task "${t}". Have: ${all.join(', ')}`);
   const results: RunResult[] = [];
   for (const c of configs0) {
     mkdirSync(join(dir, c.name), { recursive: true });
     writeFileSync(join(dir, c.name, 'config.json'), JSON.stringify(c, null, 2));
     for (let r = 1; r <= (opts.repetitions ?? c.repetitions); r++) {
-      const run = await runOnce(c, tasks, r, join(dir, c.name), { command: opts.command });
+      const run = await runOnce(c, runnable, r, join(dir, c.name), { command: opts.command }); // only what the solver can do
       const { timeline, log, ...metrics } = run as RunResult & { timeline: unknown; log: unknown };
       writeFileSync(join(dir, c.name, `run-${r}.communication.json`), JSON.stringify(computeMetrics(log as Parameters<typeof computeMetrics>[0]), null, 2)); // eval/metrics.ts, from the log alone
       writeFileSync(join(dir, c.name, `run-${r}.events.json`), JSON.stringify({ timeline, log }, null, 2));
@@ -288,7 +311,7 @@ export async function runEval(configs0: EvalConfig[], opts: EvalOptions = {}): P
       console.log(`${c.name} run ${r}: ${run.success}/${run.tasks.length} tasks, ${Math.round(run.wall_ms / 1000)} s`);
     }
   }
-  const summary = `# Eval results ${stamp}\n\nTasks: ${tasks.join(', ')}. Each cell: mean ± spread over the repetitions.\n\n${summaryTable(configs0.map((c) => ({ config: c.name, results: results.filter((r) => r.config === c.name) })))}\n`;
+  const summary = `# Eval results ${stamp}\n\nTasks: ${runnable.join(', ')}.${skipped.length ? ` Skipped, no scripted solution: ${skipped.join(', ')}.` : ''} Each cell: mean ± spread over the repetitions.\n\n${summaryTable(configs0.map((c) => ({ config: c.name, results: results.filter((r) => r.config === c.name) })))}\n`;
   writeFileSync(join(dir, 'summary.md'), summary);
   return { dir, summary, results };
 }

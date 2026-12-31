@@ -5,7 +5,7 @@ import { createServer, type AddressInfo } from 'node:net';
 import { join, resolve } from 'node:path';
 import { duration, oneLine } from './format.ts';
 import { fileURLToPath } from 'node:url';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { restoreSpawned } from './fleet.ts';
@@ -26,6 +26,7 @@ import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from '.
 import { heartbeatControlLine, heartbeatStatus } from './scheduler.ts';
 import { isKeyed, missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
 import { Meter, usd } from './metering.ts';
+import { doctor, doctorText } from './doctor.ts';
 import { Store, prLabel, type WorkerState } from './store.ts';
 
 const USAGE = `usage:
@@ -71,6 +72,7 @@ BUDGET
 MAINTAIN
   login [provider...]      sign in and store the token or key; shows a menu without a name
   login status                          which providers are recorded as stored, or signed in with Pi
+  doctor                                one preflight: git, repo.path, keys, msb, the image, /dev/kvm, gh, git push; each red line with its fix
   secret set <name>                     store or replace a key (asks for it, or reads stdin)
   secret rm <name>                      delete a stored key
   secret ls                             which agents use which key
@@ -106,10 +108,6 @@ MAINTAIN
   team decisions [name]                  the team's decisions, or every team's
   veto [reason]                          stop every team; with --team <name>, that team only
   veto list                              the vetoes recorded
-  budget                                the budget of the run: turns and time used against the limits, cost, and whether it is paused
-  budget resume                            let a run paused at a limit go on
-  budget limits [--turns N] [--minutes N] [--cost X]   raise or lower the limits; what you leave out stays
-  budget new                               end this run; the next turn opens one with a fresh budget
   retry <id>                            requeue a failed task
   run decide <id> <answer>              answer the step that waits for you
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
@@ -284,6 +282,16 @@ switch (cmd) {
     if (vms.length) console.log(`These VMs keep the old key until restarted: msb restart ${vms.join(' ')}`);
     break;
   }
+  case 'doctor': {
+    // One table, one line per check; a red line carries its fix. Exit 1 when any is red, so a script can tell.
+    const checks = await doctor(cfg, store.storedSecrets());
+    const { rows, red } = doctorText(checks);
+    console.table(rows);
+    for (const c of checks.filter((x) => x.status === 'red')) console.log(`${c.check}: ${c.fix}`);
+    console.log(red ? `${red} red line${red === 1 ? '' : 's'}: fix the first, then run doctor again.` : 'All green.');
+    if (red) process.exitCode = 1;
+    break;
+  }
   case 'build':
     await buildImage(cfg);
     break;
@@ -380,7 +388,7 @@ switch (cmd) {
         const probe = createServer(); probe.listen(0, '127.0.0.1'); await new Promise((r) => probe.once('listening', r));
         const { port } = probe.address() as AddressInfo; probe.close(); return port;
       })() });
-    console.log(`${r.id}\n  directory: ${r.dir}\n  hub pid:   ${r.pid}\n  summary:   ${join(r.dir, 'summary.json')} once the run ends\n  stop it:   npm run cli -- run-stop` + (args.includes('--stop-when-idle') ? '' : ' (or wait: it does not stop by itself)'));
+    console.log(`${r.id}\n  directory: ${r.dir}\n  hub pid:   ${r.pid}\n  summary:   ${join(r.dir, 'summary.json')} once the run ends\n  stop it:   npm run cli -- run cancel ${r.id}` + (args.includes('--stop-when-idle') ? '' : ' (or wait: it does not stop by itself)'));
     break;
   }
   case 'monitor': {
@@ -463,6 +471,18 @@ switch (cmd) {
     // Verification runs are known to the running hub only; without it, the board says so.
     const live = await operator(cfg, 'status', {}).then((s) => (s as { verify?: { running: number; waiting: number; budget: number } | null }).verify ?? undefined, () => undefined);
     console.log(printable(boardText(boardFrom(store, cfg, live ? { verify: live } : {}))));
+    break;
+  }
+  case 'teams': {
+    const teams = store.teams();
+    if (!teams.length) { console.log('No teams.'); break; }
+    const all = store.tasks();
+    console.table(teams.map((t) => {
+      const owned = all.filter((task) => task.owner === t.name && task.status !== 'done' && task.status !== 'failed');
+      const stalled = owned.filter((task) => store.claimState(task, cfg.stallMs) === 'stalled').length;
+      const members = store.teamMembers(t.id).map((m) => m.agent).join(', ') || 'none';
+      return { id: t.id, name: t.name, state: t.state, lead: t.lead ?? '', aim: printable(t.aim), members, open: owned.length, stalled };
+    }));
     break;
   }
   case 'status': {
@@ -554,10 +574,6 @@ switch (cmd) {
     break;
   case 'inbox':
     showInbox();
-    break;
-  case 'profiles':
-    if (!Object.keys(cfg.profiles).length) console.log('No profiles in the config. Add them under "profiles" to give agents a mission besides their role.');
-    console.table(profileSummaries(cfg));
     break;
   case 'notes': {
     const notes = store.noteTitles();
@@ -704,7 +720,44 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
   }
   case 'team': {
     const [action, name, ...rest] = args;
-    if (!action || !name || !['charter', 'members', 'propose', 'vote', 'decisions'].includes(action)) die(USAGE);
+    if (!action || !name || !['create', 'join', 'leave', 'dissolve', 'charter', 'members', 'propose', 'vote', 'decisions'].includes(action)) die(USAGE);
+    if (action === 'create') {
+      const charterFlag = rest.indexOf('--charter-file');
+      const charter = charterFlag >= 0 ? readFileSync(rest[charterFlag + 1]!, 'utf8') : null;
+      const leadFlag = rest.indexOf('--lead');
+      const leadRaw = leadFlag >= 0 ? rest[leadFlag + 1] : undefined;
+      const lead = leadRaw === 'none' ? null : leadRaw ?? null;
+      const skip = new Set<number>();
+      if (charterFlag >= 0) { skip.add(charterFlag); skip.add(charterFlag + 1); }
+      if (leadFlag >= 0) { skip.add(leadFlag); skip.add(leadFlag + 1); }
+      const aim = printable(rest.filter((_, i) => !skip.has(i)).join(' '));
+      const id = store.createTeam(name, aim, charter, lead, 'human');
+      console.log(`Team ${name} created (#${id}).`);
+      break;
+    }
+    if (action === 'join') {
+      const roleFlag = rest.indexOf('--role');
+      const role = roleFlag >= 0 ? rest[roleFlag + 1]! : 'coder';
+      const t = store.teamByName(name);
+      if (!t) die(`No team ${name}`);
+      store.joinTeam(t!.id, 'human', role);
+      console.log(`human joined ${name} as ${role}.`);
+      break;
+    }
+    if (action === 'leave') {
+      const t = store.teamByName(name);
+      if (!t) die(`No team ${name}`);
+      store.leaveTeam(t!.id, 'human');
+      console.log(`human left ${name}.`);
+      break;
+    }
+    if (action === 'dissolve') {
+      const t = store.teamByName(name);
+      if (!t) die(`No team ${name}`);
+      store.dissolveTeam(t!.id);
+      console.log(`Team ${name} dissolved; its records remain readable.`);
+      break;
+    }
     if (action === 'charter') {
       if (!rest.length) {
         const c = store.getTeamCharter(name);

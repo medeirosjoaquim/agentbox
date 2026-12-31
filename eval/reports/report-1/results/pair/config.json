@@ -1,0 +1,26 @@
+{
+  "name": "pair",
+  "repetitions": 3,
+  "tasks": "all",
+  "coordination": {
+    "pattern": "pair",
+    "routing": "claim",
+    "workers": 3
+  },
+  "merge": "human",
+  "roles": {
+    "coder": {
+      "harness": "codex",
+      "model": null
+    },
+    "reviewer": {
+      "harness": "claude",
+      "model": null
+    }
+  },
+  "budget": {
+    "turns": 40,
+    "minutes": 10
+  },
+  "secrets": {}
+}

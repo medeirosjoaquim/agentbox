@@ -1,0 +1,1264 @@
+{
+  "timeline": [
+    {
+      "id": 1,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": null,
+      "kind": "task",
+      "at": 1798738289798,
+      "summary": "task 1 \"sum-file\" (coder) queued by human"
+    },
+    {
+      "id": 2,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": null,
+      "kind": "task",
+      "at": 1798738289801,
+      "summary": "task 2 \"fizzbuzz\" (coder) queued by human"
+    },
+    {
+      "id": 3,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": null,
+      "kind": "task",
+      "at": 1798738289804,
+      "summary": "task 3 \"reverse\" (coder) queued by human"
+    },
+    {
+      "id": 4,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": null,
+      "kind": "task",
+      "at": 1798738289806,
+      "summary": "task 4 \"vowels\" (coder) queued by human"
+    },
+    {
+      "id": 5,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": null,
+      "kind": "task",
+      "at": 1798738289807,
+      "summary": "task 5 \"todo-cli\" (coder) queued by human"
+    },
+    {
+      "id": 6,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": null,
+      "kind": "task",
+      "at": 1798738289810,
+      "summary": "task 6 \"palindrome\" (coder) queued by human"
+    },
+    {
+      "id": 7,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": null,
+      "kind": "task",
+      "at": 1798738289811,
+      "summary": "task 7 \"api-and-docs: part-a\" (coder) queued by human"
+    },
+    {
+      "id": 8,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": null,
+      "kind": "task",
+      "at": 1798738289831,
+      "summary": "task 8 \"api-and-docs: part-b\" (coder) queued by human"
+    },
+    {
+      "id": 9,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": null,
+      "kind": "task",
+      "at": 1798738289834,
+      "summary": "task 9 \"fix-and-test: part-a\" (coder) queued by human"
+    },
+    {
+      "id": 10,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": null,
+      "kind": "task",
+      "at": 1798738289835,
+      "summary": "task 10 \"fix-and-test: part-b\" (coder) queued by human"
+    },
+    {
+      "id": 11,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "turn",
+      "at": 1798738290917,
+      "summary": "turn started: no task"
+    },
+    {
+      "id": 12,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "turn",
+      "at": 1798738290927,
+      "summary": "turn started: no task"
+    },
+    {
+      "id": 13,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "turn",
+      "at": 1798738290939,
+      "summary": "turn started: no task"
+    },
+    {
+      "id": 14,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "claim",
+      "at": 1798738291881,
+      "summary": "task 1 (coder) claimed"
+    },
+    {
+      "id": 15,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "turn",
+      "at": 1798738291892,
+      "summary": "turn ended"
+    },
+    {
+      "id": 16,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "claim",
+      "at": 1798738291920,
+      "summary": "task 2 (coder) claimed"
+    },
+    {
+      "id": 17,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "turn",
+      "at": 1798738291926,
+      "summary": "turn ended"
+    },
+    {
+      "id": 18,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "turn",
+      "at": 1798738291952,
+      "summary": "turn started: task 1"
+    },
+    {
+      "id": 19,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "turn",
+      "at": 1798738291958,
+      "summary": "turn started: task 2"
+    },
+    {
+      "id": 20,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "claim",
+      "at": 1798738291983,
+      "summary": "task 3 (coder) claimed"
+    },
+    {
+      "id": 21,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "turn",
+      "at": 1798738291989,
+      "summary": "turn ended"
+    },
+    {
+      "id": 22,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "turn",
+      "at": 1798738292017,
+      "summary": "turn started: task 3"
+    },
+    {
+      "id": 23,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "result",
+      "at": 1798738292113,
+      "summary": "task 2 done commit 4ad1ad1"
+    },
+    {
+      "id": 24,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "result",
+      "at": 1798738292118,
+      "summary": "task 1 done commit 75e14a0"
+    },
+    {
+      "id": 25,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "turn",
+      "at": 1798738292124,
+      "summary": "turn ended"
+    },
+    {
+      "id": 26,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "turn",
+      "at": 1798738292129,
+      "summary": "turn ended"
+    },
+    {
+      "id": 27,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "result",
+      "at": 1798738292143,
+      "summary": "task 3 done commit 99439c8"
+    },
+    {
+      "id": 28,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "turn",
+      "at": 1798738292147,
+      "summary": "turn ended"
+    },
+    {
+      "id": 29,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "turn",
+      "at": 1798738292178,
+      "summary": "turn started: no task"
+    },
+    {
+      "id": 30,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "turn",
+      "at": 1798738292184,
+      "summary": "turn started: no task"
+    },
+    {
+      "id": 31,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "turn",
+      "at": 1798738292189,
+      "summary": "turn started: no task"
+    },
+    {
+      "id": 32,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "claim",
+      "at": 1798738292464,
+      "summary": "task 4 (coder) claimed"
+    },
+    {
+      "id": 33,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "claim",
+      "at": 1798738292477,
+      "summary": "task 5 (coder) claimed"
+    },
+    {
+      "id": 34,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "claim",
+      "at": 1798738292489,
+      "summary": "task 6 (coder) claimed"
+    },
+    {
+      "id": 35,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "turn",
+      "at": 1798738292495,
+      "summary": "turn ended"
+    },
+    {
+      "id": 36,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "turn",
+      "at": 1798738292499,
+      "summary": "turn ended"
+    },
+    {
+      "id": 37,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "turn",
+      "at": 1798738292502,
+      "summary": "turn ended"
+    },
+    {
+      "id": 38,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "turn",
+      "at": 1798738292525,
+      "summary": "turn started: task 5"
+    },
+    {
+      "id": 39,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "turn",
+      "at": 1798738292539,
+      "summary": "turn started: task 6"
+    },
+    {
+      "id": 40,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "turn",
+      "at": 1798738292553,
+      "summary": "turn started: task 4"
+    },
+    {
+      "id": 41,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "result",
+      "at": 1798738292726,
+      "summary": "task 5 done commit cbf8c35"
+    },
+    {
+      "id": 42,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "turn",
+      "at": 1798738292741,
+      "summary": "turn ended"
+    },
+    {
+      "id": 43,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "result",
+      "at": 1798738292761,
+      "summary": "task 6 done commit 32a16b2"
+    },
+    {
+      "id": 44,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "result",
+      "at": 1798738292768,
+      "summary": "task 4 done commit ba2674b"
+    },
+    {
+      "id": 45,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "turn",
+      "at": 1798738292776,
+      "summary": "turn started: no task"
+    },
+    {
+      "id": 46,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "turn",
+      "at": 1798738292785,
+      "summary": "turn ended"
+    },
+    {
+      "id": 47,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "turn",
+      "at": 1798738292791,
+      "summary": "turn ended"
+    },
+    {
+      "id": 48,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "turn",
+      "at": 1798738292830,
+      "summary": "turn started: no task"
+    },
+    {
+      "id": 49,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "turn",
+      "at": 1798738292834,
+      "summary": "turn started: no task"
+    },
+    {
+      "id": 50,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "claim",
+      "at": 1798738292892,
+      "summary": "task 7 (coder) claimed"
+    },
+    {
+      "id": 51,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "turn",
+      "at": 1798738292911,
+      "summary": "turn ended"
+    },
+    {
+      "id": 52,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "turn",
+      "at": 1798738292935,
+      "summary": "turn started: task 7"
+    },
+    {
+      "id": 53,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "claim",
+      "at": 1798738292953,
+      "summary": "task 8 (coder) claimed"
+    },
+    {
+      "id": 54,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "claim",
+      "at": 1798738292961,
+      "summary": "task 9 (coder) claimed"
+    },
+    {
+      "id": 55,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "turn",
+      "at": 1798738292964,
+      "summary": "turn ended"
+    },
+    {
+      "id": 56,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "turn",
+      "at": 1798738293001,
+      "summary": "turn started: task 8"
+    },
+    {
+      "id": 57,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "turn",
+      "at": 1798738293003,
+      "summary": "turn ended"
+    },
+    {
+      "id": 58,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "turn",
+      "at": 1798738293058,
+      "summary": "turn started: task 9"
+    },
+    {
+      "id": 59,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "result",
+      "at": 1798738293071,
+      "summary": "task 7 done commit 358ce48"
+    },
+    {
+      "id": 60,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "turn",
+      "at": 1798738293076,
+      "summary": "turn ended"
+    },
+    {
+      "id": 61,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "turn",
+      "at": 1798738293112,
+      "summary": "turn started: no task"
+    },
+    {
+      "id": 62,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "result",
+      "at": 1798738293155,
+      "summary": "task 8 done commit c7580d0"
+    },
+    {
+      "id": 63,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "turn",
+      "at": 1798738293174,
+      "summary": "turn ended"
+    },
+    {
+      "id": 64,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "result",
+      "at": 1798738293190,
+      "summary": "task 9 done commit c4a7eb7"
+    },
+    {
+      "id": 65,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "turn",
+      "at": 1798738293195,
+      "summary": "turn ended"
+    },
+    {
+      "id": 66,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "turn",
+      "at": 1798738293220,
+      "summary": "turn started: no task"
+    },
+    {
+      "id": 67,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "turn",
+      "at": 1798738293231,
+      "summary": "turn started: no task"
+    },
+    {
+      "id": 68,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "claim",
+      "at": 1798738293263,
+      "summary": "task 10 (coder) claimed"
+    },
+    {
+      "id": 69,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "turn",
+      "at": 1798738293278,
+      "summary": "turn ended"
+    },
+    {
+      "id": 70,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "turn",
+      "at": 1798738293327,
+      "summary": "turn started: task 10"
+    },
+    {
+      "id": 71,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-3",
+      "kind": "turn",
+      "at": 1798738293388,
+      "summary": "turn ended"
+    },
+    {
+      "id": 72,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-2",
+      "kind": "turn",
+      "at": 1798738293402,
+      "summary": "turn ended"
+    },
+    {
+      "id": 73,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "result",
+      "at": 1798738293515,
+      "summary": "task 10 done commit 41bf783"
+    },
+    {
+      "id": 74,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "agent": "coder-1",
+      "kind": "turn",
+      "at": 1798738293520,
+      "summary": "turn ended"
+    }
+  ],
+  "log": [
+    {
+      "seq": 1,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738289798,
+      "kind": "task",
+      "agent": null,
+      "task_id": 1,
+      "summary": "task 1 \"sum-file\" (coder) queued by human"
+    },
+    {
+      "seq": 2,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738289801,
+      "kind": "task",
+      "agent": null,
+      "task_id": 2,
+      "summary": "task 2 \"fizzbuzz\" (coder) queued by human"
+    },
+    {
+      "seq": 3,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738289804,
+      "kind": "task",
+      "agent": null,
+      "task_id": 3,
+      "summary": "task 3 \"reverse\" (coder) queued by human"
+    },
+    {
+      "seq": 4,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738289806,
+      "kind": "task",
+      "agent": null,
+      "task_id": 4,
+      "summary": "task 4 \"vowels\" (coder) queued by human"
+    },
+    {
+      "seq": 5,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738289807,
+      "kind": "task",
+      "agent": null,
+      "task_id": 5,
+      "summary": "task 5 \"todo-cli\" (coder) queued by human"
+    },
+    {
+      "seq": 6,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738289810,
+      "kind": "task",
+      "agent": null,
+      "task_id": 6,
+      "summary": "task 6 \"palindrome\" (coder) queued by human"
+    },
+    {
+      "seq": 7,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738289811,
+      "kind": "task",
+      "agent": null,
+      "task_id": 7,
+      "summary": "task 7 \"api-and-docs: part-a\" (coder) queued by human"
+    },
+    {
+      "seq": 8,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738289831,
+      "kind": "task",
+      "agent": null,
+      "task_id": 8,
+      "summary": "task 8 \"api-and-docs: part-b\" (coder) queued by human"
+    },
+    {
+      "seq": 9,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738289834,
+      "kind": "task",
+      "agent": null,
+      "task_id": 9,
+      "summary": "task 9 \"fix-and-test: part-a\" (coder) queued by human"
+    },
+    {
+      "seq": 10,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738289835,
+      "kind": "task",
+      "agent": null,
+      "task_id": 10,
+      "summary": "task 10 \"fix-and-test: part-b\" (coder) queued by human"
+    },
+    {
+      "seq": 11,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738290917,
+      "kind": "turn",
+      "agent": "coder-1",
+      "task_id": null,
+      "summary": "turn started: no task"
+    },
+    {
+      "seq": 12,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738290927,
+      "kind": "turn",
+      "agent": "coder-2",
+      "task_id": null,
+      "summary": "turn started: no task"
+    },
+    {
+      "seq": 13,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738290939,
+      "kind": "turn",
+      "agent": "coder-3",
+      "task_id": null,
+      "summary": "turn started: no task"
+    },
+    {
+      "seq": 14,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738291881,
+      "kind": "claim",
+      "agent": "coder-1",
+      "task_id": 1,
+      "summary": "task 1 (coder) claimed"
+    },
+    {
+      "seq": 15,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738291892,
+      "kind": "turn",
+      "agent": "coder-1",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 16,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738291920,
+      "kind": "claim",
+      "agent": "coder-3",
+      "task_id": 2,
+      "summary": "task 2 (coder) claimed"
+    },
+    {
+      "seq": 17,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738291926,
+      "kind": "turn",
+      "agent": "coder-3",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 18,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738291952,
+      "kind": "turn",
+      "agent": "coder-1",
+      "task_id": 1,
+      "summary": "turn started: task 1"
+    },
+    {
+      "seq": 19,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738291958,
+      "kind": "turn",
+      "agent": "coder-3",
+      "task_id": 2,
+      "summary": "turn started: task 2"
+    },
+    {
+      "seq": 20,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738291983,
+      "kind": "claim",
+      "agent": "coder-2",
+      "task_id": 3,
+      "summary": "task 3 (coder) claimed"
+    },
+    {
+      "seq": 21,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738291989,
+      "kind": "turn",
+      "agent": "coder-2",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 22,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292017,
+      "kind": "turn",
+      "agent": "coder-2",
+      "task_id": 3,
+      "summary": "turn started: task 3"
+    },
+    {
+      "seq": 23,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292113,
+      "kind": "result",
+      "agent": "coder-3",
+      "task_id": 2,
+      "summary": "task 2 done commit 4ad1ad1"
+    },
+    {
+      "seq": 24,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292118,
+      "kind": "result",
+      "agent": "coder-1",
+      "task_id": 1,
+      "summary": "task 1 done commit 75e14a0"
+    },
+    {
+      "seq": 25,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292124,
+      "kind": "turn",
+      "agent": "coder-3",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 26,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292129,
+      "kind": "turn",
+      "agent": "coder-1",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 27,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292143,
+      "kind": "result",
+      "agent": "coder-2",
+      "task_id": 3,
+      "summary": "task 3 done commit 99439c8"
+    },
+    {
+      "seq": 28,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292147,
+      "kind": "turn",
+      "agent": "coder-2",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 29,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292178,
+      "kind": "turn",
+      "agent": "coder-1",
+      "task_id": null,
+      "summary": "turn started: no task"
+    },
+    {
+      "seq": 30,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292184,
+      "kind": "turn",
+      "agent": "coder-2",
+      "task_id": null,
+      "summary": "turn started: no task"
+    },
+    {
+      "seq": 31,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292189,
+      "kind": "turn",
+      "agent": "coder-3",
+      "task_id": null,
+      "summary": "turn started: no task"
+    },
+    {
+      "seq": 32,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292464,
+      "kind": "claim",
+      "agent": "coder-3",
+      "task_id": 4,
+      "summary": "task 4 (coder) claimed"
+    },
+    {
+      "seq": 33,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292477,
+      "kind": "claim",
+      "agent": "coder-1",
+      "task_id": 5,
+      "summary": "task 5 (coder) claimed"
+    },
+    {
+      "seq": 34,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292489,
+      "kind": "claim",
+      "agent": "coder-2",
+      "task_id": 6,
+      "summary": "task 6 (coder) claimed"
+    },
+    {
+      "seq": 35,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292495,
+      "kind": "turn",
+      "agent": "coder-3",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 36,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292499,
+      "kind": "turn",
+      "agent": "coder-1",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 37,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292502,
+      "kind": "turn",
+      "agent": "coder-2",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 38,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292525,
+      "kind": "turn",
+      "agent": "coder-1",
+      "task_id": 5,
+      "summary": "turn started: task 5"
+    },
+    {
+      "seq": 39,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292539,
+      "kind": "turn",
+      "agent": "coder-2",
+      "task_id": 6,
+      "summary": "turn started: task 6"
+    },
+    {
+      "seq": 40,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292553,
+      "kind": "turn",
+      "agent": "coder-3",
+      "task_id": 4,
+      "summary": "turn started: task 4"
+    },
+    {
+      "seq": 41,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292726,
+      "kind": "result",
+      "agent": "coder-1",
+      "task_id": 5,
+      "summary": "task 5 done commit cbf8c35"
+    },
+    {
+      "seq": 42,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292741,
+      "kind": "turn",
+      "agent": "coder-1",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 43,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292761,
+      "kind": "result",
+      "agent": "coder-2",
+      "task_id": 6,
+      "summary": "task 6 done commit 32a16b2"
+    },
+    {
+      "seq": 44,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292768,
+      "kind": "result",
+      "agent": "coder-3",
+      "task_id": 4,
+      "summary": "task 4 done commit ba2674b"
+    },
+    {
+      "seq": 45,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292776,
+      "kind": "turn",
+      "agent": "coder-1",
+      "task_id": null,
+      "summary": "turn started: no task"
+    },
+    {
+      "seq": 46,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292785,
+      "kind": "turn",
+      "agent": "coder-2",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 47,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292791,
+      "kind": "turn",
+      "agent": "coder-3",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 48,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292830,
+      "kind": "turn",
+      "agent": "coder-2",
+      "task_id": null,
+      "summary": "turn started: no task"
+    },
+    {
+      "seq": 49,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292834,
+      "kind": "turn",
+      "agent": "coder-3",
+      "task_id": null,
+      "summary": "turn started: no task"
+    },
+    {
+      "seq": 50,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292892,
+      "kind": "claim",
+      "agent": "coder-1",
+      "task_id": 7,
+      "summary": "task 7 (coder) claimed"
+    },
+    {
+      "seq": 51,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292911,
+      "kind": "turn",
+      "agent": "coder-1",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 52,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292935,
+      "kind": "turn",
+      "agent": "coder-1",
+      "task_id": 7,
+      "summary": "turn started: task 7"
+    },
+    {
+      "seq": 53,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292953,
+      "kind": "claim",
+      "agent": "coder-3",
+      "task_id": 8,
+      "summary": "task 8 (coder) claimed"
+    },
+    {
+      "seq": 54,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292961,
+      "kind": "claim",
+      "agent": "coder-2",
+      "task_id": 9,
+      "summary": "task 9 (coder) claimed"
+    },
+    {
+      "seq": 55,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738292964,
+      "kind": "turn",
+      "agent": "coder-3",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 56,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293001,
+      "kind": "turn",
+      "agent": "coder-3",
+      "task_id": 8,
+      "summary": "turn started: task 8"
+    },
+    {
+      "seq": 57,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293003,
+      "kind": "turn",
+      "agent": "coder-2",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 58,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293058,
+      "kind": "turn",
+      "agent": "coder-2",
+      "task_id": 9,
+      "summary": "turn started: task 9"
+    },
+    {
+      "seq": 59,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293071,
+      "kind": "result",
+      "agent": "coder-1",
+      "task_id": 7,
+      "summary": "task 7 done commit 358ce48"
+    },
+    {
+      "seq": 60,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293076,
+      "kind": "turn",
+      "agent": "coder-1",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 61,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293112,
+      "kind": "turn",
+      "agent": "coder-1",
+      "task_id": null,
+      "summary": "turn started: no task"
+    },
+    {
+      "seq": 62,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293155,
+      "kind": "result",
+      "agent": "coder-3",
+      "task_id": 8,
+      "summary": "task 8 done commit c7580d0"
+    },
+    {
+      "seq": 63,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293174,
+      "kind": "turn",
+      "agent": "coder-3",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 64,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293190,
+      "kind": "result",
+      "agent": "coder-2",
+      "task_id": 9,
+      "summary": "task 9 done commit c4a7eb7"
+    },
+    {
+      "seq": 65,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293195,
+      "kind": "turn",
+      "agent": "coder-2",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 66,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293220,
+      "kind": "turn",
+      "agent": "coder-2",
+      "task_id": null,
+      "summary": "turn started: no task"
+    },
+    {
+      "seq": 67,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293231,
+      "kind": "turn",
+      "agent": "coder-3",
+      "task_id": null,
+      "summary": "turn started: no task"
+    },
+    {
+      "seq": 68,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293263,
+      "kind": "claim",
+      "agent": "coder-1",
+      "task_id": 10,
+      "summary": "task 10 (coder) claimed"
+    },
+    {
+      "seq": 69,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293278,
+      "kind": "turn",
+      "agent": "coder-1",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 70,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293327,
+      "kind": "turn",
+      "agent": "coder-1",
+      "task_id": 10,
+      "summary": "turn started: task 10"
+    },
+    {
+      "seq": 71,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293388,
+      "kind": "turn",
+      "agent": "coder-3",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 72,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293402,
+      "kind": "turn",
+      "agent": "coder-2",
+      "task_id": null,
+      "summary": "turn ended"
+    },
+    {
+      "seq": 73,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293515,
+      "kind": "result",
+      "agent": "coder-1",
+      "task_id": 10,
+      "summary": "task 10 done commit 41bf783"
+    },
+    {
+      "seq": 74,
+      "run": "2026-12-31T17:31:29-58d28a",
+      "at": 1798738293520,
+      "kind": "turn",
+      "agent": "coder-1",
+      "task_id": null,
+      "summary": "turn ended"
+    }
+  ]
+}

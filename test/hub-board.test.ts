@@ -257,10 +257,10 @@ test('the board and the activity feed are MCP Apps on the human client: same dat
   const structured = board.structuredContent as { counts: { open: number; stalled: number }; sections: { title: string; lines: string[] }[] };
   assert.equal(structured.counts.open, 1);
   assert.ok((board.content as { text: string }[])[0]!.text.startsWith('BOARD: 1 open task'));
-  // UNOWNED, OFFERS AND HELP, ROSTER, CLAIMED, STALLED, FINDINGS, NOTES, DECISIONS, COMMUNICATION (#354 added offers and roster):
+  // UNOWNED, OFFERS AND HELP, ROSTER, TEAMS, CLAIMED, STALLED, FINDINGS, NOTES, DECISIONS, COMMUNICATION (#354 added offers and roster; #403 added teams):
   // the review is UNOWNED: ready to claim; COMMUNICATION lists the two agents.
   assert.deepEqual(structured.sections.map((sec) => [sec.title.split(' (')[0], sec.lines.length]), [
-    ['UNOWNED', 1], ['OFFERS AND HELP', 0], ['ROSTER', 0], ['CLAIMED', 0], ['STALLED', 0], ['FINDINGS', 0], ['NOTES', 0], ['DECISIONS', 0], ['COMMUNICATION', 2],
+    ['UNOWNED', 1], ['OFFERS AND HELP', 0], ['ROSTER', 0], ['TEAMS', 0], ['CLAIMED', 0], ['STALLED', 0], ['FINDINGS', 0], ['NOTES', 0], ['DECISIONS', 0], ['COMMUNICATION', 2],
   ]);
   // The feed, newest first, before and after more happened, with the same client (no restart).
   const feed = async (args: Record<string, unknown> = {}) => {
@@ -705,6 +705,21 @@ test('offers for an unowned task are held until one names a skill the task asks 
   assert.deepEqual(store.offers().map((o) => o.agent), ['coder2', 'coder']); // the board keeps both until the task ends
   await until(() => store.task(open)!.status === 'done');
   assert.deepEqual(store.offers(), []);
+});
+
+test('board: TEAMS section lists teams with their open task count (#403)', async () => {
+  const { store, cfg } = await hub({ agents: [agent('coder')] });
+  // No teams yet: the section is empty but present.
+  assert.match(boardText(boardFrom(store, cfg)), /TEAMS \(0\)/);
+  // A team with members shows up with its aim and members; dissolved teams are hidden.
+  const id = store.createTeam('alpha', 'ship it', null, 'alice', 'human');
+  store.joinTeam(id, 'bob', 'coder');
+  const text = boardText(boardFrom(store, cfg));
+  assert.match(text, /TEAMS \(1\)/);
+  assert.match(text, /alpha \[forming\] lead alice: ship it — members: alice \(lead\), bob \(coder\), human \(member\); 0 open/);
+  // A dissolved team is hidden from the board.
+  store.setTeamState(id, 'dissolved');
+  assert.match(boardText(boardFrom(store, cfg)), /TEAMS \(0\)/);
 });
 
 finishFile();
