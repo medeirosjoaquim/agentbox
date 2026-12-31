@@ -24,7 +24,7 @@ export type Task = {
   summary: string | null; commit_sha: string | null; label: string | null; lane: number | null; claimed_by: string | null; claimed_at: number | null;
   reoffered_from: string | null; reoffered_at: number | null;
   coordination: Coordination | null;
-  needs: string | null; nudged_at: number | null;
+  needs: string | null;
 };
 export type Decision = { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null; accepted_by: string | null; rejected_by: string | null; applied_at: number | null; outcome: string | null; created_at: number };
 export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
@@ -152,7 +152,7 @@ export class Store {
     // Tasks from before takeover (#317) get their two columns the same way.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'tasks'")) {
       const taskColumns = new Set(this.all<{ name: string }>('PRAGMA table_info(tasks)').map((c) => c.name));
-      for (const [column, type] of [['reoffered_from', 'TEXT'], ['reoffered_at', 'INTEGER'], ['needs', 'TEXT'], ['nudged_at', 'INTEGER']]) {
+      for (const [column, type] of [['reoffered_from', 'TEXT'], ['reoffered_at', 'INTEGER'], ['needs', 'TEXT']]) {
         if (!taskColumns.has(column)) this.db.exec(`ALTER TABLE tasks ADD COLUMN ${column} ${type}`);
       }
     }
@@ -737,6 +737,9 @@ export class Store {
       if (event) this.run('INSERT INTO events (body, task_id, also_human) VALUES (?, ?, ?)', event.body, id, event.alsoHuman ? 1 : 0);
       this.run('DELETE FROM uncommitted_refused WHERE task_id = ?', id);
       this.run('DELETE FROM gave_up_refused WHERE task_id = ?', id);
+      for (const h of this.all<{ id: number; taken_by: string }>('SELECT id, taken_by FROM help_requests WHERE task_id = ? AND resolved_at IS NULL AND taken_by IS NOT NULL', id))
+        this.event('help', h.taken_by, `help request ${h.id} for task ${id} resolved: the task ended`, id);
+      this.run('UPDATE help_requests SET resolved_at = ? WHERE task_id = ? AND resolved_at IS NULL AND taken_by IS NOT NULL', Date.now(), id);
     });
   }
   /**
@@ -940,7 +943,7 @@ export class Store {
   announce(agent: string, can: string[], free: boolean, note: string) {
     this.run('INSERT OR REPLACE INTO roster VALUES (?, ?, ?, ?, ?)', agent, JSON.stringify(can), free ? 1 : 0, note, Date.now());
   }
-  roster(): { agent: string; can: string[]; free: boolean; note: string; updated_at: number; helped: number }[] {
+  roster(): { agent: string; can: string[]; free: boolean; note: string; updated_at: number; helped?: number }[] {
     return this.all<{ agent: string; can: string; free: number; note: string; updated_at: number }>('SELECT * FROM roster ORDER BY agent')
       .map((r) => ({ agent: r.agent, can: JSON.parse(r.can) as string[], free: r.free === 1, note: r.note, updated_at: r.updated_at, helped: this.helpedCount(r.agent) }));
   }
@@ -978,13 +981,22 @@ export class Store {
     return this.all('SELECT * FROM help_requests ORDER BY id');
   }
   takeHelp(id: number, agent: string) { this.run('UPDATE help_requests SET taken_by = ?, taken_at = ? WHERE id = ? AND taken_by IS NULL', agent, Date.now(), id); }
-  /** The helper's turn on the helped task ended: every request of that task it took is resolved. Returns how many. */
-  resolveHelp(taskId: number, by: string) {
-    return Number(this.run('UPDATE help_requests SET resolved_at = ? WHERE task_id = ? AND taken_by = ? AND resolved_at IS NULL', Date.now(), taskId, by).changes);
+  /**
+   * A request is resolved once the helped work closes (#396): the task ended, or its helper wrote to the requester
+   * about it. A helper that only offered resolves nothing, so "resolved" is not inflated. Returns how many closed.
+   */
+  resolveHelp(taskId: number, by?: string) {
+    return Number(this.run('UPDATE help_requests SET resolved_at = ? WHERE task_id = ? AND resolved_at IS NULL AND taken_by IS NOT NULL', Date.now()).changes);
+  }
+  /** The helper wrote to the requester (#396): the requests of that requester it took are resolved. */
+  resolveHelpFrom(helper: string, requester: string) {
+    for (const h of this.all<{ id: number; task_id: number }>("SELECT id, task_id FROM help_requests WHERE taken_by = ? AND by = ? AND resolved_at IS NULL AND taken_by IS NOT NULL", helper, requester)) {
+      this.run('UPDATE help_requests SET resolved_at = ? WHERE id = ?', Date.now(), h.id);
+      this.event('help', helper, `help request ${h.id} for task ${h.task_id} resolved: ${helper} wrote to ${requester}`, h.task_id);
+    }
   }
   /** The lead was told that the request is still open. */
   escalateHelp(id: number) { this.run('UPDATE help_requests SET escalated_at = ? WHERE id = ? AND escalated_at IS NULL', Date.now(), id); }
-  markNudged(id: number) { this.run('UPDATE tasks SET nudged_at = ? WHERE id = ?', Date.now(), id); }
   /** A `finish_task` as failed was refused once for silence (#396); the next one goes through. */
   markGaveUpRefused(id: number) { this.run('INSERT OR IGNORE INTO gave_up_refused VALUES (?)', id); }
   gaveUpRefused(id: number) { return !!this.get('SELECT 1 FROM gave_up_refused WHERE task_id = ?', id); }
@@ -992,14 +1004,13 @@ export class Store {
   spokenFor(taskId: number) {
     if (this.helpRequests().some((h) => h.task_id === taskId)) return true;
     if (this.all('SELECT 1 FROM findings WHERE task_id = ? LIMIT 1', taskId).length) return true;
-    return this.all<{ body: string; title: string }>('SELECT body, title FROM notes').some((n) => new RegExp(`task ${taskId}\\b`).test(`${n.title} ${n.body}`));
+    return this.all<{ body: string; title: string }>('SELECT body, title FROM notes').some((n) => new RegExp(`\\btask ${taskId}\\b`).test(`${n.title} ${n.body}`));
   }
   /** The newest post of the coordination room that names the task, if any. */
   newestPostAbout(taskId: number): { author: string; body: string; at: number } | null {
-    return this.get<{ author: string; body: string; created_at: number }>(`SELECT author, body, created_at FROM room_messages
-      WHERE room_id = (SELECT id FROM rooms WHERE name = ?) AND body LIKE ? ORDER BY id DESC LIMIT 1`, COORDINATION_ROOM, `%task ${taskId}%`)
-      ? (() => { const p = this.get<{ author: string; body: string; created_at: number }>(`SELECT author, body, created_at FROM room_messages
-        WHERE room_id = (SELECT id FROM rooms WHERE name = ?) AND body LIKE ? ORDER BY id DESC LIMIT 1`, COORDINATION_ROOM, `%task ${taskId}%`)!; return { author: p.author, body: p.body, at: p.created_at * 1000 }; })() : null;
+    const p = this.get<{ author: string; body: string; created_at: number }>(`SELECT author, body, created_at FROM room_messages
+      WHERE room_id = (SELECT id FROM rooms WHERE name = ?) AND body LIKE ? ORDER BY id DESC LIMIT 1`, COORDINATION_ROOM, `%task ${taskId}%`);
+    return p ? { author: p.author, body: p.body, at: p.created_at * 1000 } : null;
   }
   /** The room the hub coordinates in: made on first use, joined by whoever posts in it. */
   coordinationPost(author: string, body: string, key: string): number | null {

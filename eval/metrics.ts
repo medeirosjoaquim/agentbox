@@ -159,7 +159,7 @@ export function computeMetrics(log: LogLine[], opts: { lead?: string | null } = 
     lead_turns_per_completed_task: leadPerTask, messages_per_task: { ...kinds, total: perTask(kinds.assignment + kinds.report + kinds.verdict + kinds.nudge + kinds.escalation + kinds.other) },
     stalls: { unowned_while_idle: unownedWhileIdle, waiting_on_verdict: verdictWaits, lead_silent_with_work_unowned: leadSilent },
     wasted: { double_claims: doubleClaims, redone }, rework_rate: rework, completed_tasks: completed.length, communication, parts,
-    help: { requests: helpRequests.size, resolved: log.filter((e) => e.kind === 'help' && /resolved/.test(e.summary)).length },
+    help: { requests: helpRequests.size, resolved: new Set(log.filter((e) => e.kind === 'help' && /resolved/.test(e.summary)).map((e) => taskId(e))).size },
     orphans: [...tasks.values()].filter((t) => !t.done && gaveUp.has(t.id) && !helpRequests.has(t.id)).length,
   };
 }

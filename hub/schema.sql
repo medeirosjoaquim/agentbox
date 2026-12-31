@@ -27,8 +27,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   created_by TEXT NOT NULL,
   summary TEXT,
   commit_sha TEXT
-  needs TEXT, -- what the worker will need from others (create_task), shown by the board
-  nudged_at INTEGER -- ms, when the human was asked again about the task's question (#396)
+  needs TEXT -- what the worker will need from others (create_task), shown by the board
 );
 
 CREATE TABLE IF NOT EXISTS task_deps (

@@ -14,8 +14,11 @@ export const EVENT_CLASSES = ['task.claimable', 'task.verdict', 'mail.arrived', 
   'help.requested', 'task.assigned', 'help.accepted'] as const;
 export type EventClass = (typeof EVENT_CLASSES)[number];
 
-/** Pushed to every agent that is not on pull (#396), subscribed or not. */
-export const DEFAULT_PUSH: EventClass[] = ['help.requested', 'task.assigned', 'task.verdict'];
+/**
+ * Pushed to every agent that is not on pull (#396), subscribed or not: the two classes that name who should act.
+ * A verdict (`task.verdict`) is not pushed by default: one wake per finished task for every agent is the storm #396 warns about.
+ */
+export const DEFAULT_PUSH: EventClass[] = ['help.requested', 'task.assigned'];
 
 export type HubEvent = {
   class: EventClass;
