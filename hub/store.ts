@@ -327,6 +327,24 @@ export class Store {
       GROUP BY t.id ORDER BY t.id`, Date.now());
   }
 
+  // --- board (hub/board.ts): one read of where everything is ---
+  /** When the first turn on the task started, in ms; null before any turn. */
+  firstTurnOf(taskId: number) {
+    return this.get<{ at: number }>('SELECT min(started_at) at FROM task_turns WHERE task_id = ?', taskId)?.at ?? null;
+  }
+  /** Findings not archived, newest first. */
+  activeFindings(limit = 100) {
+    return this.all<Finding>('SELECT * FROM findings WHERE archived_at IS NULL ORDER BY id DESC LIMIT ?', limit);
+  }
+  /** What was decided: the human's answers to decision steps, and the decision events of the timeline, newest first. */
+  decisions(): { at: number; by: string; text: string }[] {
+    const answers = this.all<{ at: number; by: string; text: string }>(`SELECT s.updated_at at, r.created_by as by, s.answer text FROM run_steps s JOIN runs r ON r.id = s.run_id
+      WHERE s.kind = 'decision' AND s.answer IS NOT NULL ORDER BY s.updated_at DESC`);
+    const events = this.all<{ at: number; by: string | null; text: string }>("SELECT at, agent by, summary text FROM timeline WHERE kind = 'decision' ORDER BY at DESC LIMIT 50")
+      .map((e) => ({ at: e.at, by: e.by ?? 'hub', text: e.text }));
+    return [...answers, ...events].sort((a, b) => b.at - a.at).slice(0, 50);
+  }
+
   // --- export (hub/export.ts): counts and times only, never a body ---
   /** The given tasks, by id. */
   tasksByIds(ids: number[]) {

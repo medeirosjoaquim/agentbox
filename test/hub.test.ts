@@ -27,6 +27,7 @@ import type { AgentConfig } from '../hub/config.ts';
 import { deliverEvents } from '../hub/notify.ts';
 import { Repo, UncommittedChanges } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
+import { board, boardText } from '../hub/board.ts';
 import { exportRun, scrub } from '../hub/export.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { gateConfig } from '../scripts/gate-isolation.ts';
@@ -6072,3 +6073,60 @@ test('heartbeat control: status shows on, paused until and disabled, with the ne
   assert.match(cli('status').stdout, /heartbeat disabled/); // and the CLI
   await close();
 });
+
+// --- One board read (hub/board.ts, #278): every open task once, and why what is stalled is stalled ---
+
+test('board: every open task is listed once under UNOWNED, CLAIMED or STALLED, the header counts match, and a stalled one says why', async () => {
+  const { cfg, store, tokens, scheduler } = await hub(); // coder, reviewer, planner
+  const hold = (role: string) => store.createTask({ title: `hold ${role}`, spec: 'HANG', role, createdBy: 'human' });
+  const held = [hold('coder'), hold('reviewer'), hold('planner')];
+  await until(() => held.every((id) => store.task(id)!.status === 'running')); // all three are busy: nothing else gets claimed
+  const failed = store.createTask({ title: 'api', spec: 'LEAD-OK', role: 'coder', createdBy: 'human' });
+  store.finish(failed, 'failed', 'broke', null, 'failed');
+  const unowned1 = store.createTask({ title: 'ui', spec: 'x', role: 'coder', createdBy: 'human' });
+  const unowned2 = store.createTask({ title: 'docs', spec: 'x', role: 'reviewer', createdBy: 'human' });
+  const behind = store.createTask({ title: 'client', spec: 'x', role: 'coder', dependsOn: [failed], createdBy: 'human' });
+  const ghost = store.createTask({ title: 'design', spec: 'x', role: 'ghost', createdBy: 'human' });
+  const pinned = store.createTask({ title: 'secret', spec: 'x', role: 'coder', assignee: 'coder-9', createdBy: 'human' });
+  store.addNote('planner', 'build tip', 'run make first');
+  store.addFinding({ author: 'reviewer', taskId: null, topic: 'login breaks', body: 'on an empty email' });
+
+  const text = boardText(board(store, scheduler.progress().map(({ name, role, state }) => ({ name, role, state })), Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20 }));
+  const lines = text.split('\n');
+  const sectionOf = (id: number) => { const hit = lines.findIndex((l) => l.includes(`#${id} "`)); assert.ok(hit > 0, `#${id} is on the board`); return lines.slice(0, hit).filter((l) => /^[A-Z]+ \(/.test(l)).at(-1)!; };
+  // Eight open tasks (three held, five added), each in exactly one section; the finished one is not listed.
+  for (const id of [...held, unowned1, unowned2, behind, ghost, pinned]) assert.equal(lines.filter((l) => l.includes(`#${id} "`)).length, 1, `#${id} once`);
+  assert.equal(lines.some((l) => l.includes(`#${failed} "`)), false);
+  for (const id of [unowned1, unowned2]) assert.match(sectionOf(id), /^UNOWNED /);
+  for (const id of [held[0]!, held[1]!, held[2]!]) assert.match(sectionOf(id), /^CLAIMED /);
+  assert.equal(sectionOf(held[0]!), sectionOf(held[1]!)); // the same section, once
+  for (const id of [behind, ghost, pinned]) assert.match(sectionOf(id), /^STALLED /);
+  assert.match(lines.find((l) => l.includes(`#${behind} "`))!, /waits for #\d+ \(failed\)\. Retry or finish that first\./);
+  assert.match(lines.find((l) => l.includes(`#${ghost} "`))!, /no agent has the role\. Spawn one\./);
+  assert.match(lines.find((l) => l.includes(`#${pinned} "`))!, /pinned to coder-9, which is gone/);
+  assert.match(lines.find((l) => l.includes(`#${held[0]!} "`))!, /^  #\d+ "hold coder" \(coder\): coder, running, claimed \d+s ago$/);
+  // The header counts are the section counts.
+  const counts = (name: string) => Number(new RegExp(`^${name} \\((\\d+)\\)$`, 'm').exec(text)![1]);
+  assert.match(lines[0]!, /^BOARD: 8 open tasks: 2 unowned, 3 claimed, 3 stalled; 1 active finding, 1 newest notes, \d+ decisions\.$/);
+  assert.deepEqual([counts('UNOWNED'), counts('CLAIMED'), counts('STALLED')], [2, 3, 3]);
+  assert.equal(counts('FINDINGS'), 1);
+  assert.match(text, /\nNOTES \(1\)\n  #\d+ by planner: build tip\n/);
+  assert.match(text, /\nFINDINGS \(1\)\n  #1 by reviewer: login breaks\n/);
+  assert.match(text, /\nDECISIONS \(\d+\)\n/);
+
+  // The agent tool shows the same text while the hub runs.
+  const c = await client(cfg.port, tokens.of('coder'));
+  const tool = (await c.callTool({ name: 'board', arguments: {} }));
+  const ages = (t: string) => t.replace(/claimed \d+[smhd]+ ago/g, 'claimed <age> ago'); // a second may have passed
+  assert.equal(ages((tool.content as { text: string }[])[0]!.text), ages(text));
+  await c.close();
+  // The CLI reads the database alone: it cannot see agent states, and says so; the stalled reasons are still there.
+  const file = join(mkdtempSync(join(tmpdir(), 'board-')), 'hub.config.json');
+  writeFileSync(file, JSON.stringify({ ...led, port: port + 700, db: cfg.db, agents: [agent('coder'), agent('reviewer'), agent('planner')] }));
+  const cli = cliRun(file, 'board');
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.match(cli.stdout, /BOARD: 8 open tasks: 2 unowned, 3 claimed, 3 stalled; 1 active finding/);
+  assert.match(cli.stdout, /Agent states are not known here/);
+  assert.match(cli.stdout, /no agent has the role\. Spawn one\./);
+});
+
