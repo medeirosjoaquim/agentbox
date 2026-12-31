@@ -6326,6 +6326,53 @@ test('with autoReassign, a dead lead makes the agents claim the stalled work the
   assert.ok(two.every((id) => store.task(id)!.attempts === 0), two.map((id) => store.task(id)!.attempts).join(',')); // once each
 });
 
+// --- Takeover (#317): a claimed task whose agent disappeared goes back to the board, and the next owner is told where the work stands ---
+
+test('takeover: a claim past the limit whose agent disappeared is re-offered with branch and commit, the next owner is told, and the old one needs the lead to get it back', async () => {
+  const { cfg, store, tokens, scheduler } = await hub({ ...led, turnTimeoutMs: 800, tickMs: 20, agents: [agent('a', { role: 'coder', routing: 'claim' }), agent('b', { role: 'coder', routing: 'claim' })] });
+  const prompt = (id: number, by: string) => (scheduler as unknown as { taskPrompt(t: unknown, w: unknown): string }).taskPrompt(store.task(id)!, scheduler.worker(by));
+  /** `a` claims `id` and is never seen again: no turn on the task, gone from the hub. */
+  const vanish = (id: number) => {
+    assert.equal(store.claim('a', 'coder', { label: 'taken' })!.id, id); // a claim made right before the agent died
+    scheduler.remove('a');
+  };
+  await scheduler.pause('a', true); await scheduler.pause('b', true); // neither claims on its own
+  const first = store.createTask({ title: 'fix', spec: 'LEAD-ok', role: 'coder', label: 'taken', createdBy: 'human' });
+  vanish(first);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(store.task(first)!.status, 'running'); // within the limit the claim stands
+  await until(() => store.task(first)!.status === 'ready');
+  const t = store.task(first)!;
+  assert.equal(t.reoffered_from, 'a');
+  assert.equal(t.owner, null);
+  assert.equal(t.prepared, 0); // the next owner's session opens on the branch as it is
+  assert.match(store.decisions().map((d) => d.text).find((x) => x.startsWith(`task ${first} re-offered`))!, /^task \d+ re-offered: a is gone; it was claimed by a, branch hub\/task\/\d+, commit none$/);
+  assert.ok(store.recentMessages(100).some((m) => m.recipient === 'human' && m.body === `Task ${first} "fix" is re-offered: a is gone. Branch hub/task/${first}, commit none.`));
+  assert.ok(!store.claim('a', 'coder', { label: 'taken' }), 'the agent that disappeared cannot claim it back'); // and nothing is told twice
+  assert.equal(store.takeoverRefusal('a', 'coder', { label: 'taken' })!.id, first);
+  // b takes it and is told where the work stands, in its prompt.
+  await scheduler.resume('b');
+  await until(() => store.task(first)!.owner === 'b');
+  const p = prompt(first, 'b');
+  assert.match(p, new RegExp(`\\n\\nThis task was claimed and left by a: continue on branch hub/task/${first}, which has nothing committed; check its notes and the board for where the work stands\\.`));
+  await until(() => store.task(first)!.status === 'done');
+  assert.equal(store.task(first)!.reoffered_from, 'a'); // kept with the task
+  // The agent tool refuses a with the reason; the human, or the lead, can still give a task back.
+  const second = store.createTask({ title: 'more', spec: 'LEAD-ok', role: 'coder', label: 'taken', createdBy: 'human' });
+  await scheduler.pause('b', true); // b must not take it before the check
+  assert.equal(store.claim('a', 'coder', { label: 'taken', byLead: true })!.id, second); // given back by the lead, so a owns it
+  scheduler.remove('a');
+  assert.ok(!store.claim('a', 'coder', { label: 'taken' })); // not re-offered yet: a still owns it
+  await until(() => store.task(second)!.status === 'ready');
+  const a = await client(cfg.port, tokens.of('a'));
+  const said = ((await a.callTool({ name: 'task_claim', arguments: { label: 'taken' } })).content as { text: string }[])[0]!.text;
+  assert.equal(said, `Task ${second} "more" is not yours to claim again: your claim on it was taken over. Only the human or the lead can give it back.`);
+  await a.close();
+  assert.equal(store.task(second)!.owner, null);
+  assert.match(await operator(cfg, 'claim', { agent: 'a', label: 'taken' }), new RegExp(`^Task ${second} "more" claimed for a\\.$`)); // the lead's path
+  assert.equal(store.task(second)!.owner, 'a');
+});
+
 // --- Verify budget (#280): test runs are a resource of the fleet, run by the hub inside the agent's VM under a budget ---
 
 test('verify budget: 40 agents asking at once run at most the budget concurrently, and every request ends', async () => {

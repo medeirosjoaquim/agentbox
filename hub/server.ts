@@ -374,7 +374,9 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   }, ({ label, lane }) => {
     try {
       const t = store.claim(me.name, me.role, { label, lane, fullLanes: scheduler.fullLanes() });
+      const taken = !t && store.takeoverRefusal(me.name, me.role, { label, lane });
       return t ? ok({ id: t.id, title: t.title, claimed_at: t.claimed_at, said: `Task ${t.id} "${t.title}" is yours. End your turn; it starts next.` })
+        : taken ? ok(`Task ${taken.id} "${taken.title}" is not yours to claim again: your claim on it was taken over. Only the human or the lead can give it back.`)
         : ok('No task to claim.');
     } catch (e) { return fail((e as Error).message); }
   });

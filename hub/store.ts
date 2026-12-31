@@ -12,6 +12,7 @@ export type Task = {
   status: 'ready' | 'running' | 'waiting' | 'done' | 'failed';
   owner: string | null; waiting_on: string | null; waiting_for: number | null; waiting_since: number | null; attempts: number; prepared: 0 | 1; profile_text: string | null; created_by: string;
   summary: string | null; commit_sha: string | null; label: string | null; lane: number | null; claimed_by: string | null; claimed_at: number | null;
+  reoffered_from: string | null; reoffered_at: number | null;
   coordination: Coordination | null;
 };
 export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
@@ -106,6 +107,13 @@ export class Store {
     const have = new Set(this.all<{ name: string }>('PRAGMA table_info(messages)').map((c) => c.name));
     for (const [column, type] of ADDED) {
       if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
+    }
+    // Tasks from before takeover (#317) get their two columns the same way.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'tasks'")) {
+      const taskColumns = new Set(this.all<{ name: string }>('PRAGMA table_info(tasks)').map((c) => c.name));
+      for (const [column, type] of [['reoffered_from', 'TEXT'], ['reoffered_at', 'INTEGER']]) {
+        if (!taskColumns.has(column)) this.db.exec(`ALTER TABLE tasks ADD COLUMN ${column} ${type}`);
+      }
     }
     // Receipts from before the author was part of their key would match another member's post: they are only a
     // guard against a doubled send, so such a database starts them over.
@@ -473,8 +481,8 @@ export class Store {
     const row = this.get<Omit<Task, 'coordination'> & { coordination: string | null }>("SELECT * FROM tasks WHERE owner = ? AND status IN ('running', 'waiting')", agent);
     return row && this.withCoordination(row);
   }
-  /** Atomically give the oldest unblocked task for this role to the agent. */
-  claim(agent: string, role: string, filter: { label?: string; lane?: number; fullLanes?: number[] } = {}) {
+  /** Atomically give the oldest unblocked task for this role to the agent. `byLead`: the human or the lead may give a task back to the agent whose claim was taken over. */
+  claim(agent: string, role: string, filter: { label?: string; lane?: number; fullLanes?: number[]; byLead?: boolean } = {}) {
     // One statement, so two agents claiming at once get different tasks: the second finds the first's task taken.
     const task = this.get<Task>(`
       UPDATE tasks SET status = 'running', owner = ?, claimed_by = ?, claimed_at = ? WHERE id = (
@@ -483,8 +491,9 @@ export class Store {
           WHERE d.task_id = t.id AND p.status <> 'done')
           ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'}
           ${!filter.fullLanes?.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${filter.fullLanes.map(() => '?').join(',')}))`}
+          AND (? OR t.reoffered_from IS NULL OR t.reoffered_from <> ?)
         ORDER BY t.id LIMIT 1)
-      RETURNING *`, agent, agent, Date.now(), role, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? []));
+      RETURNING *`, agent, agent, Date.now(), role, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? []), filter.byLead ? 1 : 0, agent);
     if (task) this.event('dispatch', agent, `task ${task.id} (${role})${task.claimed_by === agent ? ' claimed' : ''}`);
     return task && this.withCoordination(task as unknown as Omit<Task, 'coordination'> & { coordination: string | null });
   }
@@ -503,6 +512,33 @@ export class Store {
     if (t.claimed_at === null || !['running', 'waiting'].includes(t.status)) return null;
     const turned = this.get<{ n: number }>('SELECT count(*) n FROM task_turns WHERE task_id = ? AND started_at >= ?', t.id, t.claimed_at)!.n;
     return turned === 0 && Date.now() - t.claimed_at > stallMs ? 'stalled' : null;
+  }
+  /** Open tasks claimed before `now - ms` whose claim is older than the limit: candidates for takeover (#317). */
+  staleClaims(ms: number, now = Date.now()): Task[] {
+    return this.all<Task & { coordination: string | null }>("SELECT * FROM tasks WHERE owner IS NOT NULL AND claimed_at IS NOT NULL AND claimed_at < ? AND status IN ('running', 'waiting') ORDER BY id", now - ms)
+      .map((t) => this.withCoordination(t) as unknown as Task);
+  }
+  /**
+   * Takeover (#317): the claim goes back to the board with the previous owner kept on the task, which the next owner
+   * is told about in its prompt. The branch and what was committed on it stay where they are.
+   */
+  reoffer(id: number, why: string, now = Date.now()) {
+    return this.tx(() => {
+      const t = this.task(id);
+      if (!t || !t.owner || t.reoffered_from) return null;
+      this.run("UPDATE tasks SET status = 'ready', owner = NULL, claimed_by = NULL, claimed_at = NULL, prepared = 0, reoffered_from = ?, reoffered_at = ? WHERE id = ?", t.owner, now, id);
+      this.event('decision', t.owner, `task ${id} re-offered: ${why}; it was claimed by ${t.owner}, branch hub/task/${id}, commit ${t.commit_sha ?? 'none'}`);
+      return this.task(id);
+    });
+  }
+  /** The task `claim` refuses `agent` only because its claim was taken over: then the message that says so. */
+  takeoverRefusal(agent: string, role: string, filter: { label?: string; lane?: number } = {}): Task | null {
+    const t = this.get<Task & { coordination: string | null }>(`
+      SELECT t.* FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND t.reoffered_from = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
+        SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done')
+        ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'} ORDER BY t.id LIMIT 1`,
+      role, agent, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]));
+    return t ? (this.withCoordination(t) as unknown as Task) : null;
   }
   releaseClaims(agent: string) {
     this.run("UPDATE tasks SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ? AND status IN ('running', 'waiting')", agent);
