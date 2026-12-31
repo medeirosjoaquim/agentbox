@@ -781,24 +781,29 @@ test('a done whose branch no longer merges into today\'s base is refused with th
 
 test('mergeCheck: how far behind, clean or not, the files in conflict, and the tasks merged since the task started', async () => {
   const { sh, commit, start, collect, code, dir } = collecting();
-  const first = await code('first'); // task 1, done: its branch holds "first"
-  const id = await start();
-  commit('mine');
+  const a = await code('first'); // task 1, done and collected
+  const b = await code('second'); // task 2, done and collected
   const { repo, store } = await mirrorOf(dir);
-  assert.deepEqual(await repo.mergeCheck(id), { behind: 0, clean: true, conflicts: [], since: [] }); // nothing moved
+  store.setCommit(a.id, a.sha); store.setCommit(b.id, b.sha); // as finish does in the hub
+  assert.deepEqual(await repo.mergeCheck(a.id), { behind: 0, clean: true, conflicts: [], since: [] }); // nothing moved
   sh('echo other > other && git add other && git -c user.name=t -c user.email=t@t commit -qm other', 'src');
-  assert.deepEqual(await repo.mergeCheck(id), { behind: 1, clean: true, conflicts: [], since: [] }); // behind, but clean
-  sh('git merge -q --no-edit task/1', 'src'); // task 1 is brought into the base
-  const afterMerge = await repo.mergeCheck(id);
+  assert.deepEqual(await repo.mergeCheck(a.id), { behind: 1, clean: true, conflicts: [], since: [] }); // behind, but clean
+  sh('git fetch -q ../repo.git task/2 && git merge -q --no-edit FETCH_HEAD', 'src'); // task 2 is brought into the base
+  const afterMerge = await repo.mergeCheck(a.id);
   assert.equal(afterMerge.clean, true);
-  assert.deepEqual(afterMerge.since, [{ task: first.id, title: 't' }]); // named as merged since this task started
-  sh('echo changed > mine && git add mine && git -c user.name=t -c user.email=t@t commit -qm "touch mine"', 'src'); // now it conflicts
-  const conflicted = await repo.mergeCheck(id);
+  assert.deepEqual(afterMerge.since, [{ task: b.id, title: 't' }]); // named as merged since task 1 started
+  sh('echo changed > first && git add first && git -c user.name=t -c user.email=t@t commit -qm "touch first"', 'src'); // now task 1 conflicts
+  const conflicted = await repo.mergeCheck(a.id);
   assert.equal(conflicted.clean, false);
-  assert.deepEqual(conflicted.conflicts, ['mine']);
+  assert.deepEqual(conflicted.conflicts, ['first']);
   assert.ok(conflicted.behind >= afterMerge.behind + 1);
-  await assert.rejects(collect(id, sh('git rev-parse HEAD')), BehindBase);
-  assert.match(String((await collect(id, sh('git rev-parse HEAD')).catch((e: Error) => e.message))), /Tasks merged into the base since this task started: #\d+ "t"\./);
+  // A done refused for it names what moved; the refusal is the same on a second try.
+  const c = await start();
+  commit('mine');
+  sh('echo changed > mine && git add mine && git -c user.name=t -c user.email=t@t commit -qm "touch mine"', 'src');
+  const head = sh('git rev-parse HEAD');
+  await assert.rejects(collect(c, head), BehindBase);
+  assert.match(String(await collect(c, head).catch((e: Error) => e.message)), /behind by \d+ commits?, and these files conflict: mine\. Tasks merged into the base since this task started: #\d+ "t"\./);
   store.close();
 });
 
