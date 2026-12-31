@@ -665,6 +665,10 @@ export class Store {
       return this.task(id);
     });
   }
+  /** Work `agent` re-offered that is still waiting (#394: its harness was over quota and is back): `claim` may give it to the agent again. */
+  takeBack(agent: string) {
+    this.run("UPDATE tasks SET reoffered_from = NULL WHERE status = 'ready' AND reoffered_from = ? AND owner IS NULL", agent);
+  }
   /** The task `claim` refuses `agent` only because its claim was taken over: then the message that says so. */
   takeoverRefusal(agent: string, role: string, filter: { label?: string; lane?: number } = {}): Task | null {
     const t = this.get<Task & { coordination: string | null }>(`
