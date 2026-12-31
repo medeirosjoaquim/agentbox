@@ -89,6 +89,9 @@ pull request and on every push to `main`.
 - If a turn fails, its messages go back to unread and its task is retried up to `maxAttempts`.
 - A new task gets a new session and branch. Later turns on that task reuse both.
 - Every finished task has a `task/<id>` branch in the mirror, even when it made no commit.
+- The hub never runs an agent's git in its own checkout, its working directory, the source repository or the mirror: a
+  `runner: "local"` agent with such a `cwd` is refused at `npm start` and before any repository work. Tests give every agent a
+  scratch `cwd` (`scratch()` in `test/hub.test.ts`), never `process.cwd()`.
 - Each agent's next heartbeat is due at a time kept in `heartbeats`. One fires once however many intervals were
   missed, after a restart or a jump of the clock forward; a clock that jumps back brings a distant one nearer.
   Only the orchestrator's heartbeat is a turn (#67).
