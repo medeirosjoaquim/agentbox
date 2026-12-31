@@ -401,6 +401,7 @@ async function act(prompt: string) {
     const file = join(tmpdir(), `agentbox-giveup-${new URL(hub.url).port}`);
     const first = await call('finish_task', { status: 'failed', summary: 'stuck' });
     appendFileSync(file, `${first.isError ? 'REFUSED: ' : 'WENT THROUGH: '}${(first.content as { text: string }[])[0]!.text.slice(0, 300)}\n`);
+    appendFileSync(file, 'second sent\n'); // written first: the hub may stop this agent the moment the task ends
     const second = await call('finish_task', { status: 'failed', summary: 'stuck' });
     appendFileSync(file, `${second.isError ? 'REFUSED' : 'WENT THROUGH'}\n`);
     return;
