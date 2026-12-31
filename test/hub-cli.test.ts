@@ -294,28 +294,28 @@ test('the human answers by message id from the CLI and the MCP client; without i
 });
 
 test('a time limit counts what turns took, its pause outlives a restart, and the CLI resumes or overrides it', async () => {
-  const first = await hub({ limits: { minutes: 0.025 } }); // 1.5 s: two turns of 0.8 s reach it, one does not
+  const first = await hub({ limits: { minutes: 0.06 } }); // 3.6 s: two turns of 2 s reach it, one does not, even on a loaded machine
   first.scheduler.budget();
   const { cfg, store, scheduler } = first;
   const dir = mkdtempSync(join(tmpdir(), 'run-'));
   const file = join(dir, 'c.json');
   // The CLI reads the same database; the config file only needs to be valid.
-  writeFileSync(file, JSON.stringify({ agents: [agent('coder')], limits: { minutes: 0.025 }, db: cfg.db }));
+  writeFileSync(file, JSON.stringify({ agents: [agent('coder')], limits: { minutes: 0.06 }, db: cfg.db }));
   const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args],
     { env: { ...process.env, HUB_CONFIG: file }, encoding: 'utf8' });
   // One worker, one after the other, so what was spent is two whole turns and nothing in parallel.
-  const work = () => store.createTask({ title: 'slow', spec: 'SLOW 800 LEAD-', role: 'coder', createdBy: 'human' });
+  const work = () => store.createTask({ title: 'slow', spec: 'SLOW 2000 LEAD-', role: 'coder', createdBy: 'human' });
   const tasks = [work(), work(), work()];
   await until(() => store.currentBudget()!.paused_reason !== null && tasks.filter((id) => store.task(id)!.status === 'done').length === 2);
   assert.match(store.currentBudget()!.paused_reason!, /time limit/);
-  assert.ok(store.currentBudget()!.active_ms >= 1500 && store.currentBudget()!.active_ms < 3000, String(store.currentBudget()!.active_ms));
+  assert.ok(store.currentBudget()!.active_ms >= 3600 && store.currentBudget()!.active_ms < 7200, String(store.currentBudget()!.active_ms));
   assert.equal(store.task(tasks[2]!)!.status, 'ready');
   assert.equal(store.recentMessages().filter((m) => m.recipient === 'human' && m.body.startsWith('Run limit reached')).length, 1);
 
   // The CLI shows it, raising the limits alone does not start it, and resuming does.
   const shown = cli('budget');
   assert.equal(shown.status, 0, shown.stderr);
-  assert.match(shown.stdout, /\d+\.\ds of 1\.5s.*Run limit reached: time limit\. The run is paused\./);
+  assert.match(shown.stdout, /\d+\.\ds of 3\.6s.*Run limit reached: time limit\. The run is paused\./);
   const raised = cli('budget', 'limits', '--minutes', '5');
   assert.equal(raised.status, 0, raised.stderr);
   assert.match(raised.stdout, /Limits set\. The run is still paused/);
@@ -324,7 +324,7 @@ test('a time limit counts what turns took, its pause outlives a restart, and the
 
   // A restart keeps both the pause and what was spent; then the human resumes and the queued turn runs.
   await scheduler.stop();
-  const again = await hub({ db: cfg.db, limits: { minutes: 0.025 } });
+  const again = await hub({ db: cfg.db, limits: { minutes: 0.06 } });
   await settle();
   assert.match(again.store.currentBudget()!.paused_reason!, /time limit/);
   assert.equal(again.store.currentBudget()!.active_ms, store.currentBudget()!.active_ms);

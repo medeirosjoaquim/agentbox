@@ -47,7 +47,7 @@ import { Verify } from '../hub/verify.ts';
 import { livePlan, redact } from './kimi-live.ts';
 
 import { test, finishFile, after, hub, until, settle, clock, client, botClient, agent, led, fake, freePort, toHuman, toLead, WAIT_MS,
-  ports, pause, roomSize, deliveryProfiles, inboxes, waitingFor, still, hubProcess } from './hub-helpers.ts';
+  ports, pause, roomSize, facts, deliveryProfiles, inboxes, waitingFor, still, hubProcess } from './hub-helpers.ts';
 
 test('rooms: a mention wakes the one named; the author and other members are not woken', async () => {
   const { store } = await hub({ coordination: { routing: 'push' }, agents: [agent('coder'), agent('reviewer'), agent('planner')] });
@@ -363,7 +363,7 @@ test('no message storm: with N agents announcing, requesting, offering and repea
   const agents = 4, requests = 1, offers = 3, takings = 1, assignments = 1;
   assert.equal(roomSize(store), agents + requests + offers + takings + assignments);
   assert.ok(roomSize(store) >= agents + requests + 1);
-  const seen = new Set(store.history('coordination', 'coder').map((m) => m.body));
+  const seen = new Set(facts(store));
   assert.equal(seen.size, roomSize(store)); // nothing twice
 });
 

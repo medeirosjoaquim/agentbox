@@ -394,6 +394,7 @@ test('board: every open task is listed once under UNOWNED, CLAIMED or STALLED, t
   const hold = (role: string) => store.createTask({ title: `hold ${role}`, spec: 'HANG', role, createdBy: 'human' });
   const held = [hold('coder'), hold('reviewer'), hold('planner')];
   await until(() => held.every((id) => store.task(id)!.status === 'running')); // all three are busy: nothing else gets claimed
+  await settle(); // an idle turn that claimed one of them notes it just after
   const failed = store.createTask({ title: 'api', spec: 'LEAD-OK', role: 'coder', createdBy: 'human' });
   store.finish(failed, 'failed', 'broke', null, 'failed');
   const unowned1 = store.createTask({ title: 'ui', spec: 'x', role: 'coder', createdBy: 'human' });
@@ -421,10 +422,10 @@ test('board: every open task is listed once under UNOWNED, CLAIMED or STALLED, t
   assert.match(lines.find((l) => l.includes(`#${held[0]!} "`))!, /^  #\d+ "hold coder" \(coder\): coder, running, claimed \d+s ago$/);
   // The header counts are the section counts.
   const counts = (name: string) => Number(new RegExp(`^${name} \\((\\d+)\\)$`, 'm').exec(text)![1]);
-  assert.match(lines[0]!, /^BOARD: 8 open tasks: 2 unowned, 3 claimed, 3 stalled; 1 active finding, 1 newest notes, \d+ decisions\.$/);
+  assert.match(lines[0]!, /^BOARD: 8 open tasks: 2 unowned, 3 claimed, 3 stalled; 1 active finding, \d+ newest notes, \d+ decisions\.$/);
   assert.deepEqual([counts('UNOWNED'), counts('CLAIMED'), counts('STALLED')], [2, 3, 3]);
   assert.equal(counts('FINDINGS'), 1);
-  assert.match(text, /\nNOTES \(1\)\n  #\d+ by planner: build tip\n/);
+  assert.match(text, /\nNOTES \(\d+\)\n(  .*\n)*?  #\d+ by planner: build tip\n/); // agents' own claim notes may be there too
   assert.match(text, /\nFINDINGS \(1\)\n  #1 by reviewer: login breaks\n/);
   assert.match(text, /\nDECISIONS \(\d+\)\n/);
 

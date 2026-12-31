@@ -1154,7 +1154,8 @@ export class Store {
   coordinationPost(author: string, body: string, key: string): number | null {
     if (!this.room(COORDINATION_ROOM)) this.createRoom(COORDINATION_ROOM, [], 'hub');
     this.joinRoom(COORDINATION_ROOM, author);
-    // The same key again is the same post: an announcement repeated is not a storm.
+    // The same key again is the same fact, whatever its words are now (a repeat of a counter-offer is `dropped`): not said again.
+    if (this.get('SELECT 1 FROM room_receipts WHERE room_id = (SELECT id FROM rooms WHERE name = ?) AND author = ? AND key = ?', COORDINATION_ROOM, author, key)) return null;
     const before = this.roomSize(COORDINATION_ROOM);
     this.post(COORDINATION_ROOM, author, body, null, key);
     const after = this.roomSize(COORDINATION_ROOM);

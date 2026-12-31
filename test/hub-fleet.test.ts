@@ -650,7 +650,8 @@ test('the hub and `up` stop before any VM work while a key is missing, and the h
   await exitsSoon(stale);
   await until(() => stale.stderr().endsWith('\n'));
   assert.equal(stale.code(), 1);
-  assert.equal(stale.stderr(), `${noOpenai}\nThe hub did not start.\n`);
+  // The first red line of the preflight may follow (#395); the key and login come first, the refusal last.
+  assert.ok(stale.stderr().startsWith(`${noOpenai}\n`) && stale.stderr().endsWith('\nThe hub did not start.\n'), stale.stderr());
   assert.deepEqual([...store.storedSecrets()], ['kimi']);
 
   // Stored again: the hub starts and makes its VM.

@@ -392,6 +392,7 @@ async function act(prompt: string) {
     if (!r.isError) return void await call('finish_task', { status: 'done', summary: said.slice(0, 300) });
     const failed = () => call('finish_task', { status: 'failed', summary: said.slice(0, 300) });
     if ((await failed() as { isError?: boolean }).isError) await failed(); // a silent give-up is refused once (#396)
+    return;
   }
   const HELP = /^HELP (\d+) (.+)$/m.exec(prompt);
   if (HELP) {

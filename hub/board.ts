@@ -62,11 +62,10 @@ export const age = (ms: number | null, now: number): string => {
 
 const when = (s: number | null) => (s === null ? '' : new Date(s).toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'short' }));
 
-/** The moment a task was last claimed: its first turn, else when it began waiting, else null. */
+/** The moment a task was claimed: its first turn, else its claim, else when it began waiting, else null. */
 function claimedAt(store: Store, t: Task): number | null {
   const turn = store.firstTurnOf(t.id);
-  if (turn !== null) return turn;
-  return t.waiting_since;
+  return turn ?? t.claimed_at ?? t.waiting_since;
 }
 
 /**
