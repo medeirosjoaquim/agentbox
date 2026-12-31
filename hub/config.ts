@@ -135,7 +135,12 @@ const Config = z.object({
   /** Resume a task if another agent has not replied by then. Waiting on the human never times out. */
   replyTimeoutMs: z.number().default(15 * 60_000),
   maxAttempts: z.number().int().default(3),
+  /** Turns one agent may run in an hour. A turn that fails again with the same error as the one before is not counted (#339). */
   maxTurnsPerHour: z.number().int().default(30),
+  /** The orchestrator coordinates many workers and legitimately turns more often: its own, higher budget. */
+  orchestratorMaxTurnsPerHour: z.number().int().default(120),
+  /** How many times in a row a turn may fail with the same error before the agent is paused and the human told once. */
+  maxErrorRetries: z.number().int().default(3),
   /** What one run may spend, counted over every agent, lead included. Omitted means no limit. `cost` is spent by the
    * model calls recorded in the meter (#320); a call with no price is unknown, never free. */
   limits: z.object({

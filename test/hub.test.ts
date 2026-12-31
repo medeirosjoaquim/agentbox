@@ -4805,7 +4805,7 @@ test('status shows a hung agent as suspect while its time keeps counting; a slow
 });
 
 test('an agent over its hourly limit is paused, not suspect', async () => {
-  const { store, scheduler } = await hub({ stallMs: 400, tickMs: 20, maxTurnsPerHour: 1, ...led, agents: [] });
+  const { store, scheduler } = await hub({ stallMs: 400, tickMs: 20, orchestratorMaxTurnsPerHour: 1, ...led, agents: [] }); // the lead has its own budget (#339)
   store.send({ from: 'human', to: 'orchestrator-fake', body: 'TEXT-GOAL', taskId: null });
   const lead = () => scheduler.progress().find((p) => p.name === 'orchestrator-fake')!;
   store.send({ from: 'human', to: 'orchestrator-fake', body: 'and now?', taskId: null });
@@ -7208,4 +7208,50 @@ test('a roster names the agents of a kit, and the chat kit leaves an agent rooms
   const coder = await client(cfg.port, tokens.of('coder'));
   assert.ok((await coder.listTools()).tools.some((t) => t.name === 'finish_task'));
   await chatter.close(); await coder.close();
+});
+
+// --- Turn budgets: the orchestrator's own, and an error loop that is not work (#339) ---
+
+test('the orchestrator has a higher hourly turn budget than other agents, and both are enforced', async () => {
+  const cfg = parseConfig({ agents: [agent('coder')] });
+  assert.equal(cfg.maxTurnsPerHour, 30);
+  assert.equal(cfg.orchestratorMaxTurnsPerHour, 120);
+  assert.equal(cfg.maxErrorRetries, 3);
+  const { store, scheduler } = await hub({ ...led, agents: [agent('coder')] });
+  const state = (name: string) => scheduler.progress().find((p) => p.name === name)!.state;
+  for (let i = 0; i < 31; i++) { store.recordTurn('coder'); store.recordTurn('orchestrator-fake'); }
+  assert.equal(state('coder'), 'paused (hourly limit)');
+  assert.notEqual(state('orchestrator-fake'), 'paused (hourly limit)'); // 31 of 120
+  for (let i = 0; i < 89; i++) store.recordTurn('orchestrator-fake');
+  assert.equal(state('orchestrator-fake'), 'paused (hourly limit)'); // 120 of 120
+});
+
+test('the same error in a row on a taskless turn is a retry, not work: three retries with backoff, then a pause and one notice with the resume command', async () => {
+  const { store, scheduler } = await hub({ agents: [agent('coder')], tickMs: 20 });
+  // A mail turn that crashes puts its mail back, so the next turn tries again: a loop on one failing step.
+  store.send({ from: 'human', to: 'coder', body: 'CRASH', taskId: null });
+  const notices = () => store.recentMessages(100).filter((m) => m.recipient === 'human' && m.sender === 'hub');
+  await until(() => store.isPaused('coder'));
+  await pause(400); // nothing more happens: the agent is paused, not looping
+  assert.equal(store.turnsLastHour('coder'), 4); // the first failure and three retries, however many would follow
+  assert.equal(store.countedTurnsLastHour('coder'), 1); // only the first was work: the repeats are not counted
+  assert.equal(scheduler.progress().find((p) => p.name === 'coder')!.state, 'paused'); // not the hourly limit: the hour is not lost
+  assert.equal(notices().length, 1);
+  assert.match(notices()[0]!.body, /^coder failed 4 turns in a row with the same error and is paused: .+\nFix the cause, then: npm run cli -- resume coder$/);
+  // Resumed by the human: one more turn goes wrong and it is paused again, with one more notice only.
+  scheduler.resume('coder');
+  await until(() => notices().length === 2);
+  await pause(300);
+  assert.equal(store.isPaused('coder'), true);
+  assert.equal(store.turnsLastHour('coder'), 5);
+  assert.equal(store.countedTurnsLastHour('coder'), 1);
+});
+
+test('a task that keeps failing is still bounded by its own attempts, not by the error budget', async () => {
+  const { store } = await hub({ agents: [agent('coder')] });
+  const a = store.createTask({ title: 'x', spec: 'CRASH', role: 'coder', createdBy: 'human' });
+  await until(() => store.task(a)!.status === 'failed');
+  assert.equal(store.task(a)!.summary, 'Ended without finishing too many times.');
+  assert.equal(store.isPaused('coder'), false);
+  assert.equal(store.turnsLastHour('coder'), 2); // both counted: a task turn is work under its attempts
 });
