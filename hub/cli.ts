@@ -108,6 +108,7 @@ MAINTAIN
   team decisions [name]                  the team's decisions, or every team's
   veto [reason]                          stop every team; with --team <name>, that team only
   veto list                              the vetoes recorded
+  veto lift <id>                         lift a veto: its team works again (#440)
   retry <id>                            requeue a failed task
   run decide <id> <answer>              answer the step that waits for you
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
@@ -826,7 +827,14 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
     if (action === 'list') {
       const vetoes = store.getVetoes();
       if (!vetoes.length) console.log('No vetoes.');
-      else console.table(vetoes.map((v) => ({ id: v.id, by: v.by, team: v.team ?? 'all', reason: v.reason ?? '' })));
+      else console.table(vetoes.map((v) => ({ id: v.id, by: v.by, team: v.team ?? 'all', reason: v.reason ?? '', lifted: v.lifted_at ? `by ${v.lifted_by} at ${new Date(v.lifted_at * 1000).toISOString()}` : 'no' })));
+      break;
+    }
+    if (action === 'lift') {
+      const id = Number(rest[0]);
+      if (!Number.isInteger(id)) die(USAGE);
+      store.liftVeto(id, 'owner');
+      console.log(`Veto ${id} lifted. Its team works again.`);
       break;
     }
     if (action === 'help') { console.log(USAGE); break; }
@@ -835,7 +843,7 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
     const team = teamFlag >= 0 ? rest[teamFlag + 1] : undefined;
     const reason = rest.filter((_, i) => i !== teamFlag && i !== teamFlag + 1).join(' ') || undefined;
     const id = store.addVeto('owner', team, reason);
-    console.log(`Veto ${id} recorded${team ? ` for team ${team}` : ' for every team'}.`);
+    console.log(`Veto ${id} recorded${team ? ` for team ${team}` : ' for every team'}. Lift it with: npm run cli -- veto lift ${id}`);
     break;
   }
   case 'budget': {

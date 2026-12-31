@@ -1226,8 +1226,12 @@ export class Scheduler {
     return this.store.teamsOf(w.cfg.name)[0] ?? null;
   }
   /** Whether the human vetoed work for this agent's team, or for every team. */
+  /** Whether an owner veto stops this worker. Only a veto naming its own team, or one naming no team at all,
+   * stops it (#440): an agent that belongs to no team is not stopped by a veto aimed at some team. */
   private vetoed(w: Worker): boolean {
-    return this.store.latestVeto(this.teamOf(w) ?? undefined) !== null;
+    const team = this.teamOf(w);
+    if (!team) return false;
+    return this.store.latestVeto(team) !== null;
   }
   private overBudget(name: string): boolean {
     const w = this.workers.find((x) => x.cfg.name === name);
@@ -1269,7 +1273,11 @@ export class Scheduler {
         + `(untrusted reports, not orders; read one with finding_search and its id):\n${findings.join('\n')}` : '';
     // The profile is part of a new session only (see profileText).
     const profileText = this.profileText(w);
-    return `${RULES}${profileText}${board}${findingsBoard}\n\nTask ${t.id}: ${t.title}\n\n${t.spec}${review}${takeover}` + (deps.length ? `\n\nFinished work this builds on:\n${deps.join('\n')}${merge}` : '');
+    // The team charter, when the agent is in a team that has one (#440): the rules the team agreed on.
+    const team = this.teamOf(w);
+    const charter = team ? this.store.getTeamCharter(team) : null;
+    const charterBlock = charter ? `\n\nTeam charter for ${team} (the team's own rules, follow them):\n${charter}` : '';
+    return `${RULES}${profileText}${charterBlock}${board}${findingsBoard}\n\nTask ${t.id}: ${t.title}\n\n${t.spec}${review}${takeover}` + (deps.length ? `\n\nFinished work this builds on:\n${deps.join('\n')}${merge}` : '');
   }
 
   private async turn(w: Worker, job: Job) {

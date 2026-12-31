@@ -179,6 +179,12 @@ export class Store {
         this.db.exec(`ALTER TABLE help_requests ADD COLUMN ${column} ${type}`);
       }
     }
+    // Vetoes from before #440 had no lift: an owner could add one but never lift it. They get the two columns here.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'vetoes'")) {
+      const vetoColumns = new Set(this.all<{ name: string }>('PRAGMA table_info(vetoes)').map((c) => c.name));
+      if (!vetoColumns.has('lifted_at')) this.db.exec('ALTER TABLE vetoes ADD COLUMN lifted_at INTEGER');
+      if (!vetoColumns.has('lifted_by')) this.db.exec('ALTER TABLE vetoes ADD COLUMN lifted_by TEXT');
+    }
     // Receipts from before the author was part of their key would match another member's post: they are only a
     // guard against a doubled send, so such a database starts them over.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'room_receipts'")
@@ -1523,14 +1529,14 @@ export class Store {
     return this.all<{ team: string }>('SELECT team FROM team_roster_407 WHERE member = ? ORDER BY joined_at', member).map((r) => r.team);
   }
 
-  /** The newest veto that applies to a team: one naming that team, or one naming no team (every team). */
+  /** The newest veto that still holds (not lifted) for a team: one naming that team, or one naming no team (#440). */
   latestVeto(team?: string): { id: number; by: string; team: string | null; reason: string | null } | null {
     if (team) {
       return this.get<{ id: number; by: string; team: string | null; reason: string | null }>(
-        'SELECT * FROM vetoes WHERE team = ? OR team IS NULL ORDER BY id DESC LIMIT 1', team) ?? null;
+        'SELECT * FROM vetoes WHERE (team = ? OR team IS NULL) AND lifted_at IS NULL ORDER BY id DESC LIMIT 1', team) ?? null;
     }
     return this.get<{ id: number; by: string; team: string | null; reason: string | null }>(
-      'SELECT * FROM vetoes ORDER BY id DESC LIMIT 1') ?? null;
+      'SELECT * FROM vetoes WHERE lifted_at IS NULL ORDER BY id DESC LIMIT 1') ?? null;
   }
 
   proposeDecision(team: string, proposal: string, createdBy: string, deadline?: number): number {
@@ -1600,9 +1606,17 @@ export class Store {
     return id;
   }
 
-  getVetoes(team?: string): { id: number; by: string; team: string | null; reason: string | null }[] {
+  /** Lift a veto by its id: it stops applying from now on, and the log says who lifted it (#440). */
+  liftVeto(id: number, by: string): void {
+    const v = this.get<{ id: number }>('SELECT id FROM vetoes WHERE id = ? AND lifted_at IS NULL', id);
+    if (!v) throw new Error(`Veto ${id} not found, or already lifted`);
+    this.run('UPDATE vetoes SET lifted_at = ?, lifted_by = ? WHERE id = ?', now(), by, id);
+    this.event('decision', by, `veto ${id} lifted by ${by}`);
+  }
+
+  getVetoes(team?: string): { id: number; by: string; team: string | null; reason: string | null; lifted_at: number | null; lifted_by: string | null }[] {
     if (team) {
-      return this.all('SELECT * FROM vetoes WHERE team = ? OR team IS NULL ORDER BY id', team);
+      return this.all('SELECT * FROM vetoes WHERE (team = ? OR team IS NULL) ORDER BY id', team);
     }
     return this.all('SELECT * FROM vetoes ORDER BY id');
   }
