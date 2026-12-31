@@ -9,6 +9,8 @@ export type BoardOptions = {
   stalledMs: number;
   /** How many note titles to show. */
   notes: number;
+  /** Verification runs right now, as only the running hub knows them; omitted when it is not asked. */
+  verify?: { running: number; waiting: number; budget: number };
 };
 
 export type BoardSection = { title: string; lines: string[] };
@@ -77,6 +79,8 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       `BOARD: ${open.length} open task${open.length === 1 ? '' : 's'}: ${unowned.length} unowned, ${claimed.length} claimed, ${stalled.length} stalled; `
         + `${findings.length} active finding${findings.length === 1 ? '' : 's'}, ${notes.length} newest notes, ${decisions.length} decision${decisions.length === 1 ? '' : 's'}.`,
       ...(workers.some((w) => w.state === 'unknown') ? ['Agent states are not known here (the hub is not asked); only a role nobody has counts as missing.'] : []),
+      opts.verify ? `VERIFY RUNS: ${opts.verify.running} running, ${opts.verify.waiting} waiting (budget ${opts.verify.budget}).`
+        : 'VERIFY RUNS: known to the running hub only (npm run cli -- status).',
     ],
     sections: [
       section('UNOWNED', unowned),

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { cpus } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
@@ -111,6 +112,11 @@ const Config = z.object({
   turnTimeoutMs: z.number().default(30 * 60_000),
   /** During an open turn, no text, tool call or hub tool for this long makes an agent suspect: the human is told once, and again once it is active. The turn still ends at turnTimeoutMs. */
   stallMs: z.number().default(5 * 60_000),
+  /** Verification runs (`verify` tool) are a resource of the fleet: so many at once on the whole host, each ended by the hub after `timeoutMs`. */
+  verify: z.object({
+    concurrency: z.number().int().min(1).default(Math.max(1, Math.floor(cpus().length / 2))),
+    timeoutMs: z.number().default(10 * 60_000),
+  }).prefault({}),
   /** How long `msb create` may take for one VM. Pulling a large image is slow: raise it if a creation is cut short. */
   vmCreateTimeoutMs: z.number().default(30 * 60_000),
   /** On Ctrl-C, how long to wait for turns and VM creations before ending them and stopping the VMs. */
