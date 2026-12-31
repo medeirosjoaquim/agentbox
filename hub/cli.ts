@@ -728,7 +728,7 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
   }
   case 'team': {
     const [action, name, ...rest] = args;
-    if (!action || !name || !['create', 'join', 'leave', 'dissolve', 'charter', 'members', 'propose', 'vote', 'decisions'].includes(action)) die(USAGE);
+    if (!action || !name || !['create', 'join', 'leave', 'dissolve', 'charter', 'members', 'propose', 'vote', 'decisions', 'budget'].includes(action)) die(USAGE);
     if (action === 'create') {
       const charterFlag = rest.indexOf('--charter-file');
       const charter = charterFlag >= 0 ? readFileSync(rest[charterFlag + 1]!, 'utf8') : null;
@@ -817,6 +817,14 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
       const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]).length : 0;
       const no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]).length : 0;
       console.log(`Vote recorded on ${id}: ${yes} yes, ${no} no.`);
+      break;
+    }
+    if (action === 'budget') {
+      const teamBudget = store.getTeamBudget(name);
+      if (!teamBudget) { die(`No budget set for team ${name}.`); break; }
+      console.log(`Team ${name} budget:`);
+      console.log(`  Turns limit: ${teamBudget.turns_limit ?? 'unlimited'}`);
+      console.log(`  Cost limit: $${teamBudget.cost_limit ?? 'unlimited'}`);
       break;
     }
     const list = name === 'all' ? store.decisionsFor() : store.decisionsFor(name);

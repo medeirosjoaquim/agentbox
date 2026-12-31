@@ -764,6 +764,25 @@ export class Scheduler {
     }
   }
 
+  /** Resolve all open team decisions: tally votes and enforce deadlines (#440). */
+  private resolveDecisions() {
+    const allTeams = this.store.teams();
+    for (const t of allTeams) {
+      if (t.state === 'dissolved') continue;
+      const d = this.store.openDecision(t.name);
+      if (!d) continue;
+      const result = this.store.resolveDecision(d.id);
+      if (result.status !== 'proposed') {
+        this.store.send({
+          from: 'hub',
+          to: t.name,
+          taskId: null,
+          body: `Decision ${d.id} "${d.proposal}" resolved: ${result.status} (${result.accepted} yes, ${result.rejected} no).`
+        });
+      }
+    }
+  }
+
   /**
    * Re-announcement (#354, part 3): an agent that is gone or stalled leaves offers and help requests open. Its offers
    * are withdrawn and the tasks said to be open again; its open help requests are said again and matching agents woken.
@@ -818,6 +837,8 @@ export class Scheduler {
     try { this.escalateHumanWaits(); } catch (e) { console.log(`[hub] human waits not escalated: ${(e as Error).message}`); }
     try { this.takeoverStale(); } catch (e) { console.log(`[hub] stale claims not checked: ${(e as Error).message}`); }
     try { this.expireStaleTeamCalls(); } catch (e) { console.log(`[hub] stale team calls not checked: ${(e as Error).message}`); }
+    // Resolve team decisions: tally votes and check deadlines (#440)
+    try { this.resolveDecisions(); } catch (e) { console.log(`[hub] decisions not resolved: ${(e as Error).message}`); }
     // Event sources: one poll per monitor per interval, by the hub. Slow reads never hold the tick.
     void pollSources(this.cfg, this.store).catch((e) => console.log(`[hub] sources not polled: ${(e as Error).message}`));
     for (const w of this.workers) {
@@ -1245,7 +1266,13 @@ export class Scheduler {
     // A team budget (#407) caps every member's hourly turns: the team's turns_limit is the lower of the two.
     const team = this.teamOf(w);
     const teamBudget = team ? this.store.getTeamBudget(team) : null;
-    return teamBudget?.turns_limit !== null && teamBudget?.turns_limit !== undefined ? Math.min(base, teamBudget.turns_limit) : base;
+    let result = teamBudget?.turns_limit !== null && teamBudget?.turns_limit !== undefined ? Math.min(base, teamBudget.turns_limit) : base;
+    // A member budget (#440) caps an individual agent's hourly turns: the member's turns_limit is the lower of the two.
+    const memberBudget = this.store.getMemberBudget(w.cfg.name);
+    if (memberBudget?.turns_limit !== null && memberBudget?.turns_limit !== undefined) {
+      result = Math.min(result, memberBudget.turns_limit);
+    }
+    return result;
   }
   /**
    * The team an agent belongs to, from the durable roster (#407): null when it is in no team. One team per agent,
@@ -1263,7 +1290,24 @@ export class Scheduler {
   }
   private overBudget(name: string): boolean {
     const w = this.workers.find((x) => x.cfg.name === name);
-    return !!w && this.store.countedTurnsLastHour(name) >= this.limit(w);
+    if (!w) return false;
+    // Check turns limit
+    if (this.store.countedTurnsLastHour(name) >= this.limit(w)) return true;
+    // Check cost limit: team cost_limit or member cost_limit
+    const team = this.teamOf(w);
+    if (team) {
+      const teamBudget = this.store.getTeamBudget(team);
+      if (teamBudget?.cost_limit !== null && teamBudget?.cost_limit !== undefined) {
+        const spend = this.store.agentCostLastHour(name);
+        if (spend >= teamBudget.cost_limit) return true;
+      }
+    }
+    const memberBudget = this.store.getMemberBudget(w.cfg.name);
+    if (memberBudget?.cost_limit !== null && memberBudget?.cost_limit !== undefined) {
+      const spend = this.store.agentCostLastHour(name);
+      if (spend >= memberBudget.cost_limit) return true;
+    }
+    return false;
   }
 
   /** The operator-authored profile of the worker's agent, in every prompt kind that addresses a task, or ''. */
@@ -1271,9 +1315,14 @@ export class Scheduler {
   private profileText(w: Worker, task?: Task) {
     if (task?.prepared) return task.profile_text ?? '';
     const profile = w.cfg.profile ? this.cfg.profiles[w.cfg.profile] : undefined;
-    return profile
+    const base = profile
       ? `\n\n## Your profile\nName: ${profile.name}\nMission: ${profile.mission}\nWorking style: ${profile.working_style}`
       : '';
+    // Charter text (#440): append the team's charter if one exists
+    const team = this.teamOf(w);
+    const charter = team ? this.store.getTeamCharter(team) : null;
+    const charterText = charter ? `\n\n## Team charter\n${charter}` : '';
+    return base + charterText;
   }
 
   private taskPrompt(t: Task, w: Worker) {

@@ -119,6 +119,14 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
         + `${findings.length} active finding${findings.length === 1 ? '' : 's'}, ${notes.length} newest notes, ${decisions.length} decision${decisions.length === 1 ? '' : 's'}.`,
       ...(opts.lead ? [leadLine(opts.lead)] : []),
       ...(spend ? [spend] : []),
+      // Team budget info (#440): show active team budgets
+      ...store.teams().filter((t) => t.state !== 'dissolved').map((t) => {
+        const budget = store.getTeamBudget(t.name);
+        if (!budget) return null;
+        const turns = budget.turns_limit !== null && budget.turns_limit !== undefined ? `${budget.turns_limit}/h` : 'unlimited';
+        const cost = budget.cost_limit !== null && budget.cost_limit !== undefined ? `$${budget.cost_limit.toFixed(2)}` : 'unlimited';
+        return `TEAM BUDGET: ${t.name} — ${turns} turns, ${cost} cost`;
+      }).filter((line): line is string => line !== null),
       `Push (woken by events): ${push.length ? push.map((n) => `${n} [${(subs.get(n) ?? []).join(', ')}]`).join(', ') : 'none'}. Pull (next turn): ${pull.length ? pull.join(', ') : 'none'}.`,
       ...(workers.some((w) => w.state === 'unknown') ? ['Agent states are not known here (the hub is not asked); only a role nobody has counts as missing.'] : []),
       opts.verify ? `VERIFY RUNS: ${opts.verify.running} running, ${opts.verify.waiting} waiting (budget ${opts.verify.budget}).`

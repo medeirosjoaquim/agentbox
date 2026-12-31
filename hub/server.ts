@@ -849,6 +849,21 @@ function teamTools(mcp: McpServer, me: { name: string }, deps: { cfg: HubConfig;
     return ok({ team, members });
   });
 
+  mcp.registerTool('team_vote', {
+    description: 'Vote on a team decision: yes or no. Records your vote for the open proposal.',
+    inputSchema: { decision_id: z.number(), accept: z.boolean() },
+  }, async ({ decision_id, accept }: { decision_id: number; accept: boolean }) => {
+    const d = deps.store.getDecision(decision_id);
+    if (!d) return fail(`Decision ${decision_id} not found.`);
+    if (d.status !== 'proposed') return fail(`Decision ${decision_id} is ${d.status}, not open for votes.`);
+    try {
+      deps.store.voteDecision(decision_id, me.name, accept);
+      return ok({ voted: decision_id, accept });
+    } catch (e) {
+      return fail((e as Error).message);
+    }
+  });
+
   mcp.registerTool('team_dissolve', {
     description: 'Close the team: when all tasks are done and the aim is met, the lead (or any member, if leadless) closes it.',
     inputSchema: { team_id: z.number() },

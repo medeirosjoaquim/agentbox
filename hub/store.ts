@@ -937,6 +937,12 @@ export class Store {
     since = Math.floor(since / 1000) * 1000; until = Math.floor(until / 1000) * 1000 + 999;
     return this.all<import('./metering.ts').Call>('SELECT * FROM llm_calls WHERE created_at * 1000 >= ? AND created_at * 1000 <= ? ORDER BY id', since, until);
   }
+
+  /** Cost in USD for an agent's calls in the last hour. Returns 0 if no priced calls exist. */
+  agentCostLastHour(agent: string): number {
+    const row = this.get<{ cost: number | null }>('SELECT SUM(cost_usd) cost FROM llm_calls WHERE agent = ? AND cost_usd IS NOT NULL AND created_at > unixepoch() - 3600', agent);
+    return row?.cost ?? 0;
+  }
   calls(budgetId?: number) {
     const id = budgetId ?? this.currentBudget()?.id;
     return id === undefined ? [] : this.all<import('./metering.ts').Call>('SELECT * FROM llm_calls WHERE budget_id = ? ORDER BY id', id);
@@ -1602,6 +1608,35 @@ export class Store {
   /** The open proposal of a team, or null. */
   openDecision(team: string) {
     return this.get<{ id: number; team: string; proposal: string; created_by: string; status: string }>("SELECT * FROM decisions WHERE team = ? AND status = 'proposed' ORDER BY id", team) ?? null;
+  }
+
+  /** Resolve a decision: tally votes, check deadline, set status to accepted/rejected/expired. Returns the new status. */
+  resolveDecision(id: number): { status: string; accepted: number; rejected: number } {
+    const d = this.getDecision(id);
+    if (!d) throw new Error(`No decision ${id}`);
+    if (d.status !== 'proposed') return { status: d.status, accepted: 0, rejected: 0 };
+    const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]).length : 0;
+    const no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]).length : 0;
+    const now = Math.floor(Date.now() / 1000);
+    let status: string;
+    if (d.deadline !== null && d.deadline !== undefined && now >= d.deadline) {
+      status = 'expired';
+    } else if (yes > no) {
+      status = 'accepted';
+    } else if (no > yes) {
+      status = 'rejected';
+    } else {
+      // Tie: no winner, check deadline
+      if (d.deadline !== null && d.deadline !== undefined && now >= d.deadline) {
+        status = 'expired';
+      } else {
+        status = 'proposed'; // still open, not resolved
+        return { status, accepted: yes, rejected: no };
+      }
+    }
+    this.run('UPDATE decisions SET status = ? WHERE id = ?', status, id);
+    this.event('decision', 'hub', `decision ${id}: ${status} (${yes} yes, ${no} no)`);
+    return { status, accepted: yes, rejected: no };
   }
 
   setTeamBudget(team: string, turnsLimit?: number, costLimit?: number): void {
