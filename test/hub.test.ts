@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import assert from 'node:assert/strict';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
 import { cpus, tmpdir } from 'node:os';
@@ -1469,7 +1469,7 @@ test('an idle agent can send only so many messages per hour; the human still can
   assert.ok(!(await send(lead, 'coder', 'a reply')).isError); // each sender is counted on its own
   // The human sends through the real path (the CLI), and is never counted against the taskless cap.
   const cfgFile = join(mkdtempSync(join(tmpdir(), 'hub-human-')), 'hub.config.json');
-  writeFileSync(cfgFile, JSON.stringify({ port: await freePort(), db: cfg.db, agents: [agent('coder')] })); // no hub there: the CLI writes the database itself, as when the hub is down
+  writeFileSync(cfgFile, JSON.stringify({ db: cfg.db, agents: [agent('coder')] }));
   const cliSend = spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), 'send', 'coder', 'human can still send'],
     { env: { ...process.env, HUB_CONFIG: cfgFile }, encoding: 'utf8' });
   assert.equal(cliSend.status, 0, cliSend.stderr);
@@ -4576,8 +4576,8 @@ test('the board and the activity feed are MCP Apps on the human client: same dat
 test('the human answers by message id from the CLI and the MCP client; without it the wait stays and the hint says how', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'reply-cli-'));
   const file = join(dir, 'c.json');
+  writeFileSync(file, JSON.stringify({ ...led, db: 'hub.db', agents: [agent('coder')] }));
   const { store } = await hub({ db: join(dir, 'hub.db'), agents: [agent('coder')] });
-  writeFileSync(file, JSON.stringify({ ...led, port: await freePort(), db: 'hub.db', agents: [agent('coder')] })); // no hub there: the CLI writes the database itself, as when the hub is down
   const cli = (...args: string[]) => spawnSync(process.execPath, [fileURLToPath(new URL('../hub/cli.ts', import.meta.url)), ...args], {
     env: { ...process.env, HUB_CONFIG: file }, encoding: 'utf8', cwd: dir });
   const a = store.createTask({ title: 'x', spec: 'WAIT-INBOX', role: 'coder', createdBy: 'human' });
@@ -7213,6 +7213,80 @@ test('a roster names the agents of a kit, and the chat kit leaves an agent rooms
   const coder = await client(cfg.port, tokens.of('coder'));
   assert.ok((await coder.listTools()).tools.some((t) => t.name === 'finish_task'));
   await chatter.close(); await coder.close();
+});
+
+// --- A missing or unreachable repo path fails fast, and tells the human once (#338) ---
+// Both tests give every agent a working directory of its own: with a repository configured, the hub checks the
+// mirror out in the agent's directory, which must never be the checkout the tests run in.
+
+test('a wrong repo.path: npm start and up exit with the path and the reason, before any VM is made', async () => {
+  const msb = fakeMsb();
+  const dir = mkdtempSync(join(tmpdir(), 'repo-path-'));
+  const work = join(dir, 'w');
+  const sh = (c: string) => execSync(c, { cwd: dir, encoding: 'utf8', stdio: 'pipe' });
+  sh('mkdir plain w && git init -q -b other src && cd src && echo hi > f && git add f && git -c user.name=t -c user.email=t@t commit -qm init');
+  const cases: [string, RegExp][] = [
+    [join(dir, 'nope'), /repo\.path does not exist: .*\/nope/],
+    [join(dir, 'plain'), /repo\.path is not a git checkout: .*\/plain/],
+    [join(dir, 'src'), /repo\.path has no branch "main": .*\/src \(branches: other\)/],
+  ];
+  for (const [path, why] of cases) {
+    writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ port: port++, agents: [agent('coder', { runner: 'msb', cwd: work })], repo: { path, mirror: join(dir, 'repo.git') } }));
+    const start = hubProcess(dir, msb.PATH);
+    await start.exited;
+    assert.equal(start.code(), 1, start.stderr());
+    assert.match(start.stderr(), why);
+    assert.match(start.stderr(), /Fix "repo\.path" in the config[\s\S]*The hub did not start\./);
+    const up = hubProcess(dir, msb.PATH, {}, ['cli.ts', 'up']);
+    await up.exited;
+    assert.equal(up.code(), 1, up.stderr());
+    assert.match(up.stderr(), why);
+    assert.equal(msb.has('vms'), false, 'no VM was made'); // not by the hub, not by up
+  }
+  // The right path, with the branch it has: up proceeds.
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ port: port++, agents: [agent('coder', { runner: 'msb', cwd: work })], repo: { path: join(dir, 'src'), branch: 'other', mirror: join(dir, 'repo.git') } }));
+  const up = hubProcess(dir, msb.PATH, {}, ['cli.ts', 'up']);
+  await up.exited;
+  assert.equal(up.code(), 0, up.stderr());
+  assert.equal(up.stderr().trim(), '');
+});
+
+test('a repo that fails mid-run: the human is told once with the git error, turns go on from the stale mirror, and the fetch is retried after a pause', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'repo-mid-'));
+  const sh = (c: string) => execSync(c, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
+  sh('git init -q -b main src && cd src && echo hi > README && git add . && git -c user.name=t -c user.email=t@t commit -qm init');
+  sh('mkdir w && git -C w init -q'); // the agents' working directory, outside the source and outside this checkout
+  const src = join(dir, 'src');
+  const work = join(dir, 'w');
+  // The agents work in w, never in this checkout: the hub checks the mirror out there.
+  const { store, scheduler } = await hub({ ...led, harnesses: { fake: { ...led.harnesses.fake, cwd: work } }, repo: { path: src, mirror: join(dir, 'repo.git') } });
+  const lead = () => scheduler.progress().find((p) => p.name === 'orchestrator-fake')!;
+  const settled = () => ['idle', 'asleep', 'paused'].includes(lead().state); // a prompt in flight reads "active"
+  const notices = () => store.recentMessages(200).filter((m) => m.sender === 'hub' && m.recipient === 'human' && m.body.startsWith('The mirror could not fetch'));
+  store.send({ from: 'human', to: 'orchestrator-fake', body: 'LOGIN GOAL', taskId: null });
+  await until(() => store.turnsLastHour('orchestrator-fake') === 1 && settled());
+  assert.equal(notices().length, 0);
+  assert.equal(sh('git --git-dir repo.git rev-parse refs/heads/main'), sh('git -C src rev-parse main')); // the mirror is up to date
+
+  renameSync(src, `${src}-away`); // the source goes away mid-run
+  const turns = () => store.turnsLastHour('orchestrator-fake');
+  for (let i = 0; i < 2; i++) { // two more turns: neither fails, and one notice, not two
+    const before = turns();
+    store.send({ from: 'human', to: 'orchestrator-fake', body: 'LOGIN GOAL', taskId: null });
+    await until(() => turns() === before + 1 && settled());
+  }
+  assert.equal(lead().last_error, null, 'the turns did not fail');
+  assert.equal(notices().length, 1);
+  assert.match(notices()[0]!.body, /^The mirror could not fetch from .*: .+\. The agents work from the mirror as it was; the hub tries again in 5 minutes\.$/);
+  assert.equal(sh('git --git-dir repo.git rev-parse refs/heads/main'), sh(`git -C ${src}-away rev-parse main`)); // still the stale mirror, intact
+
+  renameSync(`${src}-away`, src); // back: the next turn fetches again, and nothing new is said
+  const before = turns();
+  store.send({ from: 'human', to: 'orchestrator-fake', body: 'LOGIN GOAL', taskId: null });
+  await until(() => turns() === before + 1 && settled());
+  await pause(300);
+  assert.equal(lead().last_error, null);
+  assert.equal(notices().length, 1);
 });
 
 // --- Turn budgets: the orchestrator's own, and an error loop that is not work (#339) ---

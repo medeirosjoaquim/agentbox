@@ -3,7 +3,7 @@ import { Bots, startBotServer } from './bots.ts';
 import { CONFIG_PATH, loadConfig } from './config.ts';
 import { Fleet, forgetMissing, restoreSpawned } from './fleet.ts';
 import { Verify } from './verify.ts';
-import { Repo } from './repo.ts';
+import { Repo, repoProblem } from './repo.ts';
 import { Scheduler } from './scheduler.ts';
 import { keyUsers, missingKeys } from './secrets.ts';
 import { startServer } from './server.ts';
@@ -22,6 +22,14 @@ const noKeys = (missing: string[]): never => {
   console.error(`${missing.join('\n')}\nThe hub did not start.`);
   process.exit(1);
 };
+// Before anything listens or a VM is made: a wrong repository path would otherwise fail on every turn of the orchestrator (#338).
+if (cfg.repo) {
+  const problem = await repoProblem(cfg.repo);
+  if (problem) {
+    console.error(`${problem}\nFix "repo.path" in the config (or remove "repo" to run without a mirror).\nThe hub did not start.`);
+    process.exit(1);
+  }
+}
 // Names only, and before anything listens or a VM is made: a missing key would otherwise fail inside the VM.
 const missing = missingKeys(keyUsers(cfg), store.storedSecrets());
 if (missing.length) noKeys(missing);

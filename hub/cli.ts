@@ -17,7 +17,7 @@ import { NOT_RUNNING, operator, type OperatorCommand } from './operator.ts';
 import { inspect, inspectText } from './inspect.ts';
 import { replayRun, replayText } from './replay.ts';
 import { tellLead } from './notify.ts';
-import { Repo } from './repo.ts';
+import { Repo, repoProblem } from './repo.ts';
 import { exportRunJson } from './export.ts';
 import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
 import { heartbeatControlLine, heartbeatStatus } from './scheduler.ts';
@@ -244,6 +244,8 @@ switch (cmd) {
     await buildImage(cfg);
     break;
   case 'up': {
+    // A wrong repository path is refused before any VM is made (#338).
+    if (cfg.repo) { const problem = await repoProblem(cfg.repo); if (problem) die(`${problem}\nFix "repo.path" in the config.`); }
     const vms = cfg.agents.filter((a) => a.runner === 'msb');
     for (const n of args) if (!vms.some((a) => a.name === n)) die(`Unknown VM agent "${n}"`);
     const wanted = vms.filter((a) => (!args.length || args.includes(a.name)));
