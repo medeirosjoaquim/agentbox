@@ -21,6 +21,22 @@ const listed = (lines: string[]) => {
   return shown.join('\n') + (lines.length > LISTED ? `\n... and ${lines.length - LISTED} more` : '');
 };
 
+/** How a task's branch stands against today's base (#392). */
+export type MergeCheck = { behind: number; clean: boolean; conflicts: string[]; since: { task: number; title: string }[] };
+
+/** A `done` refused because the task branch no longer merges into today's base: the agent hears what moved and must rebase. */
+export class BehindBase extends Error {
+  readonly check: MergeCheck;
+  constructor(taskId: number, check: MergeCheck) {
+    const moved = check.since.length ? ` Tasks merged into the base since this task started: ${check.since.map((t) => `#${t.task} "${t.title}"`).join(', ')}.` : '';
+    super(`Task ${taskId} does not merge into today's base: it is behind by ${check.behind} commit${check.behind === 1 ? '' : 's'}, `
+      + `and these files conflict: ${check.conflicts.join(', ')}.${moved}\n`
+      + `Bring your branch up to date in your work directory: merge or rebase it onto the base (hub/main), resolve the conflicts, `
+      + `run your check again, then call finish_task again with the new hash. The task stays yours.`);
+    this.check = check;
+  }
+}
+
 /** A `done` result refused because the agent's working tree has changes it did not commit. */
 export class UncommittedChanges extends Error {
   constructor(taskId: number, changes: string) {
@@ -210,6 +226,17 @@ export class Repo {
       sha ??= await this.newWork(a, taskId, await this.git('rev-parse', seen), deps);
       // Nothing new, e.g. a review: later tasks still build on the code it looked at.
       const result = sha ?? base;
+      // Before a done leaves the fleet: does the branch still merge into today's base? (merge-tree in the mirror, seconds, no VM.)
+      if (status === 'done' && sha) {
+        await this.refresh(); // today's base, not the one the task started from
+        const check = await this.mergeCheckInto(taskId, `refs/heads/${this.main}`, sha); // the commit just collected, before its branch is saved
+        if (!check.clean) {
+          // The agent needs today's base to merge it in: the hub pushes the mirror's branches to it, as at the task's start.
+          await this.send(a).catch(() => { /* the agent hears the reason either way */ });
+          throw new BehindBase(taskId, check);
+        }
+
+      }
       // One dependency is where the task started, so a fix may rewrite it. Several have to be merged by the agent.
       if (status === 'done' && deps.length > 1) {
         const missing: number[] = [];
@@ -234,6 +261,36 @@ export class Repo {
       await save(result);
       return sha;
     });
+  }
+
+  /**
+   * Whether the task's branch merges cleanly into today's base, how far behind it is, and which tasks were merged
+   * since it started (#392). Read-only: `git merge-tree` writes objects but no refs. Callers hold the serial queue.
+   */
+  mergeCheck(taskId: number): Promise<MergeCheck> {
+    return this.serial(async () => {
+      await this.refresh();
+      return this.mergeCheckInto(taskId, `refs/heads/${this.main}`, `refs/heads/${branch(taskId)}`);
+    });
+  }
+
+  private async mergeCheckInto(taskId: number, base: string, task: string): Promise<MergeCheck> {
+    const exists = (ref: string) => this.git('rev-parse', '-q', '--verify', `${ref}^{commit}`).then(() => true, () => false);
+    if (!(await exists(task)) || !(await exists(base))) return { behind: 0, clean: true, conflicts: [], since: [] };
+    const behind = Number(await this.git('rev-list', '--count', `${task}..${base}`).catch(() => '0'));
+    const since: { task: number; title: string }[] = [];
+    const start = `refs/base/${taskId}`;
+    if (await exists(start)) {
+      const merged = (await this.git('rev-list', `${start}..${base}`).catch(() => '')).split('\n').filter(Boolean);
+      for (const sha of merged) for (const t of this.store.tasks()) if (t.commit_sha === sha) since.push({ task: t.id, title: t.title });
+    }
+    // Output on a conflict: the tree, then the conflicted paths one per line, then an empty line, then messages in git's locale.
+    const out = await run('git', ['--git-dir', this.dir, 'merge-tree', '--write-tree', '--name-only', base, task], { timeout: 60_000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } })
+      .then(({ stdout }) => ({ code: 0, stdout }), (e: { code?: number; stdout?: string }) => ({ code: e.code ?? 1, stdout: e.stdout ?? '' }));
+    if (out.code === 0) return { behind, clean: true, conflicts: [], since };
+    const conflicts: string[] = [];
+    for (const line of out.stdout.split('\n').slice(1)) { const l = line.trim(); if (l === '') break; conflicts.push(l); }
+    return { behind, clean: false, conflicts: [...new Set(conflicts)], since };
   }
 
   private contains(sha: string, part: string) {

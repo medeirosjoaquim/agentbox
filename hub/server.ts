@@ -16,7 +16,7 @@ import { stripCoordination } from './coordination.ts';
 import { board, boardText, modeName } from './board.ts';
 import { EVENT_CLASSES, type EventClass } from './events.ts';
 import { accepts, newKey, OPERATOR_FILE, runOperator } from './operator.ts';
-import { UncommittedChanges } from './repo.ts';
+import { BehindBase, UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
 import { cancelRun, retryRun, reviseRun, runView, runsSummary, startRun, StepInput } from './runs.ts';
 import type { Scheduler } from './scheduler.ts';
@@ -452,7 +452,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
       if (repo) sha = await repo.collect(me, task.id, commit ?? null, status, (changes) =>
         tell(`Task ${task.id} "${task.title}" is done by ${me.name}, but it left uncommitted changes, which are not collected:\n${changes}\nThey stay in ${me.name}'s working tree.`));
     } catch (e) {
-      if (status === 'done') return fail(e instanceof UncommittedChanges ? e.message : `Could not collect your work: ${(e as Error).message}`);
+      if (status === 'done') return fail(e instanceof UncommittedChanges || e instanceof BehindBase ? e.message : `Could not collect your work: ${(e as Error).message}`);
     }
     if (store.currentTask(me.name)?.id !== task.id) return fail('This task was cancelled.');
     const c = task.coordination;
@@ -544,16 +544,24 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
     profiles: profileSummaries(cfg), // id, name and mission; the rest is for the prompt
     // Urgent messages of the last hour: queued, or delivered with the time from sending to arriving.
     urgent: store.urgent(Date.now() - 3_600_000),
-    tasks: (() => {
+    tasks: await (async () => {
       const all = store.tasks().slice(-50);
       const ctx = all.some((t) => t.status === 'ready' || t.status === 'waiting') ? store.blockerContext(scheduler.progress(), Object.keys(cfg.harnesses)) : undefined;
-      return all.map((t) => ({
-        id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
-        depends_on: store.dependencies(t.id).map((d) => d.id), label: t.label ?? null, lane: t.lane ?? null,
-        claim: t.claimed_by ? { by: t.claimed_by, at: t.claimed_at, state: store.claimState(t, cfg.stallMs, scheduler.now) ?? 'held' } : null,
-        pr: (() => { const p = store.prOf(t.id); return p ? (p.url ? prLabel(p.url) : 'branch pushed') : null; })(),
-        blocked_by: ctx && (t.status === 'ready' || t.status === 'waiting') ? store.blockers(t, ctx) : null,
-      }));
+      const out = [];
+      for (const t of all) {
+        const pr = store.prOf(t.id);
+        // Behind today's base, for a finished branch that is not brought in yet (#392); one git call each, so only those.
+        const behind = repo && t.commit_sha && !pr ? await repo.mergeCheck(t.id).then((c) => c.behind).catch(() => null) : null;
+        out.push({
+          id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on,
+          depends_on: store.dependencies(t.id).map((d) => d.id), label: t.label ?? null, lane: t.lane ?? null,
+          claim: t.claimed_by ? { by: t.claimed_by, at: t.claimed_at, state: store.claimState(t, cfg.stallMs, scheduler.now) ?? 'held' } : null,
+          pr: pr ? (pr.url ? prLabel(pr.url) : 'branch pushed') : null,
+          behind_base: behind,
+          blocked_by: ctx && (t.status === 'ready' || t.status === 'waiting') ? store.blockers(t, ctx) : null,
+        });
+      }
+      return out;
     })(),
     findings: {
       current: store.openFindingCount(), archived: store.searchFindings().length - store.openFindingCount(),
