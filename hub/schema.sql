@@ -528,7 +528,10 @@ CREATE TABLE IF NOT EXISTS vetoes (
   by TEXT NOT NULL, -- 'owner' or agent name
   team TEXT, -- null: all teams
   reason TEXT,
-  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  snapshot TEXT, -- what each member had in flight when the veto fell
+  lifted_at INTEGER, -- ms; null: the veto stands
+  lifted_by TEXT
 );
 
 -- Teams: first-class group objects with aim, charter, members and a shared task pool (#403).
@@ -567,4 +570,5 @@ CREATE TABLE IF NOT EXISTS team_votes (
   voter TEXT NOT NULL,
   vote TEXT NOT NULL CHECK (vote IN ('accept', 'reject')),
   created_at INTEGER NOT NULL,
-  PRIMARY KEY (team_id, voter));
+  PRIMARY KEY (team_id, voter)
+);

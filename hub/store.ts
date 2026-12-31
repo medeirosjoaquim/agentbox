@@ -15,7 +15,15 @@ export type Task = {
   reoffered_from: string | null; reoffered_at: number | null;
   coordination: Coordination | null;
 };
-export type Decision = { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null; accepted_by: string | null; rejected_by: string | null; applied_at: number | null; outcome: string | null; created_at: number };
+export type Decision = { id: number; team: string; proposal: string; created_by: string; status: 'proposed' | 'accepted' | 'rejected' | 'expired'; deadline: number | null; accepted_by: string | null; rejected_by: string | null; applied_at: number | null; outcome: string | null; created_at: number };
+/** The governance tables of #407, as schema.sql has them, for a database made before they existed. */
+const GOVERNANCE_SCHEMA = (() => {
+  const sql = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
+  const at = sql.indexOf('-- Cooperative governance (#407)'), until = sql.indexOf('-- Teams: first-class');
+  return sql.slice(at, until);
+})();
+
+export type Veto = { id: number; by: string; team: string | null; reason: string | null; created_at: number; snapshot: string | null; lifted_at: number | null; lifted_by: string | null };
 export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
 export type TaskMetrics = {
   task_id: number; harness: string | null; agents: string | null; turns: number; active_ms: number | null;
@@ -114,7 +122,10 @@ export class Store {
     // Only a database without the newest table gets the schema, which takes a write lock: the CLI, the human's MCP client
     // and tests open a database the hub is writing to all the time.
     // `event_log` is the newest table (#329): a database from between the two gets the schema too, since every statement in it is IF NOT EXISTS.
-    if (!this.get('SELECT 1 FROM sqlite_master WHERE name = ?', 'run_steps') || !this.get('SELECT 1 FROM sqlite_master WHERE name = ?', 'event_log')) {
+    // `vetoes` is the newest governance table (#407): a database from before it gets the schema too, since every
+    // statement in it is IF NOT EXISTS and a database that has everything is a no-op write lock.
+    if (!this.get('SELECT 1 FROM sqlite_master WHERE name = ?', 'run_steps') || !this.get('SELECT 1 FROM sqlite_master WHERE name = ?', 'event_log')
+      || !this.get('SELECT 1 FROM sqlite_master WHERE name = ?', 'vetoes')) {
       this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
     }
     // A database from before `messages` grew these columns gets them here. Reading them takes no lock; the write
@@ -139,6 +150,16 @@ export class Store {
       this.db.exec("ALTER TABLE runs ADD COLUMN topology TEXT NOT NULL DEFAULT 'mesh'");
     }
     // Tasks from before takeover (#317) get their two columns the same way.
+    // A database from before the governance tables (#407) gets them here, the way new columns are added.
+    if (!this.get("SELECT 1 FROM sqlite_master WHERE name = 'decisions'")) {
+      this.db.exec(GOVERNANCE_SCHEMA);
+      for (const [table, column, type] of [['vetoes', 'snapshot', 'TEXT'], ['vetoes', 'lifted_at', 'INTEGER'], ['vetoes', 'lifted_by', 'TEXT']]) {
+        if (!this.all<{ name: string }>(`PRAGMA table_info(${table})`).some((c) => c.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+      }
+    }
+    for (const [table, column, type] of [['vetoes', 'snapshot', 'TEXT'], ['vetoes', 'lifted_at', 'INTEGER'], ['vetoes', 'lifted_by', 'TEXT']]) {
+      if (this.get("SELECT 1 FROM sqlite_master WHERE name = ?", table) && !this.all<{ name: string }>(`PRAGMA table_info(${table})`).some((c) => c.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    }
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'tasks'")) {
       const taskColumns = new Set(this.all<{ name: string }>('PRAGMA table_info(tasks)').map((c) => c.name));
       for (const [column, type] of [['reoffered_from', 'TEXT'], ['reoffered_at', 'INTEGER']]) {
@@ -1356,121 +1377,152 @@ export class Store {
       botName, taskId, messageId, messageId);
   }
 
-  // Cooperative governance (#407)
+  // Cooperative governance (#407): the charter, decisions that resolve, budgets that stop turns, and the owner's veto.
 
   setTeamCharter(team: string, charter: string): void {
-    this.run(
-      'INSERT INTO team_charter (team, charter, updated_at) VALUES (?, ?, unixepoch()) ' +
-      'ON CONFLICT(team) DO UPDATE SET charter = ?, updated_at = unixepoch()',
-      team, charter, charter);
+    this.run('INSERT INTO team_charter (team, charter, updated_at) VALUES (?, ?, unixepoch()) ON CONFLICT(team) DO UPDATE SET charter = ?, updated_at = unixepoch()', team, charter, charter);
   }
-
   getTeamCharter(team: string): string | null {
-    const row = this.get<{ charter: string }>('SELECT charter FROM team_charter WHERE team = ?', team);
-    return row?.charter ?? null;
+    return this.get<{ charter: string }>('SELECT charter FROM team_charter WHERE team = ?', team)?.charter ?? null;
   }
-
   addTeamMember(team: string, member: string, role: 'lead' | 'member' = 'member'): void {
-    this.run(
-      'INSERT INTO team_roster_407 (team, member, role, joined_at) VALUES (?, ?, ?, unixepoch()) ' +
-      'ON CONFLICT(team, member) DO UPDATE SET role = ?',
-      team, member, role, role);
+    this.run('INSERT INTO team_roster_407 (team, member, role, joined_at) VALUES (?, ?, ?, unixepoch()) ON CONFLICT(team, member) DO UPDATE SET role = ?', team, member, role, role);
   }
-
-  removeTeamMember(team: string, member: string): void {
-    this.run('DELETE FROM team_roster_407 WHERE team = ? AND member = ?', team, member);
-  }
-
+  removeTeamMember(team: string, member: string): void { this.run('DELETE FROM team_roster_407 WHERE team = ? AND member = ?', team, member); }
   getTeamMembers(team: string): { member: string; role: string }[] {
     return this.all<{ member: string; role: string }>('SELECT member, role FROM team_roster_407 WHERE team = ?', team);
   }
-  /** The teams an agent is a member of, oldest membership first (#407). */
+  /** The team an agent is a member of: one team per agent, the one it joined last. */
+  teamOf(member: string): string | null {
+    return this.get<{ team: string }>('SELECT team FROM team_roster_407 WHERE member = ? ORDER BY joined_at DESC, rowid DESC LIMIT 1', member)?.team ?? null;
+  }
   teamsOf(member: string): string[] {
     return this.all<{ team: string }>('SELECT team FROM team_roster_407 WHERE member = ? ORDER BY joined_at', member).map((r) => r.team);
   }
 
-  /** The newest veto that applies to a team: one naming that team, or one naming no team (every team). */
-  latestVeto(team?: string): { id: number; by: string; team: string | null; reason: string | null } | null {
-    if (team) {
-      return this.get<{ id: number; by: string; team: string | null; reason: string | null }>(
-        'SELECT * FROM vetoes WHERE team = ? OR team IS NULL ORDER BY id DESC LIMIT 1', team) ?? null;
-    }
-    return this.get<{ id: number; by: string; team: string | null; reason: string | null }>(
-      'SELECT * FROM vetoes ORDER BY id DESC LIMIT 1') ?? null;
-  }
-
-  proposeDecision(team: string, proposal: string, createdBy: string, deadline?: number): number {
-    const result = this.run(
-      'INSERT INTO decisions (team, proposal, deadline, created_by, status) VALUES (?, ?, ?, ?, \'proposed\')',
-      team, proposal, deadline ?? null, createdBy);
-    return Number(result.lastInsertRowid);
-  }
-
   /**
-   * One vote by one member. The tally is kept in the columns, as a list of who voted each way, and the status stays
-   * 'proposed': a vote does not decide the decision, the tally is read against the quorum when it is needed. A member
-   * may vote once per proposal, and only while it is proposed.
+   * A proposal of a team. It resolves by itself as the votes come in (see `voteDecision`): accepted when the team's
+   * lead accepts it, or two thirds of the members rounded up do; rejected when two thirds reject, or when the votes
+   * still missing can no longer reach two thirds; expired when its deadline passes unresolved. The outcome is an
+   * event and a note, once.
    */
-  voteDecision(id: number, voter: string, accept: boolean): void {
+  proposeDecision(team: string, proposal: string, createdBy: string, deadline?: number): number {
+    const id = Number(this.run("INSERT INTO decisions (team, proposal, deadline, created_by, status) VALUES (?, ?, ?, ?, 'proposed')", team, proposal, deadline ?? null, createdBy).lastInsertRowid);
+    this.event('decision', createdBy, `team ${team} proposes: ${proposal}${deadline ? ` (by ${new Date(deadline).toISOString()})` : ''}`);
+    return id;
+  }
+  getDecision(id: number): Decision | null { return this.get<Decision>('SELECT * FROM decisions WHERE id = ?', id) ?? null; }
+  decisionsFor(team?: string): Decision[] {
+    return team ? this.all<Decision>('SELECT * FROM decisions WHERE team = ? ORDER BY id', team) : this.all<Decision>('SELECT * FROM decisions ORDER BY id');
+  }
+  /** The members who may vote on a team's decision: its roster; the human who is not on it counts as the owner. */
+  private tally(d: Decision) {
+    const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]) : [];
+    const no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]) : [];
+    return { yes, no };
+  }
+  /** Two thirds of `n`, rounded up; one member alone decides in one vote. */
+  private quorum(n: number) { return n <= 1 ? 1 : Math.ceil((2 * n) / 3); }
+  voteDecision(id: number, voter: string, accept: boolean): Decision {
     const d = this.getDecision(id);
     if (!d) throw new Error(`No decision ${id}`);
     if (d.status !== 'proposed') throw new Error(`Decision ${id} is ${d.status}, not open for votes`);
-    const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]) : [];
-    const no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]) : [];
+    const members = this.getTeamMembers(d.team);
+    const isLead = members.some((m) => m.member === voter && m.role === 'lead');
+    if (voter !== 'human' && !members.some((m) => m.member === voter)) throw new Error(`${voter} is not a member of team ${d.team}`);
+    const { yes, no } = this.tally(d);
     if (yes.includes(voter) || no.includes(voter)) throw new Error(`${voter} already voted on decision ${id}`);
-    const field = accept ? 'accepted_by' : 'rejected_by';
-    const tally = [...(accept ? yes : no), voter];
-    this.run(`UPDATE decisions SET ${field} = ? WHERE id = ?`, JSON.stringify(tally), id);
+    const next = accept ? [...yes, voter] : yes, nextNo = accept ? no : [...no, voter];
+    const voters = new Set([...members.map((m) => m.member), 'human']);
+    const needed = this.quorum(voters.size);
+    let status: Decision['status'] = 'proposed';
+    if (accept && isLead) status = 'accepted'; // the lead decides alone
+    else if (next.length >= needed) status = 'accepted';
+    else if (nextNo.length >= needed || voters.size - nextNo.length < needed) status = 'rejected'; // two thirds against, or two thirds for no longer possible
+    this.run('UPDATE decisions SET accepted_by = ?, rejected_by = ?, status = ?, applied_at = ? WHERE id = ?', JSON.stringify(next), JSON.stringify(nextNo), status, status === 'proposed' ? null : Date.now(), id);
+    const out = this.getDecision(id)!;
+    if (status !== 'proposed') this.settleDecision(out);
+    return out;
   }
-
-  getDecision(id: number): Decision | null {
-    return this.get<Decision>('SELECT * FROM decisions WHERE id = ?', id) ?? null;
+  /** What became of a decision, as an event and a note: once. */
+  private settleDecision(d: Decision) {
+    const { yes, no } = this.tally(d);
+    const outcome = d.status === 'accepted' ? `accepted (${yes.length} for, ${no.length} against)` : d.status === 'rejected' ? `rejected (${no.length} against, ${yes.length} for)` : 'expired: its deadline passed unresolved';
+    const text = `Decision ${d.id} of team ${d.team} ${outcome}: ${d.proposal}`;
+    this.event('decision', d.created_by, text);
+    this.addNote('hub', `decision ${d.id} ${d.status}`, `${text}\nVotes for: ${yes.join(', ') || 'none'}; against: ${no.join(', ') || 'none'}.`);
   }
-  /** Every decision, oldest first; one team's decisions with `team`. */
-  decisionsFor(team?: string): { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null; accepted_by: string | null; rejected_by: string | null }[] {
-    return team
-      ? this.all('SELECT * FROM decisions WHERE team = ? ORDER BY id', team)
-      : this.all('SELECT * FROM decisions ORDER BY id');
-  }
-  /** The open proposal of a team, or null. */
-  openDecision(team: string) {
-    return this.get<{ id: number; team: string; proposal: string; created_by: string; status: string }>("SELECT * FROM decisions WHERE team = ? AND status = 'proposed' ORDER BY id", team) ?? null;
+  /** Proposals whose deadline has passed become expired, with their event and note. Called by the hub's tick. */
+  expireDecisions(now = Date.now()): number {
+    const due = this.all<Decision>("SELECT * FROM decisions WHERE status = 'proposed' AND deadline IS NOT NULL AND deadline <= ?", now);
+    for (const d of due) { this.run("UPDATE decisions SET status = 'expired', applied_at = ? WHERE id = ?", now, d.id); this.settleDecision({ ...d, status: 'expired' }); }
+    return due.length;
   }
 
   setTeamBudget(team: string, turnsLimit?: number, costLimit?: number): void {
-    this.run(
-      'INSERT INTO team_budgets (team, turns_limit, cost_limit) VALUES (?, ?, ?) ' +
-      'ON CONFLICT(team) DO UPDATE SET turns_limit = ?, cost_limit = ?',
-      team, turnsLimit ?? null, costLimit ?? null, turnsLimit ?? null, costLimit ?? null);
+    const old = this.getTeamBudget(team);
+    const turns = turnsLimit === undefined ? old?.turns_limit ?? null : turnsLimit;
+    const cost = costLimit === undefined ? old?.cost_limit ?? null : costLimit;
+    this.run('INSERT INTO team_budgets (team, turns_limit, cost_limit) VALUES (?, ?, ?) ON CONFLICT(team) DO UPDATE SET turns_limit = ?, cost_limit = ?', team, turns, cost, turns, cost);
   }
-
   getTeamBudget(team: string): { turns_limit: number | null; cost_limit: number | null } | null {
     return this.get<{ turns_limit: number | null; cost_limit: number | null }>('SELECT turns_limit, cost_limit FROM team_budgets WHERE team = ?', team) ?? null;
   }
-
   setMemberBudget(member: string, turnsLimit?: number, costLimit?: number): void {
-    this.run(
-      'INSERT INTO member_budgets (member, turns_limit, cost_limit) VALUES (?, ?, ?) ' +
-      'ON CONFLICT(member) DO UPDATE SET turns_limit = ?, cost_limit = ?',
-      member, turnsLimit ?? null, costLimit ?? null, turnsLimit ?? null, costLimit ?? null);
+    const old = this.getMemberBudget(member);
+    const turns = turnsLimit === undefined ? old?.turns_limit ?? null : turnsLimit;
+    const cost = costLimit === undefined ? old?.cost_limit ?? null : costLimit;
+    this.run('INSERT INTO member_budgets (member, turns_limit, cost_limit) VALUES (?, ?, ?) ON CONFLICT(member) DO UPDATE SET turns_limit = ?, cost_limit = ?', member, turns, cost, turns, cost);
   }
-
   getMemberBudget(member: string): { turns_limit: number | null; cost_limit: number | null } | null {
     return this.get<{ turns_limit: number | null; cost_limit: number | null }>('SELECT turns_limit, cost_limit FROM member_budgets WHERE member = ?', member) ?? null;
   }
-
-  /** An owner veto: stops a team (all tasks of its members, no new claims), or cancels tasks. Said to the log too. */
-  addVeto(by: string, team?: string, reason?: string): number {
-    const id = Number(this.run('INSERT INTO vetoes (by, team, reason) VALUES (?, ?, ?)', by, team ?? null, reason ?? null).lastInsertRowid);
-    this.event('decision', by, `veto: ${team ? `team ${team}` : 'all teams'}${reason ? `, reason: ${reason}` : ''}`);
-    return id;
+  /**
+   * A budget of a run, as the run budget is counted: the turns its members have taken since the run's budget
+   * opened. `who` are the agents counted (a team's members, or one member).
+   */
+  turnsSince(who: string[], sinceSeconds: number | null): number {
+    if (!who.length) return 0;
+    return this.get<{ n: number }>(`SELECT count(*) n FROM turns WHERE agent IN (${who.map(() => '?').join(',')})${sinceSeconds !== null ? ' AND started_at >= ?' : ''}`, ...who, ...(sinceSeconds !== null ? [sinceSeconds] : []))!.n;
   }
 
-  getVetoes(team?: string): { id: number; by: string; team: string | null; reason: string | null }[] {
-    if (team) {
-      return this.all('SELECT * FROM vetoes WHERE team = ? OR team IS NULL ORDER BY id', team);
-    }
-    return this.all('SELECT * FROM vetoes ORDER BY id');
+  /** Every team that has a budget row. */
+  budgetTeams(): string[] { return this.all<{ team: string }>('SELECT team FROM team_budgets').map((r) => r.team); }
+
+  /**
+   * The human's veto: stops a team (every member: no turn, no claim) or, with no team, the whole cooperative. What
+   * each member had in flight is recorded with it. It stands until lifted (`liftVeto`), and survives a restart.
+   */
+  addVeto(by: string, team?: string, reason?: string): number {
+    const members = team ? this.getTeamMembers(team).map((m) => m.member) : this.all<{ member: string }>('SELECT DISTINCT member FROM team_roster_407').map((r) => r.member);
+    const inflight = this.tasks().filter((t) => t.owner && members.includes(t.owner) && (t.status === 'running' || t.status === 'waiting'))
+      .map((t) => `${t.owner}: task ${t.id} "${t.title}" ${t.status}`).join('; ');
+    const id = Number(this.run('INSERT INTO vetoes (by, team, reason, snapshot) VALUES (?, ?, ?, ?)', by, team ?? null, reason ?? null, inflight || null).lastInsertRowid);
+    this.event('veto', by, `veto ${team ? `of team ${team}` : 'of the whole cooperative'} by ${by}${reason ? `: ${reason}` : ''}; in flight: ${inflight || 'nothing'}`);
+    return id;
+  }
+  liftVeto(id: number, by: string): boolean {
+    const v = this.get<{ id: number; team: string | null }>('SELECT id, team FROM vetoes WHERE id = ? AND lifted_at IS NULL', id);
+    if (!v) return false;
+    this.run('UPDATE vetoes SET lifted_at = ?, lifted_by = ? WHERE id = ?', Date.now(), by, id);
+    this.event('veto', by, `veto ${id} ${v.team ? `of team ${v.team}` : 'of the whole cooperative'} lifted by ${by}; work goes on`);
+    return true;
+  }
+  /** The vetoes that stand now: a team's own and the cooperative's, or every standing veto with no team given. */
+  activeVetoes(team?: string): Veto[] {
+    return team
+      ? this.all<Veto>("SELECT * FROM vetoes WHERE lifted_at IS NULL AND (team = ? OR team IS NULL) ORDER BY id", team)
+      : this.all<Veto>("SELECT * FROM vetoes WHERE lifted_at IS NULL ORDER BY id");
+  }
+  /**
+   * The newest standing veto that applies to `team`: one over that team, or one over the whole cooperative. With no
+   * team given, only a veto of the whole cooperative counts: an agent in no team is never stopped by a team's veto.
+   */
+  latestVeto(team?: string | null): Veto | null {
+    return (team ? this.activeVetoes(team) : this.all<Veto>("SELECT * FROM vetoes WHERE lifted_at IS NULL AND team IS NULL ORDER BY id"))[0] ?? null;
+  }
+  getVetoes(team?: string): Veto[] {
+    return team ? this.all<Veto>('SELECT * FROM vetoes WHERE team = ? OR team IS NULL ORDER BY id', team) : this.all<Veto>('SELECT * FROM vetoes ORDER BY id');
   }
 
   // --- teams ---

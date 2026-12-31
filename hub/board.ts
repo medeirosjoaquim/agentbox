@@ -2,6 +2,7 @@
 // team has recorded, in one plain-text view. State lives here; mail and rooms are conversation.
 // Read-only, from the database alone: the CLI works while the hub is down (it then cannot see what agents are doing,
 // and says so), the agent tool and the human's MCP client show the same text.
+import { Meter } from './metering.ts';
 import type { Store, Task, WorkerState } from './store.ts';
 import { describeCoordination } from './coordination.ts';
 
@@ -22,6 +23,30 @@ export const DELIVERY_TEXT: Record<string, string> = { midturn: 'midturn', turn_
 export function modeName(task: { coordination: { delivery?: string } | null } | undefined, profileDelivery: string | undefined): string {
   const mode = task?.coordination?.delivery ?? profileDelivery;
   return mode ? `${DELIVERY_TEXT[mode] ?? mode}${task?.coordination?.delivery ? ' (task)' : ' (profile)'}` : 'default';
+}
+
+/** `FROZEN by ...` for every standing veto, and each team's budget against what it spent (#407): lines for the board's header. */
+export function governanceLines(store: Store, now = Date.now()): string[] {
+  const lines: string[] = [];
+  for (const v of store.activeVetoes()) {
+    lines.push(`FROZEN by ${v.by}: ${v.reason ?? 'no reason given'} (${v.team ? `team ${v.team}` : 'the whole cooperative'}${v.snapshot ? `; in flight: ${v.snapshot}` : ''}). Resume: npm run cli -- veto lift ${v.id}`);
+  }
+  const budget = store.currentBudget();
+  const since = budget ? Math.floor(budget.started_at / 1000) : null;
+  const sums = new Meter(store, {}, null).sums(budget?.id);
+  for (const team of store.budgetTeams()) {
+    const b = store.getTeamBudget(team)!;
+    if (b.turns_limit === null && b.cost_limit === null) continue;
+    const members = store.getTeamMembers(team).map((m) => m.member);
+    const cost = members.map((m) => sums.by_agent.find((s) => s.key === m)).filter((s) => s !== undefined) as typeof sums.by_agent;
+    const unpriced = cost.reduce((n, s) => n + s.unpriced, 0);
+    const turns = store.turnsSince(members, since);
+    const spent = (b.turns_limit !== null && turns >= b.turns_limit) || (b.cost_limit !== null && unpriced === 0 && cost.reduce((n, s) => n + s.cost_usd, 0) >= b.cost_limit);
+    lines.push(`TEAM ${team} BUDGET: ${turns}${b.turns_limit !== null ? `/${b.turns_limit}` : ''} turns, $${cost.reduce((n, s) => n + s.cost_usd, 0).toFixed(4)}${b.cost_limit !== null ? ` of $${b.cost_limit}` : ''}`
+      + `${unpriced ? ` (unknown: ${unpriced} call${unpriced === 1 ? '' : 's'} had no price)` : ''}${spent ? `; spent, no turns until the lead raises it: npm run cli -- team budget ${team} --turns N` : ''}.`);
+  }
+  void now;
+  return lines;
 }
 
 /** The lead (orchestrator), watched: `active` within a minute of its last turn, `idle` after that, `dead` past the stall limit. */
@@ -113,6 +138,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       `BOARD: ${open.length} open task${open.length === 1 ? '' : 's'}: ${unowned.length} unowned, ${claimed.length} claimed, ${stalled.length} stalled; `
         + `${findings.length} active finding${findings.length === 1 ? '' : 's'}, ${notes.length} newest notes, ${decisions.length} decision${decisions.length === 1 ? '' : 's'}.`,
       ...(opts.lead ? [leadLine(opts.lead)] : []),
+      ...governanceLines(store, now),
       ...(spend ? [spend] : []),
       `Push (woken by events): ${push.length ? push.map((n) => `${n} [${(subs.get(n) ?? []).join(', ')}]`).join(', ') : 'none'}. Pull (next turn): ${pull.length ? pull.join(', ') : 'none'}.`,
       ...(workers.some((w) => w.state === 'unknown') ? ['Agent states are not known here (the hub is not asked); only a role nobody has counts as missing.'] : []),

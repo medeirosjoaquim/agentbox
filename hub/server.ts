@@ -63,6 +63,17 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     return task ? ok(task) : fail('No such task.');
   });
 
+  mcp.registerTool('team_vote', {
+    description: 'Vote on a proposal of your team: accept or reject it. The team lead decides alone with a yes; otherwise two thirds of the members, rounded up, '
+      + 'decide either way, and a proposal whose deadline passes unresolved expires. The outcome is an event and a note on the board.',
+    inputSchema: { id: z.number().int(), accept: z.boolean() },
+  }, ({ id, accept }) => {
+    try {
+      const d = store.voteDecision(id, me.name, accept);
+      const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]).length : 0, no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]).length : 0;
+      return ok(`Vote recorded on decision ${id}: ${yes} yes, ${no} no.${d.status === 'proposed' ? '' : ` The decision is ${d.status}.`}`);
+    } catch (e) { return fail((e as Error).message); }
+  });
   mcp.registerTool('note_add', {
     description: 'Add a note to the board shared by all agents, for facts that later tasks need. Titles are listed in new task prompts.',
     inputSchema: {

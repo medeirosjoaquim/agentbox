@@ -101,10 +101,12 @@ MAINTAIN
   team charter <name> [text]             the team's charter note, set or shown
   team members <name> [agent ...]        the team's members, listed or set (role 'lead' with --lead <agent>)
   team propose <name> <title> <spec> [--deadline <iso>]  propose a decision the team votes on
-  team vote <id> yes|no                  cast your vote on a proposal
+  team vote <id> yes|no                  cast your vote on a proposal; the lead's yes decides alone, two thirds of the members otherwise
   team decisions [name]                  the team's decisions, or every team's
+  team budget <name> [--turns N] [--cost X] [--member <agent>]  a team's budget, or one member's; what you leave out stays
   veto [reason]                          stop every team; with --team <name>, that team only
-  veto list                              the vetoes recorded
+  veto lift <id>                         lift a veto: the team's work goes on
+  veto list                              the vetoes recorded, standing ones first
   budget                                the budget of the run: turns and time used against the limits, cost, and whether it is paused
   budget resume                            let a run paused at a limit go on
   budget limits [--turns N] [--minutes N] [--cost X]   raise or lower the limits; what you leave out stays
@@ -687,7 +689,31 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
   }
   case 'team': {
     const [action, name, ...rest] = args;
-    if (!action || !name || !['charter', 'members', 'propose', 'vote', 'decisions'].includes(action)) die(USAGE);
+    if (!action || !name || !['charter', 'members', 'propose', 'vote', 'decisions', 'budget'].includes(action)) die(USAGE);
+    // `team vote <id> yes|no` is about one decision, not a team: its <name> is the id.
+    if (action === 'vote') {
+      const id = Number(name);
+      const answer = rest[0];
+      if (!Number.isInteger(id) || !['yes', 'no'].includes(answer)) die(USAGE);
+      const d = store.voteDecision(id, 'human', answer === 'yes');
+      const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]) : [];
+      const no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]) : [];
+      console.log(`Vote recorded on ${id}: ${yes.length} yes, ${no.length} no.${d.status === 'proposed' ? '' : ` The decision is ${d.status}.`}`);
+      break;
+    }
+    if (action === 'budget') {
+      const num = (flag: string) => { const i = rest.indexOf(flag); return i >= 0 && rest[i + 1] !== undefined ? Number(rest[i + 1]) : undefined; };
+      const turns = num('--turns'), cost = num('--cost');
+      const memberFlag = rest.indexOf('--member');
+      const member = memberFlag >= 0 ? rest[memberFlag + 1] : undefined;
+      for (const n of [turns, cost]) if (n !== undefined && (!Number.isFinite(n) || n < 0)) die('budgets are numbers from 0 up');
+      if (member !== undefined && !store.getTeamMembers(name).some((m) => m.member === member)) die(`${member} is not a member of team ${name}`);
+      if (member !== undefined) store.setMemberBudget(member, turns, cost);
+      else store.setTeamBudget(name, turns, cost);
+      const b = member !== undefined ? store.getMemberBudget(member)! : store.getTeamBudget(name)!;
+      console.log(`${member ? `Member ${member}` : `Team ${name}`} budget: ${b.turns_limit === null ? 'no' : b.turns_limit} turn limit, ${b.cost_limit === null ? 'no' : `$${b.cost_limit}`} cost limit.`);
+      break;
+    }
     if (action === 'charter') {
       if (!rest.length) {
         const c = store.getTeamCharter(name);
@@ -720,19 +746,8 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
       const deadlineFlag = spec.indexOf('--deadline');
       const deadline = deadlineFlag >= 0 ? Date.parse(spec[deadlineFlag + 1]) : undefined;
       if (deadline !== undefined && Number.isNaN(deadline)) die('--deadline needs a time like 2026-12-31T18:00');
-      const id = store.proposeDecision(name, `${title}: ${spec.filter((_, i) => i !== deadlineFlag - 1 && i !== deadlineFlag).join(' ')}`, 'human', deadline);
+      const id = store.proposeDecision(name, `${title}: ${spec.filter((_, i) => i !== deadlineFlag && i !== deadlineFlag + 1).join(' ')}`, 'human', deadline);
       console.log(`Proposal ${id} on team ${name}. Vote with: npm run cli -- team vote ${id} yes|no`);
-      break;
-    }
-    if (action === 'vote') {
-      const id = Number(name);
-      const answer = rest[0];
-      if (!Number.isInteger(id) || !['yes', 'no'].includes(answer)) die(USAGE);
-      store.voteDecision(id, 'human', answer === 'yes');
-      const d = store.getDecision(id)!;
-      const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]).length : 0;
-      const no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]).length : 0;
-      console.log(`Vote recorded on ${id}: ${yes} yes, ${no} no.`);
       break;
     }
     const list = name === 'all' ? store.decisionsFor() : store.decisionsFor(name);
@@ -745,7 +760,14 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
     if (action === 'list') {
       const vetoes = store.getVetoes();
       if (!vetoes.length) console.log('No vetoes.');
-      else console.table(vetoes.map((v) => ({ id: v.id, by: v.by, team: v.team ?? 'all', reason: v.reason ?? '' })));
+      else console.table(vetoes.map((v) => ({ id: v.id, by: v.by, team: v.team ?? 'all', reason: v.reason ?? '', standing: v.lifted_at === null ? 'yes' : `lifted by ${v.lifted_by}` })));
+      break;
+    }
+    if (action === 'lift') {
+      const id = Number(rest[0]);
+      if (!Number.isInteger(id)) die(USAGE);
+      if (!store.liftVeto(id, 'owner')) die(`No standing veto ${id}. veto list shows the ones that stand.`);
+      console.log(`Veto ${id} lifted. The work goes on.`);
       break;
     }
     if (action === 'help') { console.log(USAGE); break; }
