@@ -16,6 +16,7 @@ import { startServer } from '../hub/server.ts';
 import { Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 import { computeMetrics } from './metrics.ts';
+import { CAN } from './solver.ts';
 
 export const EVAL_ROOT = fileURLToPath(new URL('.', import.meta.url));
 
@@ -273,6 +274,11 @@ export async function runEval(configs0: EvalConfig[], opts: EvalOptions = {}): P
   const all = allTasks();
   const named = (s: string) => (tasksOfSplit(s) ?? s.split(',').map((x) => x.trim()));
   const tasks = opts.tasks ?? (configs0.some((c) => c.tasks !== 'all') ? named(configs0[0]!.tasks) : all);
+  // The scripted solver answers by name: a task it has no solution for would only wait out the budget (#434).
+  const chosen = tasks;
+  const skipped = opts.command ? chosen.filter((t) => !CAN.includes(t)) : [];
+  const runnable = chosen.filter((t) => !skipped.includes(t));
+  if (skipped.length) console.log(`solver has no scripted solution for ${skipped.length} task(s); skipped: ${skipped.join(', ')}`);
   for (const t of tasks) if (!all.includes(t)) throw new Error(`No eval task "${t}". Have: ${all.join(', ')}`);
   const results: RunResult[] = [];
   for (const c of configs0) {
