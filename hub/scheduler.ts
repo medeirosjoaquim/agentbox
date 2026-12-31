@@ -41,6 +41,9 @@ const HEARTBEAT_PROMPT = (purpose: string) => `${RULES}\n\nHeartbeat check: ${pu
 /** How often findings past the retention window are archived. */
 const SWEEP_MS = 3_600_000;
 
+/** How long a team call stays open with no joins before the hub closes it (#404). */
+const TEAM_CALL_TTL_MS = 86_400_000;
+
 /** After ending `msb` calls, how long their cleanup may take. */
 const CLEANUP_MS = 10_000;
 
@@ -154,6 +157,7 @@ export class Scheduler {
   private tokens: Tokens;
   private timer: NodeJS.Timeout | undefined;
   private sweep: NodeJS.Timeout | undefined;
+  private teamSweep: NodeJS.Timeout | undefined;
   private stopping: Promise<void> | undefined;
   private active: Set<Worker> | undefined; // set once the hub is shutting down
   get stopped() { return !!this.active; }
@@ -399,7 +403,9 @@ export class Scheduler {
     this.timer = setInterval(() => this.tick(), this.cfg.tickMs);
     // Also at every start, so findings that went stale while the hub was down are archived before the first prompt.
     this.sweepFindings();
+    this.sweepTeamCalls();
     this.sweep = setInterval(() => this.sweepFindings(), SWEEP_MS);
+    this.teamSweep = setInterval(() => this.sweepTeamCalls(), SWEEP_MS);
   }
   /** Archives findings older than `findingsRetentionDays`. 0 keeps them all. Errors are logged, never thrown. */
   private sweepFindings() {
@@ -407,11 +413,26 @@ export class Scheduler {
     if (!days) return;
     try { this.store.archiveFindingsBefore(Math.floor(Date.now() / 1000) - days * 86_400); } catch (e) { console.log(`[hub] findings not archived: ${(e as Error).message}`); }
   }
+
+  /**
+   * Closes team calls that no member answered for `TEAM_CALL_TTL_MS`, and tells the caller once (#404).
+   * The status goes to `expired` before the message is sent, so a call is never reported twice.
+   */
+  private sweepTeamCalls() {
+    try {
+      for (const call of this.store.staleTeamCalls(TEAM_CALL_TTL_MS / 1000)) {
+        this.store.closeTeamCall(call.id, 'expired');
+        this.store.send({ from: 'hub', to: call.caller, taskId: null,
+          body: `Your team call ${call.id} ("${oneLine(call.aim)}") expired after 24h with no joins. It is closed.` });
+      }
+    } catch (e) { console.log(`[hub] team calls not swept: ${(e as Error).message}`); }
+  }
   /** The part of shutdown that cannot wait: no new turns, and the running ones are cut off and excused. */
   quit() {
     if (this.active) return;
     clearInterval(this.timer);
     clearInterval(this.sweep);
+    clearInterval(this.teamSweep);
     this.active = new Set(this.workers.filter((w) => w.acp || w.busy));
     for (const w of this.workers) {
       try {
@@ -629,6 +650,22 @@ export class Scheduler {
   }
 
   /**
+   * Team call expiry (#424): a call with no joins for 24h is closed by the hub and the caller is told once.
+   */
+  private expireStaleTeamCalls() {
+    const stale = this.store.staleTeamCalls(24 * 60 * 60); // 24 hours in seconds
+    for (const call of stale) {
+      this.store.closeTeamCall(call.id, 'expired');
+      this.store.send({
+        from: 'hub',
+        to: call.caller,
+        taskId: null,
+        body: `Your team call ${call.id} for "${call.aim}" expired after 24h with no members joining.`
+      });
+    }
+  }
+
+  /**
    * Re-announcement (#354, part 3): an agent that is gone or stalled leaves offers and help requests open. Its offers
    * are withdrawn and the tasks said to be open again; its open help requests are said again and matching agents woken.
    * Each is one post, whatever it was before, and never more than `SWARM_LIMITS.woken` wakes per request.
@@ -679,6 +716,7 @@ export class Scheduler {
     try { this.checkRunEnd(); } catch (e) { console.log(`[hub] run end not checked: ${(e as Error).message}`); }
     try { this.nudgeHumanWaits(); } catch (e) { console.log(`[hub] human waits not nudged: ${(e as Error).message}`); }
     try { this.takeoverStale(); } catch (e) { console.log(`[hub] stale claims not checked: ${(e as Error).message}`); }
+    try { this.expireStaleTeamCalls(); } catch (e) { console.log(`[hub] stale team calls not checked: ${(e as Error).message}`); }
     // Event sources: one poll per monitor per interval, by the hub. Slow reads never hold the tick.
     void pollSources(this.cfg, this.store).catch((e) => console.log(`[hub] sources not polled: ${(e as Error).message}`));
     for (const w of this.workers) {

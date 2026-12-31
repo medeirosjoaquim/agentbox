@@ -5,6 +5,13 @@ import { parseCoordination, type Coordination } from './coordination.ts';
 import { oneLine } from './format.ts';
 import type { Monitor, SourceEvent } from './sources.ts';
 
+/**
+ * Whole seconds since the epoch, the unit the schema stores timestamps in (`DEFAULT (unixepoch())`). The team
+ * tables mixed this with `Date.now()` milliseconds, which put `formed_at` and `dissolved_at` three orders of
+ * magnitude apart in one row (#424).
+ */
+const now = (): number => Math.floor(Date.now() / 1000);
+
 export type Rule = { id: number; event: string; action: 'task' | 'wake' | 'unblock'; role: string | null; title: string | null; spec: string | null; agent: string | null };
 
 export type Task = {
@@ -1364,7 +1371,7 @@ export class Store {
   team(id: number) { return this.get<{ id: number; name: string; aim: string; charter: string | null; lead: string | null; formed_at: number; dissolved_at: number | null }>('SELECT * FROM teams WHERE id = ?', id); }
   teamByName(name: string) { return this.get<{ id: number; name: string; aim: string; charter: string | null; lead: string | null; formed_at: number; dissolved_at: number | null }>('SELECT * FROM teams WHERE name = ?', name); }
   joinTeam(teamId: number, agent: string, role: string): void {
-    this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', teamId, agent, role, Date.now());
+    this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', teamId, agent, role, now());
   }
   teamMembers(teamId: number): Array<{ agent: string; role: string; joined_at: number }> {
     return this.all<{ agent: string; role: string; joined_at: number }>('SELECT agent, role, joined_at FROM team_members WHERE team_id = ?', teamId);
@@ -1377,12 +1384,20 @@ export class Store {
     return this.get<{ id: number; team_id: number; caller: string; aim: string; roles_needed: string; status: string; created_at: number; closed_at: number | null }>('SELECT * FROM team_calls WHERE id = ?', id);
   }
   closeTeamCall(id: number, status: 'filled' | 'withdrawn' | 'expired'): void {
-    this.run('UPDATE team_calls SET status = ?, closed_at = ? WHERE id = ?', status, Date.now(), id);
+    this.run('UPDATE team_calls SET status = ?, closed_at = ? WHERE id = ?', status, now(), id);
+  }
+  /** Open calls older than the given age, in whole seconds, that no member has answered. */
+  staleTeamCalls(olderThanSec: number): Array<{ id: number; team_id: number; caller: string; aim: string }> {
+    return this.all<{ id: number; team_id: number; caller: string; aim: string }>(
+      `SELECT c.id, c.team_id, c.caller, c.aim FROM team_calls c
+       WHERE c.status = 'open' AND c.created_at <= ?
+         AND NOT EXISTS (SELECT 1 FROM team_members m WHERE m.team_id = c.team_id)`,
+      now() - olderThanSec);
   }
   openTeamCalls(): Array<{ id: number; team_id: number; caller: string; aim: string; roles_needed: string; created_at: number }> {
     return this.all<{ id: number; team_id: number; caller: string; aim: string; roles_needed: string; created_at: number }>('SELECT * FROM team_calls WHERE status = ? ORDER BY created_at', 'open');
   }
   dissolveTeam(id: number): void {
-    this.run('UPDATE teams SET dissolved_at = ? WHERE id = ?', Date.now(), id);
+    this.run('UPDATE teams SET dissolved_at = ? WHERE id = ?', now(), id);
   }
 }
