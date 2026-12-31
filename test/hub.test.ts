@@ -31,6 +31,7 @@ import { board, boardFrom, boardText, leadLine } from '../hub/board.ts';
 import { parseCoordination } from '../hub/coordination.ts';
 import { exportRun, scrub } from '../hub/export.ts';
 import { operator } from '../hub/operator.ts';
+import { pollSources } from '../hub/sources.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { gateConfig } from '../scripts/gate-isolation.ts';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
@@ -6485,4 +6486,72 @@ test('a bad coordination block is refused when the task is made', () => {
   assert.throws(() => parseCoordination('x\ncoordination:\n  pattern: swarm\n  lane: 0'), /swarm needs max_concurrency/);
   assert.throws(() => parseCoordination('x\ncoordination:\n  pattern: mob'), /pattern:/);
   assert.throws(() => parseCoordination('x\ncoordination:\n  reviewer: reviewer'), /pattern:/);
+});
+
+// --- Event sources (#316): the hub polls, a change is an event, a rule says what it does ---
+test('a fake CI source that turns red creates one task from the template with the link in its spec and wakes the lead; green emits one event and no second task', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sources-'));
+  const file = join(dir, 'ci');
+  writeFileSync(file, 'green\n');
+  const { cfg, store } = await hub({ ...led, agents: [...led.agents, agent('coder')] });
+  // The rules first: a monitor polls as soon as it exists, and its first reading is already an event.
+  await operator(cfg, 'rule_add', { event: 'source.ci-red', action: 'task', role: 'coder', title: 'CI red on {repo}', spec: 'Fix the build: {url}. What was seen: {detail}.' });
+  await operator(cfg, 'rule_add', { event: 'source.ci-green', action: 'wake', agent: 'coder' });
+  const monitor = await operator(cfg, 'monitor_add', { source: 'fake-ci', repo: file, interval_ms: 200 }) as { id: number };
+  // Green first: a first reading is a change from nothing, so it is one event, and the rule wakes the coder.
+  await until(() => store.sourceEvents().some((e) => e.event === 'source.ci-green'));
+  await until(() => store.recentMessages().some((m) => m.sender === 'hub' && m.recipient === 'coder' && m.body.startsWith('source.ci-green: fake-ci://')));
+  assert.equal(store.sourceEvents().length, 1);
+  assert.equal(store.tasks().length, 0);
+
+  // Red: one task from the template, the link in its spec, and the lead told once.
+  writeFileSync(file, 'red\n');
+  await until(() => store.tasks().length === 1);
+  const task = store.tasks()[0]!;
+  assert.equal(task.title, `CI red on ${file}`);
+  assert.equal(task.spec, `Fix the build: fake-ci://${file}. What was seen: file says red.`);
+  assert.equal(task.role, 'coder');
+  assert.equal(task.created_by, 'hub');
+  await until(() => store.sourceEvents().filter((e) => e.event === 'source.ci-red').length === 1);
+  await new Promise((r) => setTimeout(r, 500)); // several intervals pass with the file still red
+  assert.equal(store.tasks().length, 1); // red to red is no change: no duplicate task
+  assert.equal(store.sourceEvents().length, 2);
+  assert.ok(store.recentMessages().some((m) => m.sender === 'hub' && m.recipient === 'orchestrator-fake' && m.body.includes('source.ci-red from') && m.body.includes(`created task ${task.id}`)));
+
+  // Green again: one event, the coder woken, still no second task.
+  writeFileSync(file, 'green\n');
+  await until(() => store.sourceEvents().filter((e) => e.event === 'source.ci-green').length === 2);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(store.tasks().length, 1);
+  assert.equal(store.sourceEvents().length, 3);
+  assert.equal((await operator(cfg, 'monitor_list', {}) as { id: number; last_state: string }[]).find((m) => m.id === monitor.id)!.last_state, 'green');
+  assert.equal((await operator(cfg, 'rule_list', {}) as unknown[]).length, 2);
+  await assert.rejects(operator(cfg, 'rule_add', { event: 'source.ci-red', action: 'task', role: 'coder' }), /needs a role and a spec/);
+  await assert.rejects(operator(cfg, 'monitor_add', { source: 'github-check', repo: 'o/r' }), /needs a branch/);
+  assert.match(await operator(cfg, 'monitor_remove', { id: monitor.id }), /removed/);
+  assert.equal(store.sourceEvents().length, 0); // what a monitor saw goes with it
+});
+
+test('a GitHub source is read with gh, one poll per interval, and a source that cannot be read is logged, not thrown', async () => {
+  const { cfg, store } = await hub({ agents: [agent('coder')] });
+  const calls: string[][] = [];
+  const standIn = async (cmd: string, args: string[]) => { calls.push([cmd, ...args]); return '2'; }; // two check runs not passing
+  const id = store.addMonitor({ source: 'github-check', repo: 'o/r', branch: 'main', interval_ms: 1000 }, 'human');
+  const now = Date.now();
+  assert.equal((await pollSources(cfg, store, now, standIn)).length, 1);
+  assert.deepEqual(calls.map((c) => c.slice(0, 4)), [['gh', 'api', 'repos/o/r/commits/main/check-runs', '--jq']]);
+  assert.match(calls[0]![4]!, /check_runs/);
+  assert.equal(store.sourceEvents()[0]!.event, 'source.ci-red');
+  assert.equal(store.sourceEvents()[0]!.url, 'https://github.com/o/r/actions?query=branch%3Amain');
+  assert.equal((await pollSources(cfg, store, now + 500, standIn)).length, 0); // not due yet: no second poll
+  assert.equal(calls.length, 1);
+  assert.equal((await pollSources(cfg, store, now + 1001, standIn)).length, 0); // due, same reading: no event
+  assert.equal(calls.length, 2);
+  // Unreadable: logged and skipped; the poll time still moves, so it is not retried every tick.
+  store.addMonitor({ source: 'fake-ci', repo: join(mkdtempSync(join(tmpdir(), 'x-')), 'missing'), interval_ms: 1000 }, 'human');
+  const logged = console.log;
+  const lines: string[] = [];
+  console.log = (l: string) => { lines.push(l); };
+  try { assert.equal((await pollSources(cfg, store, now + 5000, standIn)).length, 0); } finally { console.log = logged; }
+  assert.ok(lines.some((l) => l.includes('monitor 2 (file ') && l.includes('not read')));
 });

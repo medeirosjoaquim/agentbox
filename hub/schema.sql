@@ -338,3 +338,36 @@ CREATE TABLE IF NOT EXISTS operations (
 );
 -- Current findings only, for the prompt and the capacity count.
 CREATE INDEX IF NOT EXISTS findings_current ON findings (archived_at) WHERE archived_at IS NULL;
+
+-- Event sources (#316): monitors the hub polls, the transitions it saw, and what a transition does.
+CREATE TABLE IF NOT EXISTS monitors (
+  id INTEGER PRIMARY KEY,
+  source TEXT NOT NULL,
+  repo TEXT NOT NULL, -- "OWNER/REPO" for GitHub sources; a file path for the fake CI source of the tests
+  branch TEXT,
+  tag_pattern TEXT,
+  interval_ms INTEGER NOT NULL,
+  last_state TEXT, -- the last reading; a change from it is an event
+  last_poll INTEGER, -- ms
+  added_by TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS source_events (
+  id INTEGER PRIMARY KEY,
+  event TEXT NOT NULL, -- source.release, source.ci-red, source.ci-green
+  monitor INTEGER NOT NULL REFERENCES monitors(id),
+  url TEXT,
+  detail TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS rules (
+  id INTEGER PRIMARY KEY,
+  event TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('task', 'wake', 'unblock')),
+  role TEXT, -- task: the role that takes it
+  title TEXT, -- task
+  spec TEXT, -- task: a template; {url}, {repo}, {branch} and {detail} are filled in
+  agent TEXT, -- wake, unblock: who
+  added_by TEXT NOT NULL
+);
