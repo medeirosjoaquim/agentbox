@@ -4616,7 +4616,11 @@ test('the board and the activity feed are MCP Apps on the human client: same dat
   const structured = board.structuredContent as { counts: { open: number; stalled: number }; sections: { title: string; lines: string[] }[] };
   assert.equal(structured.counts.open, 1);
   assert.ok((board.content as { text: string }[])[0]!.text.startsWith('BOARD: 1 open task'));
-  assert.deepEqual(structured.sections.map((sec) => sec.lines.length), [1, 0, 0, 0, 0, 0, 2]); // the review is UNOWNED: ready to claim; COMMUNICATION lists the two agents
+  // UNOWNED, OFFERS AND HELP, ROSTER, CLAIMED, STALLED, FINDINGS, NOTES, DECISIONS, COMMUNICATION (#354 added offers and roster):
+  // the review is UNOWNED: ready to claim; COMMUNICATION lists the two agents.
+  assert.deepEqual(structured.sections.map((sec) => [sec.title.split(' (')[0], sec.lines.length]), [
+    ['UNOWNED', 1], ['OFFERS AND HELP', 0], ['ROSTER', 0], ['CLAIMED', 0], ['STALLED', 0], ['FINDINGS', 0], ['NOTES', 0], ['DECISIONS', 0], ['COMMUNICATION', 2],
+  ]);
   // The feed, newest first, before and after more happened, with the same client (no restart).
   const feed = async (args: Record<string, unknown> = {}) => {
     const r = await c.callTool({ name: 'activity', arguments: args });
@@ -7060,9 +7064,17 @@ test('delivery turn_boundary: a message in a long turn is not steered and inbox 
   await until(() => existsSync(file('got.txt'))); // written between step 1 and step 2, after an inbox call
   assert.equal(readFileSync(file('got.txt'), 'utf8'), '|No new messages.'); // the turn began before both: inbox sees nothing newer
   await until(() => store.task(t)!.status === 'done');
-  assert.ok(store.recentMessages().every((m) => m.read_at === null)); // still unread at the end of the task turn
   await until(() => !store.hasUnread('coder')); // the next turn is the mail turn that brings both
   assert.deepEqual(store.recentMessages(50).filter((m) => m.recipient === 'coder').map((m) => m.read_at !== null), [true, true]);
+  // Delivered when the turn ended, not in it: each message was claimed by a turn after the task turn's end. (Whether the
+  // test sees the moment between the two is a matter of timing on a loaded machine; the records are not.)
+  const db = new DatabaseSync(cfg.db);
+  const ended = (db.prepare('SELECT max(ended_at) e FROM task_turns WHERE task_id = ?').get(t) as { e: number }).e;
+  const toCoder = store.recentMessages(50).filter((m) => m.recipient === 'coder' && m.sender === 'reviewer');
+  const claimedAt = toCoder.map((m) => (db.prepare('SELECT claimed_at FROM claims WHERE message_id = ?').get(m.id) as { claimed_at: number }).claimed_at);
+  db.close();
+  assert.deepEqual(claimedAt.length, 2);
+  for (const at of claimedAt) assert.ok(at >= ended, `claimed at ${at}, before the task turn ended at ${ended}`);
   await reviewer.close();
 });
 
