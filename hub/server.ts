@@ -28,6 +28,13 @@ const ok = (data: unknown) => ({
   content: [{ type: 'text' as const, text: typeof data === 'string' ? data : JSON.stringify(data, null, 2) }],
 });
 const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
+/** The result of a tool body that may refuse with `fail` or by throwing: a refusal stays an error, never a success that carries one. */
+const answer = (fn: () => unknown) => {
+  try {
+    const r = fn();
+    return r && typeof r === 'object' && 'isError' in r ? r as ReturnType<typeof fail> : ok(r);
+  } catch (e) { return fail((e as Error).message); }
+};
 
 /** #481: the one-line diff summaries of the last finished tasks, read from the mirror when there is one. */
 const diffsOf = async (store: Store, repo: Repo) => {
@@ -155,9 +162,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   });
 
   // Rooms: a conversation beside the DMs, kept across restarts. Who posts and reads is the token owner, never input.
-  const inRoom = (fn: () => unknown) => {
-    try { return ok(fn()); } catch (e) { return fail((e as Error).message); }
-  };
+  const inRoom = answer;
   const roomName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/);
   const roomBody = z.string().min(1).max(ROOM_LIMITS.body);
   mcp.registerTool('room_open', {
@@ -777,7 +782,7 @@ function roomToolsFor(me: AgentConfig, room: string, { cfg, store, scheduler }: 
   mcp.registerTool = ((name: string, config: object, cb: (args: never, extra: never) => unknown) =>
     register(name, config, (args: never, extra: never) => { scheduler.tooled(me.name, name); return cb(args, extra); })) as unknown as McpServer['registerTool'];
 
-  const inRoom = (fn: () => unknown) => { try { return ok(fn()); } catch (e) { return fail((e as Error).message); } };
+  const inRoom = answer;
   const roomBody = z.string().min(1).max(ROOM_LIMITS.body);
 
   // send: post a message to the room

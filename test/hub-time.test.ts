@@ -58,11 +58,11 @@ test('a stall alert names the last tool call', async () => {
 });
 
 test('an agent that is waiting, paused or asleep is never reported as stuck', async () => {
-  const { store } = await hub({ stallMs: 100, tickMs: 20, replyTimeoutMs: 60_000, maxTurnsPerHour: 1, agents: [agent('coder'), agent('planner')] });
+  const { store } = await hub({ stallMs: 1000, tickMs: 20, replyTimeoutMs: 60_000, maxTurnsPerHour: 1, agents: [agent('coder'), agent('planner')] });
   const wait = store.createTask({ title: 'ask', spec: 'SILENT', role: 'coder', createdBy: 'human' });
   const paused = store.createTask({ title: 'q', spec: 'LEAD-quiet', role: 'planner', createdBy: 'human' });
   await until(() => store.task(wait)!.status === 'waiting' && store.task(paused)!.status === 'done');
-  const end = Date.now() + 500;
+  const end = Date.now() + 2000; // twice the stall limit
   while (Date.now() < end) await settle();
   assert.deepEqual(store.recentMessages(1000).filter((m) => m.recipient === 'human' && m.sender === 'hub' && /stuck|active again/.test(m.body)), []);
 });

@@ -46,7 +46,7 @@ import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 import { Verify } from '../hub/verify.ts';
 import { livePlan, redact } from './kimi-live.ts';
-import { assert, test, finishFile, after, WAIT_MS, SETTLE_MS, fake, scratch, agent, led, clock, freePort, hub, until, settle, client, botClient, toHuman, toLead, ports, pause, roomSize, deliveryProfiles, inboxes, waitingFor, still, hubProcess, MSB, fakeMsb, untilHub, ownTmp, exitsSoon, withPath, assertInterrupted, collecting, gitProject, gitHub, stateOf, resting, cliWith, humanClient, filedHub, solo, failedTask, CLI, MCP, advance, ticks, port, queued, project, heartbeat, at, runners, leadClient, view, statuses, MARKER, cliRun, durable, durableDir, heartbeatHub, PROFILE_HELP, BLOCKER_MARKER, notices, fakeClock, checkIns, settled, advanceToCheckIn, ctlHub, claimsOf, escalation, pairSpec, near } from './hub-helpers.ts';
+import { assert, test, finishFile, after, WAIT_MS, SETTLE_MS, fake, scratch, agent, led, clock, freePort, hub, until, settle, client, botClient, toHuman, toLead, ports, pause, roomSize, facts, deliveryProfiles, inboxes, waitingFor, still, hubProcess, MSB, fakeMsb, untilHub, ownTmp, exitsSoon, withPath, assertInterrupted, collecting, gitProject, gitHub, stateOf, resting, cliWith, humanClient, filedHub, solo, failedTask, CLI, MCP, advance, ticks, port, queued, project, heartbeat, at, runners, leadClient, view, statuses, MARKER, cliRun, durable, durableDir, heartbeatHub, PROFILE_HELP, BLOCKER_MARKER, notices, fakeClock, checkIns, settled, advanceToCheckIn, ctlHub, claimsOf, escalation, pairSpec, near } from './hub-helpers.ts';
 ports.next = 3700; // this file's ports for hubs run as their own process
 
 
@@ -117,7 +117,7 @@ test('a bad coordination block is refused when the task is made', () => {
 });
 
 test('events: a verdict wakes a subscribed idle agent within a second, a pull agent sees nothing, an agent is never woken by its own event, and mail is one turn', async () => {
-  const { cfg, store, tokens, scheduler } = await hub(); // coder, reviewer, planner
+  const { cfg, store, tokens, scheduler } = await hub({ coordination: { routing: 'push' } }); // coder, reviewer, planner
   const turns = (who: string) => store.turnsLastHour(who);
   const notes = () => store.noteTitles().map((n) => n.title);
   const sub = store.createTask({ title: 'sub', spec: 'SUBSCRIBE task.verdict, mail.arrived', role: 'coder', createdBy: 'human' });
@@ -430,7 +430,7 @@ test('counter-offer: accepted as a re-pin of the offered task; a second round an
   const offered = await run('reviewer', `OFFER ${open} I can try`);
   assert.equal(offered.status, 'done'); // held: reviewer's skill is not in the task, so nothing is assigned yet
   assert.equal(store.task(open)!.assignee, null);
-  const room = store.roomSize('coordination');
+  const room = roomSize(store);
 
   const counter = await run('coder', `COUNTER ${open} fake m-mini`);
   assert.equal(counter.status, 'done', counter.summary!);
@@ -438,22 +438,21 @@ test('counter-offer: accepted as a re-pin of the offered task; a second round an
   assert.match(counter.summary!, /Task \d+ is yours: claim it now\./);
   assert.equal(store.task(open)!.assignee, 'coder'); // the board change, in the same tick
   assert.deepEqual(store.countersOf(open).map((c) => [c.agent, c.harness, c.model, c.outcome]), [['coder', 'fake', 'm-mini', 'repin']]);
-  assert.match(store.history('coordination', 'coder').at(-1)!.body, /counters task \d+ \("x"\) with fake\/m-mini: repin/);
+  assert.match(facts(store).at(-1)!, /counters task \d+ \("x"\) with fake\/m-mini: repin/);
   assert.ok(store.history('coordination', 'hub').some((m) => m.author === 'hub' && m.body === `coder counters with fake/m-mini: task ${open} ("x") is re-pinned from its offer to coder`));
 
-  // A second round: the task was settled by a counter-offer, so another agent's is dropped; a repeat by coder is dropped too.
-  const second = await run('reviewer', `COUNTER ${open} fake other`);
-  assert.equal(second.status, 'done', second.summary!);
-  assert.match(second.summary!, /: dropped/);
-  assert.match(second.summary!, /second round/);
-  assert.equal(store.task(open)!.assignee, 'coder');
-  const repeat = await run('coder', `COUNTER ${open} fake again`);
-  assert.match(repeat.summary!, /one counter-offer per agent and task/);
-  assert.equal(store.countersOf(open).length, 2); // one per agent, never more
+  // A second round: the task was settled by a counter-offer and the other offers are withdrawn, so there is nothing
+  // left to counter, for another agent or for coder again, and nothing more is recorded.
+  for (const [role, model] of [['reviewer', 'other'], ['coder', 'again']] as const) {
+    const late = await run(role, `COUNTER ${open} fake ${model}`);
+    assert.match(late.summary!, /Nothing to counter/);
+    assert.equal(store.task(open)!.assignee, 'coder');
+  }
+  assert.equal(store.countersOf(open).length, 1);
   assert.equal(store.task(open)!.assignee, 'coder');
 
-  // No storm: one post per fact. Since the offer: the hub's assignment, coder's counter-offer and reviewer's; coder's repeat said nothing.
-  assert.equal(store.roomSize('coordination') - room, 3);
+  // No storm: one post per fact. Since the offer: the hub's assignment and coder's counter-offer; the refused ones said nothing.
+  assert.equal(roomSize(store) - room, 2);
   const nothing = await run('planner', `COUNTER ${open} fake m`); // planner was not matched and nobody offered against it: nothing to counter
   assert.equal(nothing.status, 'failed');
 });

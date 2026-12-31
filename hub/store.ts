@@ -782,7 +782,7 @@ export class Store {
       SELECT t.* FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND t.reoffered_from = ? AND (coalesce(t.assignee, ?) = ? OR (${this.teamAssigneeSql('t')})) AND NOT EXISTS (
         SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done')
         ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'} ORDER BY t.id LIMIT 1`,
-      role, agent, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]));
+      role, agent, agent, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]));
     return t ? (this.withCoordination(t) as unknown as Task) : null;
   }
   /** A task pinned to a team ("team:<name>", #475) is every member's to claim: the fragment binds the agent's name once more. */
@@ -1154,7 +1154,8 @@ export class Store {
   coordinationPost(author: string, body: string, key: string): number | null {
     if (!this.room(COORDINATION_ROOM)) this.createRoom(COORDINATION_ROOM, [], 'hub');
     this.joinRoom(COORDINATION_ROOM, author);
-    // The same key again is the same post: an announcement repeated is not a storm.
+    // The same key again is the same fact, whatever its words are now (a repeat of a counter-offer is `dropped`): not said again.
+    if (this.get('SELECT 1 FROM room_receipts WHERE room_id = (SELECT id FROM rooms WHERE name = ?) AND author = ? AND key = ?', COORDINATION_ROOM, author, key)) return null;
     const before = this.roomSize(COORDINATION_ROOM);
     this.post(COORDINATION_ROOM, author, body, null, key);
     const after = this.roomSize(COORDINATION_ROOM);

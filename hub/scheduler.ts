@@ -672,6 +672,9 @@ export class Scheduler {
     // Only an unowned, ready task can be re-pinned: one running under an owner stays with it, whatever was offered.
     if (task.status !== 'ready' || task.owner !== null) return { outcome: 'dropped', reason: `task is ${task.status}${task.owner ? `, held by ${task.owner}` : ''}: only an unowned ready task can be re-pinned` };
     this.store.assign(taskId, by);
+    // The task is settled: the offers on it are withdrawn, so a later counter-offer finds nothing to answer.
+    this.losersTold(taskId, offers, by, 'was settled by a counter-offer');
+    this.store.withdrawOffer(taskId, by);
     const text = `${stated}: task ${taskId} ("${task.title}") is re-pinned from its offer to ${by}`;
     this.store.coordinationPost('hub', text, `assigned:${taskId}`);
     this.fire({ class: 'task.assigned', by, text, only: by });

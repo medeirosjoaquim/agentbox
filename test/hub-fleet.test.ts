@@ -121,7 +121,7 @@ test('cancelling interrupts a hung agent, which then takes new work', async () =
 
 test('a cancel is logged as a cancel, not as an agent error', async (t) => {
   const log = t.mock.method(console, 'log', () => {});
-  const { store, scheduler } = await hub();
+  const { store, scheduler } = await hub({ coordination: { routing: 'push' } });
   const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
   await until(() => store.task(a)!.prepared === 1);
   await until(() => store.taskMetrics()[0]!.active_ms! >= 100); // the prompt is in flight
@@ -134,7 +134,7 @@ test('a cancel is logged as a cancel, not as an agent error', async (t) => {
 
 test('a turn is logged on one line, cut between words, without control characters', async (t) => {
   const log = t.mock.method(console, 'log', () => {});
-  const { store } = await hub();
+  const { store } = await hub({ coordination: { routing: 'push' } });
   store.createTask({ title: 'x', spec: 'CHATTY', role: 'coder', createdBy: 'human' });
   const ended = () => log.mock.calls.map((c) => String(c.arguments[0])).find((l) => l.includes('turn ended'));
   await until(() => !!ended());
@@ -627,7 +627,8 @@ test('the hub and `up` stop before any VM work while a key is missing, and the h
   await exitsSoon(run);
   await until(() => run.stderr().endsWith('\n'));
   assert.equal(run.code(), 1);
-  assert.equal(run.stderr(), `${noOpenai}\n${noKimi}\nThe hub did not start.\n`);
+  assert.ok(run.stderr().startsWith(`${noOpenai}\n${noKimi}\n`), run.stderr()); // doctor's advice follows
+  assert.ok(run.stderr().endsWith('The hub did not start.\n'), run.stderr());
   assert.equal(msb.has('vms'), false); // msb was never called
 
   // `up` makes VMs for agents, so only those are checked.
@@ -649,7 +650,8 @@ test('the hub and `up` stop before any VM work while a key is missing, and the h
   await exitsSoon(stale);
   await until(() => stale.stderr().endsWith('\n'));
   assert.equal(stale.code(), 1);
-  assert.equal(stale.stderr(), `${noOpenai}\nThe hub did not start.\n`);
+  // The first red line of the preflight may follow (#395); the key and login come first, the refusal last.
+  assert.ok(stale.stderr().startsWith(`${noOpenai}\n`) && stale.stderr().endsWith('\nThe hub did not start.\n'), stale.stderr());
   assert.deepEqual([...store.storedSecrets()], ['kimi']);
 
   // Stored again: the hub starts and makes its VM.
@@ -1080,7 +1082,7 @@ test('another hub on the port is named, not obeyed', async () => {
 });
 
 test('concurrent commands: the capacity holds under a rush, names stay unique, and each task keeps its owner', async () => {
-  const { store, cfg, scheduler, cli, file } = await filedHub({ ...solo, port: ports.take(), maxSpawned: 2 });
+  const { store, cfg, scheduler, cli, file } = await filedHub({ ...solo, port: ports.take(), maxSpawned: 2, coordination: { routing: 'push' } });
   const human = await humanClient(file);
   try {
     // Eight spawns at once, from both clients: two are made and six refused, each with the limit named.
@@ -1445,7 +1447,7 @@ test('every agent of the harness is paused for the cool-off, which ends by itsel
   const two = agent('coder-two', { kind: 'pi', role: 'reviewer' });
   const other = agent('coder-mm', { kind: 'custom', role: 'coder' });
   const c = clock();
-  const { store, scheduler, cfg } = await hub({ agents: [one, two, other], quotaCooldownMs: 20 * 60_000 }, c.now);
+  const { store, scheduler, cfg } = await hub({ coordination: { routing: 'push' }, agents: [one, two, other], quotaCooldownMs: 20 * 60_000 }, c.now);
   const row = (name: string) => scheduler.progress().find((p) => p.name === name)!;
   // The first coder on the dry harness fails; its whole harness pauses, the other harness finishes the work.
   const a = store.createTask({ title: 'x', spec: 'QUOTA', role: 'coder', createdBy: 'human' });

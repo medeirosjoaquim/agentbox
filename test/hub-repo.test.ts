@@ -540,7 +540,7 @@ test('a retried task that is cancelled with its VM gone keeps on task/<id> what 
 });
 
 test('a cancelled turn spends no attempt, and the retries after it are bounded by maxAttempts (#172)', async () => {
-  const { store, scheduler } = await hub();
+  const { store, scheduler } = await hub({ coordination: { routing: 'push' } });
   const a = store.createTask({ title: 'crash', spec: 'CRASH', role: 'coder', createdBy: 'human' });
   await until(() => store.task(a)!.status === 'running');
   await scheduler.cancel(a, 'too slow'); // the turn is killed, so it is not counted as an attempt
@@ -597,7 +597,7 @@ test('a task that only removes commits is collected without a hash; a look at th
 
 test('finish_task refuses a done with uncommitted changes until they are committed', async () => {
   const { dir, repo, files } = gitProject();
-  const { store } = await hub({ repo, agents: [agent('coder', { cwd: join(dir, 'w1') })] });
+  const { store } = await hub({ coordination: { routing: 'push' }, repo, agents: [agent('coder', { cwd: join(dir, 'w1') })] });
   const a = store.createTask({ title: 'late', spec: 'UNCOMMITTED', role: 'coder', createdBy: 'human' });
   await until(() => ['done', 'failed'].includes(store.task(a)!.status));
   assert.equal(store.task(a)!.status, 'done');

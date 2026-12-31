@@ -187,7 +187,18 @@ export { assert, parseConfig };
 // One block per test process, far from the fixed services of the test machine (18782 is a tunnel): files run in parallel.
 export const ports = { next: 20000 + (process.pid % 200) * 60, take() { return this.next++; } };
 export const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
-export const roomSize = (store: Store) => store.roomSize('coordination');
+// The hub also narrates turns, claims and endings in the room (#396); a count of facts leaves those lines out.
+const NARRATION = /^(\S+: (took task|turn started|turn ended|no activity)\b|task \d+ \(.*\) ended )/s;
+export const facts = (store: Store): string[] => {
+  const out: string[] = [];
+  for (let since = 0; ;) {
+    const page = store.history('coordination', 'hub', since);
+    if (!page.length) return out;
+    out.push(...page.filter((m) => !(m.author === 'hub' && NARRATION.test(m.body))).map((m) => m.body));
+    since = page.at(-1)!.id;
+  }
+};
+export const roomSize = (store: Store) => facts(store).length;
 export { after };
 export const deliveryProfiles = { ...Object.fromEntries(['midturn', 'boundary', 'pull'].map((m) => [m, { name: m, mission: 'take your time', delivery: m === 'boundary' ? 'turn_boundary' : m }])) };
 export function inboxes() {

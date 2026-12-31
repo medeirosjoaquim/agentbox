@@ -324,7 +324,11 @@ async function act(prompt: string) {
     const refused = await call('finish_task', { status: 'done', summary: 'forgot to commit' });
     if (!refused.isError || !(refused as any).content[0].text.includes('late.txt')) throw new Error('hub did not refuse a done with uncommitted changes, or did not name them');
     if (prompt.includes('INSIST')) return void await call('finish_task', { status: 'done', summary: 'finished anyway' });
-    if (prompt.includes('GIVE-UP')) return void await call('finish_task', { status: 'failed', summary: 'cannot clean up' });
+    if (prompt.includes('GIVE-UP')) { // a silent give-up is refused once (#396), so it is said twice
+      const failed = () => call('finish_task', { status: 'failed', summary: 'cannot clean up' });
+      if ((await failed()).isError) await failed();
+      return;
+    }
     execSync('git add late.txt && git -c user.name=a -c user.email=a@a commit -qm late');
     return void await call('finish_task', { status: 'done', summary: 'committed', commit: execSync('git rev-parse HEAD').toString().trim() });
   }
@@ -382,7 +386,13 @@ async function act(prompt: string) {
   const COUNTER = /^COUNTER (\d+) ([\w-]+) ([\w.-]+)$/m.exec(prompt);
   if (COUNTER) {
     const r = await call('counter_offer', { task: Number(COUNTER[1]), harness: COUNTER[2]!, model: COUNTER[3]! });
-    return void await call('finish_task', { status: r.isError ? 'failed' : 'done', summary: (r.content as { text: string }[])[0]!.text.slice(0, 300) });
+    const text = (r.content as { text: string }[])[0]!.text;
+    let said = text; // the reply is JSON: what was said, then the outcome
+    try { const o = JSON.parse(text) as Record<string, unknown>; if (o.said) said = Object.values(o).filter((v) => typeof v === 'string').join('\n'); } catch { /* a refusal is plain text */ }
+    if (!r.isError) return void await call('finish_task', { status: 'done', summary: said.slice(0, 300) });
+    const failed = () => call('finish_task', { status: 'failed', summary: said.slice(0, 300) });
+    if ((await failed() as { isError?: boolean }).isError) await failed(); // a silent give-up is refused once (#396)
+    return;
   }
   const HELP = /^HELP (\d+) (.+)$/m.exec(prompt);
   if (HELP) {
