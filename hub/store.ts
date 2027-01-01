@@ -178,6 +178,8 @@ export class Store {
     // (#414 review): created one by one here, so each is there whatever the rest of the file did.
     {
       const blocks = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').replace(/--.*$/gm, '').split(/\n(?=CREATE TABLE IF NOT EXISTS )/);
+      // agents.pause_reason (#576): a database from before gets the column; a reason is kept only while paused.
+      if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'agents'") && !this.all<{ name: string }>('PRAGMA table_info(agents)').some((c) => c.name === 'pause_reason')) this.db.exec('ALTER TABLE agents ADD COLUMN pause_reason TEXT');
       for (const table of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes', 'channel_claims']) {
         if (this.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table)) continue;
         const block = blocks.find((b: string) => b.includes(` ${table} (`));
@@ -353,8 +355,14 @@ export class Store {
 
   // --- agents ---
   /** A paused agent gets no turn. Saved, so it stays paused across a hub restart. */
-  setPaused(name: string) { this.run('UPDATE agents SET paused = 1 WHERE name = ?', name); }
-  unpause(name: string) { this.run('UPDATE agents SET paused = 0 WHERE name = ?', name); }
+  /** Paused, with why: by the human (no reason kept) or by the watchdog with its evidence (#576). */
+  setPaused(name: string, reason: string | null = null) { this.run('UPDATE agents SET paused = 1, pause_reason = ? WHERE name = ?', reason, name); }
+  pauseReason(name: string) { return this.get<{ pause_reason: string | null }>('SELECT pause_reason FROM agents WHERE name = ?', name)?.pause_reason ?? null; }
+  /** Every paused agent with its reason, for the board. */
+  pausedAgents() { return this.all<{ name: string; pause_reason: string | null }>('SELECT name, pause_reason FROM agents WHERE paused = 1 ORDER BY name'); }
+  /** Every model call of every run, oldest first: the watchdog's spend and latency. */
+  callsAll() { return this.all<import('./metering.ts').Call>('SELECT * FROM llm_calls ORDER BY id'); }
+  unpause(name: string) { this.run('UPDATE agents SET paused = 0, pause_reason = NULL WHERE name = ?', name); }
   isPaused(name: string) { return !!this.get<{ paused: number }>('SELECT paused FROM agents WHERE name = ?', name)?.paused; }
   registerAgent(name: string) { this.run('INSERT OR IGNORE INTO agents (name) VALUES (?)', name); }
   sessionOf(name: string) {
