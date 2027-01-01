@@ -112,7 +112,7 @@ const Config = z.object({
   port: z.number().int().default(7777),
   db: z.string().default('hub.db'),
   /** Your project. Agents get its branch; finished work lands in the mirror as task/<id>. */
-  repo: z.object({ path: z.string(), branch: z.string().default('main'), mirror: z.string().default('repo.git') }).optional(),
+  repo: z.object({ path: z.string(), branch: z.string().default('main'), mirror: z.string().default('repo.git'), humanMirror: z.object({ kind: z.enum(['orca', 'slack', 'discord', 'room']), target: z.string().min(1) }).optional() }).optional(),
   /** An issue tracker the hub reads work from and writes to for workers (#554, hub/tracker.ts). */
   tracker: TrackerConfig.optional(),
   github: z.object({
