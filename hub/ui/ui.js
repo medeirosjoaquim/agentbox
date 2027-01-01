@@ -121,6 +121,7 @@
       error = null;
       attempts = 0;
       emit();
+      if (opts.onReady) opts.onReady(data || {});
     }
     function handleEvent(item) {
       if (!item || typeof item !== 'object') return;
@@ -227,14 +228,16 @@
     section.appendChild(body);
     host.appendChild(section);
     mounted.set(id, section);
-    try { def.mount(body, ctx); }
-    catch (e) {
-      body.innerHTML = '';
+    var fail = function (e) {
       var p = document.createElement('p');
       p.className = 'err';
       p.textContent = 'Panel failed: ' + (e && e.message ? e.message : String(e));
       body.appendChild(p);
-    }
+    };
+    try {
+      var result = def.mount(body, ctx);
+      if (result && typeof result.then === 'function') result.then(null, fail);
+    } catch (e) { fail(e); }
   }
 
   function mountAll() {
@@ -246,25 +249,22 @@
   }
 
   function makeFetchJSON(key) {
-    return async function fetchJSON(path, options) {
-      options = options || {};
+    return async function fetchJSON(command, args) {
       if (!key) throw new Error(readOnlyMessage());
-      var cmd = options.cmd;
-      var args = options.args;
-      var rest = Object.assign({}, options);
-      delete rest.cmd;
-      delete rest.args;
-      var url = new URL(path, root.location.origin);
-      url.searchParams.set('key', key);
-      var headers = Object.assign({}, rest.headers || {});
-      headers.Authorization = 'Bearer ' + key;
-      if (cmd !== undefined) {
-        rest.method = 'POST';
-        headers['content-type'] = 'application/json';
-        rest.body = JSON.stringify({ cmd: cmd, args: args || {} });
+      if (typeof command !== 'string' || !command) throw new Error('fetchJSON needs an operator command or a URL');
+      var origin = root.location && root.location.origin ? root.location.origin : 'http://localhost';
+      var res;
+      if (command.charAt(0) === '/') {
+        var url = new URL(command, origin);
+        url.searchParams.set('key', key);
+        res = await fetch(url.toString(), { headers: { Authorization: 'Bearer ' + key } });
+      } else {
+        res = await fetch(new URL('/operator', origin).toString(), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + key },
+          body: JSON.stringify({ cmd: command, args: args || {} }),
+        });
       }
-      rest.headers = headers;
-      var res = await fetch(url.toString(), rest);
       if (!res.ok) {
         var reason = '';
         try { reason = await res.text(); } catch (_) { /* no body */ }
@@ -284,17 +284,56 @@
     var key = params.get('key') || '';
     var sinceRaw = params.get('since');
     var since = sinceRaw !== null && /^\d+$/.test(sinceRaw) ? Number(sinceRaw) : null;
-    var events = [];
     var listeners = new Set();
+    var streamListeners = new Map();
+    var eventBuffer = [];
     var conn = null;
+    var keepTimer = null;
+    var emitStream = function (type, payload) {
+      var set = streamListeners.get(type);
+      if (!set) return;
+      for (var fn of Array.from(set)) { try { fn(payload); } catch (_) { /* one panel never stops the stream */ } }
+    };
+    var setKeepalive = function (on) {
+      if (keepTimer) { clearInterval(keepTimer); keepTimer = null; }
+      if (on && typeof setInterval === 'function') keepTimer = setInterval(function () { emitStream('keepalive', stream.seq); }, 15_000);
+    };
     var stream = {
       get lastSeq() { return conn ? conn.state().lastSeq : 0; },
+      get since() { return conn ? conn.state().lastSeq : 0; },
+      get seq() { return conn ? conn.state().lastSeq : 0; },
       get connected() { return !!conn && conn.state().state === 'connected'; },
-      onEvent: function (fn) { listeners.add(fn); return function () { listeners.delete(fn); }; },
+      on: function (type, fn) {
+        if (typeof fn !== 'function') return function () {};
+        var set = streamListeners.get(type);
+        if (!set) { set = new Set(); streamListeners.set(type, set); }
+        set.add(fn);
+        return function () { set.delete(fn); };
+      },
+      off: function (type, fn) { var set = streamListeners.get(type); if (set) set.delete(fn); },
       connect: function () { if (conn) conn.start(); },
       disconnect: function () { if (conn) conn.disconnect(); },
       reconnect: function (s) { if (conn) conn.reconnect(s); },
     };
+    var notifyEvent = function (item) {
+      eventBuffer.push(item);
+      if (eventBuffer.length > 5000) eventBuffer.shift();
+      for (var fn of Array.from(listeners)) { try { fn(item); } catch (_) { /* one panel never stops the stream */ } }
+      emitStream('event', item);
+    };
+    // The panels call ctx.events(handler) (costs, tasks), ctx.events.on(handler) (comm-feed) or
+    // ctx.events.forEach(handler) for the backlog (blinkenlights). One callable object serves all three.
+    var events = function (fn) {
+      if (typeof fn !== 'function') return function () {};
+      listeners.add(fn);
+      return function () { listeners.delete(fn); };
+    };
+    events.on = function (fn) { return events(fn); };
+    events.forEach = function (fn, thisArg) { eventBuffer.slice().forEach(function (item, i) { fn.call(thisArg, item, i, eventBuffer); }); };
+    events.slice = function (a, b) { return eventBuffer.slice(a, b); };
+    events.at = function (i) { return eventBuffer.at(i); };
+    Object.defineProperty(events, 'length', { get: function () { return eventBuffer.length; } });
+    if (typeof Symbol !== 'undefined' && Symbol.iterator) events[Symbol.iterator] = function* () { yield* eventBuffer; };
     conn = createConnection({
       key: key,
       since: since,
@@ -306,16 +345,25 @@
         }
         var auth = document.getElementById('auth-status');
         if (auth) auth.textContent = key ? 'Operator key accepted: actions enabled.' : readOnlyMessage();
+        emitStream('state', snapshot.state);
+        if (snapshot.state === 'connected') setKeepalive(true);
+        else if (snapshot.state === 'read-only' || snapshot.state === 'disconnected' || snapshot.state === 'unauthorized') setKeepalive(false);
       },
-      onEvent: function (item) {
-        events.push(item);
-        if (events.length > 5000) events.shift();
-        for (var fn of Array.from(listeners)) {
-          try { fn(item); } catch (_) { /* one panel never stops the stream */ }
-        }
-      },
+      onReady: function (data) { emitStream('ready', data || {}); emitStream('keepalive', data && data.last_seq); },
+      onEvent: function (item) { notifyEvent(item); emitStream('keepalive', item && item.seq); },
     });
-    ctx = { events: events, fetchJSON: makeFetchJSON(key), stream: stream, readOnly: !key, key: key || null };
+    ctx = {
+      events: events,
+      fetchJSON: makeFetchJSON(key),
+      stream: stream,
+      recordEvent: function (item) {
+        if (!item || typeof item !== 'object') return;
+        eventBuffer.push(item);
+        if (eventBuffer.length > 5000) eventBuffer.shift();
+      },
+      readOnly: !key,
+      key: key || null,
+    };
     mountAll();
     conn.start();
   }

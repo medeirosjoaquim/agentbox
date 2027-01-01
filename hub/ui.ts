@@ -20,11 +20,20 @@ const TYPES: Record<string, string> = {
 
 const pathOf = (req: IncomingMessage) => { try { return new URL(req.url ?? '/', 'http://x').pathname; } catch { return '/'; } };
 
+// The panel order the #649 shell documents; any other hub/ui/*.js still loads after these, alphabetically.
+const PANEL_SCRIPTS = ['status.js', 'tasks.js', 'comm-feed.js', 'costs.js', 'blinkenlights.js'];
+const MODULE_SCRIPTS = new Set(['comm-feed.js']);
+
 /** The shell page, with a script tag for every panel script in hub/ui/ (ui.js is loaded by index.html itself). */
 export function renderUiHtml(): string {
   const html = readFileSync(join(UI_DIR, 'index.html'), 'utf8');
-  const panels = readdirSync(UI_DIR).filter((f) => f.endsWith('.js') && f !== 'ui.js' && statSync(join(UI_DIR, f)).isFile()).sort();
-  return html.replace('<!-- PANELS -->', panels.map((f) => `<script src="/ui/${encodeURIComponent(f)}"></script>`).join('\n'));
+  const files = readdirSync(UI_DIR).filter((f) => f.endsWith('.js') && f !== 'ui.js' && statSync(join(UI_DIR, f)).isFile());
+  const panels = [...PANEL_SCRIPTS.filter((f) => files.includes(f)), ...files.filter((f) => !PANEL_SCRIPTS.includes(f)).sort()];
+  const tags = panels.map((f) => {
+    const esm = MODULE_SCRIPTS.has(f) || /^\s*(?:export|import)\s/m.test(readFileSync(join(UI_DIR, f), 'utf8'));
+    return `<script${esm ? ' type="module"' : ''} src="/ui/${encodeURIComponent(f)}"></script>`;
+  });
+  return html.replace('<!-- PANELS -->', tags.join('\n'));
 }
 
 export const isUiRequest = (req: IncomingMessage) => {
