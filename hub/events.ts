@@ -10,8 +10,15 @@
 // An event never wakes the agent that caused it, and a busy or paused agent is left alone: it will read the board or
 // its mail on its next turn, as a pull agent does. No event is fired from inside an event turn's own delivery.
 
-export const EVENT_CLASSES = ['task.claimable', 'task.verdict', 'mail.arrived', 'lead.stalled', 'verify.finished'] as const;
+export const EVENT_CLASSES = ['task.claimable', 'task.verdict', 'mail.arrived', 'lead.stalled', 'verify.finished',
+  'help.requested', 'task.assigned', 'help.accepted'] as const;
 export type EventClass = (typeof EVENT_CLASSES)[number];
+
+/**
+ * Pushed to every agent that is not on pull (#396), subscribed or not: the two classes that name who should act.
+ * A verdict (`task.verdict`) is not pushed by default: one wake per finished task for every agent is the storm #396 warns about.
+ */
+export const DEFAULT_PUSH: EventClass[] = ['help.requested', 'task.assigned'];
 
 export type HubEvent = {
   class: EventClass;
@@ -21,6 +28,8 @@ export type HubEvent = {
   by: string | null;
   /** When set, only this agent is woken (mail: its reader). */
   only?: string;
+  /** The task the woken agent helps with: its turn is booked on that task, not as overhead (#396). */
+  task?: number;
 };
 
 /** What the woken agent reads first. */

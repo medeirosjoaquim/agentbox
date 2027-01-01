@@ -13,9 +13,13 @@ export type Price = { input: number; output: number };
 export type Prices = Record<string, Price>;
 
 /** What one model call used. `agent` comes from the token that reported it, never from the body. */
-export type CallInput = { model: string; tokens_in: number; tokens_out: number; latency_ms?: number; raw?: { request?: unknown; response?: unknown } };
+export type CallInput = { model: string; tokens_in: number; tokens_out: number; latency_ms?: number; raw?: { request?: unknown; response?: unknown };
+  /** The HTTP status of a forwarded call (#393); null for one the agent reported itself. */
+  status?: number;
+  /** Record the cost as unknown whatever the price list says: a call whose reply said what it used not. */
+  unpriced?: boolean };
 export type Call = { id: number; budget_id: number; agent: string; task_id: number | null; model: string; tokens_in: number; tokens_out: number;
-  latency_ms: number | null; cost_usd: number | null; priced: 0 | 1; raw_path: string | null; created_at: number };
+  latency_ms: number | null; cost_usd: number | null; priced: 0 | 1; raw_path: string | null; created_at: number; status: number | null };
 
 /** The cost of a call, or null when the model has no price: then it is unpriced, never free. */
 export function costOf(prices: Prices, model: string, tokensIn: number, tokensOut: number): { usd: number | null; priced: boolean } {
@@ -28,6 +32,23 @@ export function costOf(prices: Prices, model: string, tokensIn: number, tokensOu
 export const tokens = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0;
 
 export const usd = (n: number | null) => (n === null ? 'unknown' : `$${n.toFixed(6)}`);
+
+/** What a per-dollar metric needs from the metering records. */
+export type MeteredCall = Pick<Call, 'task_id' | 'cost_usd' | 'priced'>;
+export type CallCost = { calls: number; cost_usd: number | null; unpriced: number; note: string };
+/**
+ * The denominator of a per-dollar metric, from the metering records. The total is null and said why when the records
+ * are empty or when any call is unpriced: an unknown cost is never counted as zero. `taskIds` keeps only the calls of
+ * those tasks; omitted means every call.
+ */
+export function costOfCalls(calls: MeteredCall[], taskIds?: number[]): CallCost {
+  const kept = taskIds ? calls.filter((c) => c.task_id !== null && taskIds.includes(c.task_id)) : calls;
+  const unpriced = kept.filter((c) => !c.priced || c.cost_usd === null).length;
+  const cost_usd = kept.length === 0 ? null : unpriced ? null : kept.reduce((t, c) => t + c.cost_usd!, 0);
+  return { calls: kept.length, cost_usd, unpriced, note: kept.length === 0 ? 'no metered calls' : unpriced ? `${unpriced} unpriced call${unpriced === 1 ? '' : 's'}, cost unknown` : '' };
+}
+/** `count` per dollar; null when the cost is unknown or zero, so it is never shown as infinite or free. */
+export const perDollar = (count: number, cost: { cost_usd: number | null }) => (cost.cost_usd !== null && cost.cost_usd > 0 ? count / cost.cost_usd : null);
 
 /**
  * Records calls in the store, prices them, adds them to the open run's budget and keeps the raw exchange when a
@@ -44,9 +65,12 @@ export class Meter {
 
   record(agent: string, taskId: number | null, call: CallInput): Call {
     const budget = this.store.openBudget({ turns: null, timeMs: null, cost: null });
-    const { usd: cost, priced } = costOf(this.prices, call.model, call.tokens_in, call.tokens_out);
+    const { usd: listed } = costOf(this.prices, call.model, call.tokens_in, call.tokens_out);
+    const priced = call.unpriced ? false : listed !== null;
+    const cost = priced ? listed : null; // an unpriced call has no cost to add, whatever the price list says
+
     const id = this.store.recordCall({ budget_id: budget.id, agent, task_id: taskId, model: call.model, tokens_in: call.tokens_in, tokens_out: call.tokens_out,
-      latency_ms: call.latency_ms ?? null, cost_usd: cost, priced: priced ? 1 : 0, raw_path: null });
+      latency_ms: call.latency_ms ?? null, cost_usd: cost, priced: priced ? 1 : 0, raw_path: null, status: call.status ?? null });
     if (this.rawDir && call.raw) {
       // One file per call, named by its id, so nothing is overwritten; the index names every file, in order.
       mkdirSync(this.rawDir, { recursive: true });

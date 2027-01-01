@@ -1,71 +1,92 @@
 import { ensureVm, listVms, removeVm } from './agents.ts';
 import { CONFIG_PATH, budgetLimits, loadConfig, profileSummaries } from './config.ts';
-import { KITS, startLiveRun } from './lifecycle.ts';
+import { KITS, MAINFRAME_ROLES, startLiveRun } from './lifecycle.ts';
 import { createServer, type AddressInfo } from 'node:net';
 import { join, resolve } from 'node:path';
 import { duration, oneLine } from './format.ts';
 import { fileURLToPath } from 'node:url';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { restoreSpawned } from './fleet.ts';
 import { freeName, login, pickStrategies, providerStates, RECORD_NOTE, secretNames, STRATEGIES } from './login.ts';
 import { openPr } from './github.ts';
 import { buildImage } from './image.ts';
+import { buildReport, reportHtml, reportMarkdown } from './report.ts';
 import { boardFrom, boardText } from './board.ts';
 import { NOT_RUNNING, operator, type OperatorCommand } from './operator.ts';
+import { pageText, type Page } from './page.ts';
 import { inspect, inspectText } from './inspect.ts';
 import { replayRun, replayText } from './replay.ts';
 import { tellLead } from './notify.ts';
 import { Repo, repoProblem } from './repo.ts';
 import { exportRunJson } from './export.ts';
+import { relativeRoots, writeTraces } from './traces.ts';
 import { cancelRun, decideRun, retryRun, runView, runsSummary, showRun } from './runs.ts';
 import { heartbeatControlLine, heartbeatStatus } from './scheduler.ts';
 import { isKeyed, missingKeys, removeSecret, secretUses, setSecret } from './secrets.ts';
 import { Meter, usd } from './metering.ts';
+import { doctor, doctorText } from './doctor.ts';
 import { Store, prLabel, type WorkerState } from './store.ts';
 
 const USAGE = `usage:
-  chat                                  talk to the orchestrator
-  ask <text>                            send it one message; replies go to your inbox
-  ask --reply <id> <text>              answer its message <id>; only this resumes an agent waiting for you
+  agentbox <command> [options]
 
-  login [provider...]      sign in and store the token or key; shows a menu without a name
-  login status                          which providers are recorded as stored, or signed in with Pi
-  secret set <name>                     store or replace a key (asks for it, or reads stdin)
-  secret rm <name>                      delete a stored key
-  secret ls                             which agents use which key
+RUN
+  live --goal <text> --agents <harness[:model[=n]],...> [--kit team|chat|review] [--budget-usd X] [--seconds Y]
+         [--stop-when-idle] [--runs-root DIR] [--port N]
+                                         one call, one run: a directory with a hub in it, the agents of the kit, the goal as the first task
+  add <role> <title> <spec> [dep,dep] [--agent name | --team name]   queue a task, for one agent or one team only
+  spawn <harness> <role> [--wait]       create an agent from a harness; --wait until it is ready
   build                                 build the VM template
   up [agent...]                         create missing VMs
   rm <agent...>                         delete VMs and any work not collected by the hub
 
-  spawn <harness> <role> [--wait]       create an agent from a harness; --wait until it is ready
+TALK
+  chat                                  talk to the orchestrator
+  ask <text>                            send it one message; replies go to your inbox
+  ask --reply <id> <text>              answer its message <id>; only this resumes an agent waiting for you
+  send <agent> [--reply <id>] <text>   message an agent; --reply answers its message <id>
+
+SEE STATE
+  status                                list tasks, with what each one cost and why one is not running
+  board                                 one read: unowned, claimed and stalled tasks, findings, notes, decisions
   agents                                the agents of the running hub: state, task, unread mail
+  report [run|latest|all] [--out DIR] [--live [--for MS]]
+                                         the run report from the event log: agents, task timeline, who talked to whom,
+                                         claims, stalls, cost and the rubric; --out writes report.md and report.html there,
+                                         --live prints it, then streams new events until Ctrl-C (or --for)
+  timeline [run]                        what happened, in order: the newest run, or one by its id
+  inspect [--after-seq n] [--limit k] [--wait-idle]   the append-only event log after a sequence number; next: is the cursor
+  replay <run> --to-seq <n>              the board as it was at a sequence number
+  runs                                  every goal run: current step, blockers, next action
+  run <id>                              one run in full
+
+BUDGET
+  budget                                the budget of the run: turns and time used against the limits, cost, and whether it is paused
+  budget resume                            let a run paused at a limit go on
+  budget limits [--turns N] [--minutes N] [--cost X]   raise or lower the limits; what you leave out stays
+  budget new                               end this run; the next turn opens one with a fresh budget
+
+MAINTAIN
+  login [provider...]      sign in and store the token or key; shows a menu without a name
+  login status                          which providers are recorded as stored, or signed in with Pi
+  doctor                                one preflight: git, repo.path, keys, msb, msb doctor, the image, /dev/kvm, the msb home and secret store, gh, git push; each red line with its fix
+  secret set <name>                     store or replace a key (asks for it, or reads stdin)
+  secret rm <name>                      delete a stored key
+  secret ls                             which agents use which key
   pause <agent> [--now]                 no new turns; --now cuts off a running turn. Mail waits
   resume <agent>                        let a paused agent work again; its mail is delivered
   drain <agent>                         let it finish its turn, then pause it
   remove <agent>                        delete a spawned agent and its VM, when it is idle
-  send <agent> <text>                   message an agent; it reads this before its next step
   cancel <id> <reason>                  stop an open task; what was committed is kept
   claim <agent> [--label x] [--lane n]   claim a task for an agent, as its task_claim does
-  live --goal <text> --agents <harness[:model[=n]],...> [--kit team|chat|review] [--budget-usd X] [--seconds Y]
-         [--stop-when-idle] [--runs-root DIR] [--port N]
-                                         one call, one run: a directory with a hub in it, the agents of the kit, the goal as the first task
   monitor add <source> <repo> [--branch b] [--tag-pattern p] [--interval-ms n]
                                          an event source the hub polls: github-release, github-check, fake-ci
   monitor list | rm <id>
   rule add <event> task <role> <title> <spec> | rule add <event> wake|unblock <agent>
                                          what source.release, source.ci-red or source.ci-green does
   rule list | rm <id>
-
-  add <role> <title> <spec> [dep,dep] [--agent name]   queue a task, for one agent only with --agent
-  status                                list tasks, with what each one cost and why one is not running
-  board                                 one read: unowned, claimed and stalled tasks, findings, notes, decisions
-  profiles                              the profiles an agent can be given: id, name, mission
-
-  timeline [run]                        what happened, in order: the newest run, or one by its id
-  inspect [--after-seq n] [--limit k] [--wait-idle]   the append-only event log after a sequence number; next: is the cursor
-  replay <run> --to-seq <n>              the board as it was at a sequence number
   heartbeat <agent> disable             no scheduled heartbeat turns for the agent
   heartbeat <agent> enable              scheduled heartbeat turns again
   heartbeat <agent> pause <minutes>     none until then; it resumes on its own
@@ -78,19 +99,24 @@ const USAGE = `usage:
   findings <task_id>                    active findings for a task
   finding promote <task_id> <topic> <body>  promote an observation into a finding
   finding search [--all] [--task <id>] [text]  findings, archived ones only with --all; the retention policy is shown
-  send <agent> [--reply <id>] <text>   message an agent; --reply answers its message <id>
   mcp                                   how to connect your own MCP client
-  budget                                the budget of the run: turns and time used against the limits, cost, and whether it is paused
-  budget resume                            let a run paused at a limit go on
-  budget limits [--turns N] [--minutes N] [--cost X]   raise or lower the limits; what you leave out stays
-  budget new                               end this run; the next turn opens one with a fresh budget
+  team charter <name> [text]             the team's charter note, set or shown
+  team members <name> [agent ...]        the team's members, listed or set (role 'lead' with --lead <agent>)
+  team propose <name> <title> <spec> [--deadline <iso>]  propose a decision the team votes on
+  team vote <id> yes|no                  cast your vote on a proposal
+  team budget <name> [--turns N] [--cost X]  show or set the team's hourly budget
+  team decisions [name]                  the team's decisions, or every team's
+  veto [reason]                          stop every team; with --team <name>, that team only
+  veto list                              the vetoes recorded, with which still stand
+  veto lift <id>                        lift a veto: the teams it stopped may work again
   retry <id>                            requeue a failed task
-  runs                                  every goal run: current step, blockers, next action
-  run <id>                              one run in full
   run decide <id> <answer>              answer the step that waits for you
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
   run cancel <id>                       stop a run
   run export <id> [file]               a redacted export of the run, as JSON: no message bodies or secrets
+  export-traces [run|latest|all] --out DIR
+                                         the run as AutoSaddler traces: one case per task, one session per agent
+                                         turn, a normalized trace per case; credentials and project paths scrubbed
   pr <id> [--base <branch>] [--title <text>] [--allow-workflows] [--print]
                                          push a finished task and open a PR from the host, with your gh login;
                                          --print (or github.open off) pushes only and prints the gh command
@@ -101,7 +127,7 @@ const store = new Store(cfg.db);
 restoreSpawned(cfg, store);
 const lead = cfg.agents.find((a) => a.orchestrator)?.name;
 const [cmd, ...args] = process.argv.slice(2);
-const die = (msg: string): never => { console.error(msg); process.exit(1); };
+function die(msg: string): never { console.error(msg); process.exit(1); }
 
 process.on('uncaughtException', (e: Error & { stderr?: string }) => die(e.stderr?.trim() || e.message));
 
@@ -119,8 +145,10 @@ const record = async (name: string, ok: boolean) => {
   await removeSecret(name);
 };
 const showInbox = () => {
-  for (const m of store.takeUnread('human')) {
-    console.log(`[${m.id}] ${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}${m.reply_to ? ` (re: ${m.reply_to})` : ''}: ${printable(m.body)}${howToReply(m)}`); // a question to the human says how to answer
+  // Envelope display: sender, subject (msg_id or empty), body summary; full body fetched on demand (refs #511).
+  const envelopes = store.envelopes('human', 20);
+  for (const env of envelopes) {
+    console.log(`[${env.msg_id ?? 'no-id'}] ${env.sender}${env.task_id ? ` (task ${env.task_id})` : ''}: ${printable(env.body_summary)}`);
   }
 };
 /** Sends for the human, as an answer to message `replyTo` if given. Only an answer resumes an agent that waits for the human. */
@@ -154,7 +182,23 @@ const through = async (cmd: OperatorCommand, args: unknown) => {
 };
 const stateOf = (s: { name: string; state: string }) => `${s.name}: ${s.state}`;
 
+// No command: the human's page, the three sections with their actions (#398). The running hub knows the agents'
+// states; without it the board says what the database alone knows, and that the hub is down.
+if (cmd === undefined) {
+  try {
+    console.log(printable(pageText((await operator(cfg, 'page', {})) as unknown as Page)));
+  } catch (e) {
+    if (!(e as Error).message.startsWith(NOT_RUNNING)) die((e as Error).message);
+    console.log(printable(`The hub is not running: start it with npm start. ${boardText(boardFrom(store, cfg))}`));
+  }
+  store.close();
+  process.exit(0);
+}
+
 switch (cmd) {
+  case 'help':
+    console.log(USAGE);
+    break;
   case 'chat': {
     if (!lead) die('Set "orchestrator" in the config first');
     console.log(`Talking to ${lead}. The hub must be running. Ctrl+C to leave.`);
@@ -241,6 +285,16 @@ switch (cmd) {
     if (vms.length) console.log(`These VMs keep the old key until restarted: msb restart ${vms.join(' ')}`);
     break;
   }
+  case 'doctor': {
+    // One table, one line per check; a red line carries its fix. Exit 1 when any is red, so a script can tell.
+    const checks = await doctor(cfg, store.storedSecrets());
+    const { rows, red } = doctorText(checks);
+    console.table(rows);
+    for (const c of checks.filter((x) => x.status === 'red')) console.log(`${c.check}: ${c.fix}`);
+    console.log(red ? `${red} red line${red === 1 ? '' : 's'}: fix the first, then run doctor again.` : 'All green.');
+    if (red) process.exitCode = 1;
+    break;
+  }
   case 'build':
     await buildImage(cfg);
     break;
@@ -282,18 +336,26 @@ switch (cmd) {
     }
     break;
   case 'add': {
-    const pinned = args.indexOf('--agent');
-    const rest = pinned < 0 ? args : args.filter((_, i) => i !== pinned && i !== pinned + 1);
+    // --agent <name> pins the task to one agent; --team <name> (#475) to a team, whose members may all claim it.
+    const flag = (f: string) => { const i = args.indexOf(f); return i < 0 ? undefined : args[i + 1]; };
+    const agent = flag('--agent'), team = flag('--team');
+    if ((args.includes('--agent') && !agent) || (args.includes('--team') && !team)) die(USAGE);
+    const rest = args.filter((_, i) => !['--agent', '--team'].includes(args[i]!) && !['--agent', '--team'].includes(args[i - 1] ?? ''));
     const [role, title, spec, deps] = rest;
-    if (!role || !title || !spec || (pinned >= 0 && !args[pinned + 1])) die(USAGE);
-    const dependsOn = deps ? deps.split(',').map(Number) : [];
-    const agent = pinned < 0 ? undefined : args[pinned + 1];
-    if (agent ? !cfg.agents.some((a) => a.name === agent && a.role === role) : !cfg.agents.some((a) => a.role === role)) {
+    if (!role || !title || !spec) die(USAGE);
+    if (agent && team) die('A task is pinned to one agent or to a team, not both.');
+    if (team) {
+      if (!store.teamByName(team)) die(`No team ${team}`);
+      // The team needs a member with the role, or the task would wait for nobody.
+      const members = store.teamMembers(store.teamByName(team)!.id).map((m) => m.agent);
+      if (!cfg.agents.some((a) => a.role === role && members.includes(a.name))) die(`No member of team ${team} has the role "${role}". Add one: npm run cli -- team join ${team} --agent <name>`);
+    } else if (agent ? !cfg.agents.some((a) => a.name === agent && a.role === role) : !cfg.agents.some((a) => a.role === role)) {
       die(agent ? `No agent "${agent}" with role "${role}"` : `No agent has the role "${role}"`);
     }
-    const id = store.createTask({ role: role!, title: title!, spec: spec!, assignee: agent, createdBy: 'human', dependsOn });
-    tellLead(cfg, store, `The human queued task ${id} "${title}" for role ${role}${agent ? `, pinned to ${agent}` : ''}.`, id);
-    console.log(`task ${id}`);
+    const dependsOn = deps ? deps.split(',').map(Number) : [];
+    const id = store.createTask({ role: role!, title: title!, spec: spec!, assignee: team ? `team:${team}` : agent, createdBy: 'human', dependsOn });
+    tellLead(cfg, store, `The human queued task ${id} "${title}" for role ${role}${agent ? `, pinned to ${agent}` : team ? `, for team ${team}` : ''}.`, id);
+    console.log(`task ${id}${team ? ` (team ${team})` : ''}`);
     break;
   }
   case 'spawn': {
@@ -337,7 +399,7 @@ switch (cmd) {
         const probe = createServer(); probe.listen(0, '127.0.0.1'); await new Promise((r) => probe.once('listening', r));
         const { port } = probe.address() as AddressInfo; probe.close(); return port;
       })() });
-    console.log(`${r.id}\n  directory: ${r.dir}\n  hub pid:   ${r.pid}\n  summary:   ${join(r.dir, 'summary.json')} once the run ends\n  stop it:   npm run cli -- run-stop` + (args.includes('--stop-when-idle') ? '' : ' (or wait: it does not stop by itself)'));
+    console.log(`${r.id}\n  directory: ${r.dir}\n  hub pid:   ${r.pid}\n  summary:   ${join(r.dir, 'summary.json')} once the run ends\n  stop it:   npm run cli -- run cancel ${r.id}` + (args.includes('--stop-when-idle') ? '' : ' (or wait: it does not stop by itself)'));
     break;
   }
   case 'monitor': {
@@ -388,10 +450,50 @@ switch (cmd) {
     console.log(await through('claim', { agent: who ?? '', ...filter }));
     break;
   }
+  case 'report': {
+    const arg = args.find((a) => !a.startsWith('--') && !['out', 'live', 'for'].includes(a)) ?? 'latest';
+    const opt = (flag: string) => { const i = args.indexOf(flag); return i === -1 ? undefined : args[i + 1]; };
+    const out = opt('--out');
+    const render = (to: string | null) => { const r = buildReport(store, to); return { md: reportMarkdown(r), html: reportHtml(r), r }; };
+    const run = arg === 'all' ? null : arg;
+    if (!args.includes('--live')) {
+      const { md, html } = render(run);
+      if (!out) { process.stdout.write(md); break; }
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, 'report.md'), md);
+      writeFileSync(join(out, 'report.html'), html);
+      console.log(`Report written to ${join(out, 'report.md')} and ${join(out, 'report.html')}`);
+      break;
+    }
+    // Live: the report now, then every new event as it is logged, then the report again at the end.
+    const id = run && run !== 'latest' ? run : store.hubRuns().at(-1)?.id;
+    process.stdout.write(render(run).md + '\n## Live: new events\n');
+    const until = opt('--for') ? Date.now() + Number(opt('--for')) : Infinity;
+    let cursor = store.lastSeq();
+    while (Date.now() < until) {
+      const fresh = store.eventsAfter(cursor, 200, id);
+      for (const e of fresh) { console.log(`${new Date(e.at).toLocaleTimeString('en-GB')} #${e.seq} ${e.kind} ${e.agent ?? 'hub'}${e.task_id ? ` task ${e.task_id}` : ''}: ${e.summary}`); cursor = e.seq; }
+      await sleep(1000);
+    }
+    process.stdout.write('\n' + render(run).md);
+    break;
+  }
   case 'board': {
     // Verification runs are known to the running hub only; without it, the board says so.
     const live = await operator(cfg, 'status', {}).then((s) => (s as { verify?: { running: number; waiting: number; budget: number } | null }).verify ?? undefined, () => undefined);
     console.log(printable(boardText(boardFrom(store, cfg, live ? { verify: live } : {}))));
+    break;
+  }
+  case 'teams': {
+    const teams = store.teams();
+    if (!teams.length) { console.log('No teams.'); break; }
+    const all = store.tasks();
+    console.table(teams.map((t) => {
+      const owned = all.filter((task) => task.owner === t.name && task.status !== 'done' && task.status !== 'failed');
+      const stalled = owned.filter((task) => store.claimState(task, cfg.stallMs) === 'stalled').length;
+      const members = store.teamMembers(t.id).map((m) => m.agent).join(', ') || 'none';
+      return { id: t.id, name: t.name, state: t.state, lead: t.lead ?? '', aim: printable(t.aim), members, open: owned.length, stalled };
+    }));
     break;
   }
   case 'status': {
@@ -484,10 +586,27 @@ switch (cmd) {
   case 'inbox':
     showInbox();
     break;
-  case 'profiles':
-    if (!Object.keys(cfg.profiles).length) console.log('No profiles in the config. Add them under "profiles" to give agents a mission besides their role.');
-    console.table(profileSummaries(cfg));
+  case 'mail': {
+    // Envelope/body split for mail (refs #511): list envelopes or fetch full body.
+    const [action, msgIdOrId] = args;
+    if (action === 'tail') {
+      const n = msgIdOrId ? Number(msgIdOrId) : 20;
+      const envelopes = store.envelopes('human', n);
+      if (!envelopes.length) console.log('No unread mail.');
+      else for (const env of envelopes) {
+        console.log(`[${env.msg_id ?? 'no-id'}] ${env.sender}${env.task_id ? ` (task ${env.task_id})` : ''}: ${printable(env.body_summary)}`);
+      }
+    } else if (action === 'read' && msgIdOrId) {
+      // Try as number first, then as msg_id string.
+      const idOrMsgId = /^\d+$/.test(msgIdOrId) ? Number(msgIdOrId) : msgIdOrId;
+      const message = store.mailRead('human', idOrMsgId);
+      if (!message) die(`Message "${msgIdOrId}" not found or already read.`);
+      console.log(`[${message!.id}] from ${message!.sender}${message!.task_id ? ` (task ${message!.task_id})` : ''}:\n${printable(message!.body)}`);
+    } else {
+      die(USAGE);
+    }
     break;
+  }
   case 'notes': {
     const notes = store.noteTitles();
     if (!notes.length) console.log('No notes.');
@@ -601,6 +720,15 @@ switch (cmd) {
     one(); // a command with a run that is not there
     break;
   }
+  case 'export-traces': {
+    const arg = args.find((a) => !a.startsWith('--') && a !== 'out') ?? 'latest';
+    const i = args.indexOf('--out');
+    const out = (i === -1 ? undefined : args[i + 1]) || die('export-traces needs --out DIR');
+    const m = writeTraces(store, resolve(out), arg, relativeRoots(cfg.repo?.path, cfg.repo?.mirror, process.cwd(), process.env.HOME));
+    console.log(`Traces of ${m.run?.id ?? arg} written to ${resolve(out)}: ${m.cases.length} case(s), ${m.sessions.length} session(s); `
+      + `${m.sources.raw_calls} of ${m.sources.model_calls} model calls had prompts and tool calls.`);
+    break;
+  }
   case 'pr': {
     const id = Number(args[0]);
     if (!Number.isInteger(id)) die(USAGE);
@@ -620,6 +748,164 @@ Pi            pi mcp add agentbox -- ${run}
 
 Kimi (~/.kimi-code/mcp.json), Cursor, Claude Desktop and others:
 ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [server] } } }, null, 2)}`);
+    break;
+  }
+  case 'team': {
+    const [action, name, ...rest] = args;
+    if (!action || !name || !['create', 'join', 'leave', 'dissolve', 'charter', 'members', 'propose', 'vote', 'decisions', 'budget'].includes(action)) die(USAGE);
+    if (action === 'create') {
+      const kitFlag = rest.indexOf('--kit');
+      const kit = kitFlag >= 0 ? rest[kitFlag + 1] : null;
+      const charterFlag = rest.indexOf('--charter-file');
+      const charter = charterFlag >= 0 ? readFileSync(rest[charterFlag + 1]!, 'utf8') : null;
+      const leadFlag = rest.indexOf('--lead');
+      const leadRaw = leadFlag >= 0 ? rest[leadFlag + 1] : undefined;
+      const lead = leadRaw === 'none' ? null : leadRaw ?? null;
+      const skip = new Set<number>();
+      if (kitFlag >= 0) { skip.add(kitFlag); skip.add(kitFlag + 1); }
+      if (charterFlag >= 0) { skip.add(charterFlag); skip.add(charterFlag + 1); }
+      if (leadFlag >= 0) { skip.add(leadFlag); skip.add(leadFlag + 1); }
+      const aim = printable(rest.filter((_, i) => !skip.has(i)).join(' '));
+      const id = store.createTeam(name, aim, charter, lead, 'human');
+      // Mainframe kit (#514): spawn one member per role, supervisor is lead.
+      if (kit === 'mainframe') {
+        const supervisor = `mainframe-supervisor`;
+        store.setTeamLead(id, supervisor);
+        for (const r of MAINFRAME_ROLES) {
+          const agentName = `mainframe-${r.role}`;
+          store.joinTeam(id, agentName, r.role);
+        }
+        console.log(`Team ${name} created (#${id}) with mainframe kit: ${MAINFRAME_ROLES.map(r => r.role).join(', ')}. Supervisor ${supervisor} is lead.`);
+      } else {
+        console.log(`Team ${name} created (#${id}).`);
+      }
+      break;
+    }
+    if (action === 'join') {
+      const roleFlag = rest.indexOf('--role');
+      const role = roleFlag >= 0 ? rest[roleFlag + 1]! : 'coder';
+      const agentFlag = rest.indexOf('--agent');
+      const who = agentFlag >= 0 ? rest[agentFlag + 1]! : 'human';
+      if (agentFlag >= 0 && !cfg.agents.some((a) => a.name === who)) die(`No agent "${who}" in the config. Known: ${cfg.agents.map((a) => a.name).join(', ')}`);
+      const t = store.teamByName(name);
+      if (!t) die(`No team ${name}`);
+      store.joinTeam(t!.id, who, role);
+      console.log(`${who} joined ${name} as ${role}.`);
+      break;
+    }
+    if (action === 'leave') {
+      const agentFlag = rest.indexOf('--agent');
+      const who = agentFlag >= 0 ? rest[agentFlag + 1]! : 'human';
+      if (agentFlag >= 0 && !cfg.agents.some((a) => a.name === who)) die(`No agent "${who}" in the config. Known: ${cfg.agents.map((a) => a.name).join(', ')}`);
+      const t = store.teamByName(name);
+      if (!t) die(`No team ${name}`);
+      store.leaveTeam(t!.id, who);
+      console.log(`${who} left ${name}.`);
+      break;
+    }
+    if (action === 'dissolve') {
+      const t = store.teamByName(name);
+      if (!t) die(`No team ${name}`);
+      store.dissolveTeam(t!.id);
+      console.log(`Team ${name} dissolved; its records remain readable.`);
+      break;
+    }
+    if (action === 'charter') {
+      if (!rest.length) {
+        const c = store.getTeamCharter(name);
+        if (!c) die(`No charter for team ${name}`);
+        console.log(c);
+        break;
+      }
+      store.setTeamCharter(name, printable(rest.join(' ')));
+      console.log(`Charter of ${name} set.`);
+      break;
+    }
+    if (action === 'members') {
+      const members = store.getTeamMembers(name);
+      if (!rest.length) {
+        if (!members.length) console.log(`No members in team ${name}.`);
+        else console.table(members.map(({ member, role }) => ({ member, role })));
+        break;
+      }
+      const leadFlag = rest.indexOf('--lead');
+      const lead = leadFlag >= 0 ? rest[leadFlag + 1] : undefined;
+      const others = rest.filter((a, i) => i !== leadFlag && a !== lead);
+      for (const m of others) store.addTeamMember(name, m, 'member');
+      if (lead) store.addTeamMember(name, lead, 'lead');
+      console.log(`Team ${name}: ${others.concat(lead ? [lead] : []).join(', ')}`);
+      break;
+    }
+    if (action === 'propose') {
+      const [title, ...spec] = rest;
+      if (!title || !spec.length) die(USAGE);
+      const deadlineFlag = spec.indexOf('--deadline');
+      const deadline = deadlineFlag >= 0 ? Date.parse(spec[deadlineFlag + 1]) : undefined;
+      if (deadline !== undefined && Number.isNaN(deadline)) die('--deadline needs a time like 2026-12-31T18:00');
+      const id = store.proposeDecision(name, `${title}: ${spec.filter((_, i) => i !== deadlineFlag - 1 && i !== deadlineFlag).join(' ')}`, 'human', deadline);
+      console.log(`Proposal ${id} on team ${name}. Vote with: npm run cli -- team vote ${id} yes|no`);
+      break;
+    }
+    if (action === 'vote') {
+      const id = Number(name);
+      const answer = rest[0];
+      if (!Number.isInteger(id) || !['yes', 'no'].includes(answer)) die(USAGE);
+      store.voteDecision(id, 'human', answer === 'yes');
+      const d = store.getDecision(id)!;
+      const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]).length : 0;
+      const no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]).length : 0;
+      console.log(`Vote recorded on ${id}: ${yes} yes, ${no} no.`);
+      break;
+    }
+    if (action === 'budget') {
+      const flag = (name: string) => {
+        const i = rest.indexOf(name);
+        if (i < 0) return undefined;
+        const n = Number(rest[i + 1]);
+        if (!rest[i + 1] || !Number.isFinite(n) || n < 0) die(`${name} needs a number of 0 or more`);
+        return n;
+      };
+      const turns = flag('--turns');
+      const cost = flag('--cost');
+      if (turns !== undefined || cost !== undefined) {
+        const now = store.getTeamBudget(name);
+        store.setTeamBudget(name, turns ?? now?.turns_limit ?? undefined, cost ?? now?.cost_limit ?? undefined);
+      }
+      const teamBudget = store.getTeamBudget(name);
+      if (!teamBudget) { die(`No budget set for team ${name}.`); break; }
+      console.log(`Team ${name} budget:`);
+      console.log(`  Turns limit: ${teamBudget.turns_limit ?? 'unlimited'}`);
+      console.log(`  Cost limit: $${teamBudget.cost_limit ?? 'unlimited'}`);
+      break;
+    }
+    const list = name === 'all' ? store.decisionsFor() : store.decisionsFor(name);
+    if (!list.length) console.log(name === 'all' ? 'No decisions.' : `No decisions for team ${name}.`);
+    else console.table(list.map((d: { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null }) => ({ id: d.id, team: d.team, proposal: printable(d.proposal), by: d.created_by, status: d.status, deadline: d.deadline ? new Date(d.deadline).toISOString() : '' })));
+    break;
+  }
+  case 'veto': {
+    const [action, ...rest] = args;
+    if (action === 'list') {
+      const vetoes = store.getVetoes();
+      if (!vetoes.length) console.log('No vetoes.');
+      else console.table(vetoes.map((v) => ({ id: v.id, by: v.by, team: v.team ?? 'all', reason: v.reason ?? '', state: v.lifted_at ? `lifted by ${v.lifted_by}` : 'standing' })));
+      break;
+    }
+    if (action === 'help') { console.log(USAGE); break; }
+    if (!action) die(USAGE);
+    const teamFlag = args.indexOf('--team');
+    const team = teamFlag >= 0 ? args[teamFlag + 1] : undefined;
+    if (teamFlag >= 0 && !team) die(USAGE); // never widen a veto to every team by mistake
+    const reason = args.filter((_, i) => teamFlag < 0 || (i !== teamFlag && i !== teamFlag + 1)).join(' ') || undefined;
+    if (args[0] === 'lift') {
+      const id = Number(args[1]);
+      if (!Number.isInteger(id)) die(USAGE);
+      if (!store.liftVeto(id, 'owner')) die(`No standing veto ${id}.`);
+      console.log(`Veto ${id} lifted.`);
+      break;
+    }
+    const id = store.addVeto('owner', team, reason);
+    console.log(`Veto ${id} recorded${team ? ` for team ${team}` : ' for every team'}. Lift it with: npm run cli -- veto lift ${id}`);
     break;
   }
   case 'budget': {

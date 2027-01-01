@@ -21,6 +21,24 @@ const listed = (lines: string[]) => {
   return shown.join('\n') + (lines.length > LISTED ? `\n... and ${lines.length - LISTED} more` : '');
 };
 
+/** How a task's branch stands against today's base (#392). */
+export type MergeCheck = { behind: number; clean: boolean; conflicts: string[]; since: { task: number; title: string }[] };
+
+/** A `done` refused because the task branch no longer merges into today's base: the agent hears what moved and must rebase. */
+export class BehindBase extends Error {
+  readonly check: MergeCheck;
+  constructor(taskId: number, check: MergeCheck) {
+    const moved = check.since.length ? ` Tasks merged into the base since this task started: ${check.since.map((t) => `#${t.task} "${t.title}"`).join(', ')}.` : '';
+    // Behind by 0 with nothing of others merged: the commits counted are the agent's own, so "behind" would mislead.
+    const how = check.behind === 0 && !check.since.length ? 'it conflicts with the base in these files'
+      : `it is behind by ${check.behind} commit${check.behind === 1 ? '' : 's'}, and these files conflict`;
+    super(`Task ${taskId} does not merge into today's base: ${how}: ${check.conflicts.join(', ')}.${moved}\n`
+      + `Bring your branch up to date in your work directory: merge or rebase it onto the base (hub/main), resolve the conflicts, `
+      + `run your check again, then call finish_task again with the new hash. The task stays yours.`);
+    this.check = check;
+  }
+}
+
 /** A `done` result refused because the agent's working tree has changes it did not commit. */
 export class UncommittedChanges extends Error {
   constructor(taskId: number, changes: string) {
@@ -210,6 +228,17 @@ export class Repo {
       sha ??= await this.newWork(a, taskId, await this.git('rev-parse', seen), deps);
       // Nothing new, e.g. a review: later tasks still build on the code it looked at.
       const result = sha ?? base;
+      // Before a done leaves the fleet: does the branch still merge into today's base? (merge-tree in the mirror, seconds, no VM.)
+      if (status === 'done' && sha) {
+        await this.refresh(); // today's base, not the one the task started from
+        const check = await this.mergeCheckInto(taskId, `refs/heads/${this.main}`, sha); // the commit just collected, before its branch is saved
+        if (!check.clean) {
+          // The agent needs today's base to merge it in: the hub pushes the mirror's branches to it, as at the task's start.
+          await this.send(a).catch(() => { /* the agent hears the reason either way */ });
+          throw new BehindBase(taskId, check);
+        }
+
+      }
       // One dependency is where the task started, so a fix may rewrite it. Several have to be merged by the agent.
       if (status === 'done' && deps.length > 1) {
         const missing: number[] = [];
@@ -236,8 +265,93 @@ export class Repo {
     });
   }
 
+  /**
+   * Whether the task's branch merges cleanly into today's base, how far behind it is, and which tasks were merged
+   * since it started (#392). Read-only: `git merge-tree` writes objects but no refs. Callers hold the serial queue.
+   */
+  mergeCheck(taskId: number): Promise<MergeCheck> {
+    return this.mergeChecks([taskId]).then((all) => all.get(taskId) ?? { behind: 0, clean: true, conflicts: [], since: [] });
+  }
+
+  /**
+   * The same for several tasks at once, for a status: one refresh of the mirror (a fetch from your repository), then
+   * one read-only check per task, so fifty tasks cost one fetch and fifty `merge-tree`, not fifty fetches on the
+   * serial queue. A task whose check fails is left out; it is not reported as clean.
+   */
+  mergeChecks(taskIds: number[]): Promise<Map<number, MergeCheck>> {
+    return this.serial(async () => {
+      await this.refresh();
+      const out = new Map<number, MergeCheck>();
+      for (const taskId of new Set(taskIds)) {
+        try { out.set(taskId, await this.mergeCheckInto(taskId, `refs/heads/${this.main}`, `refs/heads/${branch(taskId)}`)); }
+        catch (e) { console.error(`[hub] merge check of task ${taskId} failed: ${(e as Error).message}`); }
+      }
+      return out;
+    });
+  }
+
+  private async mergeCheckInto(taskId: number, base: string, task: string): Promise<MergeCheck> {
+    const exists = async (ref: string) => {
+      const sha = await this.git('rev-parse', '-q', '--verify', `${ref}^{commit}`).then(() => true, () => false);
+      if (!sha) console.error(`[hub] merge check of task ${taskId}: ref ${ref} is missing in the mirror; nothing to merge, so it counts as clean`);
+      return sha;
+    };
+    if (!(await exists(task)) || !(await exists(base))) return { behind: 0, clean: true, conflicts: [], since: [] };
+    const behind = Number(await this.git('rev-list', '--count', `${task}..${base}`).catch(() => '0'));
+    const since: { task: number; title: string }[] = [];
+    const start = `refs/base/${taskId}`;
+    if (await exists(start)) {
+      const merged = (await this.git('rev-list', `${start}..${base}`).catch(() => '')).split('\n').filter(Boolean);
+      for (const sha of merged) for (const t of this.store.tasks()) if (t.commit_sha === sha) since.push({ task: t.id, title: t.title });
+    }
+    // Output on a conflict: the tree, then the conflicted paths one per line, then an empty line, then messages in git's locale.
+    // git 2.25 does not know --write-tree; fall back to the temp-index three-arg form.
+    let out: { code: number; stdout: string; stderr: string };
+    try {
+      const res = await run('git', ['--git-dir', this.dir, 'merge-tree', '--write-tree', '--name-only', base, task], { timeout: 60_000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } })
+      out = { code: 0, stdout: res.stdout, stderr: '' };
+    } catch (e) {
+      const err = e as { code?: number; stdout?: string; stderr?: string };
+      if (err.code === 129) {
+        // git 2.25: merge-tree <base-tree> <branch1> <branch2> — no --write-tree, no --name-only
+        const res = await run('git', ['--git-dir', this.dir, 'merge-tree', base, task], { timeout: 60_000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } })
+          .then(({ stdout }) => ({ code: 0, stdout, stderr: '' }), (e2: { code?: number; stdout?: string; stderr?: string }) => ({ code: e2.code ?? 1, stdout: e2.stdout ?? '', stderr: String(e2.stderr ?? '') }));
+        out = res;
+      } else {
+        out = { code: err.code ?? 1, stdout: err.stdout ?? '', stderr: String(err.stderr ?? '') };
+      }
+    }
+    if (out.code !== 0 && out.code !== 1) {
+      // Only 1 means a conflict. Anything else is git failing (a bad object, a corrupt mirror): never read as one.
+      throw new Error(`git merge-tree exited with ${out.code}: ${(out.stderr || out.stdout).split('\n')[0]!.slice(0, 200) || 'no output'}`);
+    }
+    if (out.code === 0) return { behind, clean: true, conflicts: [], since };
+    const conflicts: string[] = [];
+    for (const l of out.stdout.split('\n').slice(1).map((s) => s.trim())) { if (l === '') break; conflicts.push(l); }
+    return { behind, clean: false, conflicts: [...new Set(conflicts)], since };
+  }
+
   private contains(sha: string, part: string) {
     return this.git('merge-base', '--is-ancestor', part, sha).then(() => true, () => false);
+  }
+
+  /**
+   * A one-line summary of what a task changed, read from the mirror (#481): files, insertions and deletions of
+   * `refs/heads/task/<id>` against `refs/base/<id>`, the commit the task started from. Null when either ref is
+   * missing or the comparison fails, so the caller shows no summary rather than a wrong one.
+   */
+  async diffSummary(taskId: number): Promise<string | null> {
+    try {
+      const stat = await this.git('diff', '--shortstat', '--no-renames', `refs/base/${taskId}...refs/heads/${branch(taskId)}`);
+      const files = /^(\d+) file/.exec(stat)?.[1];
+      if (files === undefined) return null;
+      const added = /^(\d+) insertion/.exec(stat)?.[1];
+      const deleted = /^(\d+) deletion/.exec(stat)?.[1];
+      const n = files === '1' ? '1 file' : `${files} files`;
+      return [n, ...(added ? [`+${added}`] : []), ...(deleted ? [`-${deleted}`] : [])].join(' ');
+    } catch {
+      return null; // no branch or no base in the mirror: no summary, never a wrong one
+    }
   }
 
   /**

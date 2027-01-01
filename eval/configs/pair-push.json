@@ -1,0 +1,9 @@
+{
+  "name": "pair-push",
+  "repetitions": 3,
+  "tasks": "all",
+  "coordination": { "pattern": "pair", "routing": "push", "workers": 2 },
+  "merge": "human",
+  "roles": { "coder": {"harness": "codex", "model": null}, "reviewer": {"harness": "codex", "model": null} },
+  "budget": { "turns": 40, "minutes": 10 }
+}

@@ -43,7 +43,9 @@ export function realPlan(input: { repo: string; harness: string; login?: string;
   const login = loginFor(input.harness, input.login);
   const work = join(input.dir, 'repo');
   execFileSync('git', ['clone', '-q', input.repo, work]); // never the user's checkout: only this copy is written to
-  const githubRepo = execFileSync('git', ['-C', work, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8' }).trim();
+  // Pull requests go to where the given repository comes from, not to the local path the clone was made of.
+  let githubRepo = input.repo; // a URL, or a repository without an origin
+  try { githubRepo = execFileSync('git', ['-C', input.repo, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { /* keep what was given */ }
   const harness = (role: string) => ({
     kind: login.kind, role, runner: 'msb', secrets: { [login.variable]: { store: login.store, hosts: login.hosts } },
     ...(login.model ? { model: login.model } : {}), ...(login.env ? { env: login.env } : {}),

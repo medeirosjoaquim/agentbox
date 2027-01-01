@@ -8,7 +8,8 @@ An orchestrator agent leads them through hub tools. The hub queues tasks, relays
     npm install
     npm run typecheck
     npm test                  # no VM, API key or network needed
-    npm run cli -- status     # CLI; run without arguments for usage
+    npm run cli --            # the human's page: waiting on you, stuck, in flight, with the action of each row
+    npm run cli -- help       # usage; `status` is one of the commands
 
 Run `npm run typecheck` and `npm test` before every commit. CI (`.github/workflows/ci.yml`) runs both on every
 pull request and on every push to `main`.
@@ -45,6 +46,7 @@ pull request and on every push to `main`.
 | `scripts/gate-worker.mjs` | Scripted ACP agent the gate injects into the VMs; runs the checks and reports through `finish_task` |
 | `scripts/compare-runs.ts` | Issue #46: runs one goal solo and as a mixed team, recording quality, wall time and turns; `npm run compare:runs` |
 | `hub/export.ts` | Redacted export of one run for sharing: structure, times and counts; never a body, spec or answer |
+| `hub/report.ts` | The run report from the event log: agents, task timeline, who talked to whom, claims, stalls, cost and the rubric, as markdown and HTML; `npm run cli -- report` |
 | `template/Dockerfile` | Base VM image with pinned agent CLIs |
 | `test/fake-agent.ts` | Scripted ACP agent; keywords in a task's spec select its behaviour |
 | `test/fake-durable.ts` | Scripted durable worker for the protocol in `hub/durable.ts`, with a JSONL journal as its storage |
@@ -91,7 +93,7 @@ pull request and on every push to `main`.
 - Every finished task has a `task/<id>` branch in the mirror, even when it made no commit.
 - The hub never runs an agent's git in its own checkout, its working directory, the source repository or the mirror: a
   `runner: "local"` agent with such a `cwd` is refused at `npm start` and before any repository work. Tests give every agent a
-  scratch `cwd` (`scratch()` in `test/hub.test.ts`), never `process.cwd()`.
+  scratch `cwd` (`scratch()` in `test/hub-helpers.ts`), never `process.cwd()`.
 - Each agent's next heartbeat is due at a time kept in `heartbeats`. One fires once however many intervals were
   missed, after a restart or a jump of the clock forward; a clock that jumps back brings a distant one nearer.
   Only the orchestrator's heartbeat is a turn (#67).
@@ -107,7 +109,7 @@ pull request and on every push to `main`.
 - **New agent kind:** add it to `KINDS` in `hub/agents.ts` and to the enum in `hub/config.ts`, then pin its CLI
   in `template/Dockerfile`. Check over ACP that it reports `mcpCapabilities.http`; if not, it needs a `setup`
   command like Pi's. Set `steer: true` only once you have checked over ACP that it answers `session/steer` during an open turn.
-- **New hub tool:** register it in `toolsFor` in `hub/server.ts` (`leadTools` if only the orchestrator may use it) and cover it in `test/hub.test.ts`.
+- **New hub tool:** register it in `toolsFor` in `hub/server.ts` (`leadTools` if only the orchestrator may use it) and cover it in the area file it belongs to (`test/hub-*.test.ts`, all on the harness of `test/hub-helpers.ts`: the clock seam, `until` for state, never a real sleep or an assertion on elapsed ms).
 - **New `msb` flag:** confirm it with `msb <command> --help`. The CLI is beta and its flags change.
 
 ## Durable workers (prototype, #69)

@@ -1,6 +1,13 @@
 node_modules/
 hub.db*
+# Result databases of eval reports (eval/reports/**) stay local, like the hub's own.
+eval/reports/**/*.db
 repo.git/
 .env
 .env.*
 *.log
+
+# eval runs (eval/results/<timestamp>/) and the stand-in msb of --solver
+eval/results/
+.eval-msb/
+*.pid

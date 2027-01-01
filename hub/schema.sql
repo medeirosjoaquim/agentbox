@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   created_by TEXT NOT NULL,
   summary TEXT,
   commit_sha TEXT
+  needs TEXT -- what the worker will need from others (create_task), shown by the board
 );
 
 CREATE TABLE IF NOT EXISTS task_deps (
@@ -48,7 +49,9 @@ CREATE TABLE IF NOT EXISTS messages (
   urgent INTEGER NOT NULL DEFAULT 0, -- sent with urgent: delivered during a turn where the harness can be steered
   sent_ms INTEGER, -- when it was sent, in ms: for the send-to-delivery time of urgent messages
   delivered_ms INTEGER, -- when an urgent message reached the agent
-  acknowledged_ms INTEGER -- when the agent acknowledged it acted on the urgent message
+  acknowledged_ms INTEGER, -- when the agent acknowledged it acted on the urgent message
+  msg_id TEXT UNIQUE, -- client-generated idempotency key; same msg_id returns original result (refs #512)
+  body_summary TEXT -- first 80 chars of body for envelope display (refs #511)
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
 
@@ -93,6 +96,13 @@ CREATE TABLE IF NOT EXISTS budgets (
 
 -- Metering (#320): one row per model call an agent reports through the hub's metering endpoint. Cost is null and
 -- priced is 0 for a model with no price: unknown, never free. The raw exchange, when the project keeps it, is a file.
+-- The proxy key of an agent (#393): in its VM's base-URL variables, so it outlives a hub restart. Only with the
+-- agent's own provider key does it let anything through, and only to the hosts the agent may reach.
+CREATE TABLE IF NOT EXISTS proxy_keys (
+  agent TEXT PRIMARY KEY,
+  key TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS llm_calls (
   id INTEGER PRIMARY KEY,
   budget_id INTEGER NOT NULL REFERENCES budgets(id), -- the run it was made in
@@ -105,6 +115,7 @@ CREATE TABLE IF NOT EXISTS llm_calls (
   cost_usd REAL, -- null when the model has no price
   priced INTEGER NOT NULL DEFAULT 1, -- 0: no price list entry, so the cost is unknown
   raw_path TEXT,
+  status INTEGER, -- HTTP status of a call the hub forwarded (#393); null: reported by the agent itself
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX IF NOT EXISTS llm_calls_budget ON llm_calls(budget_id);
@@ -174,6 +185,14 @@ CREATE TABLE IF NOT EXISTS agents (
   paused INTEGER NOT NULL DEFAULT 0 , -- set by the human; no turn runs until it is cleared
   last_activity_at INTEGER, -- ms, set by the hub from any ACP or tool event; not by hub timers
   last_progress TEXT -- "<source>: <text>", bounded, from the agent's last event
+);
+
+-- A provider's cool-off per agent (#394, kept across restarts by #461): no turn runs until `until` (ms) has passed.
+CREATE TABLE IF NOT EXISTS agent_quota (
+  agent TEXT PRIMARY KEY,
+  fault TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  until INTEGER NOT NULL
 );
 
 -- A notification still to send, committed together with the change that caused it. Sent once at the next start (#58).
@@ -419,4 +438,187 @@ CREATE TABLE IF NOT EXISTS rules (
   spec TEXT, -- task: a template; {url}, {repo}, {branch} and {detail} are filled in
   agent TEXT, -- wake, unblock: who
   added_by TEXT NOT NULL
+);
+
+-- Message-based self-organization (#354). The roster is what agents say they can do; offers and help requests are
+-- what they ask of the group. State lives here, in plain rows; the coordination room is the conversation about it.
+CREATE TABLE IF NOT EXISTS roster (
+  agent TEXT PRIMARY KEY,
+  can TEXT NOT NULL, -- JSON array of short capability words
+  free INTEGER NOT NULL, -- 1: idle and asking for work
+  note TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS offers (
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  agent TEXT NOT NULL,
+  capability TEXT, -- what the offer is made with, from the roster when given
+  note TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (task_id, agent)
+);
+
+CREATE TABLE IF NOT EXISTS help_requests (
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  by TEXT NOT NULL,
+  what TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  taken_by TEXT,
+  taken_at INTEGER,
+  resolved_at INTEGER, -- ms, when the helper's turn on the helped task ended
+  escalated_at INTEGER -- ms, when the lead was told it was still open
+);
+
+-- A `finish_task` as failed that was refused once for silence (#396): no help request and no note for the task.
+CREATE TABLE IF NOT EXISTS gave_up_refused (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id)
+);
+
+-- One-round negotiation (#452): a counter-offer is stated as a harness and a model, never free text, one per agent
+-- and task. The hub settles it in the same tick into a board change or drops it; a second round is not opened.
+CREATE TABLE IF NOT EXISTS counter_offers (
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  agent TEXT NOT NULL,
+  harness TEXT NOT NULL,
+  model TEXT NOT NULL,
+  outcome TEXT NOT NULL, -- repin, accepted, split or dropped
+  at INTEGER NOT NULL,
+  PRIMARY KEY (task_id, agent)
+);
+
+-- Message-based self-organization (#354). The roster is what agents say they can do; offers and help requests are
+-- what they ask of the group. State lives here, in plain rows; the coordination room is the conversation about it.
+CREATE TABLE IF NOT EXISTS roster (
+  agent TEXT PRIMARY KEY,
+  can TEXT NOT NULL, -- JSON array of short capability words
+  free INTEGER NOT NULL, -- 1: idle and asking for work
+  note TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS offers (
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  agent TEXT NOT NULL,
+  capability TEXT, -- what the offer is made with, from the roster when given
+  note TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (task_id, agent)
+);
+
+CREATE TABLE IF NOT EXISTS help_requests (
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  by TEXT NOT NULL,
+  what TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  taken_by TEXT,
+  taken_at INTEGER
+);
+
+-- Cooperative governance (#407): team charter, decisions, budgets, and owner veto.
+CREATE TABLE IF NOT EXISTS team_charter (
+  team TEXT PRIMARY KEY,
+  charter TEXT NOT NULL,
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS team_roster_407 (
+  team TEXT NOT NULL,
+  member TEXT NOT NULL,
+  role TEXT NOT NULL, -- 'lead' or 'member'
+  joined_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  PRIMARY KEY (team, member)
+);
+
+CREATE TABLE IF NOT EXISTS decisions (
+  id INTEGER PRIMARY KEY,
+  team TEXT NOT NULL,
+  proposal TEXT NOT NULL,
+  deadline INTEGER, -- ms; null: no deadline
+  created_by TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('proposed', 'accepted', 'rejected', 'expired')),
+  accepted_by TEXT, -- JSON array of agent names who accepted
+  rejected_by TEXT, -- JSON array of agent names who rejected
+  applied_at INTEGER,
+  outcome TEXT, -- event id or note
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS team_budgets (
+  team TEXT PRIMARY KEY,
+  turns_limit INTEGER, -- null: no limit
+  cost_limit REAL, -- null: no limit
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS member_budgets (
+  member TEXT PRIMARY KEY,
+  turns_limit INTEGER,
+  cost_limit REAL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+-- Owner veto: an event that stops a team or cancels tasks.
+CREATE TABLE IF NOT EXISTS vetoes (
+  id INTEGER PRIMARY KEY,
+  by TEXT NOT NULL, -- 'owner' or agent name
+  team TEXT, -- null: all teams
+  reason TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  lifted_at INTEGER, -- null while the veto stands (#440)
+  lifted_by TEXT
+);
+
+-- Teams: first-class group objects with aim, charter, members and a shared task pool (#403).
+CREATE TABLE IF NOT EXISTS teams (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  aim TEXT NOT NULL,
+  charter TEXT, -- JSON, the team's rules and structure
+  lead TEXT, -- who leads it, NULL if leadless or not elected yet
+  state TEXT NOT NULL DEFAULT 'forming', -- forming | active | done | dissolved (#403)
+  created_by TEXT, -- who created the team; NULL when unknown (#403)
+  formed_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()), -- (#403)
+  dissolved_at INTEGER -- when the team closed; NULL while active
+);
+
+CREATE TABLE IF NOT EXISTS team_members (
+  team_id INTEGER NOT NULL REFERENCES teams(id),
+  agent TEXT NOT NULL,
+  role TEXT NOT NULL, -- the role this member joined for
+  joined_at INTEGER NOT NULL,
+  PRIMARY KEY (team_id, agent)
+);
+
+CREATE TABLE IF NOT EXISTS team_calls (
+  id INTEGER PRIMARY KEY,
+  team_id INTEGER NOT NULL REFERENCES teams(id),
+  caller TEXT NOT NULL,
+  aim TEXT NOT NULL,
+  roles_needed TEXT NOT NULL, -- JSON array of role names
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'filled', 'withdrawn', 'expired')),
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  closed_at INTEGER -- when it was filled, withdrawn or expired
+);
+
+CREATE TABLE IF NOT EXISTS team_votes (
+  team_id INTEGER NOT NULL REFERENCES teams(id),
+  proposal TEXT NOT NULL, -- what is being voted on
+  voter TEXT NOT NULL,
+  vote TEXT NOT NULL CHECK (vote IN ('accept', 'reject')),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (team_id, voter));
+
+-- Idempotency keys (#512): client-generated msgId for send, claim, handoff and fan-out. Replaying the same msgId returns
+-- the original result without emitting a second event or delivery. The key is scoped by operation type and caller.
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  op TEXT NOT NULL, -- 'send', 'claim', 'handoff', or 'fanout:<member>'
+  caller TEXT NOT NULL, -- the agent that called the operation
+  msg_id TEXT NOT NULL, -- the client-generated idempotency key
+  result TEXT NOT NULL, -- JSON-serialized result to return on replay
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  PRIMARY KEY (op, caller, msg_id)
 );
