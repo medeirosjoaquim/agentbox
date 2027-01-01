@@ -1326,6 +1326,11 @@ export class Store {
     const r = this.get<Omit<Room, 'members'>>('SELECT * FROM rooms WHERE name = ?', name);
     return r && { ...r, members: this.all<{ agent: string }>('SELECT agent FROM room_members WHERE room_id = ? ORDER BY rowid', r.id).map((m) => m.agent) };
   }
+  /** Every channel (room) with its members, oldest first. */
+  rooms(): Room[] {
+    return this.all<Omit<Room, 'members'>>('SELECT * FROM rooms ORDER BY id')
+      .map((r) => ({ ...r, members: this.all<{ agent: string }>('SELECT agent FROM room_members WHERE room_id = ? ORDER BY rowid', r.id).map((m) => m.agent) }));
+  }
   /** The rooms an agent is a member of. */
   roomsOf(agent: string) { return this.all<{ name: string }>('SELECT r.name FROM rooms r JOIN room_members m ON m.room_id = r.id WHERE m.agent = ? ORDER BY r.id', agent).map((r) => r.name); }
   /** The rooms an agent is in, each with how many messages it has not read. Kept per agent; the author's own posts count until it reads. */

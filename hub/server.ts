@@ -12,6 +12,7 @@ import { z } from 'zod';
 import type { Bots } from './bots.ts';
 import { deliveryOf, profileSummaries, type AgentConfig, type HubConfig } from './config.ts';
 import { trackerFrom, trackerTools } from './tracker.ts';
+import { resolveAddress } from './address.ts';
 import { ALERTS, watchdogSchemas, watchdogTools } from './watchdog.ts';
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
@@ -112,6 +113,16 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   }
   const once = operationOnce(store, tokens, me.name);
   const withTail = tailFor(store, me.name);
+
+  mcp.registerTool('resolve', {
+    description: 'Resolve an address to the members it reaches right now: member:<name>, team:<id|name>, ch:<name>, coop: or human. ' +
+      'An unknown or ambiguous address is refused, never guessed. Use it before a send when you are not sure who a team or channel holds.',
+    inputSchema: { address: z.string().min(1).max(200) },
+  }, ({ address }) => {
+    const r = resolveAddress(address, me.name, { members: [...cfg.agents.map((a) => a.name), ...bots.list().map((b) => b.name)], store, maxCoopFanout: cfg.maxCoopFanout });
+    if ('problem' in r) return fail(r.problem);
+    return ok({ address: r.text, kind: r.address.kind, members: r.members });
+  });
 
   mcp.registerTool('list_agents', { description: 'List the agents and bots you can message, with their roles.' }, async () =>
     ok([...cfg.agents.map(({ name, role }) => ({ name, role })), ...bots.list().map(({ name, role }) => ({ name, role, bot: true })), { name: 'human', role: 'owner' }]));
@@ -485,7 +496,9 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   });
 
   mcp.registerTool('send_message', {
-    description: 'Message another agent, or "human". Set wait_for_reply if you cannot continue without an answer, ' +
+    description: 'Message a member, a team, a channel or the whole cooperative: member:<name>, team:<id|name>, ch:<name>, coop:, or "human"; ' +
+      'a bare agent name is member:<name>. The same envelope reaches each, and a group is resolved before anything is sent. ' +
+      'Set wait_for_reply if you cannot continue without an answer, ' +
       'then end your turn: you will be resumed when a reply to that message arrives. Refer to code by commit, do not paste it. ' +
       'To answer a question, set reply_to to its id (inbox lists ids): only a reply that names the question resumes the one waiting for it. ' +
       'A message without reply_to is delivered like any other; it never resumes a waiting agent. ' +
@@ -493,7 +506,21 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
       'where that is possible, and otherwise read at its next turn or inbox call. Status shows when it arrived. ' +
       'An urgent message is neither a question nor an answer: urgent cannot be combined with wait_for_reply or reply_to.',
     inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false), operationId: OPERATION_ID.optional() },
-  }, ({ to, body, wait_for_reply, reply_to, urgent, operationId }) => once(operationId, 'send_message', { to, body, wait_for_reply, reply_to, urgent }, async () => {
+  }, ({ to: toAddress, body, wait_for_reply, reply_to, urgent, operationId }) => once(operationId, 'send_message', { to: toAddress, body, wait_for_reply, reply_to, urgent }, async () => {
+    // One send surface (#580): a member, a team, a channel or the whole cooperative, resolved completely before anything is written.
+    const target = resolveAddress(toAddress, me.name, { members: [...cfg.agents.map((a) => a.name), ...bots.list().map((b) => b.name)], store, maxCoopFanout: cfg.maxCoopFanout });
+    if ('problem' in target) return fail(target.problem);
+    const recipients = target.members;
+    if (!recipients.length) return fail(`You cannot message yourself: ${target.text} is only you.`);
+    const named = (kind: string) => `${kind} "${'name' in target.address ? target.address.name : 'key' in target.address ? target.address.key : ''}"`;
+    if (recipients.length > 1) {
+      if (wait_for_reply || reply_to !== undefined || urgent) return fail(`${target.text} reaches ${recipients.length} members, so it is plain mail: wait_for_reply, reply_to and urgent need one recipient (member:<name>).`);
+      const task = store.currentTask(me.name);
+      const ids = recipients.map((r) => store.send({ from: me.name, to: r, body, taskId: task?.id ?? null, msgId: operationId ? `${operationId}:${r}` : undefined }));
+      for (const [i, r] of recipients.entries()) if (scheduler.deliveryOf(r) !== 'pull') scheduler.fire({ class: 'mail.arrived', by: me.name, only: r, text: `Message ${ids[i]} from ${me.name} to ${target.text}${task ? ` (task ${task.id})` : ''}.` });
+      return ok(`Sent as ${recipients.length} messages to ${target.address.kind === 'coop' ? 'the cooperative' : named(target.address.kind)}: ${recipients.map((r, i) => `${r} ${ids[i]}`).join(', ')}. Each reads it at its next turn or inbox call.`);
+    }
+    const to = recipients[0]!;
     if (to === me.name) return fail('You cannot message yourself.');
     if (to === 'human' && me.tools?.no_human) return fail('Only the io role writes to the human. Post to ch:ops-alerts, or message the supervisor.');
     if (urgent && to === 'human') return fail('The human reads every message; urgent is for agents.');
