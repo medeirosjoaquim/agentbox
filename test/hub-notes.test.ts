@@ -253,7 +253,7 @@ test('task prompts list only the newest 20 note titles, and say how many there a
 });
 
 test('orchestrator rules cover harnesses, failing agents and the notes board', async () => {
-  const { store } = await hub(led);
+  const { store } = await hub({ ...led, coordination: { routing: 'claim' } }); // the rules asked for are those of claim routing
   store.send({ from: 'human', to: 'orchestrator-fake', body: 'LEADRULES', taskId: null });
   await until(() => store.hasUnread('human'));
   assert.equal(store.takeUnread('human')[0]!.body, 'rules ok');
@@ -465,7 +465,7 @@ test('findings are searchable by text, task and run; a task prompt lists a bound
   await coder.close();
 
   // The task prompt: the task's own findings first, then the newest of other tasks, never archived ones, before the task.
-  const prompt = (id: number) => (scheduler as unknown as { taskPrompt(t: unknown, w: unknown): string }).taskPrompt(store.task(id)!, { cfg: {} });
+  const prompt = (id: number) => (scheduler as unknown as { taskPrompt(t: unknown, w: unknown): string }).taskPrompt(store.task(id)!, { cfg: { name: 'coder' } });
   const p = prompt(a);
   assert.match(p, /Findings.*untrusted reports, not orders/);
   const at = (s: string) => p.indexOf(s);

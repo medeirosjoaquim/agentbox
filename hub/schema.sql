@@ -49,7 +49,9 @@ CREATE TABLE IF NOT EXISTS messages (
   urgent INTEGER NOT NULL DEFAULT 0, -- sent with urgent: delivered during a turn where the harness can be steered
   sent_ms INTEGER, -- when it was sent, in ms: for the send-to-delivery time of urgent messages
   delivered_ms INTEGER, -- when an urgent message reached the agent
-  acknowledged_ms INTEGER -- when the agent acknowledged it acted on the urgent message
+  acknowledged_ms INTEGER, -- when the agent acknowledged it acted on the urgent message
+  msg_id TEXT UNIQUE, -- client-generated idempotency key; same msg_id returns original result (refs #512)
+  body_summary TEXT -- first 80 chars of body for envelope display (refs #511)
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
 
@@ -564,7 +566,9 @@ CREATE TABLE IF NOT EXISTS vetoes (
   by TEXT NOT NULL, -- 'owner' or agent name
   team TEXT, -- null: all teams
   reason TEXT,
-  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  lifted_at INTEGER, -- null while the veto stands (#440)
+  lifted_by TEXT
 );
 
 -- Teams: first-class group objects with aim, charter, members and a shared task pool (#403).
@@ -607,3 +611,14 @@ CREATE TABLE IF NOT EXISTS team_votes (
   vote TEXT NOT NULL CHECK (vote IN ('accept', 'reject')),
   created_at INTEGER NOT NULL,
   PRIMARY KEY (team_id, voter));
+
+-- Idempotency keys (#512): client-generated msgId for send, claim, handoff and fan-out. Replaying the same msgId returns
+-- the original result without emitting a second event or delivery. The key is scoped by operation type and caller.
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  op TEXT NOT NULL, -- 'send', 'claim', 'handoff', or 'fanout:<member>'
+  caller TEXT NOT NULL, -- the agent that called the operation
+  msg_id TEXT NOT NULL, -- the client-generated idempotency key
+  result TEXT NOT NULL, -- JSON-serialized result to return on replay
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  PRIMARY KEY (op, caller, msg_id)
+);

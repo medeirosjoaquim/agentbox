@@ -15,8 +15,9 @@ import { Scheduler } from '../hub/scheduler.ts';
 import { startServer } from '../hub/server.ts';
 import { Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
-import { computeMetrics } from './metrics.ts';
+import { computeMetrics, mergedGreen, type GreenTask, type MergeGreen } from './metrics.ts';
 import { CAN } from './solver.ts';
+import { mergedTree } from '../hub/mergetree.ts';
 
 export const EVAL_ROOT = fileURLToPath(new URL('.', import.meta.url));
 
@@ -138,7 +139,9 @@ export function evalRoster(c: EvalConfig, command?: string[]): { agents: AgentCo
 
 export type RunResult = {
   config: string; repetition: number; dir: string;
-  success: number; tasks: { task: string; split: 'train' | 'dev' | null; ok: boolean; status: string; ms: number | null }[];
+  success: number; tasks: (GreenTask & { split: 'train' | 'dev' | null; status: string; ms: number | null })[];
+  /** Merged-and-green per dollar (#480), eval/metrics.ts; null only if the run has no tasks. */
+  merge_green: MergeGreen | null;
   /** The coordination setting the set ran under, so the same tasks can be compared across settings. */
   coordination: EvalConfig['coordination']; merge: EvalConfig['merge'];
   /** How work reached the agents, as resolved from the configuration: push or claim. */
@@ -236,8 +239,36 @@ export async function runOnce(c: EvalConfig, tasks: string[], repetition: number
         ok = check.status === 0;
       }
       const ms = mine.map((x) => store.taskMetrics().find((m) => m.task_id === x.id)?.wall_ms ?? null)[0] ?? null;
-      return { task, split: splitOf(task), ok, status: mine.map((x) => store.task(x.id)!.status).join(','), ms };
+      return { task, split: splitOf(task), ok, merged_ok: real || !owners.length ? null : false, status: mine.map((x) => store.task(x.id)!.status).join(','), ms };
     });
+    // Merged-and-green (#480): every worker's branch merged into one tree, as an integration would, then each check.sh on it.
+    // Only on the stand-in: the trees are on the host. A real-VM run leaves merged_ok null, and the metric says so.
+    const everyone = [...new Set(results.flatMap(() => ids.map((x) => store.task(x.id)!.owner).filter((o): o is string => !!o)))];
+    if (!real && everyone.length) {
+      const scratch = mkdtempSync(join(tmpdir(), 'eval-merge-'));
+      try {
+        execFileSync('git', ['init', '-q', scratch]);
+        const cloneOf = (o: string) => (agents.find((a) => a.name === o) as { cwd?: string }).cwd!;
+        for (const o of everyone) execFileSync('git', ['-C', scratch, 'fetch', '-q', cloneOf(o), 'HEAD:refs/heads/w-' + o]);
+        const base = sh('git', ['-C', cloneOf(everyone[0]!), 'rev-parse', 'origin/main'], cloneOf(everyone[0]!)).stdout.trim();
+        // A linear merge of the branches in turn; the first conflict means the run does not integrate, and nothing is green.
+        let merged: string | null = base;
+        for (const o of everyone) {
+          if (merged === null) break;
+          // One merge for every git: 2.25 cannot write the tree, so the helper merges for real there (#549).
+          const tree = await mergedTree(scratch, merged, `w-${o}`);
+          merged = tree ? sh('git', ['-C', scratch, 'commit-tree', tree, '-p', merged, '-p', `w-${o}`], scratch).stdout.trim() : null;
+        }
+        const treeDir = join(scratch, 'tree');
+        if (merged !== null) {
+          mkdirSync(treeDir);
+          const tarball = join(scratch, 'tree.tar');
+          sh('git', ['-C', scratch, 'archive', '--format=tar', '-o', tarball, merged], scratch);
+          sh('tar', ['-xf', tarball, '-C', treeDir], treeDir);
+        }
+        for (const r of results) r.merged_ok = merged === null ? false : sh('sh', [join(EVAL_ROOT, 'tasks', r.task, 'check.sh')], treeDir).status === 0;
+      } finally { rmSync(scratch, { recursive: true, force: true }); }
+    }
     const metrics = store.taskMetrics();
     const turns: Record<string, number> = {};
     for (const a of cfg.agents) turns[a.name] = store.turnsLastHour(a.name);
@@ -246,7 +277,7 @@ export async function runOnce(c: EvalConfig, tasks: string[], repetition: number
     const log = store.eventsAfter(0, 100_000);
     const communication = computeMetrics(log).communication;
     return {
-      config: c.name, repetition, dir, success: results.filter((r) => r.ok).length, tasks: results,
+      config: c.name, repetition, dir, success: results.filter((r) => r.ok).length, tasks: results, merge_green: mergedGreen(results, calls),
       coordination: c.coordination, merge: c.merge, routing: routingOf(cfg),
       wall_ms: Date.now() - startedAt, turns, turns_mean: metrics.reduce((n, m) => n + m.turns, 0) / Math.max(1, cfg.agents.length),
       tokens_in: calls.reduce((t, x) => t + x.tokens_in, 0), tokens_out: calls.reduce((t, x) => t + x.tokens_out, 0), cost_usd: cost,

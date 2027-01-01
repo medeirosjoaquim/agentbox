@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { execPrefix, inAgent } from './agents.ts';
 import type { AgentConfig, HubConfig } from './config.ts';
+import { mergeTree } from './mergetree.ts';
 import type { Store, Task } from './store.ts';
 
 const run = promisify(execFile);
@@ -20,19 +21,6 @@ const listed = (lines: string[]) => {
   const shown = lines.slice(0, LISTED).map((l) => (l.length > 200 ? `${l.slice(0, 199)}…` : l));
   return shown.join('\n') + (lines.length > LISTED ? `\n... and ${lines.length - LISTED} more` : '');
 };
-
-/** What `git merge-tree --write-tree --name-only` said: 0 is clean, 1 is a conflict with the paths after the tree line, anything else is git failing. */
-export function mergeTreeOutcome(code: number, stdout: string, stderr: string): Pick<MergeCheck, 'clean' | 'conflicts'> {
-  if (code !== 0 && code !== 1) {
-    // Only 1 means a conflict. Anything else is git failing (a bad object, a corrupt mirror): never read as one.
-    throw new Error(`git merge-tree exited with ${code}: ${(stderr || stdout).split('\n')[0]!.slice(0, 200) || 'no output'}`);
-  }
-  if (code === 0) return { clean: true, conflicts: [] };
-  // Output on a conflict: the tree, then the conflicted paths one per line, then an empty line, then messages in git's locale.
-  const conflicts: string[] = [];
-  for (const l of stdout.split('\n').slice(1).map((s) => s.trim())) { if (l === '') break; conflicts.push(l); }
-  return { clean: false, conflicts: [...new Set(conflicts)] };
-}
 
 /** How a task's branch stands against today's base (#392). */
 export type MergeCheck = { behind: number; clean: boolean; conflicts: string[]; since: { task: number; title: string }[] };
@@ -324,15 +312,32 @@ export class Repo {
       const merged = (await this.git('rev-list', `${start}..${base}`).catch(() => '')).split('\n').filter(Boolean);
       for (const sha of merged) for (const t of this.store.tasks()) if (t.commit_sha === sha) since.push({ task: t.id, title: t.title });
     }
-    // Output on a conflict: the tree, then the conflicted paths one per line, then an empty line, then messages in git's locale.
-    const out = await run('git', ['--git-dir', this.dir, 'merge-tree', '--write-tree', '--name-only', base, task], { timeout: 60_000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } })
-      .then(({ stdout }) => ({ code: 0, stdout, stderr: '' }), (e: { code?: number; stdout?: string; stderr?: string }) => ({ code: e.code ?? 1, stdout: e.stdout ?? '', stderr: String(e.stderr ?? '') }));
-    const tree = mergeTreeOutcome(out.code, out.stdout, out.stderr);
-    return { behind, ...tree, since };
+    // One check for every git, new form or old: 2.25 has no --write-tree (#549).
+    const { clean, conflicts } = await mergeTree(this.dir, base, task);
+    return clean ? { behind, clean: true, conflicts: [], since } : { behind, clean: false, conflicts, since };
   }
 
   private contains(sha: string, part: string) {
     return this.git('merge-base', '--is-ancestor', part, sha).then(() => true, () => false);
+  }
+
+  /**
+   * A one-line summary of what a task changed, read from the mirror (#481): files, insertions and deletions of
+   * `refs/heads/task/<id>` against `refs/base/<id>`, the commit the task started from. Null when either ref is
+   * missing or the comparison fails, so the caller shows no summary rather than a wrong one.
+   */
+  async diffSummary(taskId: number): Promise<string | null> {
+    try {
+      const stat = await this.git('diff', '--shortstat', '--no-renames', `refs/base/${taskId}...refs/heads/${branch(taskId)}`);
+      const files = /^(\d+) file/.exec(stat)?.[1];
+      if (files === undefined) return null;
+      const added = /^(\d+) insertion/.exec(stat)?.[1];
+      const deleted = /^(\d+) deletion/.exec(stat)?.[1];
+      const n = files === '1' ? '1 file' : `${files} files`;
+      return [n, ...(added ? [`+${added}`] : []), ...(deleted ? [`-${deleted}`] : [])].join(' ');
+    } catch {
+      return null; // no branch or no base in the mirror: no summary, never a wrong one
+    }
   }
 
   /**

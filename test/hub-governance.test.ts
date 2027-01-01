@@ -75,13 +75,14 @@ test('team budgets are set, read, and left unset when no limit is given', () => 
 test('the owner veto is recorded, said to the log, and read back per team', () => {
   const store = new Store(join(dir(), 'hub.db'));
   const id = store.addVeto('owner', 'alpha', 'too much churn');
+  assert.equal(store.latestVeto('alpha')!.id, id);
+  assert.equal(store.latestVeto('beta'), null); // a veto on alpha stops alpha only (#440)
+  assert.equal(store.latestVeto(), null); // nor an agent in no team
   const global = store.addVeto('owner');
   assert.ok(id > 0 && global > id);
-  const vetoes = store.getVetoes('alpha');
-  assert.deepEqual(vetoes.map((v) => v.id), [id, global]);
-  assert.equal(store.latestVeto('alpha')!.id, id);
-  assert.equal(store.latestVeto('beta')!.id, id);
-  assert.equal(store.latestVeto('gamma'), null);
+  assert.deepEqual(store.getVetoes('alpha').map((v) => v.id), [id, global]);
+  assert.equal(store.latestVeto('beta')!.id, global); // an all-teams veto stops everyone
+  assert.equal(store.latestVeto('alpha')!.id, global); // the newest standing one wins
   assert.match(store.decisions().map((d) => d.text).join('\n'), /veto: team alpha, reason: too much churn/);
   store.close();
 });
@@ -91,6 +92,7 @@ test('the hub stops turns of a vetoed team; removing the veto lets them resume',
   const path = cfg.db;
   store.addTeamMember('alpha', 'coder');
   store.addVeto('owner', 'alpha', 'hold everything');
+  store.send({ from: 'human', to: 'coder', body: 'work to do', taskId: null });
   // The hub reads the veto every tick: while it stands, no turn of the member is taken, whatever it has to do.
   for (let i = 0; i < 5; i++) {
     await new Promise((r) => setTimeout(r, 60));
@@ -121,9 +123,71 @@ test('the CLI sets a charter, lists members, proposes and votes, and records a v
   const id = Number(/Proposal (\d+)/.exec(proposal)![1]);
   assert.match(run('team', 'vote', String(id), 'yes'), /Vote recorded on \d+: 1 yes, 0 no/);
   assert.throws(() => run('team', 'vote', String(id), 'yes'), /already voted/);
-  assert.match(run('team', 'decisions', 'alpha'), /\| 1\s+\| 'alpha' \|/);
+  assert.match(run('team', 'decisions', 'alpha'), /│ 1\s+│ 'alpha'/);
   assert.match(run('veto', 'stop everything'), /Veto \d+ recorded for every team/);
   assert.match(run('veto', 'stop everything'), /Veto \d+ recorded for every team/);
   assert.match(run('veto', '--team', 'alpha', 'churn'), /Veto \d+ recorded for team alpha/);
   assert.match(run('veto', 'list'), /owner/);
 });
+
+test('a veto is lifted with who lifted it, said to the log, and stops nothing afterwards (#440)', () => {
+  const store = new Store(join(dir(), 'hub.db'));
+  const id = store.addVeto('owner', 'alpha', 'hold everything');
+  assert.ok(store.latestVeto('alpha'));
+  assert.equal(store.liftVeto(id, 'owner'), true);
+  assert.equal(store.latestVeto('alpha'), null);
+  assert.equal(store.liftVeto(id, 'owner'), false); // only once
+  assert.match(store.decisions().map((d) => d.text).join('\n'), /veto lifted: team alpha, was: hold everything/);
+  const [v] = store.getVetoes('alpha');
+  assert.equal(v!.lifted_by, 'owner');
+  assert.ok(v!.lifted_at! > 0);
+  store.close();
+});
+
+test('the governance tables and the veto lift columns are added to a database from before them (#440)', () => {
+  const file = join(dir(), 'hub.db');
+  new Store(file).close();
+  const old = new DatabaseSync(file);
+  for (const t of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes']) old.exec(`DROP TABLE ${t}`);
+  old.exec('CREATE TABLE vetoes (id INTEGER PRIMARY KEY, by TEXT NOT NULL, team TEXT, reason TEXT, created_at INTEGER NOT NULL)');
+  old.exec("INSERT INTO vetoes (by, team, reason, created_at) VALUES ('owner', 'alpha', 'old', 1)");
+  old.close();
+  const store = new Store(file);
+  const probe = new DatabaseSync(file);
+  for (const t of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes']) {
+    assert.equal((probe.prepare('SELECT count(*) n FROM sqlite_master WHERE type = \u0027table\u0027 AND name = ?').get(t) as { n: number }).n, 1, t);
+  }
+  probe.close();
+  assert.equal(store.latestVeto('alpha')!.reason, 'old'); // still standing
+  assert.equal(store.liftVeto(1, 'owner'), true);
+  assert.equal(store.latestVeto('alpha'), null);
+  store.close();
+});
+
+test('a member joined with team join is governed, and a veto on one team stops no other team', () => {
+  const store = new Store(join(dir(), 'hub.db'));
+  const id = store.createTeam('beta', 'ship it', null, 'coder', 'human');
+  store.joinTeam(id, 'coder', 'coder');
+  assert.deepEqual(store.teamsOf('coder'), ['beta']);
+  store.addVeto('owner', 'alpha');
+  assert.equal(store.latestVeto('beta'), null);
+  store.addVeto('owner', 'beta', 'churn');
+  assert.equal(store.latestVeto('beta')!.team, 'beta');
+  store.close();
+});
+
+test('the CLI lifts a veto and lists which still stand', () => {
+  const db = join(scratch(), 'hub.db');
+  const run = (...args: string[]) => {
+    const file = join(scratch(), 'hub.config.json');
+    writeFileSync(file, JSON.stringify({ db, orchestrator: 'fake', harnesses: { fake: { kind: 'custom', command: [process.execPath], runner: 'local', cwd: scratch() } }, agents: [] }));
+    try { return execFileSync(process.execPath, [new URL('../hub/cli.ts', import.meta.url).pathname, ...args], { encoding: 'utf8', env: { ...process.env, HUB_CONFIG: file }, stdio: ['ignore', 'pipe', 'pipe'] }); }
+    catch (e) { return (e as { stderr: string }).stderr; }
+  };
+  const id = Number(/Veto (\d+) recorded/.exec(run('veto', '--team', 'alpha', 'churn'))![1]);
+  assert.match(run('veto', 'list'), /'standing'/);
+  assert.match(run('veto', 'lift', String(id)), /Veto \d+ lifted\./);
+  assert.match(run('veto', 'list'), /'lifted by owner'/);
+  assert.match(run('veto', 'lift', String(id)), /No standing veto \d+\./);
+});
+

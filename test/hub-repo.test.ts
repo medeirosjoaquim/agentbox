@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import assert from 'node:assert/strict';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
 import { cpus, tmpdir } from 'node:os';
@@ -25,7 +26,7 @@ import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, r
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import type { AgentConfig } from '../hub/config.ts';
 import { deliverEvents } from '../hub/notify.ts';
-import { Repo, BehindBase, UncommittedChanges, cwdProblem, mergeTreeOutcome } from '../hub/repo.ts';
+import { Repo, BehindBase, UncommittedChanges, cwdProblem } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
 import { prLabel } from '../hub/store.ts';
 import { board, boardFrom, boardText, leadLine, modeName } from '../hub/board.ts';
@@ -46,6 +47,7 @@ import { Verify } from '../hub/verify.ts';
 import {
   CLI, MCP, MSB, SETTLE_MS, WAIT_MS, advance, after, agent, assertInterrupted, cliWith, client, clock, collecting, exitsSoon, failedTask, fake, fakeMsb, filedHub, finishFile, freePort, gitHub, gitProject, hub, hubProcess, humanClient, led, ownTmp, pause, ports, resting, scratch, settle, solo, stateOf, test, ticks, toHuman, toLead, until, untilHub, withPath,
 } from './hub-helpers.ts';
+import { oldMergeTree } from '../hub/mergetree.ts';
 
 /** The ports of hubs this file starts as their own process: above the counter's start, so parallel area files never share one. */
 ports.next += 2000;
@@ -268,7 +270,7 @@ test('a failed collect that reads nothing new never lowers task/<id>: a retried 
   assert.equal(tip(id), first);
 
   // The retried task crashed and its VM was already stopped: nothing could be read.
-  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 });
+  await rm(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // async: node 22's rmSync gives up on ENOTEMPTY
   assert.equal(await collect(id, null, 'failed'), null);
   assert.equal(tip(id), first);
   assert.deepEqual(files(id), ['half', 'init']);
@@ -452,7 +454,7 @@ test('a cancelled task keeps what its agent committed on task/<id>; with its age
 
   const b = task('GITPART HANG'); // the cancelled agent takes new work
   await until(() => store.task(b)!.prepared === 1);
-  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // the VM is gone, with what was committed in it
+  await rm(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // async, so the retries hold on node 22; the VM is gone, with what was committed in it
   await scheduler.cancel(b, 'VM removed'); // resolves: it does not throw
   assert.equal(branch(b), main());
   assert.deepEqual(files(b), ['README']);
@@ -470,7 +472,7 @@ test('a task that is given up on keeps what its agent committed on task/<id>; wi
 
   const b = task('GITPART LAZY');
   await until(() => store.task(b)!.prepared === 1);
-  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // the VM is gone, with what was committed in it
+  await rm(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // async, so the retries hold on node 22; the VM is gone, with what was committed in it
   await until(() => branch(b) !== '');
   assert.equal(store.task(b)!.status, 'failed');
   assert.deepEqual(store.taskMetrics().map((m) => m.outcome), ['gave_up', 'gave_up']);
@@ -533,14 +535,14 @@ test('a retried task that is cancelled with its VM gone keeps on task/<id> what 
 
   assert.ok(store.retry(a)); // a clean branch in the VM, so the mirror is the only copy of the first run's commit
   await until(() => store.task(a)!.prepared === 1);
-  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // the VM is gone, with the second run
+  await rm(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // async, so the retries hold on node 22; the VM is gone, with the second run
   await scheduler.cancel(a, 'VM removed');
   assert.equal(branch(a), first); // the failed collect reads nothing, so it does not lower the branch
   assert.deepEqual(files(a), ['README', 'login.txt']);
 });
 
 test('a cancelled turn spends no attempt, and the retries after it are bounded by maxAttempts (#172)', async () => {
-  const { store, scheduler } = await hub();
+  const { store, scheduler } = await hub({ coordination: { routing: 'push' } });
   const a = store.createTask({ title: 'crash', spec: 'CRASH', role: 'coder', createdBy: 'human' });
   await until(() => store.task(a)!.status === 'running');
   await scheduler.cancel(a, 'too slow'); // the turn is killed, so it is not counted as an attempt
@@ -572,7 +574,7 @@ test('a branch stays continuous across an interrupted and restarted run (#172)',
 
   // The VM is gone, with what the second run committed in it. The collect that follows reads nothing, so the
   // branch is left exactly where the last collected run left it: never moved back, never lost.
-  rmSync(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 });
+  await rm(join(dir, 'w'), { recursive: true, force: true, maxRetries: 10 }); // async: node 22's rmSync gives up on ENOTEMPTY
   await scheduler.cancel(a, 'VM removed');
   // The branch stays at the last collected commit (first), not reset to base or lost.
   assert.equal(branch(a), first);
@@ -597,7 +599,7 @@ test('a task that only removes commits is collected without a hash; a look at th
 
 test('finish_task refuses a done with uncommitted changes until they are committed', async () => {
   const { dir, repo, files } = gitProject();
-  const { store } = await hub({ repo, agents: [agent('coder', { cwd: join(dir, 'w1') })] });
+  const { store } = await hub({ coordination: { routing: 'push' }, repo, agents: [agent('coder', { cwd: join(dir, 'w1') })] });
   const a = store.createTask({ title: 'late', spec: 'UNCOMMITTED', role: 'coder', createdBy: 'human' });
   await until(() => ['done', 'failed'].includes(store.task(a)!.status));
   assert.equal(store.task(a)!.status, 'done');
@@ -789,7 +791,7 @@ test('mergeCheck: how far behind, clean or not, the files in conflict, and the t
   sh('echo other > other && git add other && git -c user.name=t -c user.email=t@t commit -qm other', 'src');
   assert.deepEqual(await repo.mergeCheck(a.id), { behind: 1, clean: true, conflicts: [], since: [] }); // behind, but clean
   const c = await start(); // task 3 starts now, before task 2 is brought into the base
-  sh('git fetch -q ../repo.git task/2 && git merge -q --no-edit FETCH_HEAD', 'src'); // task 2 is brought into the base
+  sh('git fetch -q ../repo.git task/2 && git -c user.name=t -c user.email=t@t merge -q --no-edit FETCH_HEAD', 'src'); // task 2 is brought into the base
   const afterMerge = await repo.mergeCheck(a.id);
   assert.equal(afterMerge.clean, true);
   assert.deepEqual(afterMerge.since, [{ task: b.id, title: 't' }]); // named as merged since task 1 started
@@ -820,6 +822,24 @@ test('a pull request is refused while the branch does not merge into today\'s ba
   const repo = new Repo(cfg.repo!, store);
   await assert.rejects(openPr(cfg, store, repo, id), /Task \d+ does not merge into today's base \(1 commit behind; conflicts in a\)\. Ask w to bring hub\/task\/\d+ up to date, then open the pull request again\./);
   store.close();
+});
+
+
+// --- git 2.25 has no merge-tree --write-tree: the old three-argument form, read from its text (#549) ---
+
+test('the old merge-tree output: a clash is the path whose merged text carries a marker; a clean merge has none', () => {
+  const rev = (side: string, sha: string, path: string) => `  ${side.padEnd(6)}100644 ${sha} ${path}`;
+  const clash = ['changed in both', rev('base', 'a'.repeat(40), 'README'), rev('our', 'b'.repeat(40), 'README'), rev('their', 'c'.repeat(40), 'README'),
+    '@@ -1 +1,5 @@', ' hello', '+<<<<<<< .our', '+ours', '+=======', '+theirs', '+>>>>>>> .their',
+    'changed in both', rev('base', 'd'.repeat(40), 'src/index.ts'), rev('our', 'e'.repeat(40), 'src/index.ts'), rev('their', 'f'.repeat(40), 'src/index.ts'),
+    '@@ -1 +1,3 @@', ' x', '+y', '+z', ' added in remote', rev('their', '9'.repeat(40), 'docs/new.md'), '@@ -0,0 +1 @@', '+new'].join('\n');
+  assert.deepEqual(oldMergeTree(clash), { clean: false, conflicts: ['README'] }); // index.ts merged cleanly; new.md only on one side
+  assert.deepEqual(oldMergeTree(''), { clean: true, conflicts: [] });
+  assert.deepEqual(oldMergeTree(['added in remote', rev('their', '9'.repeat(40), 'docs/new.md')].join('\n')), { clean: true, conflicts: [] });
+  // Two clashes in one file are one path; a clash in two files is two.
+  const twice = ['changed in both', rev('our', 'b'.repeat(40), 'a.ts'), '+<<<<<<< .our', '+=======', '+>>>>>>> .their', 'changed in both', rev('our', '2'.repeat(40), 'a.ts'), '+<<<<<<< .our', '+=======', '+>>>>>>> .their',
+    'changed in both', rev('our', '3'.repeat(40), 'b.ts'), '+<<<<<<< .our'].join('\n');
+  assert.deepEqual(oldMergeTree(twice), { clean: false, conflicts: ['a.ts', 'b.ts'] });
 });
 
 finishFile();
@@ -868,16 +888,7 @@ test('a missing branch or base is logged, where it used to pass as clean in sile
   store.close();
 });
 
-test('a merge-tree exit code other than 0 or 1 is an error naming it, never a conflict', () => {
-  // git itself failing (a bad object, a corrupt mirror): named with its exit code, never read as a conflict.
-  assert.throws(() => mergeTreeOutcome(128, '', 'fatal: not a git repository\n'), /git merge-tree exited with 128: fatal: not a git repository/);
-  assert.throws(() => mergeTreeOutcome(-1 as unknown as number, 'partial', ''), /exited with -1: partial/);
-  assert.throws(() => mergeTreeOutcome(2, '', ''), /exited with 2: no output/);
-  // 0 is clean; 1 is a conflict, with the paths after the tree line, each once.
-  assert.deepEqual(mergeTreeOutcome(0, 'abc\n', ''), { clean: true, conflicts: [] });
-  assert.deepEqual(mergeTreeOutcome(1, 'abc\nsrc/a.ts\nsrc/b.ts\nsrc/a.ts\n\nCONFLICT (content): Merge conflict in src/a.ts\n', ''),
-    { clean: false, conflicts: ['src/a.ts', 'src/b.ts'] });
-});
+// A merge-tree exit code other than 1 is thrown by hub/mergetree.ts (#549), with its own tests.
 
 test('a refusal says "conflicts with the base" when nothing of others moved, and "behind" otherwise', () => {
   const own = new BehindBase(7, { behind: 0, clean: false, conflicts: ['a', 'b'], since: [] });

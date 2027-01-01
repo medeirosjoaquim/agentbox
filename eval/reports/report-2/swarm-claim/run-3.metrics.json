@@ -1,0 +1,86 @@
+{
+  "config": "swarm-claim",
+  "repetition": 3,
+  "dir": "/home/strikeragent/agentbox-worktrees/issue-479/eval/results/20261231T175302/swarm-claim",
+  "success": 8,
+  "tasks": [
+    {
+      "task": "sum-file",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 119
+    },
+    {
+      "task": "fizzbuzz",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 133
+    },
+    {
+      "task": "reverse",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 121
+    },
+    {
+      "task": "vowels",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 102
+    },
+    {
+      "task": "todo-cli",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 96
+    },
+    {
+      "task": "palindrome",
+      "split": null,
+      "ok": true,
+      "status": "done",
+      "ms": 126
+    },
+    {
+      "task": "api-and-docs",
+      "split": null,
+      "ok": true,
+      "status": "done,done",
+      "ms": 93
+    },
+    {
+      "task": "fix-and-test",
+      "split": null,
+      "ok": true,
+      "status": "done,done",
+      "ms": 127
+    }
+  ],
+  "coordination": {
+    "pattern": "swarm",
+    "routing": "claim",
+    "workers": 3
+  },
+  "merge": "human",
+  "routing": "claim",
+  "wall_ms": 4837,
+  "turns": {
+    "coder-1": 6,
+    "coder-2": 8,
+    "coder-3": 6
+  },
+  "turns_mean": 3.3333333333333335,
+  "tokens_in": 0,
+  "tokens_out": 0,
+  "cost_usd": null,
+  "messages": 0,
+  "room_posts": 0,
+  "communication": 98,
+  "reassignments": 0,
+  "interventions": 0
+}

@@ -26,6 +26,8 @@ export type Task = {
   coordination: Coordination | null;
   needs: string | null;
 };
+/** One row of `vetoes`: standing while `lifted_at` is null. */
+export type Veto = { id: number; by: string; team: string | null; reason: string | null; created_at: number; lifted_at: number | null; lifted_by: string | null };
 export type Decision = { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null; accepted_by: string | null; rejected_by: string | null; applied_at: number | null; outcome: string | null; created_at: number };
 export type Outcome = 'done' | 'failed' | 'cancelled' | 'gave_up';
 export type TaskMetrics = {
@@ -42,6 +44,10 @@ export type Message = {
   urgent: 0 | 1; sent_ms: number | null; delivered_ms: number | null; acknowledged_ms: number | null;
   /** Set at the first delivery; the same whenever it is delivered again (null on a database from before it, until then). */
   delivery_id?: string | null;
+  /** Client-generated idempotency key for the send/claim/handoff (refs #512). */
+  msg_id?: string | null;
+  /** First 80 chars of body for envelope display; not the full body (refs #511). */
+  body_summary?: string | null;
 };
 export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms' | 'acknowledged_ms'>;
 
@@ -52,6 +58,20 @@ export type RunLimits = { turns: number | null; timeMs: number | null; cost: num
 export type Budget = { id: number; turns_limit: number | null; time_limit_ms: number | null; cost_limit: number | null; turns_used: number; active_ms: number; cost_used: number; paused_reason: string | null; started_at: number; ended_at: number | null };
 /** A message as delivered: the same delivery_id each time it is delivered again to the same recipient. */
 export type Delivery = Message & { delivery_id: string };
+
+/** Envelope for mail inbox display: sender, subject (msg_id or empty), kind, length, and body summary. Full body fetched on demand. */
+export type Envelope = {
+  msg_id: string | null;
+  sender: string;
+  recipient: string;
+  task_id: number | null;
+  subject: string; // msg_id or empty string
+  kind: string; // message kind (e.g., 'text', 'urgent')
+  length: number; // body length in chars
+  body_summary: string; // first 80 chars
+  created_at: number;
+  urgent: 0 | 1;
+};
 
 type ClaimState = 'claimed' | 'settled' | 'released';
 export type Claim = { recipient: string; turn: number; message_id: number; delivery_id: string; claimed_at: number; state: ClaimState };
@@ -106,7 +126,7 @@ const STEP_FIELDS = new Set(['version', 'title', 'spec', 'kind', 'role', 'depend
 export const NOTE_LIMITS = { title: 100, body: 4000, count: 100, perAuthor: 20, promptTitles: 20 };
 
 /** Columns a later version added to `messages`, with their type as in schema.sql. */
-const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER'], ['acknowledged_ms', 'INTEGER'], ['delivery_id', 'TEXT']] as const;
+const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER'], ['acknowledged_ms', 'INTEGER'], ['delivery_id', 'TEXT'], ['msg_id', 'TEXT'], ['body_summary', 'TEXT']] as const;
 
 /** `PR #12` from a GitHub pull request url, else the url as it is (#340). */
 export const prLabel = (url: string | null | undefined) => (url ? (/pull\/(\d+)/.exec(url) ? `PR #${/pull\/(\d+)/.exec(url)![1]}` : url) : '');
@@ -133,6 +153,26 @@ export class Store {
     const have = new Set(this.all<{ name: string }>('PRAGMA table_info(messages)').map((c) => c.name));
     for (const [column, type] of ADDED) {
       if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
+    }
+    // Create unique index for msg_id (SQLite doesn't allow UNIQUE on ALTER TABLE ADD COLUMN, so we use an index instead)
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS messages_msg_id_unique ON messages (msg_id)');
+    // The governance tables (#407) on a database from before them, or one whose schema file failed midway
+    // (#414 review): created one by one here, so each is there whatever the rest of the file did.
+    {
+      const blocks = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').replace(/--.*$/gm, '').split(/\n(?=CREATE TABLE IF NOT EXISTS )/);
+      for (const table of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes']) {
+        if (this.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table)) continue;
+        const block = blocks.find((b: string) => b.includes(` ${table} (`));
+        const make = block && /CREATE TABLE IF NOT EXISTS [\s\S]*?;/.exec(block);
+        if (make) this.db.exec(make[0]);
+      }
+    }
+    // A veto from before #440 stands until it is lifted; its lift columns are added here.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'vetoes'")) {
+      const cols = new Set(this.all<{ name: string }>('PRAGMA table_info(vetoes)').map((c) => c.name));
+      for (const [column, type] of [['lifted_at', 'INTEGER'], ['lifted_by', 'TEXT']]) {
+        if (!cols.has(column!)) this.db.exec(`ALTER TABLE vetoes ADD COLUMN ${column} ${type}`);
+      }
     }
     // A run from before metering (#320) gets what was spent, as nothing measured then.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'budgets'")
@@ -179,6 +219,12 @@ export class Store {
         this.db.exec(`ALTER TABLE help_requests ADD COLUMN ${column} ${type}`);
       }
     }
+    // Vetoes from before #440 had no lift: an owner could add one but never lift it. They get the two columns here.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'vetoes'")) {
+      const vetoColumns = new Set(this.all<{ name: string }>('PRAGMA table_info(vetoes)').map((c) => c.name));
+      if (!vetoColumns.has('lifted_at')) this.db.exec('ALTER TABLE vetoes ADD COLUMN lifted_at INTEGER');
+      if (!vetoColumns.has('lifted_by')) this.db.exec('ALTER TABLE vetoes ADD COLUMN lifted_by TEXT');
+    }
     // Receipts from before the author was part of their key would match another member's post: they are only a
     // guard against a doubled send, so such a database starts them over.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'room_receipts'")
@@ -191,6 +237,21 @@ export class Store {
           message_id INTEGER NOT NULL REFERENCES room_messages(id),
           PRIMARY KEY (room_id, author, key))`);
     }
+  }
+
+  // --- idempotency (#512) ---
+  /** Check if a msgId has been used before. Returns the stored result if found, null otherwise. */
+  checkIdempotency(op: string, caller: string, msgId: string): string | null {
+    const row = this.get<{ result: string }>(
+      'SELECT result FROM idempotency_keys WHERE op = ? AND caller = ? AND msg_id = ?',
+      op, caller, msgId);
+    return row?.result ?? null;
+  }
+  /** Store the result for a msgId so replays return it. */
+  storeIdempotency(op: string, caller: string, msgId: string, result: unknown): void {
+    this.run(
+      'INSERT OR REPLACE INTO idempotency_keys (op, caller, msg_id, result) VALUES (?, ?, ?, ?)',
+      op, caller, msgId, JSON.stringify(result));
   }
 
   // --- timeline ---
@@ -642,31 +703,40 @@ export class Store {
     const row = this.get<Omit<Task, 'coordination'> & { coordination: string | null }>("SELECT * FROM tasks WHERE owner = ? AND status IN ('running', 'waiting')", agent);
     return row && this.withCoordination(row);
   }
-  /** Atomically give the oldest unblocked task for this role to the agent. `byLead`: the human or the lead may give a task back to the agent whose claim was taken over. */
-  claim(agent: string, role: string, filter: { label?: string; lane?: number; fullLanes?: number[]; byLead?: boolean } = {}) {
+  /** Atomically give the oldest unblocked task for this role to the agent. `byLead`: the human or the lead may give a task back to the agent whose claim was taken over.
+   * With `msgId` (#512): replaying the same msgId returns the original task without claiming a second one. */
+  claim(agent: string, role: string, filter: { label?: string; lane?: number; fullLanes?: number[]; byLead?: boolean; msgId?: string } = {}) {
+    // Idempotency check (#512)
+    if (filter.msgId) {
+      const cached = this.checkIdempotency('claim', agent, filter.msgId);
+      if (cached !== null) return JSON.parse(cached) as Task;
+    }
     // One statement, so two agents claiming at once get different tasks: the second finds the first's task taken.
     const task = this.get<Task>(`
       UPDATE tasks SET status = 'running', owner = ?, claimed_by = ?, claimed_at = ? WHERE id = (
-        SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
+        SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND (coalesce(t.assignee, ?) = ? OR (${this.teamAssigneeSql('t')})) AND NOT EXISTS (
           SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on
           WHERE d.task_id = t.id AND p.status <> 'done')
           ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'}
           ${!filter.fullLanes?.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${filter.fullLanes.map(() => '?').join(',')}))`}
           AND (? OR t.reoffered_from IS NULL OR t.reoffered_from <> ?)
         ORDER BY t.id LIMIT 1)
-      RETURNING *`, agent, agent, Date.now(), role, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? []), filter.byLead ? 1 : 0, agent);
+      RETURNING *`, agent, agent, Date.now(), role, agent, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? []), filter.byLead ? 1 : 0, agent);
     if (task) this.event(task.claimed_by === agent ? 'claim' : 'dispatch', agent, `task ${task.id} (${role})${task.claimed_by === agent ? ' claimed' : ' resumed'}`, task.id);
-    return task && this.withCoordination(task as unknown as Omit<Task, 'coordination'> & { coordination: string | null });
+    const result = task && this.withCoordination(task as unknown as Omit<Task, 'coordination'> & { coordination: string | null });
+    // Store the result for idempotency (#512)
+    if (filter.msgId && result) this.storeIdempotency('claim', agent, filter.msgId, result);
+    return result;
   }
   /** Tasks an agent with `role` could claim now, newest last: open, dependencies done, nobody's claim. */
-  claimableCount(role: string, filter: { label?: string; lane?: number; fullLanes?: number[] } = {}) {
+  claimableCount(role: string, filter: { label?: string; lane?: number; fullLanes?: number[]; agent?: string } = {}) {
     return this.all<Pick<Task, 'id'>>(`
-      SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND t.assignee IS NULL AND NOT EXISTS (
+      SELECT t.id FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND (t.assignee IS NULL${filter.agent ? ` OR (${this.teamAssigneeSql('t')})` : ''}) AND NOT EXISTS (
         SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on
         WHERE d.task_id = t.id AND p.status <> 'done')
         ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'}
         ${!filter.fullLanes?.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${filter.fullLanes.map(() => '?').join(',')}))`} ORDER BY t.id`,
-      role, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? [])).length;
+      role, ...(filter.agent ? [filter.agent] : []), ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? [])).length;
   }
   /** A claimed task with no turn since its claim for longer than `stallMs` is stalled; null otherwise. */
   claimState(t: Task, stallMs: number, now: () => number = Date.now): 'stalled' | null {
@@ -709,11 +779,21 @@ export class Store {
   /** The task `claim` refuses `agent` only because its claim was taken over: then the message that says so. */
   takeoverRefusal(agent: string, role: string, filter: { label?: string; lane?: number } = {}): Task | null {
     const t = this.get<Task & { coordination: string | null }>(`
-      SELECT t.* FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND t.reoffered_from = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
+      SELECT t.* FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND t.reoffered_from = ? AND (coalesce(t.assignee, ?) = ? OR (${this.teamAssigneeSql('t')})) AND NOT EXISTS (
         SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done')
         ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'} ORDER BY t.id LIMIT 1`,
-      role, agent, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]));
+      role, agent, agent, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]));
     return t ? (this.withCoordination(t) as unknown as Task) : null;
+  }
+  /** A task pinned to a team ("team:<name>", #475) is every member's to claim: the fragment binds the agent's name once more. */
+  private teamAssigneeSql(alias: string) {
+    return `${alias}.assignee LIKE 'team:%' AND EXISTS (SELECT 1 FROM team_members m JOIN teams tm ON tm.id = m.team_id WHERE tm.name = substr(${alias}.assignee, 6) AND m.agent = ?)`;
+  }
+  /** Whether `agent` may take a task pinned to `assignee`: itself, nobody's, or a team it belongs to. */
+  assigneeAllows(assignee: string | null, agent: string): boolean {
+    if (!assignee) return true;
+    if (assignee.startsWith('team:')) return !!this.get('SELECT 1 FROM team_members m JOIN teams tm ON tm.id = m.team_id WHERE tm.name = ? AND m.agent = ?', assignee.slice(5), agent);
+    return assignee === agent;
   }
   releaseClaims(agent: string) {
     this.run("UPDATE tasks SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ? AND status IN ('running', 'waiting')", agent);
@@ -721,9 +801,9 @@ export class Store {
   /** Whether `claim` would find a task for this agent now, without giving it one. */
   /** `fullLanes`: lanes at their swarm concurrency, which no claim may add to this pass. */
   claimable(role: string, agent: string, fullLanes: number[] = []) {
-    return !!this.get(`SELECT 1 FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND coalesce(t.assignee, ?) = ? AND NOT EXISTS (
+    return !!this.get(`SELECT 1 FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND (coalesce(t.assignee, ?) = ? OR (${this.teamAssigneeSql('t')})) AND NOT EXISTS (
       SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done')
-      ${!fullLanes.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${fullLanes.map(() => '?').join(',')}))`} LIMIT 1`, role, agent, agent, ...fullLanes);
+      ${!fullLanes.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${fullLanes.map(() => '?').join(',')}))`} LIMIT 1`, role, agent, agent, agent, ...fullLanes);
   }
   /** `profileText` is kept with the task, so a profile changed later never reaches a session that is under way. */
   markPrepared(id: number, profileText: string | null = null) { this.run('UPDATE tasks SET prepared = 1, profile_text = ? WHERE id = ?', profileText, id); }
@@ -907,6 +987,12 @@ export class Store {
     since = Math.floor(since / 1000) * 1000; until = Math.floor(until / 1000) * 1000 + 999;
     return this.all<import('./metering.ts').Call>('SELECT * FROM llm_calls WHERE created_at * 1000 >= ? AND created_at * 1000 <= ? ORDER BY id', since, until);
   }
+
+  /** Cost in USD for an agent's calls in the last hour. Returns 0 if no priced calls exist. */
+  agentCostLastHour(agent: string): number {
+    const row = this.get<{ cost: number | null }>('SELECT SUM(cost_usd) cost FROM llm_calls WHERE agent = ? AND cost_usd IS NOT NULL AND created_at > unixepoch() - 3600', agent);
+    return row?.cost ?? 0;
+  }
   calls(budgetId?: number) {
     const id = budgetId ?? this.currentBudget()?.id;
     return id === undefined ? [] : this.all<import('./metering.ts').Call>('SELECT * FROM llm_calls WHERE budget_id = ? ORDER BY id', id);
@@ -1068,7 +1154,8 @@ export class Store {
   coordinationPost(author: string, body: string, key: string): number | null {
     if (!this.room(COORDINATION_ROOM)) this.createRoom(COORDINATION_ROOM, [], 'hub');
     this.joinRoom(COORDINATION_ROOM, author);
-    // The same key again is the same post: an announcement repeated is not a storm.
+    // The same key again is the same fact, whatever its words are now (a repeat of a counter-offer is `dropped`): not said again.
+    if (this.get('SELECT 1 FROM room_receipts WHERE room_id = (SELECT id FROM rooms WHERE name = ?) AND author = ? AND key = ?', COORDINATION_ROOM, author, key)) return null;
     const before = this.roomSize(COORDINATION_ROOM);
     this.post(COORDINATION_ROOM, author, body, null, key);
     const after = this.roomSize(COORDINATION_ROOM);
@@ -1249,13 +1336,28 @@ export class Store {
 
   // --- messages ---
   /** Returns the new message's id. `urgent` asks for delivery during the recipient's turn, where its harness allows that.
-   * A message from the human to an agent ends a reply loop that was stopped between them. */
-  send(m: { from: string; to: string; body: string; taskId: number | null; replyTo?: number | null; urgent?: boolean }): number {
+   * A message from the human to an agent ends a reply loop that was stopped between them.
+   * With `msgId` (#512): replaying the same msgId returns the original message id without sending a second message. */
+  send(m: { from: string; to: string; body: string; taskId: number | null; replyTo?: number | null; urgent?: boolean; msgId?: string }): number {
+    // Idempotency check (#512)
+    if (m.msgId) {
+      const cached = this.checkIdempotency('send', m.from, m.msgId);
+      if (cached !== null) return JSON.parse(cached) as number;
+    }
+    // Size limit: body over 32 KB is refused (refs #511).
+    if (m.body.length > 32768) {
+      throw new Error(`Message body exceeds 32 KB limit (${m.body.length} chars). Refusing to send.`);
+    }
+    // Envelope: store body_summary with first 80 chars (refs #511).
+    const body_summary = m.body.slice(0, 80);
     // Who wrote to whom is the timeline's business; what was written is not.
     this.event('delivery', m.from, `to ${m.to}${m.urgent ? ' (urgent)' : ''}${m.taskId ? ` about task ${m.taskId}` : ''}${m.replyTo ? ` (reply ${m.replyTo})` : ''}`, m.taskId);
     if (m.from === 'human') this.run('DELETE FROM reply_stops WHERE a = ? OR b = ?', m.to, m.to);
-    return Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to, urgent, sent_ms) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      m.from, m.to, m.taskId, m.body, m.replyTo ?? null, m.urgent ? 1 : 0, m.urgent ? Date.now() : null).lastInsertRowid);
+    const msgId = Number(this.run('INSERT INTO messages (sender, recipient, task_id, body, reply_to, urgent, sent_ms, msg_id, body_summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      m.from, m.to, m.taskId, m.body, m.replyTo ?? null, m.urgent ? 1 : 0, m.urgent ? Date.now() : null, m.msgId ?? null, body_summary).lastInsertRowid);
+    // Store the result for idempotency (#512)
+    if (m.msgId) this.storeIdempotency('send', m.from, m.msgId, msgId);
+    return msgId;
   }
   /** An urgent message reached the agent, steered into its turn or read between turns. */
   delivered(id: number) { this.run('UPDATE messages SET delivered_ms = ? WHERE id = ?', Date.now(), id); }
@@ -1426,6 +1528,31 @@ export class Store {
     return this.all<Message>('SELECT * FROM messages ORDER BY id DESC LIMIT ?', limit).reverse();
   }
 
+  /** Envelope list for mail inbox: sender, subject (msg_id or empty), kind, length, and body summary; full body fetched on demand (refs #511). */
+  envelopes(to: string, limit = 20): Envelope[] {
+    return this.all<Envelope>(
+      `SELECT msg_id, sender, recipient, task_id,
+        coalesce(msg_id, '') as subject,
+        coalesce(msg_id, '') as kind,
+        length(body) as length,
+        coalesce(body_summary, substr(body, 1, 80)) as body_summary,
+        created_at, urgent
+      FROM messages
+      WHERE recipient = ? AND read_at IS NULL
+      ORDER BY id DESC LIMIT ?`,
+      to, limit
+    );
+  }
+
+  /** Fetch full body of one message by msg_id or id, mark it read (refs #511). */
+  mailRead(to: string, msgIdOrId: string | number): Message | null {
+    const clause = typeof msgIdOrId === 'number' ? 'id = ?' : 'msg_id = ?';
+    const message = this.get<Message>(`SELECT * FROM messages WHERE recipient = ? AND ${clause} AND read_at IS NULL`, to, msgIdOrId);
+    if (!message) return null;
+    this.run('UPDATE messages SET read_at = unixepoch() WHERE id = ?', message.id);
+    return message;
+  }
+
   // --- operations ---
   /** What an earlier call with this id returned, if the same caller made one. */
   operation(caller: string, operationId: string) {
@@ -1506,21 +1633,34 @@ export class Store {
   }
 
   getTeamMembers(team: string): { member: string; role: string }[] {
-    return this.all<{ member: string; role: string }>('SELECT member, role FROM team_roster_407 WHERE team = ?', team);
+    return this.all<{ member: string; role: string }>('SELECT member, role FROM team_roster_407 WHERE team = ?', team).map((r) => ({ ...r }));
   }
-  /** The teams an agent is a member of, oldest membership first (#407). */
+  /**
+   * The teams an agent is a member of, oldest membership first (#407): from the governance roster and from the
+   * `teams` of #403 by name, so a member joined with `team join` is governed too.
+   */
   teamsOf(member: string): string[] {
-    return this.all<{ team: string }>('SELECT team FROM team_roster_407 WHERE member = ? ORDER BY joined_at', member).map((r) => r.team);
+    const roster = this.all<{ team: string; at: number }>('SELECT team, joined_at at FROM team_roster_407 WHERE member = ?', member);
+    const teams = this.all<{ team: string; at: number }>('SELECT t.name team, m.joined_at at FROM team_members m JOIN teams t ON t.id = m.team_id WHERE m.agent = ? AND t.dissolved_at IS NULL', member);
+    return [...roster, ...teams].filter((r) => r.team).sort((a, b) => a.at - b.at).map((r) => r.team);
   }
 
-  /** The newest veto that applies to a team: one naming that team, or one naming no team (every team). */
-  latestVeto(team?: string): { id: number; by: string; team: string | null; reason: string | null } | null {
-    if (team) {
-      return this.get<{ id: number; by: string; team: string | null; reason: string | null }>(
-        'SELECT * FROM vetoes WHERE team = ? OR team IS NULL ORDER BY id DESC LIMIT 1', team) ?? null;
-    }
-    return this.get<{ id: number; by: string; team: string | null; reason: string | null }>(
-      'SELECT * FROM vetoes ORDER BY id DESC LIMIT 1') ?? null;
+  /**
+   * The newest veto that still stands for a team: one naming that team, or one naming no team (every team). An agent
+   * in no team (`team` undefined) is stopped by an all-teams veto only: a veto on one team never stops it (#440).
+   */
+  latestVeto(team?: string): Veto | null {
+    return team
+      ? this.get<Veto>('SELECT * FROM vetoes WHERE lifted_at IS NULL AND (team = ? OR team IS NULL) ORDER BY id DESC LIMIT 1', team) ?? null
+      : this.get<Veto>('SELECT * FROM vetoes WHERE lifted_at IS NULL AND team IS NULL ORDER BY id DESC LIMIT 1') ?? null;
+  }
+  /** The veto is lifted (#440): it stops nothing any more, and the event says who lifted it. */
+  liftVeto(id: number, by: string): boolean {
+    const v = this.get<Veto>('SELECT * FROM vetoes WHERE id = ?', id);
+    if (!v || v.lifted_at !== null) return false;
+    this.run('UPDATE vetoes SET lifted_at = ?, lifted_by = ? WHERE id = ?', Math.floor(Date.now() / 1000), by, id);
+    this.event('decision', by, `veto lifted: ${v.team ? `team ${v.team}` : 'all teams'}${v.reason ? `, was: ${v.reason}` : ''}`);
+    return true;
   }
 
   proposeDecision(team: string, proposal: string, createdBy: string, deadline?: number): number {
@@ -1561,26 +1701,63 @@ export class Store {
     return this.get<{ id: number; team: string; proposal: string; created_by: string; status: string }>("SELECT * FROM decisions WHERE team = ? AND status = 'proposed' ORDER BY id", team) ?? null;
   }
 
+  /**
+   * Resolve a proposed decision (#440). The lead's vote, or the human's, decides alone. Otherwise two thirds of the
+   * members (rounded up) accept it; it is rejected once that is out of reach, or when its deadline (ms) has passed.
+   * The outcome is an event and a note.
+   */
+  resolveDecision(id: number): { status: string; accepted: number; rejected: number; members: string[] } {
+    const d = this.getDecision(id);
+    if (!d) throw new Error(`No decision ${id}`);
+    const yes = d.accepted_by ? (JSON.parse(d.accepted_by) as string[]) : [];
+    const no = d.rejected_by ? (JSON.parse(d.rejected_by) as string[]) : [];
+    const roster = this.getTeamMembers(d.team);
+    const team = this.teamByName(d.team);
+    const lead = team?.lead ?? roster.find((m) => m.role === 'lead')?.member ?? null;
+    const members = [...new Set([...roster.map((m) => m.member), ...this.teamMembersByName(d.team).map((m) => m.agent), ...(lead ? [lead] : [])])];
+    const inFavour = yes.filter((v) => members.includes(v)).length;
+    const against = no.filter((v) => members.includes(v)).length;
+    const result = (status: string) => ({ status, accepted: yes.length, rejected: no.length, members });
+    if (d.status !== 'proposed') return result(d.status);
+    const decider = [lead, 'human'].find((v) => v !== null && (yes.includes(v) || no.includes(v)));
+    const need = Math.ceil((members.length * 2) / 3);
+    let status: 'accepted' | 'rejected';
+    let why: string;
+    if (decider) [status, why] = [yes.includes(decider) ? 'accepted' : 'rejected', `decided by ${decider}`];
+    else if (members.length && inFavour >= need) [status, why] = ['accepted', 'two thirds in favour'];
+    else if (members.length && against > members.length - need) [status, why] = ['rejected', 'two thirds out of reach'];
+    else if (d.deadline !== null && Date.now() >= d.deadline) [status, why] = ['rejected', 'expired'];
+    else return result('proposed');
+    const outcome = `${status}, ${why} (${yes.length} yes, ${no.length} no)`;
+    this.run('UPDATE decisions SET status = ?, outcome = ?, applied_at = ? WHERE id = ?', status, outcome, Date.now(), id);
+    this.event('decision', 'hub', `decision ${id} of team ${d.team}: ${outcome}`);
+    try { this.addNote('hub', `Decision ${id} (${d.team}): ${status}`, `${d.proposal}\n\n${outcome}`); }
+    catch (e) { console.log(`[hub] decision ${id}: no note, ${(e as Error).message}`); }
+    return result(status);
+  }
+
   setTeamBudget(team: string, turnsLimit?: number, costLimit?: number): void {
     this.run(
       'INSERT INTO team_budgets (team, turns_limit, cost_limit) VALUES (?, ?, ?) ' +
-      'ON CONFLICT(team) DO UPDATE SET turns_limit = ?, cost_limit = ?',
+      'ON CONFLICT(team) DO UPDATE SET turns_limit = COALESCE(?, turns_limit), cost_limit = COALESCE(?, cost_limit)',
       team, turnsLimit ?? null, costLimit ?? null, turnsLimit ?? null, costLimit ?? null);
   }
 
   getTeamBudget(team: string): { turns_limit: number | null; cost_limit: number | null } | null {
-    return this.get<{ turns_limit: number | null; cost_limit: number | null }>('SELECT turns_limit, cost_limit FROM team_budgets WHERE team = ?', team) ?? null;
+    const row = this.get<{ turns_limit: number | null; cost_limit: number | null }>('SELECT turns_limit, cost_limit FROM team_budgets WHERE team = ?', team);
+    return row ? { ...row } : null;
   }
 
   setMemberBudget(member: string, turnsLimit?: number, costLimit?: number): void {
     this.run(
       'INSERT INTO member_budgets (member, turns_limit, cost_limit) VALUES (?, ?, ?) ' +
-      'ON CONFLICT(member) DO UPDATE SET turns_limit = ?, cost_limit = ?',
+      'ON CONFLICT(member) DO UPDATE SET turns_limit = COALESCE(?, turns_limit), cost_limit = COALESCE(?, cost_limit)',
       member, turnsLimit ?? null, costLimit ?? null, turnsLimit ?? null, costLimit ?? null);
   }
 
   getMemberBudget(member: string): { turns_limit: number | null; cost_limit: number | null } | null {
-    return this.get<{ turns_limit: number | null; cost_limit: number | null }>('SELECT turns_limit, cost_limit FROM member_budgets WHERE member = ?', member) ?? null;
+    const row = this.get<{ turns_limit: number | null; cost_limit: number | null }>('SELECT turns_limit, cost_limit FROM member_budgets WHERE member = ?', member);
+    return row ? { ...row } : null;
   }
 
   /** An owner veto: stops a team (all tasks of its members, no new claims), or cancels tasks. Said to the log too. */
@@ -1590,9 +1767,9 @@ export class Store {
     return id;
   }
 
-  getVetoes(team?: string): { id: number; by: string; team: string | null; reason: string | null }[] {
+  getVetoes(team?: string): Veto[] {
     if (team) {
-      return this.all('SELECT * FROM vetoes WHERE team = ? OR team IS NULL ORDER BY id', team);
+      return this.all('SELECT * FROM vetoes WHERE (team = ? OR team IS NULL) ORDER BY id', team);
     }
     return this.all('SELECT * FROM vetoes ORDER BY id');
   }
@@ -1603,8 +1780,9 @@ export class Store {
     // created_at is written here, not left to the column default: on a database migrated in the constructor that default is 0.
     const id = Number(this.run('INSERT INTO teams (name, aim, charter, lead, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)', name, aim, charter, lead, createdBy, now()).lastInsertRowid);
     this.event('team.created', createdBy, `team ${name}: ${aim}`, null);
-    if (lead) this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, lead, 'lead', now());
-    if (createdBy) this.run('INSERT INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, createdBy, createdBy === lead ? 'lead' : 'member', now());
+    // The lead and the creator are members; when they are the same agent, one row, the lead's (#475: the pair is the primary key).
+    if (lead) this.run('INSERT OR IGNORE INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, lead, 'lead', now());
+    if (createdBy) this.run('INSERT OR IGNORE INTO team_members (team_id, agent, role, joined_at) VALUES (?, ?, ?, ?)', id, createdBy, 'member', now());
     return id;
   }
   team(id: number) { return this.get<{ id: number; name: string; aim: string; charter: string | null; lead: string | null; state: string; created_by: string | null; formed_at: number; created_at: number; dissolved_at: number | null }>('SELECT * FROM teams WHERE id = ?', id); }
@@ -1645,6 +1823,12 @@ export class Store {
   }
   teamMembers(teamId: number): Array<{ agent: string; role: string; joined_at: number }> {
     return this.all<{ agent: string; role: string; joined_at: number }>('SELECT agent, role, joined_at FROM team_members WHERE team_id = ? ORDER BY joined_at', teamId);
+  }
+  /** Members of a team by its name (not id): the roster for a team that is looked up by name. */
+  teamMembersByName(name: string): Array<{ agent: string; role: string; joined_at: number }> {
+    const t = this.teamByName(name);
+    if (!t) return [];
+    return this.teamMembers(t.id);
   }
   createTeamCall(teamId: number, caller: string, aim: string, rolesNeeded: string[]): number {
     return Number(this.run('INSERT INTO team_calls (team_id, caller, aim, roles_needed) VALUES (?, ?, ?, ?)',

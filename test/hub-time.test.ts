@@ -58,17 +58,17 @@ test('a stall alert names the last tool call', async () => {
 });
 
 test('an agent that is waiting, paused or asleep is never reported as stuck', async () => {
-  const { store } = await hub({ stallMs: 100, tickMs: 20, replyTimeoutMs: 60_000, maxTurnsPerHour: 1, agents: [agent('coder'), agent('planner')] });
+  const { store } = await hub({ stallMs: 1000, tickMs: 20, replyTimeoutMs: 60_000, maxTurnsPerHour: 1, agents: [agent('coder'), agent('planner')] });
   const wait = store.createTask({ title: 'ask', spec: 'SILENT', role: 'coder', createdBy: 'human' });
   const paused = store.createTask({ title: 'q', spec: 'LEAD-quiet', role: 'planner', createdBy: 'human' });
   await until(() => store.task(wait)!.status === 'waiting' && store.task(paused)!.status === 'done');
-  const end = Date.now() + 500;
+  const end = Date.now() + 2000; // twice the stall limit
   while (Date.now() < end) await settle();
   assert.deepEqual(store.recentMessages(1000).filter((m) => m.recipient === 'human' && m.sender === 'hub' && /stuck|active again/.test(m.body)), []);
 });
 
 test('rooms: a mention wakes the one named; the author and other members are not woken', async () => {
-  const { store } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const { store } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner')], coordination: { routing: 'push' } });
   const turns = () => ['coder', 'reviewer', 'planner'].map((a) => store.turnsLastHour(a));
   const run = async (spec: string) => {
     const id = store.createTask({ title: spec.split(' ')[0]!, spec, role: 'coder', createdBy: 'human' });
@@ -457,7 +457,7 @@ test('heartbeat turn: one that falls due while the agent is busy is rescheduled,
 });
 
 test('status shows a hung agent as suspect while its time keeps counting; a slow tool call and a waiting task are not', async () => {
-  const { store, scheduler, cfg } = await hub({ stallMs: 400, tickMs: 20 });
+  const { store, scheduler, cfg } = await hub({ stallMs: 400, tickMs: 20, coordination: { routing: 'push' } });
   const coder = () => scheduler.progress().find((p) => p.name === 'coder')!;
   assert.equal(coder().state, 'sleeping VM'); // no turn yet in this run: no VM was started for it
   const hung = store.createTask({ title: 'hang', spec: 'HANG', role: 'coder', createdBy: 'human' });

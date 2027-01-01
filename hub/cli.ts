@@ -1,6 +1,6 @@
 import { ensureVm, listVms, removeVm } from './agents.ts';
 import { CONFIG_PATH, budgetLimits, loadConfig, profileSummaries } from './config.ts';
-import { KITS, startLiveRun } from './lifecycle.ts';
+import { KITS, MAINFRAME_ROLES, startLiveRun } from './lifecycle.ts';
 import { createServer, type AddressInfo } from 'node:net';
 import { join, resolve } from 'node:path';
 import { duration, oneLine } from './format.ts';
@@ -36,7 +36,7 @@ RUN
   live --goal <text> --agents <harness[:model[=n]],...> [--kit team|chat|review] [--budget-usd X] [--seconds Y]
          [--stop-when-idle] [--runs-root DIR] [--port N]
                                          one call, one run: a directory with a hub in it, the agents of the kit, the goal as the first task
-  add <role> <title> <spec> [dep,dep] [--agent name]   queue a task, for one agent only with --agent
+  add <role> <title> <spec> [dep,dep] [--agent name | --team name]   queue a task, for one agent or one team only
   spawn <harness> <role> [--wait]       create an agent from a harness; --wait until it is ready
   build                                 build the VM template
   up [agent...]                         create missing VMs
@@ -61,7 +61,6 @@ SEE STATE
   replay <run> --to-seq <n>              the board as it was at a sequence number
   runs                                  every goal run: current step, blockers, next action
   run <id>                              one run in full
-  profiles                              the profiles an agent can be given: id, name, mission
 
 BUDGET
   budget                                the budget of the run: turns and time used against the limits, cost, and whether it is paused
@@ -105,9 +104,11 @@ MAINTAIN
   team members <name> [agent ...]        the team's members, listed or set (role 'lead' with --lead <agent>)
   team propose <name> <title> <spec> [--deadline <iso>]  propose a decision the team votes on
   team vote <id> yes|no                  cast your vote on a proposal
+  team budget <name> [--turns N] [--cost X]  show or set the team's hourly budget
   team decisions [name]                  the team's decisions, or every team's
   veto [reason]                          stop every team; with --team <name>, that team only
-  veto list                              the vetoes recorded
+  veto list                              the vetoes recorded, with which still stand
+  veto lift <id>                        lift a veto: the teams it stopped may work again
   retry <id>                            requeue a failed task
   run decide <id> <answer>              answer the step that waits for you
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
@@ -126,7 +127,7 @@ const store = new Store(cfg.db);
 restoreSpawned(cfg, store);
 const lead = cfg.agents.find((a) => a.orchestrator)?.name;
 const [cmd, ...args] = process.argv.slice(2);
-const die = (msg: string): never => { console.error(msg); process.exit(1); };
+function die(msg: string): never { console.error(msg); process.exit(1); }
 
 process.on('uncaughtException', (e: Error & { stderr?: string }) => die(e.stderr?.trim() || e.message));
 
@@ -144,8 +145,10 @@ const record = async (name: string, ok: boolean) => {
   await removeSecret(name);
 };
 const showInbox = () => {
-  for (const m of store.takeUnread('human')) {
-    console.log(`[${m.id}] ${m.sender}${m.task_id ? ` (task ${m.task_id})` : ''}${m.reply_to ? ` (re: ${m.reply_to})` : ''}: ${printable(m.body)}${howToReply(m)}`); // a question to the human says how to answer
+  // Envelope display: sender, subject (msg_id or empty), body summary; full body fetched on demand (refs #511).
+  const envelopes = store.envelopes('human', 20);
+  for (const env of envelopes) {
+    console.log(`[${env.msg_id ?? 'no-id'}] ${env.sender}${env.task_id ? ` (task ${env.task_id})` : ''}: ${printable(env.body_summary)}`);
   }
 };
 /** Sends for the human, as an answer to message `replyTo` if given. Only an answer resumes an agent that waits for the human. */
@@ -333,18 +336,26 @@ switch (cmd) {
     }
     break;
   case 'add': {
-    const pinned = args.indexOf('--agent');
-    const rest = pinned < 0 ? args : args.filter((_, i) => i !== pinned && i !== pinned + 1);
+    // --agent <name> pins the task to one agent; --team <name> (#475) to a team, whose members may all claim it.
+    const flag = (f: string) => { const i = args.indexOf(f); return i < 0 ? undefined : args[i + 1]; };
+    const agent = flag('--agent'), team = flag('--team');
+    if ((args.includes('--agent') && !agent) || (args.includes('--team') && !team)) die(USAGE);
+    const rest = args.filter((_, i) => !['--agent', '--team'].includes(args[i]!) && !['--agent', '--team'].includes(args[i - 1] ?? ''));
     const [role, title, spec, deps] = rest;
-    if (!role || !title || !spec || (pinned >= 0 && !args[pinned + 1])) die(USAGE);
-    const dependsOn = deps ? deps.split(',').map(Number) : [];
-    const agent = pinned < 0 ? undefined : args[pinned + 1];
-    if (agent ? !cfg.agents.some((a) => a.name === agent && a.role === role) : !cfg.agents.some((a) => a.role === role)) {
+    if (!role || !title || !spec) die(USAGE);
+    if (agent && team) die('A task is pinned to one agent or to a team, not both.');
+    if (team) {
+      if (!store.teamByName(team)) die(`No team ${team}`);
+      // The team needs a member with the role, or the task would wait for nobody.
+      const members = store.teamMembers(store.teamByName(team)!.id).map((m) => m.agent);
+      if (!cfg.agents.some((a) => a.role === role && members.includes(a.name))) die(`No member of team ${team} has the role "${role}". Add one: npm run cli -- team join ${team} --agent <name>`);
+    } else if (agent ? !cfg.agents.some((a) => a.name === agent && a.role === role) : !cfg.agents.some((a) => a.role === role)) {
       die(agent ? `No agent "${agent}" with role "${role}"` : `No agent has the role "${role}"`);
     }
-    const id = store.createTask({ role: role!, title: title!, spec: spec!, assignee: agent, createdBy: 'human', dependsOn });
-    tellLead(cfg, store, `The human queued task ${id} "${title}" for role ${role}${agent ? `, pinned to ${agent}` : ''}.`, id);
-    console.log(`task ${id}`);
+    const dependsOn = deps ? deps.split(',').map(Number) : [];
+    const id = store.createTask({ role: role!, title: title!, spec: spec!, assignee: team ? `team:${team}` : agent, createdBy: 'human', dependsOn });
+    tellLead(cfg, store, `The human queued task ${id} "${title}" for role ${role}${agent ? `, pinned to ${agent}` : team ? `, for team ${team}` : ''}.`, id);
+    console.log(`task ${id}${team ? ` (team ${team})` : ''}`);
     break;
   }
   case 'spawn': {
@@ -575,6 +586,27 @@ switch (cmd) {
   case 'inbox':
     showInbox();
     break;
+  case 'mail': {
+    // Envelope/body split for mail (refs #511): list envelopes or fetch full body.
+    const [action, msgIdOrId] = args;
+    if (action === 'tail') {
+      const n = msgIdOrId ? Number(msgIdOrId) : 20;
+      const envelopes = store.envelopes('human', n);
+      if (!envelopes.length) console.log('No unread mail.');
+      else for (const env of envelopes) {
+        console.log(`[${env.msg_id ?? 'no-id'}] ${env.sender}${env.task_id ? ` (task ${env.task_id})` : ''}: ${printable(env.body_summary)}`);
+      }
+    } else if (action === 'read' && msgIdOrId) {
+      // Try as number first, then as msg_id string.
+      const idOrMsgId = /^\d+$/.test(msgIdOrId) ? Number(msgIdOrId) : msgIdOrId;
+      const message = store.mailRead('human', idOrMsgId);
+      if (!message) die(`Message "${msgIdOrId}" not found or already read.`);
+      console.log(`[${message!.id}] from ${message!.sender}${message!.task_id ? ` (task ${message!.task_id})` : ''}:\n${printable(message!.body)}`);
+    } else {
+      die(USAGE);
+    }
+    break;
+  }
   case 'notes': {
     const notes = store.noteTitles();
     if (!notes.length) console.log('No notes.');
@@ -720,35 +752,55 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
   }
   case 'team': {
     const [action, name, ...rest] = args;
-    if (!action || !name || !['create', 'join', 'leave', 'dissolve', 'charter', 'members', 'propose', 'vote', 'decisions'].includes(action)) die(USAGE);
+    if (!action || !name || !['create', 'join', 'leave', 'dissolve', 'charter', 'members', 'propose', 'vote', 'decisions', 'budget'].includes(action)) die(USAGE);
     if (action === 'create') {
+      const kitFlag = rest.indexOf('--kit');
+      const kit = kitFlag >= 0 ? rest[kitFlag + 1] : null;
       const charterFlag = rest.indexOf('--charter-file');
       const charter = charterFlag >= 0 ? readFileSync(rest[charterFlag + 1]!, 'utf8') : null;
       const leadFlag = rest.indexOf('--lead');
       const leadRaw = leadFlag >= 0 ? rest[leadFlag + 1] : undefined;
       const lead = leadRaw === 'none' ? null : leadRaw ?? null;
       const skip = new Set<number>();
+      if (kitFlag >= 0) { skip.add(kitFlag); skip.add(kitFlag + 1); }
       if (charterFlag >= 0) { skip.add(charterFlag); skip.add(charterFlag + 1); }
       if (leadFlag >= 0) { skip.add(leadFlag); skip.add(leadFlag + 1); }
       const aim = printable(rest.filter((_, i) => !skip.has(i)).join(' '));
       const id = store.createTeam(name, aim, charter, lead, 'human');
-      console.log(`Team ${name} created (#${id}).`);
+      // Mainframe kit (#514): spawn one member per role, supervisor is lead.
+      if (kit === 'mainframe') {
+        const supervisor = `mainframe-supervisor`;
+        store.setTeamLead(id, supervisor);
+        for (const r of MAINFRAME_ROLES) {
+          const agentName = `mainframe-${r.role}`;
+          store.joinTeam(id, agentName, r.role);
+        }
+        console.log(`Team ${name} created (#${id}) with mainframe kit: ${MAINFRAME_ROLES.map(r => r.role).join(', ')}. Supervisor ${supervisor} is lead.`);
+      } else {
+        console.log(`Team ${name} created (#${id}).`);
+      }
       break;
     }
     if (action === 'join') {
       const roleFlag = rest.indexOf('--role');
       const role = roleFlag >= 0 ? rest[roleFlag + 1]! : 'coder';
+      const agentFlag = rest.indexOf('--agent');
+      const who = agentFlag >= 0 ? rest[agentFlag + 1]! : 'human';
+      if (agentFlag >= 0 && !cfg.agents.some((a) => a.name === who)) die(`No agent "${who}" in the config. Known: ${cfg.agents.map((a) => a.name).join(', ')}`);
       const t = store.teamByName(name);
       if (!t) die(`No team ${name}`);
-      store.joinTeam(t!.id, 'human', role);
-      console.log(`human joined ${name} as ${role}.`);
+      store.joinTeam(t!.id, who, role);
+      console.log(`${who} joined ${name} as ${role}.`);
       break;
     }
     if (action === 'leave') {
+      const agentFlag = rest.indexOf('--agent');
+      const who = agentFlag >= 0 ? rest[agentFlag + 1]! : 'human';
+      if (agentFlag >= 0 && !cfg.agents.some((a) => a.name === who)) die(`No agent "${who}" in the config. Known: ${cfg.agents.map((a) => a.name).join(', ')}`);
       const t = store.teamByName(name);
       if (!t) die(`No team ${name}`);
-      store.leaveTeam(t!.id, 'human');
-      console.log(`human left ${name}.`);
+      store.leaveTeam(t!.id, who);
+      console.log(`${who} left ${name}.`);
       break;
     }
     if (action === 'dissolve') {
@@ -805,6 +857,27 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
       console.log(`Vote recorded on ${id}: ${yes} yes, ${no} no.`);
       break;
     }
+    if (action === 'budget') {
+      const flag = (name: string) => {
+        const i = rest.indexOf(name);
+        if (i < 0) return undefined;
+        const n = Number(rest[i + 1]);
+        if (!rest[i + 1] || !Number.isFinite(n) || n < 0) die(`${name} needs a number of 0 or more`);
+        return n;
+      };
+      const turns = flag('--turns');
+      const cost = flag('--cost');
+      if (turns !== undefined || cost !== undefined) {
+        const now = store.getTeamBudget(name);
+        store.setTeamBudget(name, turns ?? now?.turns_limit ?? undefined, cost ?? now?.cost_limit ?? undefined);
+      }
+      const teamBudget = store.getTeamBudget(name);
+      if (!teamBudget) { die(`No budget set for team ${name}.`); break; }
+      console.log(`Team ${name} budget:`);
+      console.log(`  Turns limit: ${teamBudget.turns_limit ?? 'unlimited'}`);
+      console.log(`  Cost limit: $${teamBudget.cost_limit ?? 'unlimited'}`);
+      break;
+    }
     const list = name === 'all' ? store.decisionsFor() : store.decisionsFor(name);
     if (!list.length) console.log(name === 'all' ? 'No decisions.' : `No decisions for team ${name}.`);
     else console.table(list.map((d: { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null }) => ({ id: d.id, team: d.team, proposal: printable(d.proposal), by: d.created_by, status: d.status, deadline: d.deadline ? new Date(d.deadline).toISOString() : '' })));
@@ -815,16 +888,24 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
     if (action === 'list') {
       const vetoes = store.getVetoes();
       if (!vetoes.length) console.log('No vetoes.');
-      else console.table(vetoes.map((v) => ({ id: v.id, by: v.by, team: v.team ?? 'all', reason: v.reason ?? '' })));
+      else console.table(vetoes.map((v) => ({ id: v.id, by: v.by, team: v.team ?? 'all', reason: v.reason ?? '', state: v.lifted_at ? `lifted by ${v.lifted_by}` : 'standing' })));
       break;
     }
     if (action === 'help') { console.log(USAGE); break; }
     if (!action) die(USAGE);
-    const teamFlag = rest.indexOf('--team');
-    const team = teamFlag >= 0 ? rest[teamFlag + 1] : undefined;
-    const reason = rest.filter((_, i) => i !== teamFlag && i !== teamFlag + 1).join(' ') || undefined;
+    const teamFlag = args.indexOf('--team');
+    const team = teamFlag >= 0 ? args[teamFlag + 1] : undefined;
+    if (teamFlag >= 0 && !team) die(USAGE); // never widen a veto to every team by mistake
+    const reason = args.filter((_, i) => teamFlag < 0 || (i !== teamFlag && i !== teamFlag + 1)).join(' ') || undefined;
+    if (args[0] === 'lift') {
+      const id = Number(args[1]);
+      if (!Number.isInteger(id)) die(USAGE);
+      if (!store.liftVeto(id, 'owner')) die(`No standing veto ${id}.`);
+      console.log(`Veto ${id} lifted.`);
+      break;
+    }
     const id = store.addVeto('owner', team, reason);
-    console.log(`Veto ${id} recorded${team ? ` for team ${team}` : ' for every team'}.`);
+    console.log(`Veto ${id} recorded${team ? ` for team ${team}` : ' for every team'}. Lift it with: npm run cli -- veto lift ${id}`);
     break;
   }
   case 'budget': {

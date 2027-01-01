@@ -32,6 +32,11 @@ fraction, lead turns per completed task, messages per task by kind, stalls, wast
 `communication` score (0 to 100) with the weights in `eval/rubric.md`. Every run's `run-N.communication.json` holds them
 and the summary table shows the score; `npm run eval -- --run <run-N.events.json>` scores a recorded run.
 
+`npm run eval:real -- eval/configs/<config>.json [more.json ...] [--tasks a,b] [--hub-config hub.config.json]` runs a
+configuration on the dev split of the task set against real providers and VMs. It refuses before any VM or provider
+call when a key one of its harnesses reads is not stored by this hub (`npm run cli -- doctor` names them) and writes
+under `eval/reports/`, with every report passed through the credential redaction. It spends real model turns.
+
 ## Optimizing the communication layer with AutoSaddler
 
 The core of agentbox is inter-agent communication, so its text (the lead's system prompt, the task spec template, the tool
@@ -65,3 +70,11 @@ small goal, and opens a draft PR from an `agentbox/*` branch once the review is 
 (`claude`, `codex`, `kimi` or `pi`), `AGENTBOX_REAL_RUN_LOGIN` (a login from `npm run cli -- login` of that kind),
 `AGENTBOX_REAL_RUN_SPEC` and `AGENTBOX_REAL_RUN_MINUTES`. It needs msb with the agentbox image, the key in msb's store and
 `gh` signed in. What happened is written to `real-run-results.json` next to the hub database, never with a credential in it.
+
+## Other opt-in live checks
+
+Two more checks spend real sign-ins and are not part of `npm test`. `npm run test:cross-provider-live` (as
+`AGENTBOX_CROSS_PROVIDER_LIVE=1 npm run test:cross-provider-live`) runs a coder and a reviewer on two providers in real
+VMs, a write and a review across `send_message`; it needs msb with the image and keys for both. `npm run test:chatgpt-plan`
+checks that a Plus, Pro or Free ChatGPT sign-in is refused and a Business or Enterprise one passes; its first half runs
+always, its second only as `AGENTBOX_CHATGPT_SIGNIN=1 npm run test:chatgpt-plan`, which needs a ChatGPT sign-in in Pi.

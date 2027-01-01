@@ -500,7 +500,7 @@ test('the config takes run limits; the budget is reported with the cost the mete
 });
 
 test('workers do not share the last turn: the budget is taken atomically, the limit pauses the run once, and the human overrides', async () => {
-  const { store, scheduler } = await hub({ limits: { turns: 2 } });
+  const { store, scheduler } = await hub({ limits: { turns: 2 }, coordination: { routing: 'push' } });
   // The store alone: with one turn left, two reservations in a row give it to one and pause on the other.
   scheduler.budget();
   const run = store.currentBudget()!;
@@ -681,7 +681,7 @@ test('heartbeat control: a disabled orchestrator gets no scheduled check-in; a w
 });
 
 test('a swarm lane with max_concurrency 2 never runs three turns at once, and the third goes when one ends', async () => {
-  const { store, scheduler } = await hub({ agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('coder3', { role: 'coder' })] });
+  const { store, scheduler } = await hub({ coordination: { routing: 'push' }, agents: [agent('coder'), agent('coder2', { role: 'coder' }), agent('coder3', { role: 'coder' })] });
   const swarm = 'SLOW 600 LEAD-\n\ncoordination:\n  pattern: swarm\n  lane: 0\n  max_concurrency: 2';
   const ids = [1, 2, 3].map(() => store.createTask({ title: 'x', spec: swarm, role: 'coder', createdBy: 'human' }));
   assert.ok(ids.every((id) => store.task(id)!.coordination?.max_concurrency === 2));

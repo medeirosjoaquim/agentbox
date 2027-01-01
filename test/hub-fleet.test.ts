@@ -121,7 +121,7 @@ test('cancelling interrupts a hung agent, which then takes new work', async () =
 
 test('a cancel is logged as a cancel, not as an agent error', async (t) => {
   const log = t.mock.method(console, 'log', () => {});
-  const { store, scheduler } = await hub();
+  const { store, scheduler } = await hub({ coordination: { routing: 'push' } });
   const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
   await until(() => store.task(a)!.prepared === 1);
   await until(() => store.taskMetrics()[0]!.active_ms! >= 100); // the prompt is in flight
@@ -134,7 +134,7 @@ test('a cancel is logged as a cancel, not as an agent error', async (t) => {
 
 test('a turn is logged on one line, cut between words, without control characters', async (t) => {
   const log = t.mock.method(console, 'log', () => {});
-  const { store } = await hub();
+  const { store } = await hub({ coordination: { routing: 'push' } });
   store.createTask({ title: 'x', spec: 'CHATTY', role: 'coder', createdBy: 'human' });
   const ended = () => log.mock.calls.map((c) => String(c.arguments[0])).find((l) => l.includes('turn ended'));
   await until(() => !!ended());
@@ -627,7 +627,8 @@ test('the hub and `up` stop before any VM work while a key is missing, and the h
   await exitsSoon(run);
   await until(() => run.stderr().endsWith('\n'));
   assert.equal(run.code(), 1);
-  assert.equal(run.stderr(), `${noOpenai}\n${noKimi}\nThe hub did not start.\n`);
+  assert.ok(run.stderr().startsWith(`${noOpenai}\n${noKimi}\n`), run.stderr()); // doctor's advice follows
+  assert.ok(run.stderr().endsWith('The hub did not start.\n'), run.stderr());
   assert.equal(msb.has('vms'), false); // msb was never called
 
   // `up` makes VMs for agents, so only those are checked.
@@ -649,7 +650,8 @@ test('the hub and `up` stop before any VM work while a key is missing, and the h
   await exitsSoon(stale);
   await until(() => stale.stderr().endsWith('\n'));
   assert.equal(stale.code(), 1);
-  assert.equal(stale.stderr(), `${noOpenai}\nThe hub did not start.\n`);
+  // The first red line of the preflight may follow (#395); the key and login come first, the refusal last.
+  assert.ok(stale.stderr().startsWith(`${noOpenai}\n`) && stale.stderr().endsWith('\nThe hub did not start.\n'), stale.stderr());
   assert.deepEqual([...store.storedSecrets()], ['kimi']);
 
   // Stored again: the hub starts and makes its VM.
@@ -834,7 +836,9 @@ test('from the CLI: spawn, inspect readiness, pin work, steer, cancel, drain and
   // A busy agent is not removed: its task and name stay its own. Once idle, it goes, and its name is never reused.
   assert.match(ok(await cli('resume', 'coder-2')), /^coder-2: (idle|asleep)\n$/);
   const busy = store.createTask({ title: 'busy', spec: 'HANG', role: 'coder', assignee: 'coder-2', createdBy: 'human' });
-  await until(() => stateOf(scheduler, 'coder-2') === 'active');
+  // Wait for the task to be its own, not for "active": a turn the resume itself wakes may be active before the claim,
+  // and `remove` refuses only an agent that owns a task (#547).
+  await until(() => store.task(busy)!.owner === 'coder-2' && stateOf(scheduler, 'coder-2') === 'active');
   const refused = await cli('remove', 'coder-2');
   assert.equal(refused.code, 1);
   assert.match(refused.stderr, new RegExp(`coder-2 is working on task ${busy}\\. Cancel it first\\.`));
@@ -1080,7 +1084,7 @@ test('another hub on the port is named, not obeyed', async () => {
 });
 
 test('concurrent commands: the capacity holds under a rush, names stay unique, and each task keeps its owner', async () => {
-  const { store, cfg, scheduler, cli, file } = await filedHub({ ...solo, port: ports.take(), maxSpawned: 2 });
+  const { store, cfg, scheduler, cli, file } = await filedHub({ ...solo, port: ports.take(), maxSpawned: 2, coordination: { routing: 'push' } });
   const human = await humanClient(file);
   try {
     // Eight spawns at once, from both clients: two are made and six refused, each with the limit named.
@@ -1144,6 +1148,9 @@ test('concurrent commands: the capacity holds under a rush, names stay unique, a
   // Free for any agent with the role: the other reviewer, off its pause, may have taken it by now (a state, not a moment).
   assert.ok(store.task(queuedAfter)!.status === 'ready' || store.task(queuedAfter)!.owner === target, `${store.task(queuedAfter)!.status} ${store.task(queuedAfter)!.owner}`);
     assert.equal(store.task(pinned)!.owner, other); // finished work keeps its author
+    // The target may be working on the unpinned task: a busy agent is not removed.
+    await human.call('cancel_task', { id: queuedAfter, reason: 'done with it' }); // refused if it has ended already
+    await until(() => resting(scheduler, target));
     assert.equal((await human.call('remove_agent', { name: target })).text, `${target} removed.`);
     assert.deepEqual(store.spawned(), []);
     // The freed capacity is usable at once, under a name that was never used.
@@ -1185,12 +1192,12 @@ test('only the human gets through: agent tokens are refused on the operator rout
   assert.equal((await run('status', {}, 'GET')).status, 405);
   // The unknown-command answer names every command there is: the base ones and those of #316 and #322.
   for (const c of ['status', 'spawn', 'pause', 'resume', 'send', 'cancel', 'claim', 'drain', 'remove', 'monitor_add', 'monitor_list', 'monitor_remove', 'rule_add', 'rule_list', 'rule_remove', 'goal', 'run_inspect', 'run_steer', 'run_agent', 'run_stop']) assert.ok(c in OPERATOR, c);
-  assert.deepEqual(await (await run('fly', {})).json(), { ok: false, error: `Unknown command "fly". Known: ${Object.keys(OPERATOR).join(', ')}.` }); // in the operator's own order
-  assert.match((await (await run('spawn', { role: 'coder' })).json()).error, /harness/);
-  assert.match((await (await run('pause', { name: 'coder', now: 'yes' })).json()).error, /now/);
-  assert.match((await (await run('send', { to: 'coder', body: 'x'.repeat(8001) })).json()).error, /8000/);
-  assert.deepEqual(await (await run('pause', { name: 'nope' })).json(), { ok: false, error: 'No agent "nope".' });
-  const fine = await (await run('status', {})).json();
+  assert.deepEqual(await (await run('fly', {})).json() as { ok: boolean; error: string }, { ok: false, error: `Unknown command "fly". Known: ${Object.keys(OPERATOR).join(', ')}.` }); // in the operator's own order
+  assert.match((await (await run('spawn', { role: 'coder' })).json() as { error: string }).error, /harness/);
+  assert.match((await (await run('pause', { name: 'coder', now: 'yes' })).json() as { error: string }).error, /now/);
+  assert.match((await (await run('send', { to: 'coder', body: 'x'.repeat(8001) })).json() as { error: string }).error, /8000/);
+  assert.deepEqual(await (await run('pause', { name: 'nope' })).json() as { ok: boolean; error: string }, { ok: false, error: 'No agent "nope".' });
+  const fine = await (await run('status', {})).json() as { ok: boolean; data: { agents: Array<{ name: string }> } };
   assert.equal(fine.ok, true);
   assert.deepEqual(fine.data.agents.map((a: { name: string }) => a.name), ['orchestrator-fake', 'coder', 'reviewer']);
   assert.equal(store.tasks().length, 0);
@@ -1208,7 +1215,7 @@ test('last activity: a turn that hangs goes stale while it keeps running, and ea
   // The activity record is written at a bounded rate: wait until the row carries this activity, not for a duration.
   await until(() => (store.activity().find((x) => x.name === 'coder')?.last_activity_at ?? 0) >= coder().last_activity_at!);
   const at = coder().last_activity_at!;
-  assert.equal(coder().last_progress, 'acp: working on it');
+  assert.equal(coder().last_progress, 'tool: task_claim');
   await advance(c, 1600); // the hub's clock, not real time: quiet for longer than stallMs
   assert.equal(coder().state, 'active'); // the turn runs on (#66: a prompt in flight is active, suspect once quiet for stallMs), and the hub's own timers do not count as life
   assert.ok(coder().quiet_ms! > 0); // quietly running, its last sign of life unchanged
@@ -1218,9 +1225,13 @@ test('last activity: a turn that hangs goes stale while it keeps running, and ea
 
   const b = store.createTask({ title: 'ask', spec: 'ASK first', role: 'coder', createdBy: 'human' }); // ends with a tool call
   await until(() => store.task(b)!.status === 'done');
+  // finish_task ends the task before the hub records that call as activity, and that record is kept to one write per
+  // ACTIVITY.writeMs on a real timer: wait until the row has moved on from the hung turn's text, not just for the status.
+  const row = () => store.activity().find((x) => x.name === 'coder')?.last_progress;
+  await until(() => /^tool: /.test(row() ?? ''));
   const tool = coder();
   assert.ok(tool.last_activity_at! > at);
-  assert.match(tool.last_progress, /^tool: (finish_task|send_message)$/); // its last hub tool call;
+  assert.match(tool.last_progress, /^tool: (finish_task|send_message|task_claim|note_add)$/); // its last hub tool call; an idle claim turn may have followed
   assert.ok(coder().last_progress.length <= ACTIVITY.progress);
 });
 
@@ -1388,9 +1399,13 @@ test('the cool-off outlives a restart: a hub that starts again finds the pause, 
   const one = agent('coder-one', { kind: 'pi', role: 'coder' });
   const other = agent('coder-mm', { kind: 'custom', role: 'coder' });
   const { store, cfg, tokens, scheduler } = await hub({ agents: [one, other], quotaCooldownMs: 20 * 60_000 }, c.now);
+  // coder-mm is kept busy until coder-one has hit the quota: whichever claims first is otherwise a race.
+  const busy = store.createTask({ title: 'hold', spec: 'HANG', role: 'coder', assignee: 'coder-mm', createdBy: 'human' });
+  await until(() => store.task(busy)!.status === 'running');
   const a = store.createTask({ title: 'x', spec: 'QUOTA', role: 'coder', createdBy: 'human' });
-  await until(() => store.task(a)!.status === 'done');
   await until(() => /over quota/.test(scheduler.progress().find((p) => p.name === 'coder-one')!.state));
+  await scheduler.cancel(busy, 'free');
+  await until(() => store.task(a)!.status === 'done');
   await advance(c, 5 * 60_000);
   const notices = toHuman(store).length;
   // The restart: a new scheduler over the same database, as `npm start` after a crash makes one.
@@ -1445,7 +1460,7 @@ test('every agent of the harness is paused for the cool-off, which ends by itsel
   const two = agent('coder-two', { kind: 'pi', role: 'reviewer' });
   const other = agent('coder-mm', { kind: 'custom', role: 'coder' });
   const c = clock();
-  const { store, scheduler, cfg } = await hub({ agents: [one, two, other], quotaCooldownMs: 20 * 60_000 }, c.now);
+  const { store, scheduler, cfg } = await hub({ coordination: { routing: 'push' }, agents: [one, two, other], quotaCooldownMs: 20 * 60_000 }, c.now);
   const row = (name: string) => scheduler.progress().find((p) => p.name === name)!;
   // The first coder on the dry harness fails; its whole harness pauses, the other harness finishes the work.
   const a = store.createTask({ title: 'x', spec: 'QUOTA', role: 'coder', createdBy: 'human' });

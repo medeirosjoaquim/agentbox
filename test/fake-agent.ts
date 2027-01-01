@@ -1,6 +1,6 @@
 // A scripted ACP agent. It drives the real hub over real MCP, without an LLM.
 import { execSync } from 'node:child_process';
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -204,11 +204,15 @@ async function act(prompt: string) {
     if (!existsSync(marker)) { writeFileSync(marker, ''); console.error('Error: 429 {"error":{"message":"Token Plan usage limit reached, quota exceeded","type":"rate_limit_error"}}'); process.exit(1); }
     return void await call('finish_task', { status: 'done', summary: 'recovered' });
   }
-  if (prompt.includes('FAIL-ONCE')) { // fails, and passes the next time, marked by a file
+  const giveUp = async () => {
+    const failed = () => call('finish_task', { status: 'failed', summary: 'broken' });
+    if ((await failed() as { isError?: boolean }).isError) await failed();
+  };
+  if (prompt.includes('FAIL-ONCE') && !prompt.includes('RUN-FAIL')) { // fails, and passes the next time, marked by a file
     const once = join(tmpdir(), 'agentbox-fail-once');
     if (existsSync(once)) return void await call('finish_task', { status: 'done', summary: 'ok now' });
     writeFileSync(once, 'x');
-    return void await call('finish_task', { status: 'failed', summary: 'broken' });
+    return void await giveUp();
   }
   if (prompt.includes('CHATTY')) { // two messages around a tool call, with line breaks and terminal escapes
     const update = (u: object) => send({ method: 'session/update', params: { update: u } });
@@ -281,10 +285,10 @@ async function act(prompt: string) {
   if (prompt.includes('RUN-REVIEW')) // fails until the fixed work is among its dependencies
     return void await call('finish_task', { status: prompt.includes('FIXED-NOW') ? 'done' : 'failed', summary: prompt.includes('FIXED-NOW') ? 'approved' : 'needs fix' });
   if (prompt.includes('RUN-FAIL')) { // fails; RUN-FAIL-ONCE only the first time, marked by a file
-    const once = join('.run-fail-once');
-    if (prompt.includes('RUN-FAIL-ONCE') && existsSync(once)) return void await call('finish_task', { status: 'done', summary: 'ok now' });
+    const once = join(tmpdir(), `agentbox-run-fail-once-${new URL(hub.url).port}`); // one per hub: a retry may go to another agent
+    if (prompt.includes('RUN-FAIL-ONCE') && existsSync(once)) { unlinkSync(once); return void await call('finish_task', { status: 'done', summary: 'ok now' }); }
     if (prompt.includes('RUN-FAIL-ONCE')) writeFileSync(once, 'x');
-    return void await call('finish_task', { status: 'failed', summary: 'broken' });
+    return void await giveUp();
   }
   if (prompt.includes('RUN-OK')) return void await call('finish_task', { status: 'done', summary: 'ok' });
   if (/PROFILE (ask|check)/.test(prompt)) { // by title: a continuation prompt has no spec. Reports its session and the profile version in the prompt
@@ -320,7 +324,11 @@ async function act(prompt: string) {
     const refused = await call('finish_task', { status: 'done', summary: 'forgot to commit' });
     if (!refused.isError || !(refused as any).content[0].text.includes('late.txt')) throw new Error('hub did not refuse a done with uncommitted changes, or did not name them');
     if (prompt.includes('INSIST')) return void await call('finish_task', { status: 'done', summary: 'finished anyway' });
-    if (prompt.includes('GIVE-UP')) return void await call('finish_task', { status: 'failed', summary: 'cannot clean up' });
+    if (prompt.includes('GIVE-UP')) { // a silent give-up is refused once (#396), so it is said twice
+      const failed = () => call('finish_task', { status: 'failed', summary: 'cannot clean up' });
+      if ((await failed()).isError) await failed();
+      return;
+    }
     execSync('git add late.txt && git -c user.name=a -c user.email=a@a commit -qm late');
     return void await call('finish_task', { status: 'done', summary: 'committed', commit: execSync('git rev-parse HEAD').toString().trim() });
   }
@@ -378,7 +386,13 @@ async function act(prompt: string) {
   const COUNTER = /^COUNTER (\d+) ([\w-]+) ([\w.-]+)$/m.exec(prompt);
   if (COUNTER) {
     const r = await call('counter_offer', { task: Number(COUNTER[1]), harness: COUNTER[2]!, model: COUNTER[3]! });
-    return void await call('finish_task', { status: r.isError ? 'failed' : 'done', summary: (r.content as { text: string }[])[0]!.text.slice(0, 300) });
+    const text = (r.content as { text: string }[])[0]!.text;
+    let said = text; // the reply is JSON: what was said, then the outcome
+    try { const o = JSON.parse(text) as Record<string, unknown>; if (o.said) said = Object.values(o).filter((v) => typeof v === 'string').join('\n'); } catch { /* a refusal is plain text */ }
+    if (!r.isError) return void await call('finish_task', { status: 'done', summary: said.slice(0, 300) });
+    const failed = () => call('finish_task', { status: 'failed', summary: said.slice(0, 300) });
+    if ((await failed() as { isError?: boolean }).isError) await failed(); // a silent give-up is refused once (#396)
+    return;
   }
   const HELP = /^HELP (\d+) (.+)$/m.exec(prompt);
   if (HELP) {
@@ -401,6 +415,7 @@ async function act(prompt: string) {
     const file = join(tmpdir(), `agentbox-giveup-${new URL(hub.url).port}`);
     const first = await call('finish_task', { status: 'failed', summary: 'stuck' });
     appendFileSync(file, `${first.isError ? 'REFUSED: ' : 'WENT THROUGH: '}${(first.content as { text: string }[])[0]!.text.slice(0, 300)}\n`);
+    appendFileSync(file, 'second sent\n'); // written first: the hub may stop this agent the moment the task ends
     const second = await call('finish_task', { status: 'failed', summary: 'stuck' });
     appendFileSync(file, `${second.isError ? 'REFUSED' : 'WENT THROUGH'}\n`);
     return;
@@ -497,7 +512,10 @@ async function act(prompt: string) {
     if (answered) await call('finish_task', { status: 'done', summary: 'answered' }); // only the answer does
     return;
   }
-  if (prompt.includes('ASKHUMAN')) return void await call('send_message', { to: 'human', body: 'which?', wait_for_reply: true });
+  if (prompt.includes('ASKHUMAN')) { // asks the human and waits; a taker of the re-offered task (#478) goes on instead
+    if (prompt.includes('left by') && prompt.includes('waits for the human')) return void await call('finish_task', { status: 'done', summary: 'went on without the answer' });
+    return void await call('send_message', { to: 'human', body: 'which?', wait_for_reply: true });
+  }
   if (prompt.includes('ASK')) return void await call('send_message', { to: 'reviewer', body: 'tabs or spaces?', wait_for_reply: true });
   if (prompt.includes('REVIEW-TO-LEAD')) {
     const sawCommit = prompt.includes('abc1234');

@@ -245,7 +245,7 @@ test('the board and the activity feed are MCP Apps on the human client: same dat
   const tools = (await c.listTools()).tools;
   assert.deepEqual(tools.filter((t) => t.name === 'board' || t.name === 'activity').map((t) => [t.name, (t._meta as { ui?: { resourceUri?: string } })?.ui?.resourceUri]),
     [['board', 'ui://agentbox/board'], ['activity', 'ui://agentbox/activity']]);
-  const resources = (await c.listResources()).resources.map((r) => r.uri).sort();
+  const resources = (await c.listResources()).resources.map((r) => r.uri).filter((u) => u.startsWith('ui://') && !u.endsWith('/page')).sort();
   assert.deepEqual(resources, ['ui://agentbox/activity', 'ui://agentbox/board']);
   const page = await c.readResource({ uri: 'ui://agentbox/board' });
   const html = (page.contents[0] as { text: string }).text;
@@ -260,7 +260,7 @@ test('the board and the activity feed are MCP Apps on the human client: same dat
   // UNOWNED, OFFERS AND HELP, ROSTER, TEAMS, CLAIMED, STALLED, FINDINGS, NOTES, DECISIONS, COMMUNICATION (#354 added offers and roster; #403 added teams):
   // the review is UNOWNED: ready to claim; COMMUNICATION lists the two agents.
   assert.deepEqual(structured.sections.map((sec) => [sec.title.split(' (')[0], sec.lines.length]), [
-    ['UNOWNED', 1], ['OFFERS AND HELP', 0], ['ROSTER', 0], ['TEAMS', 0], ['CLAIMED', 0], ['STALLED', 0], ['FINDINGS', 0], ['NOTES', 0], ['DECISIONS', 0], ['COMMUNICATION', 2],
+    ['UNOWNED', 1], ['OFFERS AND HELP', 0], ['ROSTER', 0], ['TEAMS', 0], ['CLAIMED', 0], ['STALLED', 0], ['FINDINGS', 0], ['NOTES', 0], ['DECISIONS', 0], ['LAST RESULTS', 1], ['COMMUNICATION', 2],
   ]);
   // The feed, newest first, before and after more happened, with the same client (no restart).
   const feed = async (args: Record<string, unknown> = {}) => {
@@ -394,6 +394,7 @@ test('board: every open task is listed once under UNOWNED, CLAIMED or STALLED, t
   const hold = (role: string) => store.createTask({ title: `hold ${role}`, spec: 'HANG', role, createdBy: 'human' });
   const held = [hold('coder'), hold('reviewer'), hold('planner')];
   await until(() => held.every((id) => store.task(id)!.status === 'running')); // all three are busy: nothing else gets claimed
+  await settle(); // an idle turn that claimed one of them notes it just after
   const failed = store.createTask({ title: 'api', spec: 'LEAD-OK', role: 'coder', createdBy: 'human' });
   store.finish(failed, 'failed', 'broke', null, 'failed');
   const unowned1 = store.createTask({ title: 'ui', spec: 'x', role: 'coder', createdBy: 'human' });
@@ -410,7 +411,7 @@ test('board: every open task is listed once under UNOWNED, CLAIMED or STALLED, t
   const sectionOf = (id: number) => { const hit = lines.findIndex((l) => l.includes(`#${id} "`)); assert.ok(hit > 0, `#${id} is on the board`); return lines.slice(0, hit).filter((l) => /^[A-Z]+ \(/.test(l)).at(-1)!; };
   // Eight open tasks (three held, five added), each in exactly one section; the finished one is not listed.
   for (const id of [...held, unowned1, unowned2, behind, ghost, pinned]) assert.equal(lines.filter((l) => l.includes(`#${id} "`)).length, 1, `#${id} once`);
-  assert.equal(lines.some((l) => l.includes(`#${failed} "`)), false);
+  assert.equal(lines.slice(0, lines.findIndex((l) => l.startsWith('LAST RESULTS'))).some((l) => l.includes(`#${failed} "`)), false); // it shows under the results only (#481)
   for (const id of [unowned1, unowned2]) assert.match(sectionOf(id), /^UNOWNED /);
   for (const id of [held[0]!, held[1]!, held[2]!]) assert.match(sectionOf(id), /^CLAIMED /);
   assert.equal(sectionOf(held[0]!), sectionOf(held[1]!)); // the same section, once
@@ -421,10 +422,10 @@ test('board: every open task is listed once under UNOWNED, CLAIMED or STALLED, t
   assert.match(lines.find((l) => l.includes(`#${held[0]!} "`))!, /^  #\d+ "hold coder" \(coder\): coder, running, claimed \d+s ago$/);
   // The header counts are the section counts.
   const counts = (name: string) => Number(new RegExp(`^${name} \\((\\d+)\\)$`, 'm').exec(text)![1]);
-  assert.match(lines[0]!, /^BOARD: 8 open tasks: 2 unowned, 3 claimed, 3 stalled; 1 active finding, 1 newest notes, \d+ decisions\.$/);
+  assert.match(lines[0]!, /^BOARD: 8 open tasks: 2 unowned, 3 claimed, 3 stalled; 1 active finding, \d+ newest notes, \d+ decisions\.$/);
   assert.deepEqual([counts('UNOWNED'), counts('CLAIMED'), counts('STALLED')], [2, 3, 3]);
   assert.equal(counts('FINDINGS'), 1);
-  assert.match(text, /\nNOTES \(1\)\n  #\d+ by planner: build tip\n/);
+  assert.match(text, /\nNOTES \(\d+\)\n(  .*\n)*?  #\d+ by planner: build tip\n/); // agents' own claim notes may be there too
   assert.match(text, /\nFINDINGS \(1\)\n  #1 by reviewer: login breaks\n/);
   assert.match(text, /\nDECISIONS \(\d+\)\n/);
 
@@ -659,7 +660,7 @@ test('offer and request_help are kept by the hub, one per agent and task, and sh
   // Part 2: the offer takes the open request (nobody announced a skill, so any offer but the requester's will do).
   assert.equal(store.helpRequests()[0]!.taken_by, 'coder');
   const text = boardText(boardFrom(store, { ...parseConfig({ agents: [agent('coder')] }), harnesses: {}, turnTimeoutMs: 1000 }));
-  assert.match(text, /OFFERS AND HELP \(1\)\n {2}#\d+: offer by coder: I know this code/); // the request is taken, so it is off the board
+  assert.match(text, /OFFERS AND HELP \(2\)\n {2}#\d+: offer by coder: I know this code/); // the request is taken, so it is off the board
   // Read back through the tool, as an agent does.
   const planner = await client(cfg.port, tokens.of('planner'));
   const listed = JSON.parse(((await planner.callTool({ name: 'help_list', arguments: {} })).content as { text: string }[])[0]!.text);
@@ -702,7 +703,7 @@ test('offers for an unowned task are held until one names a skill the task asks 
   assert.equal(store.task(open)!.status, 'ready'); // still behind its dependency
   await until(() => store.task(open)!.status === 'running');
   assert.equal(store.task(open)!.owner, 'coder'); // woken by task.assigned, it claimed
-  assert.deepEqual(store.offers().map((o) => o.agent), ['coder2', 'coder']); // the board keeps both until the task ends
+  assert.deepEqual(store.offers().map((o) => o.agent), ['coder']); // the board keeps the winner until the task ends
   await until(() => store.task(open)!.status === 'done');
   assert.deepEqual(store.offers(), []);
 });
