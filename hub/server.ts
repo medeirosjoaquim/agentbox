@@ -10,6 +10,7 @@ import { z } from 'zod';
 import type { Bots } from './bots.ts';
 import { deliveryOf, profileSummaries, type AgentConfig, type HubConfig } from './config.ts';
 import { trackerFrom, trackerTools } from './tracker.ts';
+import { ALERTS, watchdogSchemas, watchdogTools } from './watchdog.ts';
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
 import { deliverEvents, notify } from './notify.ts';
@@ -622,6 +623,17 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   if (me.orchestrator) leadTools(mcp, me, { cfg, store, scheduler, fleet, repo }, once);
   teamTools(mcp, me, { cfg, store, scheduler, fleet }, once);
   const claimFilter = { label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional() };
+  if (cfg.watchdog && (me.role === 'watchdog' || me.tools?.allow?.some((n) => n.startsWith('watchdog_')))) {
+    // The watchdog member's tools (#576): read-only reports, pause and resume of a member, an alert of its own. An allow
+    // list on the agent decides who gets them (mainframe.ts).
+    const wd = watchdogTools(me, { cfg, store, wc: { ...cfg.watchdog, stallMs: cfg.watchdog.stallMs ?? cfg.stallMs }, watchdog: scheduler.watchdog,
+      pause: (name, reason) => scheduler.pause(name, true, `watchdog (${me.name}): ${reason}`), resume: (name) => scheduler.resume(name) });
+    mcp.registerTool('watchdog_report', { description: `The watchdog's report: spend per member and team against their limits, latency percentiles per member, stalled members and retry storms. Read-only.` }, async () => ok(await wd.report()));
+    mcp.registerTool('watchdog_pause', { description: 'Pause a member with the reason: it takes no new turn until resumed. Shown on the board.', inputSchema: watchdogSchemas.pause }, async (args) => ok(await wd.pause(args)));
+    mcp.registerTool('watchdog_resume', { description: 'Resume a member the watchdog or the human paused.', inputSchema: watchdogSchemas.resume }, async (args) => ok(await wd.resume(args)));
+    mcp.registerTool('watchdog_alert', { description: 'Post an alert to ' + ALERTS + ', once per incident key until it is cleared.', inputSchema: watchdogSchemas.alert }, async (args) => ok(await wd.alert(args)));
+  }
+
   if (cfg.tracker) {
     // Tracker writes for a worker: the hub performs them on the host with its own credential (#554, SPEC 11.5).
     const tracker = trackerTools(trackerFrom(cfg.tracker), me, { cfg, store, ...(repo ? { repo } : {}) });
