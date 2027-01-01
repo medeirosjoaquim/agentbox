@@ -11,14 +11,14 @@
 // its mail on its next turn, as a pull agent does. No event is fired from inside an event turn's own delivery.
 
 export const EVENT_CLASSES = ['task.claimable', 'task.verdict', 'mail.arrived', 'lead.stalled', 'verify.finished',
-  'help.requested', 'task.assigned', 'help.accepted'] as const;
+  'help.requested', 'task.assigned', 'help.accepted', 'comms.mail', 'comms.channel'] as const;
 export type EventClass = (typeof EVENT_CLASSES)[number];
 
 /**
  * Pushed to every agent that is not on pull (#396), subscribed or not: the two classes that name who should act.
  * A verdict (`task.verdict`) is not pushed by default: one wake per finished task for every agent is the storm #396 warns about.
  */
-export const DEFAULT_PUSH: EventClass[] = ['help.requested', 'task.assigned'];
+export const DEFAULT_PUSH: EventClass[] = ['help.requested', 'task.assigned', 'comms.mail', 'comms.channel']; // comms (#574): mail wakes its addressee, a post its readers
 
 export type HubEvent = {
   class: EventClass;
