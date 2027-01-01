@@ -84,6 +84,13 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   const full = register;
   if (me.kit === 'chat') mcp.registerTool = ((name: string, config: object, cb: (args: never, extra: never) => unknown) =>
     CHAT_TOOLS.has(name) ? full(name, config, cb) : undefined) as unknown as McpServer['registerTool'];
+  // The tools of a role (#575): an allow list is a whitelist, a deny list takes names away.
+  if (me.tools?.allow || me.tools?.deny) {
+    const allow = me.tools.allow ? new Set(me.tools.allow) : null;
+    const deny = new Set(me.tools.deny ?? []);
+    mcp.registerTool = ((name: string, config: object, cb: (args: never, extra: never) => unknown) =>
+      (!allow || allow.has(name)) && !deny.has(name) ? full(name, config, cb) : undefined) as unknown as McpServer['registerTool'];
+  }
   const once = operationOnce(store, tokens, me.name);
   const withTail = tailFor(store, me.name);
 
@@ -438,6 +445,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false), operationId: OPERATION_ID.optional() },
   }, ({ to, body, wait_for_reply, reply_to, urgent, operationId }) => once(operationId, 'send_message', { to, body, wait_for_reply, reply_to, urgent }, async () => {
     if (to === me.name) return fail('You cannot message yourself.');
+    if (to === 'human' && me.tools?.no_human) return fail('Only the io role writes to the human. Post to ch:ops-alerts, or message the supervisor.');
     if (urgent && to === 'human') return fail('The human reads every message; urgent is for agents.');
     if (urgent && wait_for_reply) return fail('urgent and wait_for_reply exclude each other: an urgent message goes into the current turn, a question ends yours.');
     if (urgent && reply_to !== undefined) return fail('An urgent message is a correction for the current turn, not an answer: leave reply_to out.');
