@@ -52,7 +52,39 @@ CREATE TABLE IF NOT EXISTS messages (
   delivered_ms INTEGER, -- when an urgent message reached the agent
   acknowledged_ms INTEGER, -- when the agent acknowledged it acted on the urgent message
   msg_id TEXT UNIQUE, -- client-generated idempotency key; same msg_id returns original result (refs #512)
-  body_summary TEXT -- first 80 chars of body for envelope display (refs #511)
+  body_summary TEXT, -- first 80 chars of body for envelope display (refs #511)
+  channel_id TEXT, -- a channel post's envelope; NULL for a direct message (AMP-1, #573)
+  msg_type TEXT, -- 'direct' or 'channel' (#573)
+  subject TEXT, -- the header line of an envelope (#573)
+  mail_status TEXT CHECK (mail_status IN ('unread', 'claimed', 'done')), -- NULL on mail from before #573: then derived from read_at
+  claimed_at INTEGER -- ms, when mail_status became claimed; the claim TTL counts from it
+);
+CREATE INDEX IF NOT EXISTS messages_mailbox ON messages (recipient, mail_status, created_at);
+-- The unified mailbox (#573): one row per envelope with its status, old mail included. Tools read this; the store writes the columns.
+CREATE VIEW IF NOT EXISTS mailboxes AS
+  SELECT id, msg_id, sender, recipient, channel_id, msg_type, subject, body_summary, length(body) AS chars, created_at, claimed_at,
+    CASE WHEN mail_status = 'claimed' THEN 'claimed' WHEN mail_status = 'done' OR read_at IS NOT NULL THEN 'done' ELSE 'unread' END AS status
+  FROM messages;
+
+-- Channels of the AMP mainframe (#573): a named group of bots; a post is one envelope per member.
+CREATE TABLE IF NOT EXISTS channels (
+  channel_id TEXT PRIMARY KEY,
+  topic TEXT NOT NULL DEFAULT '',
+  human_mirror_id TEXT, -- the optional human mirror: a room, an Orca group chat, a Slack channel
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+-- The TTL of each mailbox claim (#573); the row goes when the claim is done or expired.
+CREATE TABLE IF NOT EXISTS mail_claims (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id),
+  bot_id TEXT NOT NULL,
+  ttl_ms INTEGER NOT NULL,
+  claimed_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS channel_members (
+  channel_id TEXT NOT NULL REFERENCES channels(channel_id),
+  bot_id TEXT NOT NULL,
+  joined_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  PRIMARY KEY (channel_id, bot_id)
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
 

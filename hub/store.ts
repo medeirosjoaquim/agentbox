@@ -143,8 +143,13 @@ const STEP_FIELDS = new Set(['version', 'title', 'spec', 'kind', 'role', 'depend
  */
 export const NOTE_LIMITS = { title: 100, body: 4000, count: 100, perAuthor: 20, promptTitles: 20 };
 
+/** One envelope of the unified mailbox (#573), as `Store.mailbox` lists it: headers only, no body. */
+export type MailboxEnvelope = { id: number; msg_id: string | null; sender: string; recipient: string; channel_id: string | null; msg_type: string | null;
+    subject: string | null; body_summary: string | null; chars: number; created_at: number; claimed_at: number | null; status: 'unread' | 'claimed' | 'done' };
+
 /** Columns a later version added to `messages`, with their type as in schema.sql. */
-const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER'], ['acknowledged_ms', 'INTEGER'], ['delivery_id', 'TEXT'], ['msg_id', 'TEXT'], ['body_summary', 'TEXT']] as const;
+const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER'], ['acknowledged_ms', 'INTEGER'], ['delivery_id', 'TEXT'], ['msg_id', 'TEXT'], ['body_summary', 'TEXT'],
+  ['channel_id', 'TEXT'], ['msg_type', 'TEXT'], ['subject', 'TEXT'], ['mail_status', 'TEXT'], ['claimed_at', 'INTEGER']] as const;
 
 /** `PR #12` from a GitHub pull request url, else the url as it is (#340). */
 export const prLabel = (url: string | null | undefined) => (url ? (/pull\/(\d+)/.exec(url) ? `PR #${/pull\/(\d+)/.exec(url)![1]}` : url) : '');
@@ -160,6 +165,15 @@ export class Store {
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA busy_timeout = 5000');
+    const addMessageColumns = () => {
+      const have = new Set(this.all<{ name: string }>('PRAGMA table_info(messages)').map((c) => c.name));
+      for (const [column, type] of ADDED) {
+        if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
+      }
+    };
+    const hadMessages = !!this.get("SELECT 1 FROM sqlite_master WHERE name = 'messages'");
+    // schema.sql's mailbox view and index name columns added later: an old messages table needs them first.
+    if (hadMessages) addMessageColumns();
     // Only a database without the newest table gets the schema, which takes a write lock: the CLI, the human's MCP client
     // and tests open a database the hub is writing to all the time.
     // `event_log` is the newest table (#329): a database from between the two gets the schema too, since every statement in it is IF NOT EXISTS.
@@ -168,17 +182,17 @@ export class Store {
     }
     // A database from before `messages` grew these columns gets them here. Reading them takes no lock; the write
     // happens only for such a database, whatever else it already has.
-    const have = new Set(this.all<{ name: string }>('PRAGMA table_info(messages)').map((c) => c.name));
-    for (const [column, type] of ADDED) {
-      if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
-    }
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'messages'")) addMessageColumns();
     // Create unique index for msg_id (SQLite doesn't allow UNIQUE on ALTER TABLE ADD COLUMN, so we use an index instead)
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS messages_msg_id_unique ON messages (msg_id)');
+    // The mailbox of #573 on any database: its index, and its view over the columns just added.
+    this.db.exec('CREATE INDEX IF NOT EXISTS messages_mailbox ON messages (recipient, mail_status, created_at)');
+    this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').replace(/--.*$/gm, '').match(/CREATE VIEW IF NOT EXISTS mailboxes[\s\S]*?;/)?.[0] ?? 'SELECT 1');
     // The governance tables (#407) on a database from before them, or one whose schema file failed midway
     // (#414 review): created one by one here, so each is there whatever the rest of the file did.
     {
       const blocks = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').replace(/--.*$/gm, '').split(/\n(?=CREATE TABLE IF NOT EXISTS )/);
-      for (const table of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes', 'channel_claims']) {
+      for (const table of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes', 'channel_claims', 'channels', 'channel_members', 'mail_claims']) {
         if (this.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table)) continue;
         const block = blocks.find((b: string) => b.includes(` ${table} (`));
         const make = block && /CREATE TABLE IF NOT EXISTS [\s\S]*?;/.exec(block);
@@ -1507,6 +1521,82 @@ export class Store {
     this.run('INSERT OR REPLACE INTO reply_stops VALUES (?, ?, ?)', pair[0], pair[1], replyTo ?? this.lastMessageId());
     return `Message not sent: you and "${to}" sent each other ${n} replies in a row without a task. The hub told the human; do not message "${to}" again until the human or a task gives you a reason.`;
   }
+  // --- channels and the unified mailbox (AMP-1, #573) ---
+  createChannel(channelId: string, topic = '', humanMirrorId: string | null = null) {
+    this.run('INSERT OR IGNORE INTO channels (channel_id, topic, human_mirror_id) VALUES (?, ?, ?)', channelId, topic, humanMirrorId);
+  }
+  channel(channelId: string) { return this.get<{ channel_id: string; topic: string; human_mirror_id: string | null; created_at: number }>('SELECT * FROM channels WHERE channel_id = ?', channelId) ?? null; }
+  joinChannel(channelId: string, botId: string) {
+    if (!this.channel(channelId)) throw new Error(`No channel "${channelId}".`);
+    this.run('INSERT OR IGNORE INTO channel_members (channel_id, bot_id) VALUES (?, ?)', channelId, botId);
+  }
+  leaveChannel(channelId: string, botId: string) { this.run('DELETE FROM channel_members WHERE channel_id = ? AND bot_id = ?', channelId, botId); }
+  channelMembers(channelId: string): string[] {
+    return this.all<{ bot_id: string }>('SELECT bot_id FROM channel_members WHERE channel_id = ? ORDER BY joined_at, bot_id', channelId).map((r) => r.bot_id);
+  }
+  channelsOf(botId: string): string[] {
+    return this.all<{ channel_id: string }>('SELECT channel_id FROM channel_members WHERE bot_id = ? ORDER BY channel_id', botId).map((r) => r.channel_id);
+  }
+
+
+  /** An envelope's id: the one an earlier call with this msg_id wrote, or a new one. Never two for one key. */
+  sendMail(m: { msgId: string; from: string; to: string; subject?: string; body: string; channelId?: string | null; taskId?: number | null }): { id: number; replayed: boolean } {
+    if (!m.msgId.trim()) throw new Error('sendMail: msgId is required.');
+    const before = this.get<{ id: number }>('SELECT id FROM messages WHERE msg_id = ?', m.msgId);
+    if (before) return { id: before.id, replayed: true };
+    const msg_type = m.channelId ? 'channel' : 'direct';
+    this.event('delivery', m.from, `to ${m.to}${m.channelId ? ` (channel ${m.channelId})` : ''}: ${m.subject ?? ''}`, m.taskId ?? null);
+    const id = Number(this.run(`INSERT INTO messages (sender, recipient, task_id, body, body_summary, msg_id, channel_id, msg_type, subject, mail_status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread')`, m.from, m.to, m.taskId ?? null, m.body, m.body.slice(0, 80), m.msgId, m.channelId ?? null, msg_type, m.subject ?? null).lastInsertRowid);
+    return { id, replayed: false };
+  }
+  /**
+   * One envelope per current member of the channel, other than the sender, each under `<msgId>:<member>`, so the
+   * same post sent twice makes none twice. Returns the envelopes, made or replayed.
+   */
+  postToChannel(m: { msgId: string; from: string; channelId: string; subject?: string; body: string; taskId?: number | null }): { id: number; to: string; replayed: boolean }[] {
+    if (!this.channel(m.channelId)) throw new Error(`No channel "${m.channelId}".`);
+    return this.tx(() => this.channelMembers(m.channelId).filter((bot) => bot !== m.from)
+      .map((to) => ({ to, ...this.sendMail({ msgId: `${m.msgId}:${to}`, from: m.from, to, subject: m.subject, body: m.body, channelId: m.channelId, taskId: m.taskId }) })));
+  }
+  /** The envelope headers of a bot's mailbox, newest last: no bodies. `status` limits it; default is what is open. */
+  mailbox(botId: string, status: ('unread' | 'claimed' | 'done')[] = ['unread', 'claimed']): MailboxEnvelope[] {
+    if (!status.length) return [];
+    return this.all<MailboxEnvelope>(`SELECT * FROM mailboxes WHERE recipient = ? AND status IN (${status.map(() => '?').join(', ')}) ORDER BY created_at, id`, botId, ...status);
+  }
+  /**
+   * Claims an envelope for its addressee and returns its body: once, since the claim is one UPDATE on the unread
+   * row. `ttlMs` bounds the claim; an expired one is back to unread by `expireMailClaims`. Null when there is no
+   * such unread envelope for this bot.
+   */
+  claimMail(msgId: string, botId: string, ttlMs: number, now = Date.now()): string | null {
+    const row = this.tx(() => {
+      const got = this.get<{ id: number; body: string }>(`UPDATE messages SET mail_status = 'claimed', claimed_at = ?, read_at = unixepoch()
+        WHERE msg_id = ? AND recipient = ? AND read_at IS NULL AND (mail_status = 'unread' OR mail_status IS NULL) RETURNING id, body`, now, msgId, botId);
+      if (!got) return null;
+      this.run('INSERT OR REPLACE INTO mail_claims (message_id, bot_id, ttl_ms, claimed_at) VALUES (?, ?, ?, ?)', got.id, botId, ttlMs, now);
+      return got;
+    });
+    if (!row) return null;
+    return this.get<{ body: string }>('SELECT body FROM messages WHERE id = ?', row.id)!.body;
+  }
+  /** Claims past their TTL are unread again, to be claimed by the next reader. Returns how many went back. */
+  expireMailClaims(now: number): number {
+    return this.tx(() => {
+      const n = Number(this.run(`UPDATE messages SET mail_status = 'unread', read_at = NULL, claimed_at = NULL
+        WHERE mail_status = 'claimed' AND id IN (SELECT message_id FROM mail_claims WHERE claimed_at + ttl_ms <= ?)`, now).changes);
+      this.run('DELETE FROM mail_claims WHERE claimed_at + ttl_ms <= ?', now);
+      return n;
+    });
+  }
+  /** The addressee is done with the envelope. */
+  mailDone(msgId: string, botId: string) {
+    this.tx(() => {
+      this.run("UPDATE messages SET mail_status = 'done', read_at = coalesce(read_at, unixepoch()) WHERE msg_id = ? AND recipient = ?", msgId, botId);
+      this.run('DELETE FROM mail_claims WHERE message_id IN (SELECT id FROM messages WHERE msg_id = ? AND recipient = ?)', msgId, botId);
+    });
+  }
+
   message(id: number) { return this.get<Message>('SELECT * FROM messages WHERE id = ?', id); }
   /** Counts a message an agent sends without a task, and tells how many it sent in the last hour. The limit is per sender; the human and hub events never pass here. */
   countSend(name: string) {
