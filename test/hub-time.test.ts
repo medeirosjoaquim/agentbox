@@ -49,7 +49,8 @@ ports.next = 3800; // this file's ports for hubs run as their own process
 
 
 test('a stall alert names the last tool call', async () => {
-  const { store } = await hub({ stallMs: 200, tickMs: 20, turnTimeoutMs: 1500, maxAttempts: 1, agents: [agent('coder')] });
+  // The watchdog (#576) pauses a stalled member with the same stall limit; off here so the alert of the scheduler is the one tested.
+  const { store } = await hub({ stallMs: 200, tickMs: 20, turnTimeoutMs: 1500, maxAttempts: 1, watchdog: { enabled: false }, agents: [agent('coder')] });
   const id = store.createTask({ title: 'tool', spec: 'TOOL-SLOW', role: 'coder', createdBy: 'human' });
   await until(() => ['done', 'failed'].includes(store.task(id)!.status));
   const alert = store.recentMessages(1000).find((m) => m.sender === 'hub' && m.recipient === 'human' && m.body.startsWith('coder may be stuck:'));
@@ -457,7 +458,8 @@ test('heartbeat turn: one that falls due while the agent is busy is rescheduled,
 });
 
 test('status shows a hung agent as suspect while its time keeps counting; a slow tool call and a waiting task are not', async () => {
-  const { store, scheduler, cfg } = await hub({ stallMs: 400, tickMs: 20, coordination: { routing: 'push' } });
+  // The watchdog (#576) would pause the hung member before it can be shown as suspect; off here.
+  const { store, scheduler, cfg } = await hub({ stallMs: 400, tickMs: 20, coordination: { routing: 'push' }, watchdog: { enabled: false } });
   const coder = () => scheduler.progress().find((p) => p.name === 'coder')!;
   assert.equal(coder().state, 'sleeping VM'); // no turn yet in this run: no VM was started for it
   const hung = store.createTask({ title: 'hang', spec: 'HANG', role: 'coder', createdBy: 'human' });
