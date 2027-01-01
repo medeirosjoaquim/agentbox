@@ -218,6 +218,8 @@ const Config = z.object({
   humanNudgeMs: z.number().int().min(1000).default(15 * 60_000),
   /** A human wait this old is escalated (#478): the task is re-offered to another agent, or parked with one notice naming the command to answer. Four nudges' worth by default. */
   humanEscalateMs: z.number().int().min(1000).default(60 * 60_000),
+  /** Where WORKFLOW.md is (#555): the workflow policy, reloaded between ticks. Default: WORKFLOW.md at the repository's root. */
+  workflow: z.string().optional(),
   /** Wake the orchestrator if work is open and nothing has happened for this long. */
   checkInMs: z.number().default(20 * 60_000),
   /** A help request still open after this long is told to the lead once (ms; 0 never). */
