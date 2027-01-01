@@ -513,8 +513,25 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     if (!recipients.length) return fail(`You cannot message yourself: ${target.text} is only you.`);
     const named = (kind: string) => `${kind} "${'name' in target.address ? target.address.name : 'key' in target.address ? target.address.key : ''}"`;
     if (recipients.length > 1) {
-      if (wait_for_reply || reply_to !== undefined || urgent) return fail(`${target.text} reaches ${recipients.length} members, so it is plain mail: wait_for_reply, reply_to and urgent need one recipient (member:<name>).`);
+      if (wait_for_reply || reply_to !== undefined || urgent) {
+        // The reason that applies first is named first.
+        const why = urgent ? 'urgent' : wait_for_reply ? 'wait_for_reply' : 'reply_to';
+        return fail(`${target.text} reaches ${recipients.length} members, so it is plain mail: ${why} needs one recipient (member:<name>).`);
+      }
+      if (me.tools?.no_human && recipients.includes('human')) return fail('Only the io role writes to the human. Post to ch:ops-alerts, or message the supervisor.');
       const task = store.currentTask(me.name);
+      // Topology of the sender's run (#319), for every member of the group, as for one recipient.
+      const run = task ? store.runOfTask(task.id) : null;
+      const leadName = cfg.agents.find((a) => a.orchestrator)?.name ?? 'human';
+      const peer = run && run.topology !== 'mesh' && !me.orchestrator ? recipients.find((r) => r !== 'human' && r !== leadName) : undefined;
+      if (run && peer) return fail(run.topology === 'star'
+        ? `Refused: run ${run.id} has topology star, so agents talk only to the lead. Send it to "${leadName}", who relays it to ${target.text}, or post it to a room.`
+        : `Refused: run ${run.id} has topology none (board only): no agent-to-agent mail. Post it to a room or a note; the members of ${target.text} read the board.`);
+      // The caps count the group as what it is: one message per member.
+      if (task && store.messagesOnTask(task.id) + recipients.length > cfg.maxMessagesPerTask)
+        return fail(`Message limit for this task reached: ${recipients.length} messages to ${target.text} would pass ${cfg.maxMessagesPerTask}. Finish it, or call finish_task with status "failed".`);
+      if (!task && store.countSend(me.name) + recipients.length > cfg.maxMessagesPerTask)
+        return fail(`Message limit reached: ${recipients.length} messages to ${target.text} would pass the ${cfg.maxMessagesPerTask} you may send without a task in an hour. Wait, or ask "human".`);
       const ids = recipients.map((r) => store.send({ from: me.name, to: r, body, taskId: task?.id ?? null, msgId: operationId ? `${operationId}:${r}` : undefined }));
       for (const [i, r] of recipients.entries()) if (scheduler.deliveryOf(r) !== 'pull') scheduler.fire({ class: 'mail.arrived', by: me.name, only: r, text: `Message ${ids[i]} from ${me.name} to ${target.text}${task ? ` (task ${task.id})` : ''}.` });
       return ok(`Sent as ${recipients.length} messages to ${target.address.kind === 'coop' ? 'the cooperative' : named(target.address.kind)}: ${recipients.map((r, i) => `${r} ${ids[i]}`).join(', ')}. Each reads it at its next turn or inbox call.`);
@@ -525,7 +542,6 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     if (urgent && to === 'human') return fail('The human reads every message; urgent is for agents.');
     if (urgent && wait_for_reply) return fail('urgent and wait_for_reply exclude each other: an urgent message goes into the current turn, a question ends yours.');
     if (urgent && reply_to !== undefined) return fail('An urgent message is a correction for the current turn, not an answer: leave reply_to out.');
-    if (to !== 'human' && !cfg.agents.some((a) => a.name === to) && !bots.list().some((b) => b.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
     const task = store.currentTask(me.name);
     // Topology of the sender's run (#319): the lead may always message; a worker's peer mail is refused under star and none.
     const run = task ? store.runOfTask(task.id) : null;
