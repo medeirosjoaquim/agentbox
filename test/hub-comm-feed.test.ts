@@ -87,4 +87,60 @@ test('labels, time and the body request', () => {
   const withId = ui.rowOf(item(2, 1000, 'delivery', 'human', 'to ann: hi [msg id: abcd1234]'));
   assert.equal(withId.msgId, 'abcd1234');
   assert.equal(ui.bodyRequest(withId), '/ui/mail/abcd1234');
+  assert.deepEqual(ui.backlogItems('data: {"seq":1,"at":1,"kind":"delivery","member":"a","task":null,"text":"hi"}\n\n').map((e: { seq: number }) => e.seq), [1]);
+});
+
+const fakeNode = (): any => {
+  const node: any = { children: [] as any[], className: '', value: '', type: '', placeholder: '', dataset: {}, listeners: {} as Record<string, Array<(ev: any) => void>>, _text: '' };
+  node.append = (...nodes: any[]) => { node.children.push(...nodes); };
+  node.addEventListener = (type: string, fn: (ev: any) => void) => { (node.listeners[type] ??= []).push(fn); };
+  node.querySelector = () => null;
+  node.closest = () => null;
+  Object.defineProperty(node, 'textContent', {
+    get: () => node._text,
+    set: (v: unknown) => { node._text = String(v); if (node._text === '') node.children = []; },
+  });
+  return node;
+};
+const walk = (node: any, out: any[] = []): any[] => { out.push(node); for (const c of node.children ?? []) walk(c, out); return out; };
+
+test('connected then backlog renders history and updates the offline status', async () => {
+  const doc: any = {};
+  doc.createElement = () => { const n = fakeNode(); n.ownerDocument = doc; return n; };
+  const el = doc.createElement();
+  const handlers: Record<string, Array<(arg?: any) => void>> = {};
+  let requestedSince: number | null = null;
+  const backlog = [
+    item(1, 1000, 'delivery', 'human', 'to ann (channel ch-general): hello'),
+    item(2, 2000, 'delivery', 'human', 'to bo (channel ch-general): standup at ten'),
+    item(3, 3000, 'claim', 'coder', 'task 7 (coder) claimed', 7),
+  ];
+  const stream: any = {
+    connected: false,
+    since: 0,
+    on(type: string, fn: (arg?: any) => void) { (handlers[type] ??= []).push(fn); return () => {}; },
+    async backlog(since: number) { requestedSince = since; return backlog; },
+  };
+  const ctx = {
+    events: { on: () => () => {} },
+    stream,
+    fetchJSON: async () => { throw new Error('backlog should use stream.backlog'); },
+  };
+  const panel = registrations[0]!.def as unknown as { mount: (el: unknown, ctx: unknown) => () => void };
+  const stop = panel.mount(el, ctx);
+  const nodes = walk(el);
+  const status = nodes.find((n) => n.className === 'cf-status')!;
+  const list = nodes.find((n) => n.className === 'cf-list')!;
+  assert.equal(status.textContent, 'offline seq=0');
+
+  stream.connected = true; stream.since = 3;
+  for (const fn of handlers.connect ?? []) fn({});
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(requestedSince, 0);
+  assert.equal(status.textContent, 'connected seq=3');
+  const rows = walk(list).filter((n) => String(n.className).startsWith('cf-row'));
+  assert.equal(rows.length, 3);
+  assert.match(rows.map((r) => r.textContent).join('\n'), /channel ch-general/);
+  assert.match(rows.map((r) => r.textContent).join('\n'), /task 7 \(coder\) claimed/);
+  stop();
 });

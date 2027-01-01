@@ -142,13 +142,63 @@
   var oneLine = function (s) { return String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); };
   var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
 
+  /** Normalize a backlog answer (SSE text, array of items, or `{ events/items }`) into stream items. */
+  function backlogEvents(raw) {
+    var isItem = function (e) { return !!e && typeof e === 'object' && typeof e.seq === 'number'; };
+    if (raw == null) return [];
+    if (typeof raw === 'string') {
+      if (/^\s*\[/.test(raw)) {
+        try { var parsed = JSON.parse(raw); if (Array.isArray(parsed)) return parsed.filter(isItem); } catch (_) { /* SSE text below */ }
+      }
+      var out = [];
+      var frames = raw.split(/\n\n+/);
+      for (var i = 0; i < frames.length; i++) {
+        if (!frames[i].trim()) continue;
+        try { var m = sseMessage(frames[i]); if (m.type === 'event' && isItem(m.item)) out.push(m.item); } catch (_) { /* ignore bad frame */ }
+      }
+      return out;
+    }
+    if (Array.isArray(raw)) return raw.filter(isItem);
+    if (typeof raw === 'object') {
+      if (typeof raw.text === 'string') return backlogEvents(raw.text);
+      if (Array.isArray(raw.events)) return raw.events.filter(isItem);
+      if (Array.isArray(raw.items)) return raw.items.filter(isItem);
+    }
+    return [];
+  }
+
+  async function requestBacklog(ctx, since) {
+    since = since || 0;
+    var stream = ctx && ctx.stream;
+    if (stream) {
+      if (Array.isArray(stream.backlog)) return stream.backlog;
+      if (typeof stream.backlog === 'function') return await stream.backlog(since);
+      if (typeof stream.fetchBacklog === 'function') return await stream.fetchBacklog(since);
+    }
+    if (ctx && Array.isArray(ctx.backlog)) return ctx.backlog;
+    if (ctx && typeof ctx.fetchBacklog === 'function') return await ctx.fetchBacklog(since);
+    if (ctx && typeof ctx.fetchJSON === 'function') return await ctx.fetchJSON('/events?since=' + since);
+    if (ctx && ctx.events) {
+      if (Array.isArray(ctx.events)) return ctx.events;
+      if (typeof ctx.events.slice === 'function') return ctx.events.slice();
+    }
+    return null;
+  }
+
   // --- the panel ---
 
   function mount(el, ctx) {
     var state = { open: {}, seen: {}, order: [] };
     var lines = [];
     var lastAt = Date.now();
-    var connection = 'connecting';
+    var connection = ctx && ctx.stream && ctx.stream.connected ? 'connected' : 'connecting';
+    var online = connection === 'connected';
+    var seenEvents = new Set();
+    var allEvents = [];
+    var localLines = [];
+    var loadingBacklog = false;
+    var loaded = false;
+    var backlogPromise = null;
 
     el.innerHTML = '<div class="blink-head"><span class="blink-conn"></span> <span class="blink-keep"></span>'
       + ' <label class="blink-notify"><input type="checkbox"> browser alerts</label></div>'
@@ -185,15 +235,65 @@
     }
     function renderAll() { renderConnection(); renderKeepalive(); renderTicker(); renderAlerts(); }
 
-    function onEvent(item) {
+    function addEvent(item) {
+      if (item.seq != null) {
+        if (seenEvents.has(item.seq)) return false;
+        seenEvents.add(item.seq);
+      }
+      allEvents.push(item);
+      allEvents.sort(function (a, b) { return (a.seq == null ? Infinity : a.seq) - (b.seq == null ? Infinity : b.seq); });
+      return true;
+    }
+
+    function rebuildFromEvents() {
+      var seen = state.seen || {};
+      var next = { open: {}, seen: seen, order: [] };
+      for (var i = 0; i < allEvents.length; i++) next = reduceIncidents(next, allEvents[i]);
+      state = next;
+      lines = allEvents.map(tickerLine).concat(localLines);
+    }
+
+    function applyEvent(item, silent) {
       lastAt = Date.now();
       lines = lines.concat([tickerLine(item)]);
       var had = state.order.length;
       state = reduceIncidents(state, item);
       renderTicker();
       if (state.order.length !== had) renderAlerts(); else renderKeepalive();
-      notifyNew(item);
+      if (!silent) notifyNew(item);
     }
+
+    function onEvent(item) {
+      if (!item || typeof item !== 'object' || !addEvent(item)) return;
+      if (loadingBacklog) { rebuildFromEvents(); renderAll(); return; }
+      applyEvent(item, false);
+    }
+
+    function ingestBacklog(raw) {
+      var items = backlogEvents(raw).slice().sort(function (a, b) { return a.seq - b.seq; });
+      for (var i = 0; i < items.length; i++) addEvent(items[i]);
+      loadingBacklog = false;
+      loaded = true;
+      rebuildFromEvents();
+      renderAll();
+    }
+
+    function loadBacklog() {
+      if (loaded || loadingBacklog || backlogPromise) return backlogPromise;
+      loadingBacklog = true;
+      backlogPromise = Promise.resolve()
+        .then(function () { return requestBacklog(ctx, 0); })
+        .then(function (raw) { backlogPromise = null; ingestBacklog(raw); })
+        .catch(function () {
+          backlogPromise = null;
+          loadingBacklog = false;
+          rebuildFromEvents();
+          renderAll();
+        });
+      return backlogPromise;
+    }
+
+    function ensureBacklog() { if (!loaded && !loadingBacklog && !backlogPromise) void loadBacklog(); }
 
     function notifyNew(item) {
       if (!box || !box.checked || !item) return;
@@ -206,8 +306,15 @@
     if (typeof live.on === 'function') {
       live.on('event', onEvent);
       live.on('keepalive', function () { lastAt = Date.now(); renderKeepalive(); });
-      live.on('ready', function () { connection = 'connected'; lastAt = Date.now(); renderConnection(); });
-      live.on('state', function (s) { connection = s; renderConnection(); });
+      live.on('connect', function () { connection = 'connected'; online = true; lastAt = Date.now(); renderConnection(); ensureBacklog(); });
+      live.on('ready', function () { connection = 'connected'; online = true; lastAt = Date.now(); renderConnection(); ensureBacklog(); });
+      live.on('state', function (s) {
+        connection = s;
+        online = typeof s === 'string' ? s === 'connected' : (s && s.state ? s.state === 'connected' : !!(ctx.stream && ctx.stream.connected));
+        renderConnection();
+        if (online) ensureBacklog();
+      });
+      live.on('backlog', function (payload) { ingestBacklog(payload); });
     }
 
     alerts.addEventListener('click', function (ev) {
@@ -218,7 +325,9 @@
       if (!key) return;
       var out = dismissIncident(state, key, Date.now());
       state = out.state;
-      lines = lines.concat([tickerLine(out.event)]); // the dismissal is recorded as an event, the alert is not deleted
+      var dismissedLine = tickerLine(out.event);
+      localLines.push(dismissedLine);
+      lines = lines.concat([dismissedLine]); // the dismissal is recorded as an event, the alert is not deleted
       if (typeof ctx.recordEvent === 'function') { try { ctx.recordEvent(out.event); } catch (_) { /* keep the local mark */ } }
       renderTicker();
       renderAlerts();
@@ -232,6 +341,7 @@
 
     setInterval(renderKeepalive, 1000);
     renderAll();
+    if (online) ensureBacklog();
   }
 
   var panel = {
@@ -248,6 +358,7 @@
     alertRows: alertRows,
     parseSseFrame: parseSseFrame,
     sseMessage: sseMessage,
+    backlogEvents: backlogEvents,
   };
 
   if (typeof window !== 'undefined' && window.agentboxUI && typeof window.agentboxUI.register === 'function') {

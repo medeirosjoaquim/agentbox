@@ -131,6 +131,36 @@ export function bodyRequest(row) {
   return row.msgId ? `/ui/mail/${encodeURIComponent(row.msgId)}` : `/ui/mail?seq=${row.seq}`;
 }
 
+/** Normalize a backlog answer (SSE text, array of items, or `{ events/items }`) into stream items. */
+export function backlogItems(raw) {
+  if (raw == null) return [];
+  if (typeof raw === 'string') return parseStreamChunk(raw);
+  if (Array.isArray(raw)) return raw.filter(isItem);
+  if (typeof raw === 'object') {
+    if (typeof raw.text === 'string') return parseStreamChunk(raw.text);
+    if (Array.isArray(raw.events)) return raw.events.filter(isItem);
+    if (Array.isArray(raw.items)) return raw.items.filter(isItem);
+  }
+  return [];
+}
+
+async function requestBacklog(ctx, since = 0) {
+  const stream = ctx && ctx.stream;
+  if (stream) {
+    if (Array.isArray(stream.backlog)) return stream.backlog;
+    if (typeof stream.backlog === 'function') return await stream.backlog(since);
+    if (typeof stream.fetchBacklog === 'function') return await stream.fetchBacklog(since);
+  }
+  if (ctx && Array.isArray(ctx.backlog)) return ctx.backlog;
+  if (ctx && typeof ctx.fetchBacklog === 'function') return await ctx.fetchBacklog(since);
+  if (ctx && typeof ctx.fetchJSON === 'function') return await ctx.fetchJSON(`/events?since=${since}`);
+  if (ctx && ctx.events) {
+    if (Array.isArray(ctx.events)) return ctx.events;
+    if (typeof ctx.events.slice === 'function') return ctx.events.slice();
+  }
+  return null;
+}
+
 /** The panel: a filter bar over a live list. Returns the unsubscribe function. */
 export function mount(el, ctx = {}) {
   const doc = el.ownerDocument ?? globalThis.document;
@@ -148,6 +178,11 @@ export function mount(el, ctx = {}) {
 
   let state = feedState();
   let paused = false;
+  let online = !!(ctx.stream && ctx.stream.connected);
+  let loadingBacklog = false;
+  let loaded = false;
+  let backlogPromise = null;
+  const bySeq = new Map();
   const filter = () => ({ member: fMember.value, channel: fChannel.value, kind: fKind.value, text: fText.value, since: Number(fSince.value || 0) });
   const render = () => {
     list.textContent = '';
@@ -161,11 +196,64 @@ export function mount(el, ctx = {}) {
       }
       list.append(group);
     }
-    status.textContent = `${ctx.stream?.connected ? 'connected' : 'offline'} seq=${state.rows.length ? nextSince(state.rows) : (ctx.stream?.since ?? 0)}${paused ? ' paused' : ''}`;
+    status.textContent = `${online ? 'connected' : 'offline'} seq=${state.rows.length ? nextSince(state.rows) : (ctx.stream?.since ?? 0)}${paused ? ' paused' : ''}`;
   };
-  const accept = (item) => { if (paused || !isItem(item)) return; state = feedReducer(state, item); render(); };
+  const rebuild = () => {
+    let next = feedState();
+    for (const item of Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq)) next = feedReducer(next, item);
+    state = next;
+  };
+  const accept = (item, force = false) => {
+    if (!isItem(item) || (paused && !force) || bySeq.has(item.seq)) return;
+    bySeq.set(item.seq, item);
+    rebuild();
+    render();
+  };
+  const ingest = (raw) => {
+    for (const item of backlogItems(raw)) if (isItem(item) && !bySeq.has(item.seq)) bySeq.set(item.seq, item);
+    loadingBacklog = false;
+    loaded = true;
+    rebuild();
+    render();
+  };
+  const loadBacklog = () => {
+    if (loaded || loadingBacklog || backlogPromise) return backlogPromise;
+    loadingBacklog = true;
+    backlogPromise = Promise.resolve()
+      .then(() => requestBacklog(ctx, 0))
+      .then((raw) => { backlogPromise = null; ingest(raw); })
+      .catch(() => {
+        backlogPromise = null;
+        loadingBacklog = false;
+        rebuild();
+        render();
+      });
+    return backlogPromise;
+  };
+  const ensureBacklog = () => { if (!loaded && !loadingBacklog && !backlogPromise) void loadBacklog(); };
+  // On first connect (and if a mount happens after the shell is already connected) fetch the backlog since=0.
+  const connect = () => { online = true; render(); ensureBacklog(); };
+  const onState = (s) => {
+    if (typeof s === 'string') online = s === 'connected';
+    else if (s && typeof s === 'object' && s.state) online = s.state === 'connected';
+    else online = !!(ctx.stream && ctx.stream.connected);
+    render();
+    if (online) ensureBacklog();
+  };
+  const onBacklog = (payload) => { ingest(payload); };
+  if (ctx.events) {
+    if (Array.isArray(ctx.events)) ctx.events.forEach((item) => accept(item, true));
+    else if (typeof ctx.events.forEach === 'function') ctx.events.forEach((item) => accept(item, true));
+  }
   const on = ctx.events?.on ?? (typeof ctx.events === 'function' ? ctx.events : null);
-  const off = on ? on(accept) : undefined;
+  const off = on ? on((item) => accept(item)) : undefined;
+  const streamOffs = [];
+  if (ctx.stream && typeof ctx.stream.on === 'function') {
+    streamOffs.push(ctx.stream.on('connect', connect));
+    streamOffs.push(ctx.stream.on('ready', connect));
+    streamOffs.push(ctx.stream.on('state', onState));
+    streamOffs.push(ctx.stream.on('backlog', onBacklog));
+  }
 
   for (const input of [fMember, fChannel, fKind, fText]) input.addEventListener('input', render);
   fSince.addEventListener('change', render);
@@ -184,7 +272,8 @@ export function mount(el, ctx = {}) {
   });
 
   render();
-  return () => { off?.(); };
+  if (online) ensureBacklog();
+  return () => { off?.(); for (const u of streamOffs) if (typeof u === 'function') u(); };
 }
 
 // Register on load when the shell defined the registry (#650). In node the test defines a stub window first.
