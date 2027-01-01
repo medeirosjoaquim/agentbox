@@ -89,7 +89,7 @@ you, what is stuck, what is in flight, each with the command that acts on it.
 | `agentbox pr <id>` | push a finished task and open a PR with your own `gh` login |
 
 The other commands: [running the team yourself](docs/operator.md), [secrets](docs/secrets.md), [budgets](docs/metering.md),
-[event sources](docs/event-sources.md), [goal runs](docs/runs.md).
+[event sources](docs/event-sources.md), [goal runs](docs/runs.md), [failures and recovery](docs/failures.md).
 
 ## Limits and safety
 
@@ -142,6 +142,7 @@ of the reference says its scope in the sentence where it makes a claim. The summ
 | [Reference: commands and tools](docs/tools.md) | every CLI command and MCP tool with its flags, checked against the code |
 | [Budget and metering](docs/metering.md) | the verify budget, cost per task and per agent |
 | [Git](docs/git.md) | how commits travel, pull requests |
+| [Failures and recovery](docs/failures.md) | one table: each failure class, what the hub does, what you can do, what is never automatic; restart recovery |
 | [Event sources](docs/event-sources.md) | GitHub releases and checks as events, rules |
 | [Isolation](docs/isolation.md) | runners, the isolation gate, working on agentbox |
 | [Live checks](docs/live-checks.md) | Claude Code, sign-in, Kimi, Codex and Pi against the real thing |
