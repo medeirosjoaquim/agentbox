@@ -24,6 +24,7 @@ import { accepts, newKey, OPERATOR_FILE, runOperator } from './operator.ts';
 import { drain, llmRoute } from './llm.ts';
 import { commsTools, type Wake } from './comms.ts';
 import { lazyModule, lazyText, knownMembers } from './lazy-cli.ts';
+import { resetMember } from './lazy.ts';
 import { mailboxOf } from './comms-store.ts';
 import { mirrorFor, mirroringMailbox } from './mirror.ts';
 import { BehindBase, UncommittedChanges } from './repo.ts';
@@ -509,7 +510,9 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false), operationId: OPERATION_ID.optional() },
   }, ({ to: toAddress, body, wait_for_reply, reply_to, urgent, operationId }) => once(operationId, 'send_message', { to: toAddress, body, wait_for_reply, reply_to, urgent }, async () => {
     // One send surface (#580): a member, a team, a channel or the whole cooperative, resolved completely before anything is written.
-    const target = resolveAddress(toAddress, me.name, { members: [...cfg.agents.map((a) => a.name), ...bots.list().map((b) => b.name)], store, maxCoopFanout: cfg.maxCoopFanout });
+    // Lazy start (#583): a declared member is addressable, so its first message can wait for the hub to start it.
+    const lazyNames = cfg.lazy.enabled ? Object.keys(cfg.lazy.members) : [];
+    const target = resolveAddress(toAddress, me.name, { members: [...cfg.agents.map((a) => a.name), ...bots.list().map((b) => b.name), ...lazyNames], store, maxCoopFanout: cfg.maxCoopFanout });
     if ('problem' in target) return fail(target.problem);
     const recipients = target.members;
     if (!recipients.length) return fail(`You cannot message yourself: ${target.text} is only you.`);
@@ -598,6 +601,13 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     }
     const plain = store.send({ from: me.name, to, body, taskId: task?.id ?? null, replyTo: reply_to ?? null });
     scheduler.fire({ class: 'mail.arrived', by: me.name, only: to, text: `Message ${plain} from ${me.name} to you${task ? ` (task ${task.id})` : ''}.` });
+    // #583: a declared member that is not running yet. The message waits in its queue; this asks for one start.
+    if (to !== 'human' && cfg.lazy.enabled && cfg.lazy.members[to] && !cfg.agents.some((a) => a.name === to)) {
+      const live = new Map(scheduler.progress().map((a) => [a.name, a.member_state as string]));
+      const known = new Set([...knownMembers(store, cfg), ...Object.keys(cfg.lazy.members)]);
+      lazyModule({ store, known, live: (n) => live.get(n) ?? null }).busreq(to, me.name);
+      return ok(`Sent as message ${plain}. ${to} is declared but not running yet; the hub was asked to start it, and the message waits for it.`);
+    }
     return ok(`Sent as message ${plain}.`);
   }));
 
@@ -754,6 +764,12 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     const r = busreq ? lazy.busreq(member, me.name) : { member, state: lazy.state(member), requested: false, why: 'read only' };
     return r.state ? ok(lazyText(r, known)) : fail(lazyText(r, known));
   });
+
+  // Reset one member (#583): the RESET of the issue, idempotent and bracketed by bus.reset / bus.reset.done.
+  mcp.registerTool('reset', {
+    description: 'Reset one member (#583): stop its current turn (the task stays open), clear its unread queue, release its claims (tasks back to the market) and clear its channel subscriptions. Safe to repeat: a second reset with nothing to clear is a no-op.',
+    inputSchema: { member: z.string().min(1).max(64) },
+  }, async ({ member }) => { try { return ok(await resetMember({ cfg, store, scheduler }, member)); } catch (e) { return fail((e as Error).message); } });
 
   return mcp;
 }

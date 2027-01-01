@@ -4,6 +4,7 @@ import { AcpAgent, type AgentChannel } from './acp.ts';
 import { DurableAgent } from './durable.ts';
 import { workflowPath, WorkflowWatcher, withTemplate } from './workflow.ts';
 import { canSteer, ensureVm, hubLabel, hubUrl, launchSpec, listVms, removeVm, startVm, stopVm, vmsToStop } from './agents.ts';
+import { lazyTick } from './lazy.ts';
 import { age, leadStatus, type LeadStatus } from './board.ts';
 import { DEFAULT_PUSH, eventPrompt, type EventClass, type HubEvent } from './events.ts';
 import { alertText, busHealth, clearText, type Queue } from './health.ts';
@@ -247,6 +248,9 @@ export class Scheduler {
     });
     if (a.orchestrator) this.reschedule(this.workers[this.workers.length - 1]!, this.store.heartbeatDue(a.name)); // from what the last run left; only the orchestrator has one
   }
+
+  /** A member that joins while the hub runs (#583): its token, then its worker, as Fleet.spawn does. */
+  adopt(a: AgentConfig) { this.tokens.add(a.name); this.add(a); }
 
   remove(name: string) {
     this.workers.find((w) => w.cfg.name === name)?.acp?.kill();
@@ -543,6 +547,8 @@ export class Scheduler {
   /** The queues whose alert is up (#584): one event per queue when it sticks, one when it clears, never one per tick. */
   private busAlerts = new Map<string, Queue>();
   private busCheckedAt = 0;
+  /** Names a lazy start is bringing into the pool (#583): one start per request, however many ticks pass. */
+  private lazyStarting = new Set<string>();
 
   /**
    * Bus health, the watchdog of the flow: every few seconds the queues are read; a queue that is stuck raises one
@@ -1027,6 +1033,7 @@ export class Scheduler {
     try { this.checkRunEnd(); } catch (e) { console.log(`[hub] run end not checked: ${(e as Error).message}`); }
     try { this.nudgeHumanWaits(); } catch (e) { console.log(`[hub] human waits not nudged: ${(e as Error).message}`); }
     try { this.checkBus(); } catch (e) { console.log(`[hub] bus health not checked: ${(e as Error).message}`); }
+    try { lazyTick({ cfg: this.cfg, store: this.store, scheduler: this }, this.lazyStarting); } catch (e) { console.log(`[hub] lazy start not reconciled: ${(e as Error).message}`); }
     try { this.escalateHumanWaits(); } catch (e) { console.log(`[hub] human waits not escalated: ${(e as Error).message}`); }
     // The tracker (if any): new issues become tasks on the board; a tracker error skips this tick, never the others.
     if (this.cfg.tracker && !this.trackerBusy) {
