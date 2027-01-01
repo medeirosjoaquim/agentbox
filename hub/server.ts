@@ -526,6 +526,22 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     return ok(`Sent as message ${plain}.`);
   }));
 
+  mcp.registerTool('interrupt', {
+    description: 'Interrupt a busy agent (#582): the text reaches it at its next tool boundary, before the next tool call, where a normal ' +
+      'message waits for the turn to end. With stop, its turn then ends with the text as the reason; the task stays open and is not ' +
+      'counted as a failed attempt. One interrupt is pending per agent at a time: a second joins the first.',
+    inputSchema: { to: z.string(), text: z.string().min(1).max(2000), stop: z.boolean().default(false) },
+  }, async ({ to, text, stop }) => {
+    if (to === 'human') return fail('The human is never interrupted; send_message to "human".');
+    if (to === me.name) return fail('You cannot interrupt yourself.');
+    if (!cfg.agents.some((a) => a.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
+    const task = store.currentTask(me.name);
+    const id = store.send({ from: me.name, to, body: text, taskId: task?.id ?? null, urgent: true });
+    const how = await scheduler.interrupt(id, to, text, stop);
+    return ok({ id, status: how, note: how === 'pending' ? `Delivered at ${to}'s next tool boundary${stop ? '; its turn then stops' : ''}.`
+      : how === 'coalesced' ? `${to} already had an interrupt pending; this one joins it.` : `${to} is not in a turn now; it reads this at its next turn.` });
+  });
+
   mcp.registerTool('finish_task', {
     description: 'Finish your current task. Commit your work first and pass the commit hash. A "done" with uncommitted changes is refused once; they are never collected.',
     inputSchema: {

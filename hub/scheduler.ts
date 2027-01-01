@@ -6,6 +6,7 @@ import { workflowPath, WorkflowWatcher, withTemplate } from './workflow.ts';
 import { canSteer, ensureVm, hubLabel, hubUrl, launchSpec, listVms, removeVm, startVm, stopVm, vmsToStop } from './agents.ts';
 import { age, leadStatus, type LeadStatus } from './board.ts';
 import { DEFAULT_PUSH, eventPrompt, type EventClass, type HubEvent } from './events.ts';
+import { alertText, busHealth, clearText, type Queue } from './health.ts';
 import { bestOffer, matchHelpers, skillsIn, words } from './swarm.ts';
 import { proxyEnv, proxyManaged } from './llm.ts';
 import { AttemptRunner, attemptLine, endReason, postureFor, type Attempt } from './runner.ts';
@@ -30,7 +31,9 @@ import { nextCron, parseCron } from './cron.ts';
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number; helped?: number };
 type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number; /** Consecutive turns that failed with the same error (#339); 0 after a turn that did not. */ sameError: number; turnTask?: number; /** The typed attempt of the current or last turn (#558). */ runner?: AttemptRunner; stopReason?: string; lastAttempt?: Attempt; permissionAsked?: boolean; /** A help turn booked inside a running turn (#396): the task_turns row, and the helped task. */ helpRow?: number; helpedNow?: number; /** The task a wake-up turn is already booked on as help. */ helpedJob?: number; /** Said once that there is no work for it; again only after it had work (#354). */ noWorkTold?: boolean; /** Said once that an owner veto stopped this worker's team (#407). */ vetoTold?: boolean; /** Set while its harness is paused for a provider fault (#394): until when, and why. */ quota?: { fault: 'over quota' | 'sign-in error'; provider: string; until: number };
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
-    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** The event that wakes an idle agent on its next tick (#314). */ wake?: HubEvent; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** #556: the last turn was ended by the stall timeout, after this many ms of silence, until its failure is recorded. */ stalledOut?: number; /** The task last requeued for want of a slot, so it is said once. */ noSlotFor?: number; /** Hub time after which a task turn may start again: a backoff in progress (#556). */ holdUntil?: number; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; /** Under turn_boundary and pull: the last message id before the prompt started; inbox in the turn reads nothing newer (#319). */ mailCutoff?: number; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
+    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** The event that wakes an idle agent on its next tick (#314). */ wake?: HubEvent; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** #556: the last turn was ended by the stall timeout, after this many ms of silence, until its failure is recorded. */ stalledOut?: number; /** The task last requeued for want of a slot, so it is said once. */ noSlotFor?: number; /** Hub time after which a task turn may start again: a backoff in progress (#556). */ holdUntil?: number; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; /** Under turn_boundary and pull: the last message id before the prompt started; inbox in the turn reads nothing newer (#319). */ mailCutoff?: number; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout };
+    /** The interrupt pending for the running turn (#582): one at most, later ones join it. Delivered at the next tool boundary. */
+    interrupt?: { ids: number[]; stop: boolean }; interruptStop?: boolean };
 
 /** A duration for a message to the human: seconds to a tenth, minutes from 90 s. */
 const lasted = (ms: number) => (ms >= 90_000 ? `${(ms / 60_000).toFixed(1)}min` : `${(ms / 1000).toFixed(1)}s`);
@@ -337,6 +340,10 @@ export class Scheduler {
         state: w.paused || w.draining || w.quota ? this.state(w) : w.unmade ? 'waiting for its VM' : loop ? `stopped (reply loop with ${loop.with})` : w.runPaused ? 'paused (run limit)' : (w.limited || this.overBudget(w.cfg.name)) ? 'paused (hourly limit)'
           : w.prompting ? (this.quietFor(w) >= this.stallMs() ? 'suspect' : 'active') : w.busy ? 'active'
           : this.store.currentTask(w.cfg.name)?.status === 'waiting' ? 'waiting' : w.acp ? 'idle' : 'sleeping VM',
+        member_state: w.paused || w.draining || w.quota || w.runPaused ? 'paused' : w.prompting || w.busy ? 'busy'
+          : this.store.currentTask(w.cfg.name)?.status === 'waiting' ? 'waiting' : 'idle',
+        /** The interrupt waiting for this member's next tool boundary, if any. */
+        interrupt_pending: w.interrupt ? w.interrupt.ids.length : 0,
         quiet_ms: w.prompting ? this.quietFor(w) : null,
         stall_ms: this.stallMs(),
         last_attempt: w.lastAttempt ?? null,
@@ -419,6 +426,47 @@ export class Scheduler {
     this.log(w, `urgent message ${id} steered into the turn`);
     return true;
   }
+  /**
+   * An interrupt (#582) is not a steer: it is brought into the running turn at the next tool boundary, where a steer
+   * goes in at once, and it may stop that turn with a reason. At most one is pending per member: a second that
+   * arrives before the boundary joins the first, so the member gets one notice with both messages.
+   * Returns how it went. One not delivered now stays unread mail for the next turn.
+   */
+  async interrupt(id: number, to: string, text: string, stop: boolean): Promise<'pending' | 'coalesced' | 'queued'> {
+    const w = this.workers.find((x) => x.cfg.name === to);
+    const busy = !!w?.prompting && !!w.acp?.steer && !w.acp.exited && canSteer(w.cfg);
+    if (!busy) { this.store.event('interrupt', to, `interrupt ${id} queued: not in a turn`, null); return 'queued'; }
+    if (w.interrupt) {
+      w.interrupt.ids.push(id);
+      w.interrupt.stop ||= stop;
+      this.store.event('interrupt', to, `interrupt ${id} joined the pending one (${w.interrupt.ids.length})`, null);
+      return 'coalesced';
+    }
+    w.interrupt = { ids: [id], stop };
+    this.store.event('interrupt', to, `interrupt ${id} pending for the next tool boundary${stop ? ', to stop the turn' : ''}`, null);
+    return 'pending';
+  }
+  /** The running turn reached a tool boundary: what is pending goes in now; a stopping one then ends the turn. */
+  private async flushInterrupt(w: Worker) {
+    const pending = w.interrupt;
+    if (!pending || !w.prompting || !w.acp || w.acp.exited) return;
+    w.interrupt = undefined;
+    const text = pending.ids.map((id) => this.store.message(id)?.body ?? '').filter(Boolean).join('\n\n');
+    try { await w.acp.steer!(`INTERRUPT from the hub:\n${text}`); }
+    catch (e) { this.log(w, `interrupt not delivered, it waits for the next turn: ${(e as Error).message}`); return; }
+    for (const id of pending.ids) { this.store.delivered(id); this.store.markRead(id); }
+    this.log(w, `interrupt delivered at a tool boundary (${pending.ids.length} message${pending.ids.length === 1 ? '' : 's'})`);
+    this.store.event('interrupt', w.cfg.name, `interrupt delivered: ${oneLine(text).slice(0, 200)}`, w.turnTask ?? null);
+    if (!pending.stop) return;
+    // The turn is ended by the hub, which is not the task's fault: it is excused an attempt, as after a Ctrl-C.
+    w.interruptStop = true;
+    const task = this.store.currentTask(w.cfg.name);
+    if (task) this.store.markInterrupted(task.id);
+    if (!w.acp.cancel) { w.interruptStop = false; return; } // the channel cannot end a turn: the interrupt was delivered, the turn goes on
+    try { await w.acp.cancel(); }
+    catch (e) { this.log(w, `interrupt could not stop the turn: ${(e as Error).message}`); w.interruptStop = false; }
+  }
+
   /** Mail an agent read during its turn goes back to unread if that turn fails. */
   delivered(name: string, ids: number[]) { this.workers.find((w) => w.cfg.name === name)?.mail.push(...ids); }
   /** The agent finished its task, so the mail it read was acted on: a later failure of that turn must not redeliver it. */
@@ -471,6 +519,39 @@ export class Scheduler {
       }
     } catch (e) { console.log(`[hub] team calls not swept: ${(e as Error).message}`); }
   }
+  /** The queues whose alert is up (#584): one event per queue when it sticks, one when it clears, never one per tick. */
+  private busAlerts = new Map<string, Queue>();
+  private busCheckedAt = 0;
+
+  /**
+   * Bus health, the watchdog of the flow: every few seconds the queues are read; a queue that is stuck raises one
+   * `bus.alert` (to the event log and to the lead, or the human) until it catches up, which raises one `bus.clear`.
+   */
+  checkBus() {
+    const now = this.now();
+    if (now - this.busCheckedAt < Math.max(2000, this.cfg.tickMs * 4)) return;
+    this.busCheckedAt = now;
+    const health = busHealth(this.store, this.cfg.bus, now);
+    const key = (q: Queue) => `${q.kind}|${q.name}`;
+    const up = new Map(health.alerts.map((q) => [key(q), q] as const));
+    const lead = this.workers.find((w) => w.cfg.orchestrator);
+    const leadLive = !!lead && !lead.paused && this.leadStatus()?.state !== 'dead';
+    const to = (q: Queue) => leadLive && q.name !== lead!.cfg.name ? lead!.cfg.name : 'human'; // a stuck or dead lead is told through the human
+    for (const [k, q] of up) {
+      if (this.busAlerts.has(k)) continue; // said once
+      this.busAlerts.set(k, q);
+      this.store.event('bus.alert', q.kind === 'member' ? q.name : null, alertText(q));
+      this.store.send({ from: 'hub', to: to(q), taskId: null, body: alertText(q) });
+      console.log(`[hub] ${alertText(q)}`);
+    }
+    for (const [k, q] of this.busAlerts) {
+      if (up.has(k)) continue;
+      this.busAlerts.delete(k);
+      const nowQ = health.queues.find((x) => key(x) === k) ?? q;
+      this.store.event('bus.clear', q.kind === 'member' ? q.name : null, clearText(nowQ));
+    }
+  }
+
   /** The part of shutdown that cannot wait: no new turns, and the running ones are cut off and excused. */
   quit() {
     if (this.active) return;
@@ -902,6 +983,7 @@ export class Scheduler {
     try { this.checkLeadStall(); } catch (e) { console.log(`[hub] lead stall not checked: ${(e as Error).message}`); }
     try { this.checkRunEnd(); } catch (e) { console.log(`[hub] run end not checked: ${(e as Error).message}`); }
     try { this.nudgeHumanWaits(); } catch (e) { console.log(`[hub] human waits not nudged: ${(e as Error).message}`); }
+    try { this.checkBus(); } catch (e) { console.log(`[hub] bus health not checked: ${(e as Error).message}`); }
     try { this.escalateHumanWaits(); } catch (e) { console.log(`[hub] human waits not escalated: ${(e as Error).message}`); }
     // The tracker (if any): new issues become tasks on the board; a tracker error skips this tick, never the others.
     if (this.cfg.tracker && !this.trackerBusy) {
@@ -1487,16 +1569,19 @@ export class Scheduler {
     const { acp, started } = await this.connect(w, job.task);
     w.output = '';
     let gap = false;
-    acp.onBreak = () => { gap = true; this.seen(w); this.observed(w, 'acp', 'tool call or thought'); };
+    // Every ACP update is a tool boundary (#582): an interrupt pending for this turn goes in before what follows it.
+    acp.onBreak = () => { gap = true; this.seen(w); this.observed(w, 'acp', 'tool call or thought'); void this.flushInterrupt(w); };
     acp.toolRunning = false; // counted per turn: a call of an earlier turn is not still running
     w.lastTool = null;
-    acp.onTool = (title) => { w.lastTool = title; w.runner?.toolCall(title); this.observed(w, 'acp', `tool call: ${title}`); };
+    w.interrupt = undefined; w.interruptStop = false;
+    acp.onTool = (title) => { w.lastTool = title; w.runner?.toolCall(title); this.observed(w, 'acp', `tool call: ${title}`); void this.flushInterrupt(w); };
     acp.onText = (t) => {
       this.seen(w);
       w.runner?.activity();
       w.output = (w.output + (gap && w.output ? ' | ' : '') + t).slice(-4000);
       gap = false;
       this.observed(w, 'acp', t);
+      void this.flushInterrupt(w);
     };
     // The runner contract (#558): one typed attempt per turn, its events in the log, its posture from the task's pattern.
     const runner = w.runner = new AttemptRunner((line) => { try { this.store.event('runner', w.cfg.name, line, w.turnTask ?? null); } catch (e) { this.log(w, `runner event not saved: ${(e as Error).message}`); } }, this.now);
@@ -1555,10 +1640,16 @@ export class Scheduler {
     w.runner?.turnStarted();
     this.seen(w);
     let reason = '';
+    const taskLabel = taskId !== null ? ` on task ${taskId}` : '';
     try { reason = await acp.prompt(prompt, this.cfg.turnTimeoutMs, requestId); }
     finally { w.prompting = false; w.stalled = false; } // the incident ended with the turn
-    w.stopReason = reason;
-    w.runner?.turnEnded(reason);
+    w.stopReason = w.interruptStop && reason === 'cancelled' ? 'interrupted' : reason;
+    w.interruptStop = false;
+    w.runner?.turnEnded(w.stopReason);
+    if (w.stopReason === 'interrupted') {
+      this.store.event('interrupt', w.cfg.name, `turn stopped by an interrupt${taskLabel}`, w.turnTask ?? null);
+      this.hubPost(`${w.cfg.name}: turn stopped by an interrupt${taskLabel}`, `interrupt:${w.cfg.name}:${w.turnId}`);
+    }
     if (w.cfg.durable) this.store.endRequest(w.cfg.name);
     this.log(w, `turn ended (${reason}) ${tail(oneLine(w.output), 300)}`);
     w.lastError = null;
