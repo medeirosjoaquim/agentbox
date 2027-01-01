@@ -99,10 +99,19 @@ export const PRIORITY_ORDER = '(t.priority IS NULL OR t.priority < 1 OR t.priori
 export const EVENT_SUMMARY = 200;
 
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
-export type Room = { id: number; name: string; created_by: string; members: string[] };
+export type Room = { id: number; name: string; created_by: string; members: string[]; policy: FanOut };
+/** A channel's fan-out policy (#581): every subscriber gets the post; exactly one claims it; or k claims close it. */
+export type FanOut = 'all' | 'one-of' | `quorum:${number}`;
+export const parseFanOut = (policy: unknown): FanOut => {
+  if (policy === undefined || policy === 'all' || policy === 'one-of') return (policy ?? 'all') as FanOut;
+  const m = /^quorum:(\d+)$/.exec(String(policy));
+  if (m && Number(m[1]) >= 2 && Number(m[1]) <= 50) return `quorum:${Number(m[1])}` as FanOut;
+  throw new Error(`A room policy is "all", "one-of" or "quorum:<k>" with k from 2 to 50, not ${JSON.stringify(policy)}.`);
+};
+export type ChannelItem = { message: number; policy: FanOut; open: boolean; claims: { agent: string; claimed_at: number; expires_at: number; answered: boolean }[]; needed: number | null };
 export type RoomMessage = { id: number; room_id: number; author: string; thread: number | null; body: string; created_at: number };
 /** page bounds one read of a room: the rest comes with `since` set to the last id read. body bounds one message. */
-export const ROOM_LIMITS = { page: 50, body: 4000 };
+export const ROOM_LIMITS = { page: 50, body: 4000, claimTtl: 30 * 60_000 };
 /** The room the hub's self-organization talks in (#354); made on first use. */
 export const COORDINATION_ROOM = 'coordination';
 
@@ -169,7 +178,7 @@ export class Store {
     // (#414 review): created one by one here, so each is there whatever the rest of the file did.
     {
       const blocks = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').replace(/--.*$/gm, '').split(/\n(?=CREATE TABLE IF NOT EXISTS )/);
-      for (const table of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes']) {
+      for (const table of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes', 'channel_claims']) {
         if (this.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table)) continue;
         const block = blocks.find((b: string) => b.includes(` ${table} (`));
         const make = block && /CREATE TABLE IF NOT EXISTS [\s\S]*?;/.exec(block);
@@ -177,6 +186,8 @@ export class Store {
       }
     }
     // A veto from before #440 stands until it is lifted; its lift columns are added here.
+    // Rooms from before the channel policies (#581) fan out to every subscriber, as they always did.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'rooms'") && !this.all<{ name: string }>('PRAGMA table_info(rooms)').some((c) => c.name === 'policy')) this.db.exec('ALTER TABLE rooms ADD COLUMN policy TEXT NOT NULL DEFAULT \'all\'');
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'vetoes'")) {
       const cols = new Set(this.all<{ name: string }>('PRAGMA table_info(vetoes)').map((c) => c.name));
       for (const [column, type] of [['lifted_at', 'INTEGER'], ['lifted_by', 'TEXT']]) {
@@ -1234,11 +1245,11 @@ export class Store {
 
   // --- rooms ---
   /** A named room with its first members. The maker is a member too. Names are unique, members are not empty. */
-  createRoom(name: string, members: string[], by: string): number {
+  createRoom(name: string, members: string[], by: string, policy?: FanOut): number {
     return this.tx(() => {
       if (this.get('SELECT 1 FROM rooms WHERE name = ?', name)) throw new Error(`Room "${name}" exists.`);
-      const id = Number(this.run('INSERT INTO rooms (name, created_by) VALUES (?, ?)', name, by).lastInsertRowid);
-      for (const m of new Set([by, ...members])) this.run('INSERT OR IGNORE INTO room_members (room_id, agent) VALUES (?, ?)', id, m); // by column: the table grew `last_read`
+      const id = Number(this.run('INSERT INTO rooms (name, created_by, policy) VALUES (?, ?, ?)', name, by, policy ?? 'all').lastInsertRowid);
+      for (const m of new Set([by, ...members])) this.run('INSERT OR IGNORE INTO room_members (room_id, agent, last_read) VALUES (?, ?, (SELECT coalesce(max(id), 0) FROM room_messages))', id, m); // by column: the table grew `last_read`
       return id;
     });
   }
@@ -1263,7 +1274,8 @@ export class Store {
     return !!this.get('SELECT 1 FROM room_members m JOIN rooms r ON r.id = m.room_id WHERE r.name = ? AND m.agent = ?', name, agent);
   }
   /** Membership changes take effect at once: a member who left reads nothing more and can post nothing. */
-  joinRoom(name: string, agent: string) { this.run('INSERT OR IGNORE INTO room_members (room_id, agent) SELECT id, ? FROM rooms WHERE name = ?', agent, name); }
+  /** A late joiner (#581) reads what was posted before as history, not as unread: its cursor starts at the newest message. */
+  joinRoom(name: string, agent: string) { this.run('INSERT OR IGNORE INTO room_members (room_id, agent, last_read) SELECT id, ?, (SELECT coalesce(max(id), 0) FROM room_messages WHERE room_id = rooms.id) FROM rooms WHERE name = ?', agent, name); }
   /** Leaving a room one is not in (or that does not exist) is a mistake, not a silent success. */
   leaveRoom(name: string, agent: string) {
     if (!this.isMember(name, agent)) throw new Error(`You are not a member of room "${name}".`);
@@ -1290,6 +1302,55 @@ export class Store {
       return id;
     });
   }
+  // --- channels (#581): fan-out policies on a room ---
+  /** The item state of a room post: who holds a live claim, and how many are needed. */
+  channelItem(message: number, now = Date.now()): ChannelItem | null {
+    const m = this.get<{ id: number; room_id: number }>('SELECT id, room_id FROM room_messages WHERE id = ?', message);
+    if (!m) return null;
+    const policy = (this.get<{ policy: string }>('SELECT policy FROM rooms WHERE id = ?', m.room_id)?.policy ?? 'all') as FanOut;
+    const rows = this.all<{ agent: string; claimed_at: number; expires_at: number; answered_at: number | null }>('SELECT agent, claimed_at, expires_at, answered_at FROM channel_claims WHERE message_id = ? ORDER BY claimed_at, agent', message);
+    const claims = rows.map((c) => ({ agent: c.agent, claimed_at: c.claimed_at, expires_at: c.expires_at, answered: c.answered_at !== null }));
+    const live = claims.filter((c) => !c.answered && c.expires_at > now).length; // holding the item now
+    const needed = policy === 'one-of' ? 1 : policy.startsWith('quorum:') ? Number(policy.slice(7)) : null;
+    const answered = claims.filter((c) => c.answered).length;
+    return { message, policy, open: needed === null || (live < needed && answered < needed), claims, needed };
+  }
+  /**
+   * Claim a room post for its policy (#581), exactly once per agent. one-of: one live claim at a time, so the first
+   * claimer has it and the others see it taken; quorum: k, up to k live claims, a further one is refused. A claim
+   * that expired, or was answered, no longer holds the item: an expired one-of claim puts the post back in the queue.
+   * Returns false when the item is not claimable by this agent now, with the reason in `reason`.
+   */
+  claimRoomPost(name: string, message: number, agent: string, now = Date.now(), ttlMs = ROOM_LIMITS.claimTtl): { claimed: boolean; reason?: string; item: ChannelItem } {
+    return this.tx(() => {
+      const item = this.channelItem(message, now)!;
+      const fail = (reason: string) => ({ claimed: false, reason, item });
+      if (!item) return fail(`No message ${message}.`);
+      if (!this.isMember(name, agent)) return fail(`You are not a member of room "${name}".`);
+      if (item.needed === null) return fail(`Room "${name}" takes every reply: nothing to claim.`);
+      const mine = item.claims.find((c) => c.agent === agent);
+      if (mine && !mine.answered && mine.expires_at > now) return fail(`You already hold message ${message}.`);
+      const answered = item.claims.filter((c) => c.answered).length;
+      if (answered >= item.needed) return fail(`Message ${message} is closed: ${answered} of ${item.needed} answered.`);
+      const holders = item.claims.filter((c) => !c.answered && c.expires_at > now && c.agent !== agent);
+      if (holders.length >= item.needed) return fail(item.needed === 1 ? `Message ${message} is taken by ${holders[0]!.agent}.` : `Message ${message} has its ${item.needed} claims (${holders.map((c) => c.agent).join(', ')}).`);
+      if (item.claims.length && holders.length === 0 && !mine) { /* every earlier claim expired: the post is back in the queue */ }
+      this.run('INSERT OR REPLACE INTO channel_claims (message_id, room_id, agent, claimed_at, expires_at, answered_at) VALUES (?, (SELECT id FROM rooms WHERE name = ?), ?, ?, ?, NULL)', message, name, agent, now, now + ttlMs);
+      return { claimed: true, item: this.channelItem(message, now)! };
+    });
+  }
+  /** The claim's answer: a post in the room's thread on the item, and the claim marked answered. The item closes with it (one-of) or at k answers. */
+  answerRoomPost(name: string, message: number, agent: string, body: string, now = Date.now()): { id: number; item: ChannelItem } {
+    return this.tx(() => {
+      const item = this.channelItem(message, now)!;
+      const mine = item?.claims.find((c) => c.agent === agent && !c.answered && c.expires_at > now);
+      if (!mine) throw new Error(`You hold no live claim on message ${message} in room "${name}".`);
+      const id = this.post(name, agent, body, message);
+      this.run('UPDATE channel_claims SET answered_at = ? WHERE message_id = ? AND agent = ?', now, message, agent);
+      return { id, item: this.channelItem(message, now)! };
+    });
+  }
+
   /**
    * What was posted after message `since`, oldest first, at most one page: read again with the last id to go on.
    * Reading takes nothing away, so the same `since` gives the same messages, and none is delivered twice.

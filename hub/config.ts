@@ -60,7 +60,12 @@ const Agent = z.object({
    */
   durable: z.boolean().default(false),
   /** A named preset of tools and pattern for a live run (hub/lifecycle.ts): team, chat or review. */
-  kit: z.enum(['team', 'chat', 'review']).optional(),
+  kit: z.enum(['team', 'chat', 'review', 'mainframe']).optional(),
+  /**
+   * What the agent may use of the hub's tools (#575): `allow` is a whitelist (the others are not registered for it),
+   * `deny` takes names away, `no_human` refuses send_message to "human" (another role writes to the human).
+   */
+  tools: z.object({ allow: z.array(z.string()).optional(), deny: z.array(z.string()).optional(), no_human: z.boolean().optional() }).strict().optional(),
   /** push: the hub gives an idle agent its next task itself. claim: the agent claims work with task claim; an idle agent is told to. Unset: `coordination.routing` of the hub. */
   routing: z.enum(['push', 'claim']).optional(),
   /** msb: inside the microVM called `name`. local: straight on the host, NO isolation. */

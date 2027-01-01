@@ -143,7 +143,8 @@ CREATE TABLE IF NOT EXISTS rooms (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL UNIQUE,
   created_by TEXT NOT NULL,
-  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  policy TEXT NOT NULL DEFAULT 'all' -- channel fan-out (#581): all | one-of | quorum:<k>
 );
 
 CREATE TABLE IF NOT EXISTS room_members (
@@ -164,6 +165,18 @@ CREATE TABLE IF NOT EXISTS room_messages (
 CREATE INDEX IF NOT EXISTS room_messages_room ON room_messages (room_id, id);
 -- A post the sender may send twice (a lost reply): the same key, in the same room, by the same author is stored once.
 -- The author is part of the key, so two members may each use a key string of their own.
+-- A claim on a channel item (#581): a room post under one-of or quorum:2..k. A claim is live until it expires or
+-- is answered; an expired claim returns the item to the queue, an answered one closes it (one-of) or counts toward k.
+CREATE TABLE IF NOT EXISTS channel_claims (
+  message_id INTEGER NOT NULL REFERENCES room_messages(id),
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  agent TEXT NOT NULL,
+  claimed_at INTEGER NOT NULL, -- ms
+  expires_at INTEGER NOT NULL, -- ms
+  answered_at INTEGER, -- ms; null while the claim is open
+  PRIMARY KEY (message_id, agent)
+);
+
 CREATE TABLE IF NOT EXISTS room_receipts (
   room_id INTEGER NOT NULL REFERENCES rooms(id),
   author TEXT NOT NULL,
