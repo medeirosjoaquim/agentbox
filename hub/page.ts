@@ -14,7 +14,7 @@ export type Action = {
   /** The same action as a terminal command. */
   command: string;
 };
-export type Row = { text: string; action: Action | null };
+export type Row = { text: string; action: Action | null; /** The failure class of a stuck row, as docs/failures.md names it (#559). */ class?: string };
 export type Page = {
   header: string[];
   counts: { waiting: number; stuck: number; inflight: number };
@@ -50,19 +50,19 @@ export function humanPage(deps: HubDeps, boardOpts?: Partial<BoardOptions>, now 
   for (const p of progress) {
     const t = p.task !== null ? store.task(p.task) : null;
     if (p.state === 'suspect') {
-      stuck.push({ text: `${p.name}: suspect, no sign of life for ${Math.round((p.quiet_ms ?? 0) / 1000)}s${t ? ` in task ${t.id} "${t.title}"` : ''}`,
+      stuck.push({ class: 'stall', text: `${p.name}: suspect, no sign of life for ${Math.round((p.quiet_ms ?? 0) / 1000)}s${t ? ` in task ${t.id} "${t.title}"` : ''}`,
         action: t ? { tool: 'cancel_task', label: 'Cancel task', args: { id: t.id, reason: 'stuck' }, command: `${CLI} cancel ${t.id} stuck` }
           : { tool: 'drain_agent', label: 'Drain', args: { name: p.name }, command: `${CLI} drain ${p.name}` } });
     } else if (/^paused/.test(p.state) || p.paused) {
       const run = p.state === 'paused (run limit)';
-      stuck.push({ text: `${p.name}: ${p.state}`,
+      stuck.push({ class: /quota/.test(p.state) ? 'over quota' : run ? 'run limit' : 'paused', text: `${p.name}: ${p.state}`,
         action: run ? { tool: 'cli', label: 'Budget resume', args: {}, command: `${CLI} budget resume` }
           : { tool: 'resume_agent', label: 'Resume', args: { name: p.name }, command: `${CLI} resume ${p.name}` } });
     } else if (t && store.claimState(t, cfg.stallMs) === 'stalled') {
-      stuck.push({ text: `${p.name}: claim on task ${t.id} "${t.title}" is stalled (${age(t.claimed_at, now)}, no turn)`,
+      stuck.push({ class: 'stalled claim', text: `${p.name}: claim on task ${t.id} "${t.title}" is stalled (${age(t.claimed_at, now)}, no turn)`,
         action: { tool: 'cancel_task', label: 'Cancel task', args: { id: t.id, reason: 'stalled claim' }, command: `${CLI} cancel ${t.id} 'stalled claim'` } });
     } else if (p.state.startsWith('stopped (reply loop')) {
-      stuck.push({ text: `${p.name}: ${p.state}`, action: { tool: 'resume_agent', label: 'Resume', args: { name: p.name }, command: `${CLI} resume ${p.name}` } });
+      stuck.push({ class: 'reply loop', text: `${p.name}: ${p.state}`, action: { tool: 'resume_agent', label: 'Resume', args: { name: p.name }, command: `${CLI} resume ${p.name}` } });
     }
   }
 
@@ -108,5 +108,19 @@ export function pageText(p: Page, maxRows = 5): string {
     if (!rows.length) return [`${title}: none`];
     return [`${title} (${rows.length}):`, ...rows.slice(0, maxRows).map((r) => `  ${r.text}${r.action ? `  [${r.action.command}]` : ''}`), ...(rows.length > maxRows ? [`  … ${rows.length - maxRows} more`] : [])];
   };
-  return [...p.header, ...section('Waiting on you', p.waiting), ...section('Stuck or over quota', p.stuck), ...section('In flight', p.inflight)].join('\n');
+  // The operator intervention points for what is stuck (#559): the row's action is the command; the class says what the hub does by itself and what it never does.
+  const classes = [...new Set(p.stuck.map((r) => r.class).filter((c): c is string => !!c))];
+  const interventions = classes.length ? [`Interventions (${classes.map((c) => `${c}: ${INTERVENTIONS[c]?.do ?? 'see the row'}`).join('; ')}). The hub never does these by itself: ${classes.map((c) => INTERVENTIONS[c]?.never ?? '').filter(Boolean).join('; ')}. Table: docs/failures.md`]
+    : [];
+  return [...p.header, ...section('Waiting on you', p.waiting), ...section('Stuck or over quota', p.stuck), ...interventions, ...section('In flight', p.inflight)].join('\n');
 }
+
+/** Per failure class of a stuck row (docs/failures.md): what the operator does, and what stays theirs. */
+const INTERVENTIONS: Record<string, { do: string; never: string }> = {
+  stall: { do: 'cancel the task or drain the agent', never: 'a silent turn is not stopped unless stallTimeoutMs says so' },
+  'over quota': { do: 'wait for the cool-off or resume the agent', never: 'a provider over quota is not retried during its cool-off' },
+  'run limit': { do: 'budget resume, or raise the limits', never: 'a run over its budget is not resumed' },
+  paused: { do: 'resume the agent', never: 'a paused agent gets no turn' },
+  'stalled claim': { do: 'cancel the task; the board hands it on', never: 'a claim is not taken from a live agent' },
+  'reply loop': { do: 'resume the agent', never: 'a stopped reply loop is not restarted' },
+};

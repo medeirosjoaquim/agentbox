@@ -13,6 +13,7 @@ import { Meter } from './metering.ts';
 import { oneLine, tail } from './format.ts';
 import { checkBlockers } from './blockers.ts';
 import { afterRun, beforeRun, ensureWorkspace } from './workspace.ts';
+import { reconcileAtStart } from './recovery.ts';
 import { trackerFrom, trackerTick } from './tracker.ts';
 import { pollSources } from './sources.ts';
 import { runSummary } from './lifecycle.ts';
@@ -434,6 +435,9 @@ export class Scheduler {
     if (this.stopped) return;
     deliverEvents(this.cfg, this.store); // what the last run finished without telling
     this.store.startHubRun(); // the timeline of this run
+    // #559: every open task is accounted for at start (resumed, re-offered or queued) before the first tick.
+    try { reconcileAtStart(this.cfg, this.store, this.repo, this.now()).catch((e: Error) => console.log(`[hub] restart recovery not finished: ${e.message}`)); }
+    catch (e) { console.log(`[hub] restart recovery failed: ${(e as Error).message}`); }
     this.store.event('routing', null, `routing: ${routingOf(this.cfg)} (coordination.routing: ${this.cfg.coordination.routing})`); // the report shows how work reached agents
     for (const w of this.workers) w.idleSince = this.now(); // not the time spent creating VMs
     this.store.setWorkflowPolicy(() => this.workflow.current().policy);
