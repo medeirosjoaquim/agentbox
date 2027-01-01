@@ -25,7 +25,7 @@ import { nextCron, parseCron } from './cron.ts';
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number; helped?: number };
 type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number; /** Consecutive turns that failed with the same error (#339); 0 after a turn that did not. */ sameError: number; turnTask?: number; /** A help turn booked inside a running turn (#396): the task_turns row, and the helped task. */ helpRow?: number; helpedNow?: number; /** The task a wake-up turn is already booked on as help. */ helpedJob?: number; /** Said once that there is no work for it; again only after it had work (#354). */ noWorkTold?: boolean; /** Said once that an owner veto stopped this worker's team (#407). */ vetoTold?: boolean; /** Set while its harness is paused for a provider fault (#394): until when, and why. */ quota?: { fault: 'over quota' | 'sign-in error'; provider: string; until: number };
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
-    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** The event that wakes an idle agent on its next tick (#314). */ wake?: HubEvent; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; /** Under turn_boundary and pull: the last message id before the prompt started; inbox in the turn reads nothing newer (#319). */ mailCutoff?: number; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
+    lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** The event that wakes an idle agent on its next tick (#314). */ wake?: HubEvent; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** #556: the last turn was ended by the stall timeout, after this many ms of silence, until its failure is recorded. */ stalledOut?: number; /** The task last requeued for want of a slot, so it is said once. */ noSlotFor?: number; /** Hub time after which a task turn may start again: a backoff in progress (#556). */ holdUntil?: number; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; /** Under turn_boundary and pull: the last message id before the prompt started; inbox in the turn reads nothing newer (#319). */ mailCutoff?: number; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
 
 /** A duration for a message to the human: seconds to a tenth, minutes from 90 s. */
 const lasted = (ms: number) => (ms >= 90_000 ? `${(ms / 60_000).toFixed(1)}min` : `${(ms / 1000).toFixed(1)}s`);
@@ -879,6 +879,7 @@ export class Scheduler {
     void pollSources(this.cfg, this.store).catch((e) => console.log(`[hub] sources not polled: ${(e as Error).message}`));
     for (const w of this.workers) {
       this.checkStall(w);
+      this.stallTimeout(w);
       // A heartbeat that falls due mid-turn is rescheduled, not queued: one turn at a time.
       if (w.busy) { this.heartbeatFellDue(w); continue; }
       if (w.paused) { this.maybeSleep(w); continue; } // no turn, but its VM may still go down when idle
@@ -1106,7 +1107,23 @@ export class Scheduler {
     this.log(w, `no activity for ${lasted(quiet)}: telling the human once`);
     this.store.send({ from: 'hub', to: 'human', taskId: task?.id ?? null,
       body: `${w.cfg.name} may be stuck: no text or tool call for ${lasted(quiet)}${w.lastTool ? `, last tool call: ${w.lastTool}` : ''} while working on ${task ? `task ${task.id} "${task.title}"` : 'its turn'}. `
-        + `The hub waits: the turn is ended at ${ends} and its task retried as usual. Cancel the task if it should not go on. You are told when it is active again.` });
+        + (this.cfg.stallTimeoutMs > 0
+          ? `The hub ends the turn after ${lasted(this.cfg.stallTimeoutMs)} without a sign of life and retries the task with a growing delay. You are told when it is active again.`
+          : `The hub waits: the turn is ended at ${ends} and its task retried as usual. Cancel the task if it should not go on. You are told when it is active again.`) });
+  }
+  /**
+   * #556 (Symphony 8.5): past `stallTimeoutMs` without an event the worker is terminated and its task queued for a
+   * retry, with the backoff. The agent is killed, so the turn fails as a cancelled one is not: the attempt counts.
+   */
+  private stallTimeout(w: Worker) {
+    if (this.cfg.stallTimeoutMs <= 0 || !w.prompting || !w.acp || w.acp.exited) return;
+    const quiet = this.quietFor(w);
+    if (quiet < this.cfg.stallTimeoutMs) return;
+    const task = this.store.currentTask(w.cfg.name);
+    w.stalledOut = quiet;
+    this.store.event('turn', w.cfg.name, `stalled: no activity for ${Math.round(quiet / 1000)} s${task ? ` on task ${task.id}` : ''}; the agent was stopped`);
+    this.log(w, `no activity for ${lasted(quiet)}: past the stall timeout, the agent is stopped and its task retried`);
+    w.acp.kill();
   }
 
   /** Record a turn spent on a task. Returns the function that ends it. Database errors are logged, never thrown. */
@@ -1239,6 +1256,10 @@ export class Scheduler {
       };
     }
     if (w.cfg.orchestrator) return null; // led by messages, not tasks
+    if (w.holdUntil !== undefined) { // a failed turn's retry waits its backoff (#556); mail is not held
+      if (this.now() < w.holdUntil) return null;
+      w.holdUntil = undefined;
+    }
     if (task?.status === 'waiting') {
       if (task.waiting_on === 'human' || (task.waiting_on ?? '').startsWith('review ') || Date.now() - task.waiting_since! < this.cfg.replyTimeoutMs) return null; // a pair waits for its verdict
       this.store.resume(name);
@@ -1246,7 +1267,10 @@ export class Scheduler {
     }
     // A task the agent has not had a turn on yet (claimed for itself) starts as a first turn; one that failed before its
     // branch was prepared is retried below, and counted, like any other failed turn.
-    if (task && !task.prepared && w.lastTask !== task.id) return { task, prompt: this.taskPrompt(task, w) };
+    if (task && !task.prepared && w.lastTask !== task.id) {
+      if (this.noSlot(w, task)) return null;
+      return { task, prompt: this.taskPrompt(task, w) };
+    }
     if (task) { // the last turn ended, or the hub died, without finish_task
       const attempt = cutOff ? 0 : this.store.addAttempt(task.id);
       if (attempt >= this.cfg.maxAttempts) {
@@ -1254,9 +1278,11 @@ export class Scheduler {
         return null;
       }
       this.store.event('retry', name, `task ${task.id} still open, attempt ${attempt + 1}`);
+      if (this.noSlot(w, task)) return null; // said there: requeued, no available slots
       return { task, prompt: `Task ${task.id} is still open.\n\n${this.taskPrompt(task, w)}` };
     }
     const full = this.fullLanes();
+    if (this.slotsFull(role)) { this.requeue(w, null, 'no available slots'); return null; } // nothing is claimed while every slot is taken
     const claimed = routingFor(this.cfg, w.cfg) === 'claim' ? undefined : this.store.claim(name, role, { fullLanes: full }); // push, or the agent claims for itself
     if (claimed) {
       w.claimableSeen = this.store.claimableCount(role, { fullLanes: full, agent: name });
@@ -1515,8 +1541,50 @@ export class Scheduler {
     return { acp: w.acp, started };
   }
 
+  /**
+   * Concurrency slots (#556, Symphony 8.3): `maxConcurrentTurns` over every task an agent holds, and
+   * `maxConcurrentByRole[role]` over the held tasks of that role. A held task is one status `running`, pushed or claimed
+   * by the agent itself; `skip` is a task that keeps its slot while its turn is retried.
+   */
+  slotsFull(role: string, skip?: number) {
+    const held = this.store.tasks().filter((t) => t.status === 'running' && t.id !== skip);
+    if (this.cfg.maxConcurrentTurns !== undefined && held.length >= this.cfg.maxConcurrentTurns) return true;
+    const byRole = this.cfg.maxConcurrentByRole[role];
+    return byRole !== undefined && held.filter((t) => t.role === role).length >= byRole;
+  }
+  /** Why no task of `role` can start now, or null when a slot is free. */
+  slotWait(role: string) {
+    const limit = this.cfg.maxConcurrentByRole[role] ?? this.cfg.maxConcurrentTurns;
+    return limit === undefined ? null : `no available slots: ${limit} task${limit === 1 ? '' : 's'} of ${this.cfg.maxConcurrentByRole[role] !== undefined ? role : 'any role'} at a time`;
+  }
+  /** Whether `w` must wait for a slot before it works on `task`; then the task is requeued with that reason, once. */
+  private noSlot(w: Worker, task: Task) {
+    if (!this.slotsFull(task.role, task.id)) { w.noSlotFor = undefined; return false; }
+    this.requeue(w, task, 'no available slots');
+    return true;
+  }
+  /** A task that could not start for want of a slot stays queued and says so, as an event in the log and the agent's log line. Once per wait: never silently dropped. */
+  private requeue(w: Worker, task: Task | null, why: string) {
+    const key = task?.id ?? 0;
+    if (w.noSlotFor === key) return;
+    w.noSlotFor = key;
+    if (task) {
+      this.store.event('decision', w.cfg.name, `task ${task.id} requeued: ${why} (${task.role} has ${this.cfg.maxConcurrentByRole[task.role] ?? this.cfg.maxConcurrentTurns} at a time)`, task.id);
+    } else this.store.event('decision', w.cfg.name, `no claim: ${why} for role ${w.cfg.role}`);
+    this.log(w, `waiting: ${why}`);
+  }
+  /** The delay before the retry of a task turn that failed on attempt `attempt` (1 is the first): `retryBaseMs * 2^(attempt - 1)`, capped at `retryBackoffMs`. */
+  backoff(attempt: number) {
+    return Math.min(this.cfg.retryBaseMs * 2 ** Math.max(0, attempt - 1), this.cfg.retryBackoffMs);
+  }
+
   private onError(w: Worker, e: Error) {
     if (w.cancelled) return this.retryLater(w, 10 * this.cfg.tickMs);
+    if (w.stalledOut !== undefined) { // #556: ended by the stall timeout, not by an error of its own
+      const quiet = w.stalledOut;
+      w.stalledOut = undefined;
+      e = new Error(`stalled: no sign of life for ${Math.round(quiet / 1000)} s, the turn was ended`);
+    }
     if (this.providerFault(w, e)) return this.retryLater(w, 0, w.turnId);
     // Every failed turn is said in the log and shown in status, whatever kind of turn it was.
     const same = w.lastError === e.message.slice(0, 500);
@@ -1524,7 +1592,12 @@ export class Scheduler {
     this.log(w, `error: ${e.message}`);
     // A task turn is retried under the task's own attempts, as before. It is the taskless turns, the orchestrator's
     // mail and heartbeat turns, that looped on one failing step and ate the hourly budget.
-    if (w.turnTask !== undefined) return this.retryLater(w, 10 * this.cfg.tickMs);
+    // The attempt just spent is one less than the next: the first retry waits the base delay, each later one double.
+    if (w.turnTask !== undefined) {
+      const attempt = (this.store.task(w.turnTask)?.attempts ?? 0) + 1;
+      if (this.cfg.retryBaseMs > 0) return this.retryLater(w, this.backoff(attempt), undefined, true);
+      return this.retryLater(w, 10 * this.cfg.tickMs);
+    }
     // The same error as the turn before (#339): a retry, not work. It is not counted against the hourly budget, it backs
     // off, and after maxErrorRetries the agent is paused and the human told once, with the command to resume it.
     w.sameError = same ? w.sameError + 1 : 1;
@@ -1575,9 +1648,11 @@ export class Scheduler {
   }
 
   /** Try again after `ms`; a turn that only repeated an error gives its row back, so it does not pause the agent for the hour. */
-  private retryLater(w: Worker, ms: number, turn?: number) {
+  private retryLater(w: Worker, ms: number, turn?: number, hold = false) {
     if (turn !== undefined) this.store.unrecordTurn(turn);
     w.retryAt = this.now() + ms;
+    // Only a backoff holds the next task turn (#556); the short delays of a cancelled or repeated turn never did.
+    w.holdUntil = hold ? w.retryAt : undefined;
     this.store.event('turn', w.cfg.name, `turn failed: ${w.lastError ?? 'cancelled'}`);
     // An open task is retried by nextJob, which counts the attempt.
     // A removed agent's VM is being deleted, so there is nothing to stop.

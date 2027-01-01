@@ -47,6 +47,7 @@ import { Verify } from '../hub/verify.ts';
 import {
   CLI, MCP, MSB, SETTLE_MS, WAIT_MS, advance, after, agent, assertInterrupted, cliWith, client, clock, collecting, exitsSoon, failedTask, fake, fakeMsb, filedHub, finishFile, freePort, gitHub, gitProject, hub, hubProcess, humanClient, led, ownTmp, pause, ports, resting, scratch, settle, solo, stateOf, test, ticks, toHuman, toLead, until, untilHub, withPath,
 } from './hub-helpers.ts';
+import { oldMergeTree } from '../hub/mergetree.ts';
 
 /** The ports of hubs this file starts as their own process: above the counter's start, so parallel area files never share one. */
 ports.next += 2000;
@@ -823,4 +824,78 @@ test('a pull request is refused while the branch does not merge into today\'s ba
   store.close();
 });
 
+
+// --- git 2.25 has no merge-tree --write-tree: the old three-argument form, read from its text (#549) ---
+
+test('the old merge-tree output: a clash is the path whose merged text carries a marker; a clean merge has none', () => {
+  const rev = (side: string, sha: string, path: string) => `  ${side.padEnd(6)}100644 ${sha} ${path}`;
+  const clash = ['changed in both', rev('base', 'a'.repeat(40), 'README'), rev('our', 'b'.repeat(40), 'README'), rev('their', 'c'.repeat(40), 'README'),
+    '@@ -1 +1,5 @@', ' hello', '+<<<<<<< .our', '+ours', '+=======', '+theirs', '+>>>>>>> .their',
+    'changed in both', rev('base', 'd'.repeat(40), 'src/index.ts'), rev('our', 'e'.repeat(40), 'src/index.ts'), rev('their', 'f'.repeat(40), 'src/index.ts'),
+    '@@ -1 +1,3 @@', ' x', '+y', '+z', ' added in remote', rev('their', '9'.repeat(40), 'docs/new.md'), '@@ -0,0 +1 @@', '+new'].join('\n');
+  assert.deepEqual(oldMergeTree(clash), { clean: false, conflicts: ['README'] }); // index.ts merged cleanly; new.md only on one side
+  assert.deepEqual(oldMergeTree(''), { clean: true, conflicts: [] });
+  assert.deepEqual(oldMergeTree(['added in remote', rev('their', '9'.repeat(40), 'docs/new.md')].join('\n')), { clean: true, conflicts: [] });
+  // Two clashes in one file are one path; a clash in two files is two.
+  const twice = ['changed in both', rev('our', 'b'.repeat(40), 'a.ts'), '+<<<<<<< .our', '+=======', '+>>>>>>> .their', 'changed in both', rev('our', '2'.repeat(40), 'a.ts'), '+<<<<<<< .our', '+=======', '+>>>>>>> .their',
+    'changed in both', rev('our', '3'.repeat(40), 'b.ts'), '+<<<<<<< .our'].join('\n');
+  assert.deepEqual(oldMergeTree(twice), { clean: false, conflicts: ['a.ts', 'b.ts'] });
+});
+
 finishFile();
+
+// --- mergeCheck leftovers of the #392 reviews (#450) ---
+
+test('mergeChecks refreshes the mirror once for many tasks and checks each read-only; mergeCheck is one of them', async (t) => {
+  const { sh, code, tip, dir } = collecting();
+  const a = await code('one');
+  const b = await code('two');
+  const c = await code('three');
+  sh('echo more > more && git add more && git -c user.name=t -c user.email=t@t commit -qm more', 'src');
+  const { repo, store } = await mirrorOf(dir);
+  for (const x of [a, b, c]) store.setCommit(x.id, x.sha);
+  const refresh = t.mock.method(repo as unknown as { refresh: () => Promise<void> }, 'refresh');
+  const all = await repo.mergeChecks([a.id, b.id, c.id, a.id]);
+  assert.equal(refresh.mock.callCount(), 1); // one fetch from the user's repository, not one per task
+  assert.deepEqual([...all.keys()].sort(), [a.id, b.id, c.id]); // the repeated id is checked once
+  assert.deepEqual(all.get(a.id), { behind: 1, clean: true, conflicts: [], since: [] });
+  const before = sh(`git --git-dir ${join(dir, 'repo.git')} for-each-ref '--format=%(refname) %(objectname)' refs/heads refs/base`);
+  await repo.mergeChecks([a.id, b.id, c.id]);
+  assert.equal(sh(`git --git-dir ${join(dir, 'repo.git')} for-each-ref '--format=%(refname) %(objectname)' refs/heads refs/base`), before); // read-only: no ref moved
+  await repo.mergeCheck(b.id);
+  assert.equal(refresh.mock.callCount(), 3); // a single check still refreshes, as before
+  void tip; void store; void sh;
+  store.close();
+});
+
+test('a missing branch or base is logged, where it used to pass as clean in silence', async (t) => {
+  const { code, dir } = collecting();
+  await code('one');
+  const { repo, store } = await mirrorOf(dir);
+  const error = t.mock.method(console, 'error', () => {});
+  const said = () => error.mock.calls.map((c) => String(c.arguments[0]));
+  const all = await repo.mergeChecks([99]);
+  assert.equal(all.get(99)!.clean, true); // nothing to merge: still clean, but now it is said
+  assert.ok(said().some((m) => /merge check of task 99: ref refs\/heads\/task\/99 is missing in the mirror/.test(m)), 'the missing branch is logged');
+  // A missing base (a mirror that never fetched today's branch) is logged too, by name.
+  const main = (repo as unknown as { main: string }).main;
+  (repo as unknown as { main: string }).main = 'nope';
+  const one = await repo.mergeChecks([1]);
+  (repo as unknown as { main: string }).main = main;
+  assert.equal(one.get(1)!.clean, true);
+  assert.ok(said().some((m) => /merge check of task 1: ref refs\/heads\/nope is missing in the mirror/.test(m)), 'the missing base is logged');
+  error.mock.restore();
+  store.close();
+});
+
+// A merge-tree exit code other than 1 is thrown by hub/mergetree.ts (#549), with its own tests.
+
+test('a refusal says "conflicts with the base" when nothing of others moved, and "behind" otherwise', () => {
+  const own = new BehindBase(7, { behind: 0, clean: false, conflicts: ['a', 'b'], since: [] });
+  assert.match(own.message, /does not merge into today's base: it conflicts with the base in these files: a, b\./);
+  assert.doesNotMatch(own.message, /behind by/);
+  const moved = new BehindBase(7, { behind: 0, clean: false, conflicts: ['a'], since: [{ task: 3, title: 'other' }] });
+  assert.match(moved.message, /it is behind by 0 commits, and these files conflict: a\. Tasks merged into the base since this task started: #3 "other"\./);
+  const behind = new BehindBase(7, { behind: 2, clean: false, conflicts: ['a'], since: [] });
+  assert.match(behind.message, /behind by 2 commits, and these files conflict: a\./);
+});

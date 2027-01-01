@@ -10,6 +10,7 @@ import { createServer, type AddressInfo } from 'node:net';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { quotaMarker } from './quota-marker.ts';
 import { fileURLToPath } from 'node:url';
 import { after, test as nodeTest, type TestContext } from 'node:test';
 import { spawn, spawnSync, execSync, execFileSync } from 'node:child_process';
@@ -119,10 +120,14 @@ export async function freePort() {
 export async function hub(overrides = {}, now?: () => number) {
   const db = join(mkdtempSync(join(tmpdir(), 'hub-')), 'hub.db');
   const cfg = parseConfig({
-    port: await freePort(), db, tickMs: 20, maxAttempts: 2,
+    port: await freePort(), db, tickMs: 20, maxAttempts: 2, retryBaseMs: 0, // a failed task turn is retried on the next tick, as before #556
     agents: [agent('coder'), agent('reviewer'), agent('planner')], ...overrides,
   });
   const store = new Store(cfg.db);
+  // The fake's QUOTA marker is per port (#394): a leftover from an earlier hub on the same port would keep the quota
+  // from ever being hit, so it is gone before this hub and after it (#560).
+  rmSync(quotaMarker(cfg.port), { force: true });
+  after(() => rmSync(quotaMarker(cfg.port), { force: true }));
   const repo = cfg.repo && new Repo(cfg.repo, store);
   const tokens = new Tokens(cfg.agents.map((a) => a.name));
   const bots = new Bots();

@@ -46,6 +46,7 @@ import { Verify } from '../hub/verify.ts';
 import {
   CLI, MCP, MSB, PROCESS_WAIT_MS, SETTLE_MS, WAIT_MS, advance, after, agent, assertInterrupted, cliWith, client, clock, collecting, exitsSoon, failedTask, fake, fakeMsb, filedHub, finishFile, freePort, gitHub, gitProject, hub, hubProcess, humanClient, led, ownTmp, pause, ports, resting, scratch, settle, solo, stateOf, test, ticks, toHuman, toLead, until, untilHub, withPath,
 } from './hub-helpers.ts';
+import { quotaMarker } from './quota-marker.ts';
 
 /** The ports of hubs this file starts as their own process: above the counter's start, so parallel area files never share one. */
 ports.next += 1000;
@@ -254,7 +255,7 @@ for (const signal of ['SIGINT', 'SIGKILL'] as const) {
 for (const signal of ['SIGINT', 'SIGKILL'] as const) {
   test(`${signal} with a task mid-flight on a VM: the next hub recovers the task on the same VM`, async () => {
     const msb = fakeMsb();
-    writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: ports.take(), tickMs: 20, maxAttempts: 2, agents: [agent('coder', { runner: 'msb', cwd: msb.dir })] }));
+    writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: ports.take(), tickMs: 20, retryBaseMs: 0, maxAttempts: 2, agents: [agent('coder', { runner: 'msb', cwd: msb.dir })] }));
     const store = new Store(join(msb.dir, 'hub.db'));
     const first = hubProcess(msb.dir, msb.PATH);
     const a = store.createTask({ title: 'x', spec: 'HANG-THEN', role: 'coder', createdBy: 'human' });
@@ -272,7 +273,7 @@ for (const signal of ['SIGINT', 'SIGKILL'] as const) {
 
 test('a task waiting on a half-made VM is dispatched only after the VM is replaced', async () => {
   const msb = fakeMsb();
-  writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: ports.take(), tickMs: 20, maxAttempts: 2, agents: [agent('coder', { runner: 'msb', cwd: msb.dir })] }));
+  writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: ports.take(), tickMs: 20, retryBaseMs: 0, maxAttempts: 2, agents: [agent('coder', { runner: 'msb', cwd: msb.dir })] }));
   writeFileSync(join(msb.dir, 'hang'), '');
   const store = new Store(join(msb.dir, 'hub.db'));
   const first = hubProcess(msb.dir, msb.PATH);
@@ -323,7 +324,7 @@ test('shutdown stops a running VM that had no turn', async () => {
 
 test('restarts do not use up attempts, but a task that keeps failing still gives up', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'restart-'));
-  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ port: ports.take(), tickMs: 20, maxAttempts: 2, agents: [agent('coder')] }));
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ port: ports.take(), tickMs: 20, retryBaseMs: 0, maxAttempts: 2, agents: [agent('coder')] }));
   const store = new Store(join(dir, 'hub.db'));
   const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
   // Six hub processes start one after another; under load each takes a while to come up and take its turn, so every
@@ -836,7 +837,9 @@ test('from the CLI: spawn, inspect readiness, pin work, steer, cancel, drain and
   // A busy agent is not removed: its task and name stay its own. Once idle, it goes, and its name is never reused.
   assert.match(ok(await cli('resume', 'coder-2')), /^coder-2: (idle|asleep)\n$/);
   const busy = store.createTask({ title: 'busy', spec: 'HANG', role: 'coder', assignee: 'coder-2', createdBy: 'human' });
-  await until(() => stateOf(scheduler, 'coder-2') === 'active');
+  // Wait for the task to be its own, not for "active": a turn the resume itself wakes may be active before the claim,
+  // and `remove` refuses only an agent that owns a task (#547).
+  await until(() => store.task(busy)!.owner === 'coder-2' && stateOf(scheduler, 'coder-2') === 'active');
   const refused = await cli('remove', 'coder-2');
   assert.equal(refused.code, 1);
   assert.match(refused.stderr, new RegExp(`coder-2 is working on task ${busy}\\. Cancel it first\\.`));
@@ -1223,6 +1226,10 @@ test('last activity: a turn that hangs goes stale while it keeps running, and ea
 
   const b = store.createTask({ title: 'ask', spec: 'ASK first', role: 'coder', createdBy: 'human' }); // ends with a tool call
   await until(() => store.task(b)!.status === 'done');
+  // finish_task ends the task before the hub records that call as activity, and that record is kept to one write per
+  // ACTIVITY.writeMs on a real timer: wait until the row has moved on from the hung turn's text, not just for the status.
+  const row = () => store.activity().find((x) => x.name === 'coder')?.last_progress;
+  await until(() => /^tool: /.test(row() ?? ''));
   const tool = coder();
   assert.ok(tool.last_activity_at! > at);
   assert.match(tool.last_progress, /^tool: (finish_task|send_message|task_claim|note_add)$/); // its last hub tool call; an idle claim turn may have followed
@@ -1402,15 +1409,15 @@ test('the cool-off outlives a restart: a hub that starts again finds the pause, 
   await until(() => store.task(a)!.status === 'done');
   await advance(c, 5 * 60_000);
   const notices = toHuman(store).length;
-  // The restart: a new scheduler over the same database, as `npm start` after a crash makes one.
-  scheduler.stop();
+  // The restart: the old scheduler is let to finish stopping (a crash leaves nothing running), then a new one over the same database, as `npm start` makes one.
+    await scheduler.stop();
   const again = new Scheduler(cfg, store, tokens, undefined, c.now);
   again.start();
   try {
     const row = again.progress().find((p) => p.name === 'coder-one')!;
     assert.match(row.state, /^pi over quota, resumes in 15 min$/);
     const turns = store.turnsLastHour('coder-one');
-    await pause(300);
+    await advance(c, 60_000); // the hub's clock: a minute of passes, not a real sleep
     assert.equal(store.turnsLastHour('coder-one'), turns); // still paused
     assert.equal(toHuman(store).length, notices); // no second notice
     // The cool-off ends by itself on the restarted hub too, and the record goes with it.
@@ -1474,7 +1481,7 @@ test('every agent of the harness is paused for the cool-off, which ends by itsel
   assert.equal(store.allEvents().filter((e) => e.kind === 'decision' && e.summary === 'resumed after over quota').length, 2);
   assert.equal(toHuman(store).filter(([, b]) => b.includes('over quota')).length, 1);
   // A task only the dry harness can do is re-offered, but nobody may take it from its own agent: after the cool-off it is its own again.
-  rmSync(`/tmp/agentbox-quota-${cfg.port}`, { force: true });
+  rmSync(quotaMarker(cfg.port), { force: true });
   const b = store.createTask({ title: 'y', spec: 'QUOTA', role: 'reviewer', createdBy: 'human' });
   await until(() => /over quota/.test(row('coder-two').state));
   assert.equal(store.task(b)!.status, 'ready');
