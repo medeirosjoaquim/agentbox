@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { TrackerConfig } from './tracker.ts';
+import { WatchdogConfig } from './watchdog.ts';
 
 /** "HH:MM", 00:00 to 23:59. */
 const Clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
@@ -63,9 +64,10 @@ const Agent = z.object({
   kit: z.enum(['team', 'chat', 'review', 'mainframe']).optional(),
   /**
    * What the agent may use of the hub's tools (#575): `allow` is a whitelist (the others are not registered for it),
-   * `deny` takes names away, `no_human` refuses send_message to "human" (another role writes to the human).
+   * `deny` takes names away, `no_human` refuses send_message to "human" (another role writes to the human),
+   * `lead` registers the orchestrator's tools for this agent too (what `allow` keeps of them), for a team's dispatcher.
    */
-  tools: z.object({ allow: z.array(z.string()).optional(), deny: z.array(z.string()).optional(), no_human: z.boolean().optional() }).strict().optional(),
+  tools: z.object({ allow: z.array(z.string()).optional(), deny: z.array(z.string()).optional(), no_human: z.boolean().optional(), lead: z.boolean().optional() }).strict().optional(),
   /** push: the hub gives an idle agent its next task itself. claim: the agent claims work with task claim; an idle agent is told to. Unset: `coordination.routing` of the hub. */
   routing: z.enum(['push', 'claim']).optional(),
   /** msb: inside the microVM called `name`. local: straight on the host, NO isolation. */
@@ -113,6 +115,19 @@ const Config = z.object({
   db: z.string().default('hub.db'),
   /** Your project. Agents get its branch; finished work lands in the mirror as task/<id>. */
   repo: z.object({ path: z.string(), branch: z.string().default('main'), mirror: z.string().default('repo.git'), humanMirror: z.object({ kind: z.enum(['orca', 'slack', 'discord', 'room']), target: z.string().min(1) }).optional() }).optional(),
+  /** The human mirror (#577): a channel's posts are mirrored to a room. Off unless `mirror.slack` is set (#607). */
+  mirror: z.object({
+    slack: z.object({
+      /** The hub-host env variable that holds the bot token; the value never reaches an agent, a file or a log. */
+      tokenEnv: z.string().min(1).default('SLACK_BOT_TOKEN'),
+      /** The channel a post with an empty room goes to (a Slack channel id such as C0123456789). */
+      channel: z.string().min(1).optional(),
+      /** Slack API base. Tests point it at a local fake server; never a real Slack call in tests. */
+      baseUrl: z.string().url().default('https://slack.com/api'),
+    }).strict().optional(),
+  }).strict().optional(),
+  /** The watchdog (#576): reports, alerts on ch:ops-alerts, pauses stalled members. Off with enabled false. */
+  watchdog: WatchdogConfig.prefault({}),
   /** An issue tracker the hub reads work from and writes to for workers (#554, hub/tracker.ts). */
   tracker: TrackerConfig.optional(),
   github: z.object({
@@ -199,6 +214,8 @@ const Config = z.object({
     upstream: z.string().url().nullable().default(null),
   }).strict().prefault({}),
   maxMessagesPerTask: z.number().int().default(30),
+  /** The most members a coop: send may reach (#580); a larger cooperative is refused, so one message cannot flood the team. */
+  maxCoopFanout: z.number().int().min(1).default(20),
   /** The agent runner's approval posture (#558): the default for every attempt, and one per coordination pattern. */
   runner: z.object({
     posture: z.enum(['manual', 'auto-approve-edit', 'full']).default('auto-approve-edit'),

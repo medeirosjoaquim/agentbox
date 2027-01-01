@@ -1,3 +1,4 @@
+import { resolveAddress, type Address } from './address.ts';
 import { ensureVm, listVms, removeVm } from './agents.ts';
 import { CONFIG_PATH, budgetLimits, loadConfig, profileSummaries } from './config.ts';
 import { KITS, MAINFRAME_ROLES, startLiveRun } from './lifecycle.ts';
@@ -11,7 +12,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { restoreSpawned } from './fleet.ts';
 import { freeName, login, pickStrategies, providerStates, RECORD_NOTE, secretNames, STRATEGIES } from './login.ts';
 import { openPr } from './github.ts';
-import { MAINFRAME, bootMainframe, mainframeConfigPatch } from './mainframe.ts';
+import { MAINFRAME, bootMainframe, mainframeConfigPatch, mainframeStatus, statusLine, mainframeDiff } from './mainframe.ts';
 import { buildImage } from './image.ts';
 import { buildReport, reportHtml, reportMarkdown } from './report.ts';
 import { boardFrom, boardText } from './board.ts';
@@ -31,6 +32,10 @@ import { doctor, doctorText } from './doctor.ts';
 import { Store, prLabel, type WorkerState } from './store.ts';
 import { WorkflowWatcher, workflowPath } from './workflow.ts';
 import { busHealth, healthText } from './health.ts';
+import { knownMembers, lazyModule, lazyText } from './lazy-cli.ts';
+import { watch } from './watch.ts';
+import { syncMerges } from './tracker.ts';
+import { buildLedger, buildTeamLedger, formatLedger, formatTeamLedger, taskLedger } from './ledger.ts';
 
 const USAGE = `usage:
   agentbox <command> [options]
@@ -47,6 +52,9 @@ RUN
                                          boot the AMP mainframe (#575): the team with the supervisor as lead, the three
                                          shared channels and the eight roles as durable workers, each in its own workspace
                                          with its own tools; written into the config, so restart the hub to run them
+  mainframe status                      one line per role: up or down from its last event and its age, pending runs,
+                                         its channels and its paused state (#618)
+  mainframe diff                        the kit against the config: every drift, one per line; exits 1 on a difference (#618)
   rm <agent...>                         delete VMs and any work not collected by the hub
 
 TALK
@@ -59,6 +67,11 @@ SEE STATE
   status                                list tasks, with what each one cost and why one is not running
   board                                 one read: unowned, claimed and stalled tasks, findings, notes, decisions
   health                                bus health: queue depth, oldest unread, open claims, delivery latency, stuck envelopes
+  resolve <address>                     who an address reaches right now: member:<name>, team:<id|name>, ch:<name>, coop: or human
+  lazy <member> [--busreq]              a member's start state (running, idle, reset pending); --busreq asks the hub to
+                                        start an idle one, once
+  watch [--kind a,b] [--member x] [--task n] [--since seq] [--ws]
+                                       the live event stream, in order, from a sequence; read-only
   agents                                the agents of the running hub: state, task, unread mail
   report [run|latest|all] [--out DIR] [--live [--for MS]]
                                          the run report from the event log: agents, task timeline, who talked to whom,
@@ -87,6 +100,7 @@ MAINTAIN
   pause <agent> [--now]                 no new turns; --now cuts off a running turn. Mail waits
   resume <agent>                        let a paused agent work again; its mail is delivered
   drain <agent>                         let it finish its turn, then pause it
+  interrupt <member> [--stop] <text>    bring text into its turn at the next tool call; --stop ends the turn
   remove <agent>                        delete a spawned agent and its VM, when it is idle
   cancel <id> <reason>                  stop an open task; what was committed is kept
   claim <agent> [--label x] [--lane n]   claim a task for an agent, as its task_claim does
@@ -119,6 +133,8 @@ MAINTAIN
   veto list                              the vetoes recorded, with which still stand
   veto lift <id>                        lift a veto: the teams it stopped may work again
   retry <id>                            requeue a failed task
+  tracker sync [--label #N]             read the pull request of each task from the tracker: mark it merged or closed (#619)
+  ledger [--member|--team|--task <id>]  contribution per member and team; one task's state and merged credit (#619)
   run decide <id> <answer>              answer the step that waits for you
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
   run cancel <id>                       stop a run
@@ -129,7 +145,7 @@ MAINTAIN
   pr <id> [--base <branch>] [--title <text>] [--allow-workflows] [--print]
                                          push a finished task and open a PR from the host, with your gh login;
                                          --print (or github.open off) pushes only and prints the gh command
-spawn, agents, pause, resume, drain, remove, cancel and send go through the running hub: start it first (npm start).`;
+spawn, agents, pause, resume, drain, interrupt, remove, cancel and send go through the running hub: start it first (npm start).`;
 
 const cfg = loadConfig(CONFIG_PATH);
 const store = new Store(cfg.db);
@@ -142,6 +158,11 @@ process.on('uncaughtException', (e: Error & { stderr?: string }) => die(e.stderr
 
 /** Terminal escape sequences, 7- or 8-bit: CSI (`ESC [` … a letter) and OSC (`ESC ]` … BEL or `ESC \`). */
 const ESCAPE_SEQUENCE = /(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)/gu;
+/** The canonical form of a parsed address: `member:<name>`, `team:<id|name>`, `ch:<name>`, `coop:` or `human` (#604). */
+const addressText = (a: Address): string => a.kind === 'member' ? `member:${a.name}`
+  : a.kind === 'team' ? `team:${a.key}`
+  : a.kind === 'channel' ? `ch:${a.name}`
+  : a.kind === 'coop' ? 'coop:' : 'human';
 /**
  * Text from an agent (notes, messages, task titles): escape sequences are removed and other control or invisible
  * characters are shown as escapes, so none of it reaches the terminal as a command. Newlines and tabs stay.
@@ -395,6 +416,15 @@ switch (cmd) {
     if (!args[0]) die(USAGE);
     console.log(stateOf(await through('drain', { name: args[0] }) as { name: string; state: string }));
     break;
+  case 'interrupt': {
+    const [member, ...rest] = args;
+    const stop = rest.includes('--stop');
+    const text = rest.filter((a) => a !== '--stop').join(' ').trim();
+    if (!member || !text) die(USAGE);
+    const r = await through('interrupt', { name: member, text, stop }) as { id: number; status: string; note?: string };
+    console.log(`Interrupt ${r.id} for ${member}: ${r.status}. ${r.note ?? ''}`.trim());
+    break;
+  }
   case 'live': {
     // One call, one run: a directory, a hub in it, the agents of a kit, and the goal as the first task.
     const opt = (flag: string) => { const i = args.indexOf(flag); return i === -1 ? undefined : args[i + 1]; };
@@ -487,9 +517,73 @@ switch (cmd) {
     process.stdout.write('\n' + render(run).md);
     break;
   }
+  case 'watch': {
+    const flag = (name: string) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
+    const num = (v: string | undefined, what: string) => { if (v === undefined) return undefined; if (!/^\d+$/.test(v)) die(`${what} takes a number`); return Number(v); };
+    await watch(cfg, { kinds: flag('--kind')?.split(',').map((k) => k.trim()).filter(Boolean), member: flag('--member'), task: num(flag('--task'), '--task'), since: num(flag('--since'), '--since'), ws: args.includes('--ws') });
+    break;
+  }
+  case 'lazy': {
+    // One member's start state (#601). The running hub knows what it is doing; when it is not up, the records answer.
+    const member = args[0];
+    if (!member) die('usage: agentbox lazy <member> [--busreq]');
+    const live = await operator(cfg, 'status', {}).then((s) => new Map(s.agents.map((a) => [a.name, a.member_state])), () => new Map<string, string>());
+    const known = knownMembers(store, cfg);
+    const lazy = lazyModule({ store, known, live: (name) => live.get(name) ?? null });
+    const answered = args.includes('--busreq') ? lazy.busreq(member, 'human') : { member, state: lazy.state(member), requested: false, why: 'read only' };
+    console.log(printable(lazyText(answered, known)));
+    if (!answered.state) process.exitCode = 1;
+    break;
+  }
   case 'health':
     console.log(printable(healthText(busHealth(store, cfg.bus))));
     break;
+  case 'ledger': {
+    // The contribution ledger (#619 for `--task`): merged work per member, team and task, from the event log.
+    const ledger = buildLedger(store);
+    const taskFlag = args.indexOf('--task');
+    if (taskFlag >= 0) {
+      const id = Number(args[taskFlag + 1]);
+      const t = Number.isInteger(id) ? taskLedger(store, id) : null;
+      if (!t) die(`No task ${args[taskFlag + 1] ?? ''}.`);
+      const when = t.merged_at ? `, merged ${new Date(t.merged_at).toISOString()}` : t.closed_at ? `, closed ${new Date(t.closed_at).toISOString()}` : '';
+      console.log(`task ${t.task_id} "${printable(t.title)}": ${t.state}${t.owner ? `, ${t.owner}` : ', unowned'}${when}`);
+      if (t.member) console.log(`  ${t.member.member}: ${t.member.tasksCompleted} done, ${t.member.tasksMerged} merged, ${t.member.reviewsGiven} reviews`);
+      break;
+    }
+    if (args.includes('--team')) {
+      const teams = new Map<string, string[]>([['all', [...ledger.keys()]]]);
+      console.log(formatTeamLedger(buildTeamLedger(ledger, teams)));
+      break;
+    }
+    console.log(formatLedger(ledger));
+    break;
+  }
+  case 'tracker': {
+    // The tracker is the source of truth for a pull request's outcome (#619): read it on the host, with the user's own gh.
+    const [action] = args;
+    if (action !== 'sync') die(USAGE);
+    const labelFlag = args.indexOf('--label');
+    const label = labelFlag >= 0 ? args[labelFlag + 1] : undefined;
+    if (labelFlag >= 0 && (!label || !label.startsWith('#'))) die('--label takes an issue label, e.g. --label #619');
+    const synced = await syncMerges(store, label ? { label } : {});
+    const ids = (xs: number[]) => (xs.length ? xs.map((i) => `#${i}`).join(', ') : 'none');
+    console.log(`Tracker sync: ${synced.merged.length} merged (${ids(synced.merged)}), ${synced.closed.length} closed (${ids(synced.closed)}), ${synced.open.length} still open.`);
+    break;
+  }
+  case 'resolve': {
+    // #604: the human's preview - the canonical address and the members it reaches right now; a bad one is refused.
+    const [to, ...rest] = args;
+    if (to === undefined || rest.length) die(USAGE);
+    const r = resolveAddress(to, 'human', {
+      members: [...cfg.agents.map((a) => a.name), ...cfg.bots.map((b) => b.name)],
+      store,
+      maxCoopFanout: cfg.maxCoopFanout,
+    });
+    if ('problem' in r) die(printable(r.problem));
+    console.log(`${printable(addressText(r.address))} -> ${r.members.length ? printable(r.members.join(', ')) : 'nobody'}`);
+    break;
+  }
   case 'board': {
     // Verification runs are known to the running hub only; without it, the board says so.
     const live = await operator(cfg, 'status', {}).then((s) => (s as { verify?: { running: number; waiting: number; budget: number } | null }).verify ?? undefined, () => undefined);
@@ -775,11 +869,20 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
     break;
   }
   case 'mainframe': {
-    if (args[0] !== 'up') die(USAGE);
+    if (!['up', 'status', 'diff'].includes(args[0] ?? '')) die(USAGE);
     const opt = (flag: string) => { const i = args.indexOf(flag); return i === -1 ? undefined : args[i + 1]; };
     const repo = opt('--repo'), tracker = opt('--tracker');
     const labels = tracker?.split(',').map((x) => x.trim()).filter(Boolean);
     if (args.includes('--tracker') && !labels?.length) die('--tracker takes a scope: one or more labels, comma-separated');
+    if (args[0] === 'status') {
+      for (const s of mainframeStatus(store, cfg)) console.log(statusLine(s));
+      break;
+    }
+    if (args[0] === 'diff') {
+      const out = mainframeDiff(cfg);
+      if (out.length) { for (const l of out) console.log(l); process.exitCode = 1; }
+      break;
+    }
     const booted = await bootMainframe(cfg, store, { root: opt('--root') });
     const patch = mainframeConfigPatch(cfg, booted, booted.root, { repo, tracker: labels });
     const file = CONFIG_PATH;

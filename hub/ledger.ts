@@ -2,12 +2,14 @@
 // Reads the event log (#321) and builds per-member and per-team contribution tables.
 // Nothing is self-reported: only hub-recorded events count.
 
-import type { Store } from './store.ts';
+import { taskState, type Store } from './store.ts';
 
 export type MemberCredit = {
   member: string;
   tasksClaimed: number;
   tasksCompleted: number;
+  /** Tasks whose pull request the tracker saw merged (#619): work that stayed, unlike a task merely marked done. */
+  tasksMerged: number;
   reviewsGiven: number;
   fixesAfterChanges: number;
   handoffsTaken: number;
@@ -17,6 +19,7 @@ export type TeamCredit = {
   team: string;
   members: MemberCredit[];
   totalTasks: number;
+  totalMerged: number;
   totalReviews: number;
   fairness: number; // spread of completed tasks and reviews across members
 };
@@ -45,6 +48,7 @@ export function buildLedger(store: Store): Map<string, MemberCredit> {
           member: agent,
           tasksClaimed: 0,
           tasksCompleted: 0,
+          tasksMerged: 0,
           reviewsGiven: 0,
           fixesAfterChanges: 0,
           handoffsTaken: 0,
@@ -59,6 +63,9 @@ export function buildLedger(store: Store): Map<string, MemberCredit> {
       } else if (kind === 'result' && task_id !== null) {
         // Count completed tasks (result event means task finished)
         credit.tasksCompleted++;
+      } else if (kind === 'merged' && task_id !== null) {
+        // Merged work (#619): what stayed, counted apart from a task merely marked done.
+        credit.tasksMerged++;
       } else if (kind === 'review' && task_id !== null) {
         // Reviews are recorded as 'review' kind events
         credit.reviewsGiven++;
@@ -86,6 +93,7 @@ export function buildTeamLedger(
       .filter((c): c is MemberCredit => c !== undefined);
     
     const totalTasks = memberCredits.reduce((sum, c) => sum + c.tasksCompleted, 0);
+    const totalMerged = memberCredits.reduce((sum, c) => sum + c.tasksMerged, 0);
     const totalReviews = memberCredits.reduce((sum, c) => sum + c.reviewsGiven, 0);
     
     // Fairness: spread of completed tasks and reviews (Gini-like)
@@ -96,6 +104,7 @@ export function buildTeamLedger(
       team: teamName,
       members: memberCredits,
       totalTasks,
+      totalMerged,
       totalReviews,
       fairness,
     });
@@ -134,12 +143,12 @@ function calculateFairness(members: MemberCredit[]): number {
 /** Format ledger as a table for printing. */
 export function formatLedger(ledger: Map<string, MemberCredit>): string {
   const lines: string[] = [];
-  lines.push('Member          | Tasks | Done | Reviews | Fixes | Handoffs');
-  lines.push('----------------|-------|------|---------|-------|--------');
+  lines.push('Member          | Tasks | Done | Merged | Reviews | Fixes | Handoffs');
+  lines.push('----------------|-------|------|--------|---------|-------|--------');
   
   for (const credit of ledger.values()) {
     lines.push(
-      `${credit.member.padEnd(15)} | ${String(credit.tasksClaimed).padStart(5)} | ${String(credit.tasksCompleted).padStart(4)} | ${String(credit.reviewsGiven).padStart(7)} | ${String(credit.fixesAfterChanges).padStart(5)} | ${String(credit.handoffsTaken).padStart(7)}`
+      `${credit.member.padEnd(15)} | ${String(credit.tasksClaimed).padStart(5)} | ${String(credit.tasksCompleted).padStart(4)} | ${String(credit.tasksMerged).padStart(6)} | ${String(credit.reviewsGiven).padStart(7)} | ${String(credit.fixesAfterChanges).padStart(5)} | ${String(credit.handoffsTaken).padStart(7)}`
     );
   }
   
@@ -149,20 +158,35 @@ export function formatLedger(ledger: Map<string, MemberCredit>): string {
 /** Format team ledger with fairness. */
 export function formatTeamLedger(teamLedger: TeamCredit[]): string {
   const lines: string[] = [];
-  lines.push('Team             | Members | Tasks | Reviews | Fairness');
-  lines.push('-----------------|---------|-------|---------|--------');
+  lines.push('Team             | Members | Tasks | Merged | Reviews | Fairness');
+  lines.push('-----------------|---------|-------|--------|---------|--------');
   
   for (const team of teamLedger) {
     const fairnessStr = (team.fairness * 100).toFixed(1) + '%';
     lines.push(
-      `${team.team.padEnd(17)} | ${String(team.members.length).padStart(7)} | ${String(team.totalTasks).padStart(5)} | ${String(team.totalReviews).padStart(7)} | ${fairnessStr.padStart(8)}`
+      `${team.team.padEnd(17)} | ${String(team.members.length).padStart(7)} | ${String(team.totalTasks).padStart(5)} | ${String(team.totalMerged).padStart(6)} | ${String(team.totalReviews).padStart(7)} | ${fairnessStr.padStart(8)}`
     );
     
     // List members
     for (const member of team.members) {
-      lines.push(`  - ${member.member}: ${member.tasksCompleted} tasks, ${member.reviewsGiven} reviews`);
+      lines.push(`  - ${member.member}: ${member.tasksCompleted} tasks (${member.tasksMerged} merged), ${member.reviewsGiven} reviews`);
     }
   }
   
   return lines.join('\n');
+}
+
+export type TaskLedger = {
+  task_id: number; title: string; state: string; owner: string | null;
+  merged_at: number | null; closed_at: number | null; member: MemberCredit | null;
+};
+/**
+ * One task as the ledger sees it (#619): its state (merged, closed or its own) and its owner's credit, so
+ * `ledger --task <id>` can show whether the task's pull request stayed merged, and what that owner is credited with.
+ */
+export function taskLedger(store: Store, taskId: number): TaskLedger | null {
+  const t = store.task(taskId);
+  if (!t) return null;
+  const member = t.owner ? buildLedger(store).get(t.owner) ?? null : null;
+  return { task_id: t.id, title: t.title, state: taskState(t), owner: t.owner, merged_at: t.merged_at, closed_at: t.closed_at, member };
 }

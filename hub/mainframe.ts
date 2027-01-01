@@ -3,6 +3,7 @@
 // The hub stays the matcher: nothing here decides what a role does, it only gives each what it may use.
 import { mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
 import { parseConfig, type AgentConfig, type HubConfig } from './config.ts';
 import { MAINFRAME_ROLES } from './lifecycle.ts';
 import { ensureWorkspace, workspacePath } from './workspace.ts';
@@ -19,7 +20,7 @@ export const MAINFRAME = {
   } as Record<string, string[]>,
 };
 
-type Tools = { allow?: string[]; deny?: string[]; no_human?: boolean };
+type Tools = { allow?: string[]; deny?: string[]; no_human?: boolean; lead?: boolean };
 
 const ROOMS = ['room_open', 'room_post', 'room_history', 'room_list', 'room_join'];
 const COMMON = ['get_task', 'finish_task', 'send_message', 'inbox', 'read_since', 'note_add', 'note_list', 'help_list', 'help', 'board', 'status', 'list_agents', ...ROOMS];
@@ -34,14 +35,14 @@ export const READ_TOOLS = ['board', 'status', 'list_agents', 'list_profiles', 'g
 /** What each role may use. An `allow` list is a whitelist: everything else is not registered for that agent. */
 export const ROLE_TOOLS: Record<string, Tools> = {
   // Dispatches: tasks, claims, the tracker and the team. It never touches the work itself: no verify, no PR.
-  supervisor: { allow: [...DISPATCH, ...WORK, 'team_call', 'team_roster', 'offer', 'counter_offer', 'request_help', 'announce', 'finding_promote', 'finding_search', 'tracker_comment', 'tracker_label', 'tracker_state'], no_human: true },
+  supervisor: { lead: true, allow: [...DISPATCH, ...WORK, 'create_task', 'cancel_task', 'retry_task', 'team_call', 'team_roster', 'offer', 'counter_offer', 'request_help', 'announce', 'finding_promote', 'finding_search', 'tracker_comment', 'tracker_label', 'tracker_state'], no_human: true },
   // Data, never code: it finishes its own tasks, but verifies nothing.
   storage: { allow: [...COMMON, ...WORK, 'finding_promote', 'finding_search'], no_human: true },
   net: { allow: [...COMMON, ...WORK, 'finding_search'], no_human: true },
   // The only role that writes to the human.
   io: { allow: COMMON },
-  // Read-only plus its reports (the pause tool itself is the watchdog's own issue).
-  watchdog: { allow: [...READ_TOOLS, 'send_message', 'note_add', 'room_open', 'room_post', 'room_join', 'offer', 'request_help'], no_human: true },
+  // Read-only plus its reports, and the pause and resume of a member (#576).
+  watchdog: { lead: true, allow: [...READ_TOOLS, 'watchdog_report', 'watchdog_pause', 'watchdog_resume', 'watchdog_alert', 'send_message', 'note_add', 'room_open', 'room_post', 'room_join', 'offer', 'request_help'], no_human: true },
   'batch-1': BATCH(), 'batch-2': BATCH(), 'batch-3': BATCH(),
 };
 function BATCH(): Tools {
@@ -132,3 +133,85 @@ export function mainframeConfigPatch(cfg: HubConfig, booted: Boot, root: string,
 /** The members as the board lists them: by role. */
 export const mainframeBoard = (store: Store) =>
   store.teamMembers(store.teamByName(MAINFRAME.team)!.id).map((m) => `${m.agent} (${m.role})`);
+
+/** One line of `mainframe status`: a role, up or down from its last event, its age, its channels, its state. */
+export type RoleStatus = {
+  role: string; name: string;
+  /** The newest event of the member in ms, or null with none. */
+  last_event: number | null;
+  /** Age of the last event in ms, or null with none. */
+  age_ms: number | null;
+  up: boolean;
+  /** Pending run steps of this role, by run. */
+  pending: { run: number; step: number; title: string }[];
+  /** The channels of the kit the member is in. */
+  channels: string[];
+  paused: boolean;
+  task: number | null;
+};
+
+/** A minute without an event is down (#618): the same knob the stall alert uses by default. */
+export const STATUS_DOWN_MS = 10 * 60_000;
+
+/**
+ * `agentbox mainframe status`: one line per role — up or down from its last event and its age, the pending run steps
+ * of its role, the channels of the kit it is in, and whether it is paused (#618).
+ */
+export function mainframeStatus(store: Store, cfg: HubConfig, now: number = Date.now(), downMs: number = STATUS_DOWN_MS): RoleStatus[] {
+  const names = MAINFRAME_ROLES.map((r) => MAINFRAME.agent(r.role));
+  const last = new Map<string, number>();
+  for (const e of store.eventsAfter(0, 100_000)) if (e.agent && names.includes(e.agent)) last.set(e.agent, Math.max(last.get(e.agent) ?? 0, e.at));
+  const pending: { run: number; step: number; title: string; role: string }[] = [];
+  for (const run of store.openRuns()) for (const s of store.runSteps(run.id))
+    if (s.status === 'pending' && s.role) pending.push({ run: run.id, step: s.n, title: s.title, role: s.role });
+  return MAINFRAME_ROLES.map((r) => {
+    const name = MAINFRAME.agent(r.role);
+    const at = last.get(name) ?? null;
+    const channels = Object.entries(MAINFRAME.channels).filter(([, roles]) => roles.includes(r.role)).map(([ch]) => ch)
+      .filter((ch) => store.room(ch)?.members.includes(name));
+    const current = store.currentTask(name);
+    return { role: r.role, name, last_event: at, age_ms: at === null ? null : now - at, up: at !== null && now - at <= downMs,
+      pending: pending.filter((p) => p.role === r.role).map(({ run, step, title }) => ({ run, step, title })),
+      channels, paused: store.isPaused(name), task: current?.id ?? null };
+  });
+}
+
+/** One line of `mainframe status`. */
+export const statusLine = (s: RoleStatus) =>
+  `${s.name.padEnd(22)} ${s.up ? 'up' : 'down'}${s.age_ms === null ? ' (never)' : ` (${Math.round(s.age_ms / 1000)}s)`}` +
+  `${s.paused ? ' PAUSED' : ''}${s.task !== null ? ` task ${s.task}` : ''}${s.pending.length ? ` pending: ${s.pending.map((p) => `run ${p.run} step ${p.step}`).join(', ')}` : ''}` +
+  `${s.channels.length ? ` in ${s.channels.join(', ')}` : ''}`;
+
+/**
+ * `agentbox mainframe diff`: the kit against the config (#618). Every place the config drifted from the kit, as
+ * `agentbox: profile reviewer: prompt differs (hash)`. Empty when the config is the kit; the CLI exits 1 on any.
+ */
+export function mainframeDiff(cfg: HubConfig): string[] {
+  const out: string[] = [];
+  const kit = Object.fromEntries(MAINFRAME_ROLES.map((r) => [MAINFRAME.agent(r.role), r]));
+  const hash = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex').slice(0, 12);
+  for (const [name, r] of Object.entries(kit)) {
+    const a = cfg.agents.find((x) => x.name === name);
+    if (!a) { out.push(`agent ${name}: missing from the config`); continue; }
+    if (a.kit !== 'mainframe') out.push(`agent ${name}: kit is ${a.kit ?? 'none'}, the kit is mainframe`);
+    if (a.role !== r.role) out.push(`agent ${name}: role is ${a.role ?? 'none'}, the kit is ${r.role}`);
+    if (a.durable !== true) out.push(`agent ${name}: durable is ${a.durable}, the kit is true`);
+    if (a.routing !== 'claim') out.push(`agent ${name}: routing is ${a.routing ?? 'unset'}, the kit is claim`);
+    const t = ROLE_TOOLS[r.role];
+    const allow = t.allow ?? [];
+    const missing = allow.filter((x) => !a.tools?.allow?.includes(x));
+    const extra = (a.tools?.allow ?? []).filter((x) => !allow.includes(x));
+    if (missing.length) out.push(`agent ${name}: tools.allow lacks ${missing.join(', ')}`);
+    if (extra.length) out.push(`agent ${name}: tools.allow has extra ${extra.join(', ')}`);
+    if ((a.tools?.no_human ?? false) !== (t.no_human ?? false)) out.push(`agent ${name}: tools.no_human differs`);
+    if ((a.tools?.lead ?? false) !== (t.lead ?? false)) out.push(`agent ${name}: tools.lead differs`);
+    const profile = cfg.profiles?.[name];
+    if (!profile) out.push(`profile ${name}: missing from the config`);
+    else {
+      if (profile.mission !== r.hint) out.push(`agent ${name}: profile ${name}: prompt differs (${hash(profile.mission)})`);
+      if (profile.working_style !== `Your tools: ${r.tools}.`) out.push(`agent ${name}: profile ${name}: working style differs (${hash(profile.working_style)})`);
+      if (profile.name !== r.role) out.push(`agent ${name}: profile ${name}: name differs`);
+    }
+  }
+  return out;
+}

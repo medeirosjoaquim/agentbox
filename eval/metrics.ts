@@ -21,6 +21,8 @@ export type Metrics = {
   wasted: { double_claims: number; redone: number };
   rework_rate: number | null;
   completed_tasks: number;
+  /** Tasks whose pull request the tracker saw merged (#619): work that stayed, over the tasks merely marked done. */
+  merged: number;
   /** Help that closed a loop (#396): requests made and resolved in the run. */
   help: { requests: number; resolved: number };
   /** Tasks that ended gave_up with no help request posted for them (#396): lower is better. */
@@ -65,6 +67,8 @@ export function computeMetrics(log: LogLine[], opts: { lead?: string | null } = 
   }
   const claimed = [...tasks.values()].filter((t) => t.claimed_at !== null).map((t) => t.claimed_at! - t.created_at).sort((a, b) => a - b);
   const completed = [...tasks.values()].filter((t) => t.done);
+  // Merged work (#619): one `merged` event per task the tracker saw merged; the board counts the same tasks.
+  const merged = new Set(log.filter((e) => e.kind === 'merged').map((e) => taskId(e)).filter((n) => !Number.isNaN(n))).size;
   const doubleClaims = [...tasks.values()].filter((t) => t.claimed_by.length > 1).length;
   const redone = [...tasks.values()].filter((t) => t.redone > 0).length;
 
@@ -159,7 +163,7 @@ export function computeMetrics(log: LogLine[], opts: { lead?: string | null } = 
     idle_fraction: { mean: idleMean, max: agentRows.length ? Math.max(...agentRows.map((x) => x.idle_fraction)) : 0 },
     lead_turns_per_completed_task: leadPerTask, messages_per_task: { ...kinds, total: perTask(kinds.assignment + kinds.report + kinds.verdict + kinds.nudge + kinds.escalation + kinds.other) },
     stalls: { unowned_while_idle: unownedWhileIdle, waiting_on_verdict: verdictWaits, lead_silent_with_work_unowned: leadSilent },
-    wasted: { double_claims: doubleClaims, redone }, rework_rate: rework, completed_tasks: completed.length, communication, parts,
+    wasted: { double_claims: doubleClaims, redone }, rework_rate: rework, completed_tasks: completed.length, merged, communication, parts,
     help: { requests: helpRequests.size, resolved: new Set(log.filter((e) => e.kind === 'help' && /resolved/.test(e.summary)).map((e) => taskId(e))).size },
     orphans: [...tasks.values()].filter((t) => !t.done && gaveUp.has(t.id) && !helpRequests.has(t.id)).length,
   };
@@ -198,11 +202,24 @@ export function mergeGreenLine(g: MergeGreen): string {
   + (g.not_checked ? `; ${g.not_checked} not checked on a merged tree` : '');
 }
 
+// --- Merged per dollar (#619) ---
+/** Merged tasks per dollar spent (#619), the number the owner ranks a team by. */
+export type MergedPerDollar = { merged: number } & CallCost & { per_dollar: number | null };
+/**
+ * The owner's value metric (#619): the tasks the tracker saw merged, over the meter's cost. Unlike mergedGreen
+ * (#480) it needs no check on a merged tree; `per_dollar` is null, with the reason, when the cost is unknown.
+ */
+export function mergedPerDollar(merged: number, calls: MeteredCall[]): MergedPerDollar {
+  const cost = costOfCalls(calls);
+  return { merged, ...cost, per_dollar: perDollar(merged, cost) };
+}
+
 /** The table `npm run eval -- --run <file>` prints. */
 export function metricsTable(m: Metrics): string {
   const f = (ms: number | null) => (ms === null ? '-' : `${(ms / 1000).toFixed(1)} s`);
   return [
     `communication score: ${m.communication} / 100   (lead: ${m.lead ?? 'none'}; tasks: ${m.tasks.length}, completed: ${m.completed_tasks})`,
+    `merged:               ${m.merged} task${m.merged === 1 ? '' : 's'} merged (work that stayed)`,
     `time to first claim:  median ${f(m.time_to_first_claim.median_ms)}, p90 ${f(m.time_to_first_claim.p90_ms)} over ${m.time_to_first_claim.n} claims`,
     `idle fraction:        mean ${(m.idle_fraction.mean * 100).toFixed(0)}%, max ${(m.idle_fraction.max * 100).toFixed(0)}%  (${m.agents.map((a) => `${a.name} ${(a.idle_fraction * 100).toFixed(0)}%`).join(', ')})`,
     `lead turns per task:  ${m.lead_turns_per_completed_task === null ? '-' : m.lead_turns_per_completed_task.toFixed(2)}`,

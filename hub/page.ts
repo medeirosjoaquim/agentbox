@@ -5,10 +5,11 @@
 import { age, board, type BoardOptions } from './board.ts';
 import type { HubConfig } from './config.ts';
 import type { HubDeps } from './server.ts';
+import { resolverLines } from './address-render.ts';
 
 export type Action = {
   /** The human's MCP tool, or `cli` for a command. */
-  tool: 'send_message' | 'resume_agent' | 'pause_agent' | 'cancel_task' | 'retry_task' | 'open_pr' | 'drain_agent' | 'cli';
+  tool: 'send_message' | 'resume_agent' | 'pause_agent' | 'interrupt_agent' | 'cancel_task' | 'retry_task' | 'open_pr' | 'drain_agent' | 'cli';
   label: string;
   args: Record<string, unknown>;
   /** The same action as a terminal command. */
@@ -19,6 +20,8 @@ export type Page = {
   header: string[];
   counts: { waiting: number; stuck: number; inflight: number };
   waiting: Row[]; stuck: Row[]; results: Row[]; inflight: Row[];
+  /** #603: the hub's addresses and the members each reaches right now. */
+  resolver?: Row[];
 };
 
 const CLI = 'npm run cli --';
@@ -86,12 +89,22 @@ export function humanPage(deps: HubDeps, boardOpts?: Partial<BoardOptions>, now 
     const own = metrics.filter((m) => m.agents?.split(',').includes(p.name));
     return { name: p.name, turns: own.reduce((n, m) => n + m.turns, 0), ms: own.reduce((n, m) => n + (m.active_ms ?? 0), 0) };
   });
+  // #612: a busy member gets an Interrupt next to its task's Cancel, as the tool a client asks before calling.
+  const busyRows: Row[] = progress.filter((p) => p.member_state === 'busy').map((p): Row => ({
+    text: `${p.name}: ${p.state}${p.task !== null ? ` in task ${p.task} "${oneLine(store.task(p.task)?.title ?? '')}"` : ''}`
+      + (p.interrupt_pending ? `; ${p.interrupt_pending} interrupt${p.interrupt_pending === 1 ? '' : 's'} pending${p.interrupt_by ? ` by ${p.interrupt_by}` : ''}` : ''),
+    action: { tool: 'interrupt_agent', label: 'Interrupt', args: { name: p.name, text: '', stop: false }, command: `${CLI} interrupt ${p.name} <text>` },
+  }));
   const inflight: Row[] = [
     ...claimed.sort((a, b) => (a.claimed_at ?? 0) - (b.claimed_at ?? 0)).map((t): Row => ({ text: `task ${t.id} "${t.title}": ${t.owner}, ${t.status}${t.status === 'waiting' ? ` for ${t.waiting_on}` : ''}`,
       action: { tool: 'cancel_task', label: 'Cancel', args: { id: t.id, reason: 'cancelled from the page' }, command: `${CLI} cancel ${t.id} 'cancelled from the page'` } })),
+    ...busyRows,
     ...results,
     { text: `Spend: ${spend.map((s) => `${s.name} ${s.turns} turns, ${age(now - s.ms, now)}`).join('; ')}`, action: null },
   ];
+  // #603: the same RESOLVER rows the text board shows, so a human reads the address space the same way an agent does.
+  const resolver: Row[] = resolverLines(store, [...cfg.agents.map((a) => a.name), ...deps.bots.list().map((b) => b.name)], cfg.maxCoopFanout)
+    .map((text) => ({ text, action: null }));
   const header = [
     `Run ${run?.id ?? 'not started'}${run?.stopped_at ? ' (stopped)' : ''}, ${run ? age(run.started_at, now) : '0s'}${budget ? `, ${budget.turns_used}${budget.turns_limit !== null ? `/${budget.turns_limit}` : ''} turns` : ''}`
       + `${budget?.paused_reason ? `, paused: ${budget.paused_reason}. Go on: ${CLI} budget resume` : ''}. Goal runs open: ${store.openRuns().length}.`,
@@ -99,7 +112,7 @@ export function humanPage(deps: HubDeps, boardOpts?: Partial<BoardOptions>, now 
     `Goal: ${store.openRuns().map((r) => `${r.id}: ${r.goal}`).join('; ') || 'no goal run open'}.`,
   ];
   // The count is what the text lists too: the claimed tasks (every one; the text shows the first few and says how many more).
-  return { header, counts: { waiting: waiting.length, stuck: stuck.length, inflight: claimed.length }, waiting, stuck, results, inflight };
+  return { header, counts: { waiting: waiting.length, stuck: stuck.length, inflight: claimed.length }, waiting, stuck, results, inflight, resolver };
 }
 
 /** The page as text, for the terminal and for a client without MCP Apps: under 20 lines when little is on. */
@@ -112,7 +125,7 @@ export function pageText(p: Page, maxRows = 5): string {
   const classes = [...new Set(p.stuck.map((r) => r.class).filter((c): c is string => !!c))];
   const interventions = classes.length ? [`Interventions (${classes.map((c) => `${c}: ${INTERVENTIONS[c]?.do ?? 'see the row'}`).join('; ')}). The hub never does these by itself: ${classes.map((c) => INTERVENTIONS[c]?.never ?? '').filter(Boolean).join('; ')}. Table: docs/failures.md`]
     : [];
-  return [...p.header, ...section('Waiting on you', p.waiting), ...section('Stuck or over quota', p.stuck), ...interventions, ...section('In flight', p.inflight)].join('\n');
+  return [...p.header, ...section('Waiting on you', p.waiting), ...section('Stuck or over quota', p.stuck), ...interventions, ...section('In flight', p.inflight), ...section('RESOLVER', p.resolver ?? [])].join('\n');
 }
 
 /** Per failure class of a stuck row (docs/failures.md): what the operator does, and what stays theirs. */
