@@ -145,4 +145,45 @@ test('`agentbox watch` prints the stream from a sequence, and says when the hub 
   rmSync(file, { force: true });
 });
 
+test('the stream says it is alive: a silent client gets two keepalives with the same sequence (#614)', async () => {
+  const { cfg, store } = await hub({ agents: [agent('coder')] });
+  const key = readFileSync(OPERATOR_FILE(cfg.db), 'utf8').trim();
+  const seq = store.lastSeq();
+  // Open an SSE stream and read raw bytes, so we see the comment lines the event parser would skip.
+  const res = await fetch(`http://127.0.0.1:${cfg.port}/events?since=${seq}`, { headers: { authorization: `Bearer ${key}` } });
+  assert.equal(res.status, 200);
+  const reader = res.body!.getReader();
+  const keepalives: number[] = [];
+  const readKeepalives = async () => {
+    const dec = new TextDecoder();
+    let text = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += dec.decode(value, { stream: true });
+      let i: number;
+      while ((i = text.indexOf('\n\n')) >= 0) {
+        const block = text.slice(0, i); text = text.slice(i + 2);
+        // A keepalive is a comment line: `: keepalive <seq>`
+        const m = /^: keepalive (\d+)$/m.exec(block);
+        if (m) keepalives.push(Number(m[1]!));
+      }
+    }
+  };
+  const reading = readKeepalives();
+  // Wait long enough for two keepalives at 15 s intervals (30 s total), with no events in between.
+  await new Promise((r) => setTimeout(r, 32_000));
+  reader.cancel();
+  await reading;
+  assert.ok(keepalives.length >= 2, `expected at least 2 keepalives in 32 s, got ${keepalives.length}`);
+  // All keepalives carry the same sequence: nothing happened, so the last sequence did not move.
+  assert.ok(keepalives.every((s) => s === seq), `keepalives have different seqs: ${keepalives.join(',')} vs ${seq}`);
+  // The resume-after test still holds: a new client with the same since gets nothing that was already sent.
+  const b = await sse(cfg.port, key, `?since=${seq}`);
+  await until(() => b.state.ready !== null);
+  assert.equal(b.state.ready!.last_seq, seq);
+  assert.equal(b.items.length, 0);
+  b.close();
+});
+
 finishFile();
