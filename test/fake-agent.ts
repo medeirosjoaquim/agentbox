@@ -105,6 +105,23 @@ async function act(prompt: string) {
   const more = /\((\d+) more unread messages?: call inbox/.exec(prompt);
   if (more) appendFileSync(join(tmpdir(), `agentbox-pages-${new URL(hub.url).port}`), `${more[1]} `);
   if (prompt.includes('STEPS')) return void await steps();
+  if (prompt.includes('CHECKPOINT')) { // a slow tool call, then a look at what the hub brought in (#582)
+    if (prompt.includes('is still open')) return void await call('finish_task', { status: 'done', summary: 'went on after the interrupt' }); // asked again after a stop
+    send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call', toolCallId: 'slow', title: 'slow' } } });
+    await new Promise<void>((r) => { onStop = () => r(); setTimeout(r, 1500); });
+    send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'slow', status: 'completed' } } });
+    // A step boundary: what the hub brought in is taken in here, before the next tool call, as an agent does between steps.
+    await new Promise((r) => setTimeout(r, 150));
+    appendFileSync('checkpoint.txt', `before next tool: steer=${JSON.stringify(steered)}\n`);
+    for (let i = 1; prompt.includes('CHECKPOINT-LOOP') && !cancelled; i++) { // one hub call after another until interrupted
+      send({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `step ${i}` } } } }); // a boundary
+      await call('note_add', { title: `loop ${i}`, body: 'still going' });
+      appendFileSync('loop.txt', `${i}\n`);
+      await new Promise<void>((r) => { onStop = () => r(); setTimeout(r, 200); });
+    }
+    if (!cancelled) return void await call('finish_task', { status: 'done', summary: 'checkpoint done' });
+    return; // interrupted: the prompt ends as cancelled
+  }
   // Push wake-ups (#314): an event turn notes what woke it and ends; SUBSCRIBE <classes> asks the hub for them.
   const EV = /^Event (help\.requested|task\.assigned|help\.accepted): (.+)$/m.exec(prompt); // part 2: act on a wake-up
   if (EV) {
@@ -572,6 +589,9 @@ async function act(prompt: string) {
 
 let usage: Record<string, number> | undefined;
 let stopReason = 'end_turn';
+/** Set by session/cancel (#582): a script that can be interrupted checks it between its tool calls and returns. */
+let cancelled = false;
+let onStop: (() => void) | undefined; // what a waiting script is waiting in, told when cancelled
 createInterface({ input: process.stdin }).on('line', async (line) => {
   const { id, method, params, result, error } = JSON.parse(line);
   if (method === undefined && id !== undefined && answers.has(id)) { const r = answers.get(id)!; answers.delete(id); r(result ?? { error }); return; }
@@ -588,6 +608,11 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       return send({ id, result: { stopReason: stopReason, ...(usage ? { usage } : {}) } });
     case 'session/steer': // only agents configured with steer: true should be asked; this one takes it
       steered = params.prompt[0].text;
+      appendFileSync('steers.txt', steered + '\n');
+      return send({ id, result: {} });
+    case 'session/cancel': // the hub ends the turn (#582): the prompt answers "cancelled"
+      cancelled = true; stopReason = 'cancelled';
+      onStop?.();
       return send({ id, result: {} });
   }
 });
