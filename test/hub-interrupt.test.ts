@@ -1,8 +1,10 @@
 // Real interrupts (#582): in at the next tool boundary, one pending per member, and able to stop the turn with a reason.
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test, hub, agent, client, until, assert, settle } from './hub-helpers.ts';
+import { test, hub, agent, client, until, assert, settle, cliWith } from './hub-helpers.ts';
+import { operator } from '../hub/operator.ts';
+import { humanPage } from '../hub/page.ts';
 
 /** A coder that takes steering, working in a folder of its own where the fake writes what it saw. */
 async function interruptHub() {
@@ -84,4 +86,87 @@ test('an interrupt for an agent that is not in a turn is queued, and read at its
   assert.ok(interrupts().some((s) => /queued: not in a turn/.test(s)));
   await until(() => scheduler.progress().find((x) => x.name === 'coder')!.member_state === 'idle');
   await settle();
+});
+
+// --- #612: the same interrupt, sent by the human (operator route, CLI and page) ---
+
+test('a human interrupt reaches a busy agent at its next tool call; status shows it pending by human (#612)', async () => {
+  const { cfg, store, scheduler, coder, slowToolRunning, read, interrupts } = await interruptHub();
+  const a = store.createTask({ title: 'checkpoint', spec: 'CHECKPOINT', role: 'coder', createdBy: 'human' });
+  await until(slowToolRunning);
+  const r = await operator(cfg, 'interrupt', { name: 'coder', text: 'the build is wrong' }) as { id: number; status: string };
+  assert.equal(r.status, 'pending', JSON.stringify(r));
+  const st = await operator(cfg, 'status', {}) as { agents: { name: string; interrupt_pending: number; interrupt_by: string | null }[] };
+  const cp = st.agents.find((x) => x.name === 'coder')!;
+  assert.equal(cp.interrupt_pending, 1, 'status shows the pending interrupt');
+  assert.equal(cp.interrupt_by, 'human', 'and that the human sent it');
+  await until(() => store.task(a)!.status === 'done');
+  assert.ok(read('checkpoint.txt').includes('steer="INTERRUPT from the hub:\\nthe build is wrong"'), read('checkpoint.txt'));
+  assert.ok(interrupts().some((s) => /^interrupt \d+ pending for the next tool boundary$/.test(s)), interrupts().join('\n'));
+  assert.ok(store.eventsAfter(0, 100_000).some((e) => e.kind === 'interrupt.sent' && /by the human/.test(e.summary)), 'the human interrupt is recorded');
+  assert.equal(coder().interrupt_pending, 0);
+});
+
+test('two human interrupts while busy coalesce into one notice with both messages (#612)', async () => {
+  const { cfg, store, coder, slowToolRunning, read } = await interruptHub();
+  const a = store.createTask({ title: 'checkpoint', spec: 'CHECKPOINT', role: 'coder', createdBy: 'human' });
+  await until(slowToolRunning);
+  const first = await operator(cfg, 'interrupt', { name: 'coder', text: 'the build is wrong' }) as { status: string };
+  assert.equal(first.status, 'pending', JSON.stringify(first));
+  const second = await operator(cfg, 'interrupt', { name: 'coder', text: 'and the tests agree' }) as { status: string };
+  assert.equal(second.status, 'coalesced', JSON.stringify(second));
+  assert.equal(coder().interrupt_pending, 2);
+  assert.equal(coder().interrupt_by, 'human');
+  await until(() => store.task(a)!.status === 'done');
+  const steers = read('steers.txt');
+  assert.equal(steers.split('INTERRUPT from the hub:').length - 1, 1, steers);
+  assert.match(steers, /INTERRUPT from the hub:\nthe build is wrong\n\nand the tests agree\n$/);
+  assert.equal(coder().interrupt_pending, 0);
+});
+
+test('a stopping human interrupt ends the turn with the reason; the task stays open and goes on (#612)', async () => {
+  const { cfg, store, coder, read, interrupts } = await interruptHub();
+  const a = store.createTask({ title: 'loop', spec: 'CHECKPOINT-LOOP', role: 'coder', createdBy: 'human' });
+  await until(() => read('loop.txt').length > 0);
+  const r = await operator(cfg, 'interrupt', { name: 'coder', text: 'the human wants a word', stop: true }) as { status: string };
+  assert.equal(r.status, 'pending', JSON.stringify(r));
+  await until(() => store.task(a)!.status === 'done');
+  assert.ok(interrupts().some((s) => /turn stopped by an interrupt on task/.test(s)), interrupts().join('\n'));
+  assert.equal(store.task(a)!.summary, 'went on after the interrupt');
+  assert.equal(store.task(a)!.attempts, 0, 'an interrupt is not a failed attempt');
+  await until(() => coder().member_state === 'idle');
+});
+
+test('a human interrupt for an agent that is not in a turn is queued, and read at its next turn (#612)', async () => {
+  const { cfg, store, scheduler, interrupts } = await interruptHub();
+  const r = await operator(cfg, 'interrupt', { name: 'coder', text: 'when you wake up' }) as { status: string };
+  assert.equal(r.status, 'queued', JSON.stringify(r));
+  await until(() => store.turnsLastHour('coder') >= 1 && !store.hasUnread('coder'));
+  assert.ok(interrupts().some((s) => /queued: not in a turn/.test(s)));
+  await until(() => scheduler.progress().find((x) => x.name === 'coder')!.member_state === 'idle');
+  await settle();
+});
+
+test('the page offers Interrupt for a busy member as the tool a client asks before calling (#612)', async () => {
+  const h = await interruptHub();
+  h.store.createTask({ title: 'checkpoint', spec: 'CHECKPOINT', role: 'coder', createdBy: 'human' });
+  await until(h.slowToolRunning);
+  const page = humanPage(h);
+  const row = page.inflight.find((r) => r.action?.tool === 'interrupt_agent');
+  assert.ok(row, JSON.stringify(page.inflight));
+  assert.equal((row!.action!.args as { name: string }).name, 'coder');
+  assert.match(row!.text, /^coder: /);
+});
+
+test('agentbox interrupt <member> <text> goes through the operator route (#612)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'interrupt-cli-'));
+  const h = await hub({ agents: [agent('coder', { steer: true, cwd: dir }), agent('planner')] });
+  const a = h.store.createTask({ title: 'checkpoint', spec: 'CHECKPOINT', role: 'coder', createdBy: 'human' });
+  await until(() => h.scheduler.progress().find((p) => p.name === 'coder')!.last_progress === 'acp: tool call: slow');
+  const file = join(dir, 'hub.config.json');
+  writeFileSync(file, JSON.stringify({ agents: [agent('coder', { steer: true, cwd: dir }), agent('planner')], port: h.cfg.port, db: h.cfg.db }));
+  const out = await cliWith(file)('interrupt', 'coder', 'the build is wrong');
+  assert.equal(out.code, 0, out.stderr);
+  assert.match(out.stdout, /Interrupt \d+ for coder: pending\./);
+  await until(() => h.store.task(a)!.status === 'done');
 });

@@ -90,6 +90,7 @@ MAINTAIN
   pause <agent> [--now]                 no new turns; --now cuts off a running turn. Mail waits
   resume <agent>                        let a paused agent work again; its mail is delivered
   drain <agent>                         let it finish its turn, then pause it
+  interrupt <member> [--stop] <text>    bring text into its turn at the next tool call; --stop ends the turn
   remove <agent>                        delete a spawned agent and its VM, when it is idle
   cancel <id> <reason>                  stop an open task; what was committed is kept
   claim <agent> [--label x] [--lane n]   claim a task for an agent, as its task_claim does
@@ -132,7 +133,7 @@ MAINTAIN
   pr <id> [--base <branch>] [--title <text>] [--allow-workflows] [--print]
                                          push a finished task and open a PR from the host, with your gh login;
                                          --print (or github.open off) pushes only and prints the gh command
-spawn, agents, pause, resume, drain, remove, cancel and send go through the running hub: start it first (npm start).`;
+spawn, agents, pause, resume, drain, interrupt, remove, cancel and send go through the running hub: start it first (npm start).`;
 
 const cfg = loadConfig(CONFIG_PATH);
 const store = new Store(cfg.db);
@@ -398,6 +399,15 @@ switch (cmd) {
     if (!args[0]) die(USAGE);
     console.log(stateOf(await through('drain', { name: args[0] }) as { name: string; state: string }));
     break;
+  case 'interrupt': {
+    const [member, ...rest] = args;
+    const stop = rest.includes('--stop');
+    const text = rest.filter((a) => a !== '--stop').join(' ').trim();
+    if (!member || !text) die(USAGE);
+    const r = await through('interrupt', { name: member, text, stop }) as { id: number; status: string; note?: string };
+    console.log(`Interrupt ${r.id} for ${member}: ${r.status}. ${r.note ?? ''}`.trim());
+    break;
+  }
   case 'live': {
     // One call, one run: a directory, a hub in it, the agents of a kit, and the goal as the first task.
     const opt = (flag: string) => { const i = args.indexOf(flag); return i === -1 ? undefined : args[i + 1]; };

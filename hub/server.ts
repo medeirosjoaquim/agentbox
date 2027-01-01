@@ -567,7 +567,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     if (!cfg.agents.some((a) => a.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
     const task = store.currentTask(me.name);
     const id = store.send({ from: me.name, to, body: text, taskId: task?.id ?? null, urgent: true });
-    const how = await scheduler.interrupt(id, to, text, stop);
+    const how = await scheduler.interrupt(id, to, text, stop, me.name);
     return ok({ id, status: how, note: how === 'pending' ? `Delivered at ${to}'s next tool boundary${stop ? '; its turn then stops' : ''}.`
       : how === 'coalesced' ? `${to} already had an interrupt pending; this one joins it.` : `${to} is not in a turn now; it reads this at its next turn.` });
   });
