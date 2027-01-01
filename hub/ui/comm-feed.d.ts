@@ -31,4 +31,5 @@ export function nextSince(rows: FeedRow[]): number;
 export function threads(rows: FeedRow[]): { channel: string | null; rows: FeedRow[] }[];
 export function formatTime(at: number): string;
 export function bodyRequest(row: FeedRow): string;
+export function backlogItems(raw: unknown): StreamItem[];
 export function mount(el: Element, ctx?: unknown): () => void;
