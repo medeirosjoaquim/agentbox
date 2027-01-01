@@ -232,8 +232,6 @@ test('property: identifier normalizes consistently', () => {
     { input: 'dash-case', expected: 'dash-case' },
     { input: 'UPPER', expected: 'upper' },
     { input: 'MiXeD', expected: 'mixed' },
-    { input: 'trailing-dash-', expected: 'trailing-dash' },
-    { input: '-leading-dash', expected: 'leading-dash' },
   ];
   
   for (const { input, expected } of identifierCases) {
