@@ -201,7 +201,7 @@ export class Store {
       const blocks = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').replace(/--.*$/gm, '').split(/\n(?=CREATE TABLE IF NOT EXISTS )/);
       // agents.pause_reason (#576): a database from before gets the column; a reason is kept only while paused.
       if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'agents'") && !this.all<{ name: string }>('PRAGMA table_info(agents)').some((c) => c.name === 'pause_reason')) this.db.exec('ALTER TABLE agents ADD COLUMN pause_reason TEXT');
-      for (const table of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes', 'channel_claims', 'channels', 'channel_members', 'mail_claims', 'comms_envelopes']) {
+      for (const table of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes', 'channel_claims', 'channels', 'channel_members', 'mail_claims', 'durable_pending', 'comms_envelopes']) {
         if (this.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table)) continue;
         const block = blocks.find((b: string) => b.includes(` ${table} (`));
         const make = block && /CREATE TABLE IF NOT EXISTS [\s\S]*?;/.exec(block);
@@ -441,6 +441,7 @@ export class Store {
   forget(name: string) {
     return this.tx(() => {
       this.run('DELETE FROM spawned WHERE name = ?', name);
+      this.run('DELETE FROM durable_pending WHERE agent = ?', name);
       this.run("UPDATE tasks SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ? AND status IN ('ready', 'running', 'waiting')", name);
       this.run('UPDATE tasks SET assignee = NULL WHERE assignee = ?', name);
       this.run(`UPDATE tasks SET status = 'ready', owner = NULL, prepared = 0, waiting_on = NULL, waiting_for = NULL, waiting_since = NULL
@@ -451,6 +452,23 @@ export class Store {
   pendingRequest(name: string) {
     return this.get<{ id: string; task_id: number | null; prompt: string }>('SELECT id, task_id, prompt FROM requests WHERE agent = ?', name) ?? null;
   }
+  /** The unfinished runs a durable worker reported (#617); zero removes the row so only pending work is listed. */
+  reportDurablePending(agent: string, pending: number, oldestAt: number | null = null) {
+    const n = Math.max(0, Math.floor(pending));
+    if (!n) { this.run('DELETE FROM durable_pending WHERE agent = ?', agent); return; }
+    const prev = this.get<{ oldest_at: number | null }>('SELECT oldest_at FROM durable_pending WHERE agent = ?', agent);
+    const oldest = oldestAt ?? prev?.oldest_at ?? Date.now();
+    this.run(`INSERT INTO durable_pending (agent, pending, oldest_at, updated_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(agent) DO UPDATE SET pending = excluded.pending, oldest_at = excluded.oldest_at, updated_at = excluded.updated_at`,
+      agent, n, oldest, Date.now());
+  }
+  durablePending(agent: string) {
+    return this.get<{ agent: string; pending: number; oldest_at: number | null; updated_at: number }>('SELECT * FROM durable_pending WHERE agent = ? AND pending > 0', agent) ?? null;
+  }
+  durablePendingAll() {
+    return this.all<{ agent: string; pending: number; oldest_at: number | null; updated_at: number }>('SELECT * FROM durable_pending WHERE pending > 0 ORDER BY pending DESC, agent');
+  }
+  clearDurablePending(agent: string) { this.run('DELETE FROM durable_pending WHERE agent = ?', agent); }
   /** Recorded before the request is sent; a crash in between is covered because the ID goes with the next attempt. */
   beginRequest(name: string, id: string, taskId: number | null, prompt: string) {
     this.run('INSERT OR REPLACE INTO requests (agent, id, task_id, prompt) VALUES (?, ?, ?, ?)', name, id, taskId, prompt);

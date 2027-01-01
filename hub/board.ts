@@ -134,6 +134,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
   const named = [...new Set([...workers.map((w) => w.name), ...subs.keys()])].sort();
   const push = named.filter((n) => (subs.get(n) ?? []).length), pull = named.filter((n) => !(subs.get(n) ?? []).length);
   const spend = store.spendLine();
+  const durable = store.durablePendingAll();
   const resolver = resolverLines(store, opts.resolverMembers ?? [...new Set(workers.map((w) => w.name))], opts.maxCoopFanout ?? 20);
   const section = (title: string, lines: string[]) => ({ title: `${title} (${lines.length})`, lines });
   return {
@@ -142,6 +143,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       `BOARD: ${open.length} open task${open.length === 1 ? '' : 's'}: ${unowned.length} unowned, ${claimed.length} claimed, ${stalled.length} stalled; `
         + `${findings.length} active finding${findings.length === 1 ? '' : 's'}, ${notes.length} newest notes, ${decisions.length} decision${decisions.length === 1 ? '' : 's'}.`,
       ...(opts.lead ? [leadLine(opts.lead)] : []),
+      ...durable.map((d) => `DURABLE: ${d.agent}: ${d.pending} pending run${d.pending === 1 ? '' : 's'}${d.oldest_at !== null ? ` (oldest ${age(d.oldest_at, now)})` : ''}`),
       ...(spend ? [spend] : []),
       // Team budget info (#440): show active team budgets
       ...store.teams().filter((t) => t.state !== 'dissolved').map((t) => {
