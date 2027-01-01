@@ -47,6 +47,7 @@ import { Verify } from '../hub/verify.ts';
 import {
   CLI, MCP, MSB, SETTLE_MS, WAIT_MS, advance, after, agent, assertInterrupted, cliWith, client, clock, collecting, exitsSoon, failedTask, fake, fakeMsb, filedHub, finishFile, freePort, gitHub, gitProject, hub, hubProcess, humanClient, led, ownTmp, pause, ports, resting, scratch, settle, solo, stateOf, test, ticks, toHuman, toLead, until, untilHub, withPath,
 } from './hub-helpers.ts';
+import { oldMergeTree } from '../hub/mergetree.ts';
 
 /** The ports of hubs this file starts as their own process: above the counter's start, so parallel area files never share one. */
 ports.next += 2000;
@@ -821,6 +822,24 @@ test('a pull request is refused while the branch does not merge into today\'s ba
   const repo = new Repo(cfg.repo!, store);
   await assert.rejects(openPr(cfg, store, repo, id), /Task \d+ does not merge into today's base \(1 commit behind; conflicts in a\)\. Ask w to bring hub\/task\/\d+ up to date, then open the pull request again\./);
   store.close();
+});
+
+
+// --- git 2.25 has no merge-tree --write-tree: the old three-argument form, read from its text (#549) ---
+
+test('the old merge-tree output: a clash is the path whose merged text carries a marker; a clean merge has none', () => {
+  const rev = (side: string, sha: string, path: string) => `  ${side.padEnd(6)}100644 ${sha} ${path}`;
+  const clash = ['changed in both', rev('base', 'a'.repeat(40), 'README'), rev('our', 'b'.repeat(40), 'README'), rev('their', 'c'.repeat(40), 'README'),
+    '@@ -1 +1,5 @@', ' hello', '+<<<<<<< .our', '+ours', '+=======', '+theirs', '+>>>>>>> .their',
+    'changed in both', rev('base', 'd'.repeat(40), 'src/index.ts'), rev('our', 'e'.repeat(40), 'src/index.ts'), rev('their', 'f'.repeat(40), 'src/index.ts'),
+    '@@ -1 +1,3 @@', ' x', '+y', '+z', ' added in remote', rev('their', '9'.repeat(40), 'docs/new.md'), '@@ -0,0 +1 @@', '+new'].join('\n');
+  assert.deepEqual(oldMergeTree(clash), { clean: false, conflicts: ['README'] }); // index.ts merged cleanly; new.md only on one side
+  assert.deepEqual(oldMergeTree(''), { clean: true, conflicts: [] });
+  assert.deepEqual(oldMergeTree(['added in remote', rev('their', '9'.repeat(40), 'docs/new.md')].join('\n')), { clean: true, conflicts: [] });
+  // Two clashes in one file are one path; a clash in two files is two.
+  const twice = ['changed in both', rev('our', 'b'.repeat(40), 'a.ts'), '+<<<<<<< .our', '+=======', '+>>>>>>> .their', 'changed in both', rev('our', '2'.repeat(40), 'a.ts'), '+<<<<<<< .our', '+=======', '+>>>>>>> .their',
+    'changed in both', rev('our', '3'.repeat(40), 'b.ts'), '+<<<<<<< .our'].join('\n');
+  assert.deepEqual(oldMergeTree(twice), { clean: false, conflicts: ['a.ts', 'b.ts'] });
 });
 
 finishFile();
