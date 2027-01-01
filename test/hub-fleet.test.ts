@@ -836,7 +836,9 @@ test('from the CLI: spawn, inspect readiness, pin work, steer, cancel, drain and
   // A busy agent is not removed: its task and name stay its own. Once idle, it goes, and its name is never reused.
   assert.match(ok(await cli('resume', 'coder-2')), /^coder-2: (idle|asleep)\n$/);
   const busy = store.createTask({ title: 'busy', spec: 'HANG', role: 'coder', assignee: 'coder-2', createdBy: 'human' });
-  await until(() => stateOf(scheduler, 'coder-2') === 'active');
+  // Wait for the task to be its own, not for "active": a turn the resume itself wakes may be active before the claim,
+  // and `remove` refuses only an agent that owns a task (#547).
+  await until(() => store.task(busy)!.owner === 'coder-2' && stateOf(scheduler, 'coder-2') === 'active');
   const refused = await cli('remove', 'coder-2');
   assert.equal(refused.code, 1);
   assert.match(refused.stderr, new RegExp(`coder-2 is working on task ${busy}\\. Cancel it first\\.`));
@@ -1223,6 +1225,10 @@ test('last activity: a turn that hangs goes stale while it keeps running, and ea
 
   const b = store.createTask({ title: 'ask', spec: 'ASK first', role: 'coder', createdBy: 'human' }); // ends with a tool call
   await until(() => store.task(b)!.status === 'done');
+  // finish_task ends the task before the hub records that call as activity, and that record is kept to one write per
+  // ACTIVITY.writeMs on a real timer: wait until the row has moved on from the hung turn's text, not just for the status.
+  const row = () => store.activity().find((x) => x.name === 'coder')?.last_progress;
+  await until(() => /^tool: /.test(row() ?? ''));
   const tool = coder();
   assert.ok(tool.last_activity_at! > at);
   assert.match(tool.last_progress, /^tool: (finish_task|send_message|task_claim|note_add)$/); // its last hub tool call; an idle claim turn may have followed
