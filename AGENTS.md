@@ -104,6 +104,9 @@ pull request and on every push to `main`.
 - An agent's heartbeat can be disabled, paused until a time, or woken by hand (CLI and the human MCP, state in
   `heartbeat_control`). A paused or disabled agent never gets a scheduled turn; a wake runs one turn now without
   moving the schedule (#67).
+- A room with a fan-out policy is a channel (#581): `all` (every member reads it), `one-of` (one live claim at a
+  time; an expired claim puts the post back), `quorum:<k>`. A claim is one atomic statement; a late joiner reads past posts
+  as history, never as unread.
 - A `done` with uncommitted changes in the working tree is refused once. The next `done` goes through and tells the human and the orchestrator.
 
 ## Common changes
