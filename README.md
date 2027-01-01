@@ -107,6 +107,11 @@ The other commands: [running the team yourself](docs/operator.md), [secrets](doc
 - **Every turn is bounded.** `maxAttempts` per task, `maxTurnsPerHour` per agent, `turnTimeoutMs` per turn, and
   optional `limits` on a whole run (turns, minutes, cost) that pause it until you say go on:
   [limits and budgets](docs/runs.md). A cut-off turn is excused, and the hub stops the VM so no command keeps running.
+- **Retries, stalls and slots follow one policy.** A failed task turn is retried after `retryBaseMs * 2^(attempt - 1)`,
+  capped at `retryBackoffMs` (10 s, 20 s, 40 s by default); with `stallTimeoutMs` set, a turn silent that long is ended
+  and its task retried the same way. Tasks are taken by `priority` (1 to 4, lowest first), then oldest first. Set
+  `maxConcurrentTurns` or `maxConcurrentByRole` (as `{ reviewer: 1 }`) to bound how many tasks run at once: a task that
+  finds no slot is requeued with the reason in the log and starts when one frees.
 - **Cost is measured, never guessed free.** Every model call is recorded and priced; a model with no price counts as
   an unknown call, never as zero: [metering](docs/metering.md).
 - **`runner: "local"` has no isolation.** It runs an agent on your machine with your permissions: tests only, never a

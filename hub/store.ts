@@ -23,6 +23,8 @@ export type Task = {
   owner: string | null; waiting_on: string | null; waiting_for: number | null; waiting_since: number | null; attempts: number; prepared: 0 | 1; profile_text: string | null; created_by: string;
   summary: string | null; commit_sha: string | null; label: string | null; lane: number | null; claimed_by: string | null; claimed_at: number | null;
   reoffered_from: string | null; reoffered_at: number | null;
+  /** 1..4: claimed lowest first, before every task without one; otherwise a tie-break after age (#556). */
+  priority: number | null;
   coordination: Coordination | null;
   needs: string | null;
 };
@@ -86,6 +88,12 @@ export type TimelineEvent = { id: number; run: string; agent: string | null; kin
 /** One line of the append-only `event_log`. */
 export type LogEvent = { seq: number; run: string | null; at: number; kind: string; agent: string | null; task_id: number | null; summary: string };
 export type HubRun = { id: string; started_at: number; stopped_at: number | null };
+/**
+ * The stable order tasks are taken in (#556, Symphony 8.2): priority ascending for 1..4, every other value and null after
+ * that bucket, then the oldest first (the lowest id), then the id itself as the tie-break.
+ */
+export const PRIORITY_ORDER = '(t.priority IS NULL OR t.priority < 1 OR t.priority > 4), t.priority, t.id';
+
 /** Bounds a timeline summary. */
 export const EVENT_SUMMARY = 200;
 
@@ -607,14 +615,14 @@ export class Store {
   }
 
   // --- tasks ---
-  createTask(t: { title: string; spec: string; role: string; assignee?: string; createdBy: string; dependsOn?: number[]; label?: string | null; lane?: number | null; needs?: string | null; coordination?: Coordination | null }): number {
+  createTask(t: { title: string; spec: string; role: string; assignee?: string; createdBy: string; dependsOn?: number[]; label?: string | null; lane?: number | null; priority?: number | null; needs?: string | null; coordination?: Coordination | null }): number {
   // A block in the spec is refused here, when the task is made, if it is not valid.
   const coordination = t.coordination === undefined ? parseCoordination(t.spec) : t.coordination;
   // A swarm block names its lane: it is the task's lane for claiming too, unless the caller set one.
   const lane = t.lane ?? coordination?.lane ?? null;
     return this.tx(() => {
-      const id = Number(this.run('INSERT INTO tasks (title, spec, role, assignee, created_by, label, lane, coordination, needs) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        t.title, t.spec, t.role, t.assignee ?? null, t.createdBy, t.label ?? null, lane, coordination ? JSON.stringify(coordination) : null, t.needs?.trim() || null).lastInsertRowid);
+      const id = Number(this.run('INSERT INTO tasks (title, spec, role, assignee, created_by, label, lane, priority, coordination, needs) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        t.title, t.spec, t.role, t.assignee ?? null, t.createdBy, t.label ?? null, lane, t.priority ?? null, coordination ? JSON.stringify(coordination) : null, t.needs?.trim() || null).lastInsertRowid);
       for (const d of new Set(t.dependsOn ?? [])) {
         if (d === id || !this.task(d)) throw new Error(`Unknown dependency: task ${d}`);
         this.run('INSERT INTO task_deps VALUES (?, ?)', id, d);
@@ -720,7 +728,7 @@ export class Store {
           ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'}
           ${!filter.fullLanes?.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${filter.fullLanes.map(() => '?').join(',')}))`}
           AND (? OR t.reoffered_from IS NULL OR t.reoffered_from <> ?)
-        ORDER BY t.id LIMIT 1)
+        ORDER BY ${PRIORITY_ORDER} LIMIT 1)
       RETURNING *`, agent, agent, Date.now(), role, agent, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? []), filter.byLead ? 1 : 0, agent);
     if (task) this.event(task.claimed_by === agent ? 'claim' : 'dispatch', agent, `task ${task.id} (${role})${task.claimed_by === agent ? ' claimed' : ' resumed'}`, task.id);
     const result = task && this.withCoordination(task as unknown as Omit<Task, 'coordination'> & { coordination: string | null });
@@ -735,7 +743,7 @@ export class Store {
         SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on
         WHERE d.task_id = t.id AND p.status <> 'done')
         ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'}
-        ${!filter.fullLanes?.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${filter.fullLanes.map(() => '?').join(',')}))`} ORDER BY t.id`,
+        ${!filter.fullLanes?.length ? '' : `AND (t.lane IS NULL OR t.lane NOT IN (${filter.fullLanes.map(() => '?').join(',')}))`} ORDER BY ${PRIORITY_ORDER}`,
       role, ...(filter.agent ? [filter.agent] : []), ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]), ...(filter.fullLanes ?? [])).length;
   }
   /** A claimed task with no turn since its claim for longer than `stallMs` is stalled; null otherwise. */
@@ -781,7 +789,7 @@ export class Store {
     const t = this.get<Task & { coordination: string | null }>(`
       SELECT t.* FROM tasks t WHERE t.status = 'ready' AND t.role = ? AND t.reoffered_from = ? AND (coalesce(t.assignee, ?) = ? OR (${this.teamAssigneeSql('t')})) AND NOT EXISTS (
         SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on WHERE d.task_id = t.id AND p.status <> 'done')
-        ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'} ORDER BY t.id LIMIT 1`,
+        ${filter.label === undefined ? '' : 'AND t.label = ?'} ${filter.lane === undefined ? '' : 'AND t.lane = ?'} ORDER BY ${PRIORITY_ORDER} LIMIT 1`,
       role, agent, agent, agent, agent, ...(filter.label === undefined ? [] : [filter.label]), ...(filter.lane === undefined ? [] : [filter.lane]));
     return t ? (this.withCoordination(t) as unknown as Task) : null;
   }

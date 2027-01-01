@@ -120,7 +120,7 @@ export async function freePort() {
 export async function hub(overrides = {}, now?: () => number) {
   const db = join(mkdtempSync(join(tmpdir(), 'hub-')), 'hub.db');
   const cfg = parseConfig({
-    port: await freePort(), db, tickMs: 20, maxAttempts: 2,
+    port: await freePort(), db, tickMs: 20, maxAttempts: 2, retryBaseMs: 0, // a failed task turn is retried on the next tick, as before #556
     agents: [agent('coder'), agent('reviewer'), agent('planner')], ...overrides,
   });
   const store = new Store(cfg.db);

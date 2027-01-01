@@ -558,7 +558,7 @@ test('a hub restart resumes a task session from the persisted cursor and does no
   // through carries on instead of starting over; the session cursor survives the restart.
   const dir = mkdtempSync(join(tmpdir(), 'resume-'));
   const file = join(dir, 'hub.config.json');
-  writeFileSync(file, JSON.stringify({ port: ports.take(), db: 'hub.db', tickMs: 20, maxAttempts: 5, agents: [agent('coder')] }));
+  writeFileSync(file, JSON.stringify({ port: ports.take(), db: 'hub.db', tickMs: 20, retryBaseMs: 0, maxAttempts: 5, agents: [agent('coder')] }));
   const peek = <T>(fn: (s: Store) => T): T => { const s = new Store(join(dir, 'hub.db')); try { return fn(s); } finally { s.close(); } };
 
   // A task that asks a question and stays open: the first turn asks, the task waits, the session is saved.
