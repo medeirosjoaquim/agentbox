@@ -22,6 +22,7 @@ pull request and on every push to `main`.
 | `hub/config.ts` | Zod schema for `hub.config.json` |
 | `hub/schema.sql`, `hub/store.ts` | SQLite; the only place that contains SQL |
 | `hub/scheduler.ts` | Plain code that decides who runs next; prompts, retries, limits, idle stop |
+| `hub/watchdog.ts` | The watchdog (#576): spend, latency percentiles, stalls and retry storms from the hub's records; one alert per incident on ch:ops-alerts; pauses a member with the reason; read-only otherwise |
 | `hub/tracker.ts` | The issue-tracker contract (#554): adapters (GitHub through the host's `gh`, a JSON file) normalize issues, the hub puts dispatchable ones on the board, and writes to the tracker for a worker with the host's credential; no tracker token reaches a VM |
 | `hub/blockers.ts` | Says once why a ready task cannot start (failed prerequisite, no agent with the role) and once when it can again |
 | `hub/recovery.ts` | Restart recovery: every open task resumed, re-offered or queued at start, with its reason and one summary (docs/failures.md) |

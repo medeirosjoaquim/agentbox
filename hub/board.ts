@@ -167,6 +167,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
         const stalledCount = teamTasks.filter((task) => { const at = claimedAt(store, task); return at !== null && now - at > opts.stalledMs; }).length;
         return `${t.name} [${t.state}]${t.lead ? ` lead ${t.lead}` : ''}: ${t.aim} — members: ${members}; ${teamOpen} open${stalledCount ? `, ${stalledCount} stalled` : ''}`;
       })),
+      section('PAUSED', store.pausedAgents().map((p) => `${p.name}${p.pause_reason ? `: ${p.pause_reason}` : ''}`)), // who is paused, and why (#576)
       section('CLAIMED', claimed),
       section('STALLED', stalled),
       // The runner's last attempt per agent (#558): why it ended, after how long, and what it used.

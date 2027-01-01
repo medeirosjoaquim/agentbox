@@ -178,6 +178,8 @@ export class Store {
     // (#414 review): created one by one here, so each is there whatever the rest of the file did.
     {
       const blocks = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').replace(/--.*$/gm, '').split(/\n(?=CREATE TABLE IF NOT EXISTS )/);
+      // agents.pause_reason (#576): a database from before gets the column; a reason is kept only while paused.
+      if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'agents'") && !this.all<{ name: string }>('PRAGMA table_info(agents)').some((c) => c.name === 'pause_reason')) this.db.exec('ALTER TABLE agents ADD COLUMN pause_reason TEXT');
       for (const table of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes', 'channel_claims']) {
         if (this.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table)) continue;
         const block = blocks.find((b: string) => b.includes(` ${table} (`));
@@ -357,8 +359,14 @@ export class Store {
 
   // --- agents ---
   /** A paused agent gets no turn. Saved, so it stays paused across a hub restart. */
-  setPaused(name: string) { this.run('UPDATE agents SET paused = 1 WHERE name = ?', name); }
-  unpause(name: string) { this.run('UPDATE agents SET paused = 0 WHERE name = ?', name); }
+  /** Paused, with why: by the human (no reason kept) or by the watchdog with its evidence (#576). */
+  setPaused(name: string, reason: string | null = null) { this.run('UPDATE agents SET paused = 1, pause_reason = ? WHERE name = ?', reason, name); }
+  pauseReason(name: string) { return this.get<{ pause_reason: string | null }>('SELECT pause_reason FROM agents WHERE name = ?', name)?.pause_reason ?? null; }
+  /** Every paused agent with its reason, for the board. */
+  pausedAgents() { return this.all<{ name: string; pause_reason: string | null }>('SELECT name, pause_reason FROM agents WHERE paused = 1 ORDER BY name'); }
+  /** Every model call of every run, oldest first: the watchdog's spend and latency. */
+  callsAll() { return this.all<import('./metering.ts').Call>('SELECT * FROM llm_calls ORDER BY id'); }
+  unpause(name: string) { this.run('UPDATE agents SET paused = 0, pause_reason = NULL WHERE name = ?', name); }
   isPaused(name: string) { return !!this.get<{ paused: number }>('SELECT paused FROM agents WHERE name = ?', name)?.paused; }
   registerAgent(name: string) { this.run('INSERT OR IGNORE INTO agents (name) VALUES (?)', name); }
   sessionOf(name: string) {
@@ -1225,6 +1233,41 @@ export class Store {
     this.post(COORDINATION_ROOM, author, body, null, key);
     const after = this.roomSize(COORDINATION_ROOM);
     return after > before ? this.history(COORDINATION_ROOM, author).at(-1)!.id : null;
+  }
+
+  // --- comms (#574): the envelopes of the comms tools, over rooms as channels ---
+  /** A direct envelope, once per (sender, msgId). Returns whether it was written now. */
+  commsSend(m: { msgId: string; from: string; to: string; subject: string; body: string }): boolean {
+    return Number(this.run('INSERT OR IGNORE INTO comms_envelopes (msg_id, root_id, kind, sender, recipient, channel_id, subject, body, created_at) VALUES (?, ?, \'mail\', ?, ?, NULL, ?, ?, ?)',
+      m.msgId, m.msgId, m.from, m.to, m.subject, m.body, Date.now()).changes) > 0;
+  }
+  /** One envelope per member of the channel, `<msgId>:<member>`, each once. Returns who has one now or from before. */
+  commsPost(m: { msgId: string; from: string; channelId: string; subject: string; body: string }): { created: boolean; delivered: string[] } {
+    return this.tx(() => {
+      // The subscribers other than the sender: a post is fanned out to them, and wakes them and nobody else.
+      const members = (this.room(m.channelId)?.members ?? []).filter((member) => member !== m.from);
+      if (!members.length) throw new Error(`No channel "${m.channelId}" with other members. Open it with room_open first.`);
+      let written = 0;
+      for (const member of members) {
+        written += Number(this.run('INSERT OR IGNORE INTO comms_envelopes (msg_id, root_id, kind, sender, recipient, channel_id, subject, body, created_at) VALUES (?, ?, \'channel\', ?, ?, ?, ?, ?, ?)',
+          `${m.msgId}:${member}`, m.msgId, m.from, member, m.channelId, m.subject, m.body, Date.now()).changes);
+      }
+      return { created: written > 0, delivered: members };
+    });
+  }
+  commsCheck(bot: string): import('./comms.ts').Envelope[] {
+    return this.all<Omit<import('./comms.ts').Envelope, 'chars'> & { body: string }>(`SELECT msg_id msgId, channel_id channelId, sender, subject, kind, status, created_at createdAt, body
+      FROM comms_envelopes WHERE recipient = ? AND status != 'done' ORDER BY created_at, msg_id`, bot)
+      .map(({ body, ...e }) => ({ ...e, channelId: e.channelId, chars: body.length }));
+  }
+  /** The atomic claim: unread becomes claimed under the recipient's name; a letter claimed already is returned again. */
+  commsRead(msgId: string, bot: string): import('./comms.ts').Letter | null {
+    return this.tx(() => {
+      this.run("UPDATE comms_envelopes SET status = 'claimed', claimed_at = ? WHERE msg_id = ? AND recipient = ? AND status = 'unread'", Date.now(), msgId, bot);
+      const row = this.get<Omit<import('./comms.ts').Letter, 'chars'> & { body: string }>(`SELECT msg_id msgId, channel_id channelId, sender, subject, kind, status, created_at createdAt, body
+        FROM comms_envelopes WHERE msg_id = ? AND recipient = ?`, msgId, bot);
+      return row ? { ...row, chars: row.body.length } : null;
+    });
   }
 
   // --- notes ---
