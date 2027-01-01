@@ -99,7 +99,8 @@ test('the same fake harness through the pi, opencode and kimi runners emits the 
 });
 
 test('timeouts map to reasons on the log and the board: a hung turn warns, then ends as stall_timeout with the elapsed time', async () => {
-  const { store, scheduler } = await hub({ agents: [agent('coder')], tickMs: 20, stallMs: 100, stallTimeoutMs: 400 });
+  // The watchdog (#576) would pause the hung member first; off here so the runner's own timeout path is the one tested.
+  const { store, scheduler } = await hub({ agents: [agent('coder')], tickMs: 20, stallMs: 100, stallTimeoutMs: 400, watchdog: { enabled: false } });
   const a = store.createTask({ title: 'hang', spec: 'HANG', role: 'coder', createdBy: 'human' });
   await until(() => store.task(a)!.status === 'failed' || store.turnsLastHour('coder') > 0);
   await until(() => runnerEvents(store, 'coder').some(([e, p]) => e === 'attempt_ended' && (p as { reason: string }).reason === 'stall_timeout'));
