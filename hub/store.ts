@@ -318,6 +318,11 @@ export class Store {
     this.onEvent?.({ seq, run: this.runId, at: Date.now(), kind, agent, task_id: taskId, summary: oneLine(summary).slice(0, EVENT_SUMMARY) });
     return seq;
   }
+  /** The log entries of `kinds` about one member, oldest first: what `lazy` reads (#601). */
+  memberEvents(name: string, kinds: string[]) {
+    if (!kinds.length) return [];
+    return this.all<{ seq: number; kind: string }>(`SELECT seq, kind FROM event_log WHERE agent = ? AND kind IN (${kinds.map(() => '?').join(', ')}) ORDER BY seq`, name, ...kinds);
+  }
   /** The newest sequence number: what `inspect --after-seq` starts from to see only what comes next. */
   lastSeq(): number { return this.get<{ seq: number }>('SELECT coalesce(max(seq), 0) seq FROM event_log')!.seq; }
   /** Everything after `seq`, oldest first, at most `limit`; `run` keeps one run only. */
@@ -1338,6 +1343,11 @@ export class Store {
   room(name: string): Room | undefined {
     const r = this.get<Omit<Room, 'members'>>('SELECT * FROM rooms WHERE name = ?', name);
     return r && { ...r, members: this.all<{ agent: string }>('SELECT agent FROM room_members WHERE room_id = ? ORDER BY rowid', r.id).map((m) => m.agent) };
+  }
+  /** Every channel (room) with its members, oldest first. */
+  rooms(): Room[] {
+    return this.all<Omit<Room, 'members'>>('SELECT * FROM rooms ORDER BY id')
+      .map((r) => ({ ...r, members: this.all<{ agent: string }>('SELECT agent FROM room_members WHERE room_id = ? ORDER BY rowid', r.id).map((m) => m.agent) }));
   }
   /** The rooms an agent is a member of. */
   roomsOf(agent: string) { return this.all<{ name: string }>('SELECT r.name FROM rooms r JOIN room_members m ON m.room_id = r.id WHERE m.agent = ? ORDER BY r.id', agent).map((r) => r.name); }
