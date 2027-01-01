@@ -10,11 +10,11 @@ type Pending = { resolve: (v: any) => void; reject: (e: Error) => void };
  * own before it reports it. It runs where the agent lives, with the same HUB_URL and HUB_TOKEN as an ACP agent, so
  * its hub calls are under the same network and secret policy. Newline-delimited JSON-RPC on stdio:
  *
- *   open {}                                -> { pending }   opens the storage; no run is continued until asked
+ *   open {}                                -> { pending, oldest_at? }   opens the storage; no run is continued until asked
  *   conversation/new {}                    -> { conversationId }
  *   conversation/open { conversationId }   -> { found }
  *   submit { conversationId, requestId, prompt } -> { submissionId, reused }  admitted before the reply
- *   wait { submissionId }                  -> { status, reason? }        continues a run the storage holds
+ *   wait { submissionId }                  -> { status, reason?, pending?, oldest_at? }  continues a run the storage holds
  *   abort {}                               -> { aborted }
  *   entry { submissionId, kind, text? }    notification, sent once the entry is committed
  *
@@ -27,8 +27,12 @@ export class DurableAgent implements AgentChannel {
   private stderr = '';
   sessionId: string | null = null;
   exited = false;
-  /** Runs the storage holds that no turn finished. Read after `initialize`. */
+  /** Runs the storage holds that no turn finished. Read after `initialize` and refreshed after every `wait`. */
   unfinished = 0;
+  /** When the oldest pending run was admitted, in ms, when the worker reports it. */
+  private oldestAt: number | null = null;
+  /** Reports the current pending count after `open`, every `wait` and `abort` (#617). */
+  onPending: (pending: number, oldestAt: number | null) => void = () => {};
   onText: (text: string) => void = () => {};
   onBreak: () => void = () => {};
   onToolCall: (title: string) => void = () => {};
@@ -86,7 +90,14 @@ export class DurableAgent implements AgentChannel {
   }
 
   async initialize() {
-    this.unfinished = (await this.request('open', {}, 60_000)).pending;
+    const opened = await this.request('open', {}, 60_000);
+    this.reportPending(Number(opened.pending ?? 0), typeof opened.oldest_at === 'number' ? opened.oldest_at : null);
+  }
+
+  private reportPending(pending: number, oldestAt: number | null = this.oldestAt) {
+    this.unfinished = Math.max(0, Math.floor(Number.isFinite(pending) ? pending : 0));
+    this.oldestAt = this.unfinished > 0 ? oldestAt : null;
+    this.onPending(this.unfinished, this.oldestAt);
   }
 
   async newSession() {
@@ -106,13 +117,18 @@ export class DurableAgent implements AgentChannel {
     // Admitted first: a worker that already has this ID answers with the same submission and nothing runs twice.
     const s = await this.request('submit', { conversationId: this.sessionId, requestId, prompt: [{ type: 'text', text }] }, 60_000);
     const r = await this.request('wait', { submissionId: s.submissionId }, timeoutMs);
-    if (r.status === 'done') this.unfinished = Math.max(0, this.unfinished - 1);
+    if (typeof r.pending === 'number') {
+      this.reportPending(r.pending, typeof r.oldest_at === 'number' ? r.oldest_at : this.oldestAt);
+    } else {
+      // Older workers do not report the count after a wait: account for a newly admitted submission and its end.
+      this.reportPending(this.unfinished + (s.reused ? 0 : 1) - 1);
+    }
     return r.status === 'done' ? 'end_turn' : `unanswered: ${r.reason ?? 'unknown'}`;
   }
 
   /** Ends every run the storage holds. Resolves before the process is killed, so the worker records the abort. */
   abort() {
-    return this.request('abort', {}, 5000).then((r) => { this.unfinished = 0; return r.aborted as number; });
+    return this.request('abort', {}, 5000).then((r) => { this.reportPending(0, null); return r.aborted as number; });
   }
 
   kill() {

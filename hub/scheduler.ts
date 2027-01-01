@@ -250,6 +250,7 @@ export class Scheduler {
 
   remove(name: string) {
     this.workers.find((w) => w.cfg.name === name)?.acp?.kill();
+    this.store.clearDurablePending(name);
     // What it left in the group's hands is said again before it is forgotten (#354).
     try { this.reannounce(name, 'is gone'); this.store.forgetAnnouncement(name); } catch (e) { console.log(`[hub] ${name}: nothing re-announced: ${(e as Error).message}`); }
     this.workers = this.workers.filter((w) => w.cfg.name !== name);
@@ -347,8 +348,10 @@ export class Scheduler {
   /** What each agent is doing, for the orchestrator. */
   progress() {
     const activity = new Map(this.store.activity().map((a) => [a.name, a]));
+    const pending = new Map(this.store.durablePendingAll().map((p) => [p.agent, p]));
     return this.workers.map((w) => {
       const loop = this.store.replyStop(w.cfg.name);
+      const durable = w.cfg.durable ? pending.get(w.cfg.name) : undefined;
       return {
         name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role, profile: w.cfg.profile ?? null,
         state: w.paused || w.draining || w.quota ? this.state(w) : w.unmade ? 'waiting for its VM' : loop ? `stopped (reply loop with ${loop.with})` : w.runPaused ? 'paused (run limit)' : (w.limited || this.overBudget(w.cfg.name)) ? 'paused (hourly limit)'
@@ -370,6 +373,7 @@ export class Scheduler {
         heartbeat: heartbeatControlLine(this.store.heartbeatControl(w.cfg.name), w.cfg.heartbeat?.timezone, this.now()) ?? heartbeatStatus(w.cfg, this.now()),
         paused: w.paused,
         unread: this.store.hasUnread(w.cfg.name),
+        ...(w.cfg.durable ? { durable_pending: durable?.pending ?? 0, durable_oldest_at: durable?.oldest_at ?? null } : {}),
       };
     });
   }
@@ -1720,9 +1724,13 @@ export class Scheduler {
     if (!w.acp || !running) {
       const { argv, env, stdin } = launchSpec(w.cfg, this.cfg.port, w.token, proxyEnv(w.cfg, this.cfg, this.store.proxyKey(w.cfg.name)));
       const spec = { argv, env, stdin, spawnCwd: w.cfg.runner === 'local' ? w.cfg.cwd : undefined };
-      w.acp = w.cfg.durable
-        ? new DurableAgent(spec)
-        : new AcpAgent({ ...spec, hub: { url: hubUrl(w.cfg, this.cfg.port), token: w.token }, cwd: w.cfg.cwd });
+      if (w.cfg.durable) {
+        const durable = new DurableAgent(spec);
+        durable.onPending = (pending, oldestAt) => this.store.reportDurablePending(w.cfg.name, pending, oldestAt);
+        w.acp = durable;
+      } else {
+        w.acp = new AcpAgent({ ...spec, hub: { url: hubUrl(w.cfg, this.cfg.port), token: w.token }, cwd: w.cfg.cwd });
+      }
       await w.acp.initialize();
     }
     if (!fresh && w.acp.sessionId) return { acp: w.acp, started: false };
