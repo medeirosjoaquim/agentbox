@@ -27,7 +27,7 @@ import { BehindBase, UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
 import { cancelRun, retryRun, reviseRun, runView, runsSummary, startRun, StepInput } from './runs.ts';
 import type { Scheduler } from './scheduler.ts';
-import { FINDING_LIMITS, NOTE_LIMITS, ROOM_LIMITS, prLabel, type Store, type Task, parseFanOut } from './store.ts';
+import { FINDING_LIMITS, NOTE_LIMITS, ROOM_LIMITS, ROOM_NAME, prLabel, type Store, type Task, parseFanOut } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 const ok = (data: unknown) => ({
@@ -201,7 +201,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
 
   // Rooms: a conversation beside the DMs, kept across restarts. Who posts and reads is the token owner, never input.
   const inRoom = answer;
-  const roomName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/);
+  const roomName = z.string().regex(ROOM_NAME);
   const roomBody = z.string().min(1).max(ROOM_LIMITS.body);
   mcp.registerTool('room_open', {
     description: 'Open a room for a topic and name its first members. You are a member too. Rooms are for findings and corrections '
@@ -649,7 +649,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     return withTail(ok(`Task ${task.id} marked ${status}. End your turn.`), task.id);
   });
 
-  if (me.orchestrator) leadTools(mcp, me, { cfg, store, scheduler, fleet, repo }, once);
+  if (me.orchestrator || me.tools?.lead) leadTools(mcp, me, { cfg, store, scheduler, fleet, repo }, once); // a dispatcher keeps what its allow list names
   teamTools(mcp, me, { cfg, store, scheduler, fleet }, once);
   const claimFilter = { label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional() };
   if (cfg.watchdog && (me.role === 'watchdog' || me.tools?.allow?.some((n) => n.startsWith('watchdog_')))) {
@@ -1009,7 +1009,7 @@ export function startServer(deps: HubDeps): Promise<Server> {
         return await meterRoute(req, res, deps, me);
       }
       // Per-room MCP endpoint (#493): /room/:name/mcp
-      const roomMatch = /^\/room\/([a-z0-9][a-z0-9-]{0,30})\/mcp$/.exec(new URL(req.url!, 'http://x').pathname);
+      const roomMatch = /^\/room\/((?:ch:)?[a-z0-9][a-z0-9-]{0,30})\/mcp$/.exec(new URL(req.url!, 'http://x').pathname);
       if (roomMatch) {
         const room = roomMatch[1]!;
         if (!me) return reject(401);

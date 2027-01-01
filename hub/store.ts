@@ -112,6 +112,8 @@ export type ChannelItem = { message: number; policy: FanOut; open: boolean; clai
 export type RoomMessage = { id: number; room_id: number; author: string; thread: number | null; body: string; created_at: number };
 /** page bounds one read of a room: the rest comes with `since` set to the last id read. body bounds one message. */
 export const ROOM_LIMITS = { page: 50, body: 4000, claimTtl: 30 * 60_000 };
+/** A room or channel name. `ch:` names a mainframe channel (#575, #579); the rest is as before (#356). */
+export const ROOM_NAME = /^(ch:)?[a-z0-9][a-z0-9-]{0,30}$/;
 /** The room the hub's self-organization talks in (#354); made on first use. */
 export const COORDINATION_ROOM = 'coordination';
 
@@ -1306,6 +1308,7 @@ export class Store {
 
   // --- rooms ---
   /** A named room with its first members. The maker is a member too. Names are unique, members are not empty. */
+  /** A room's name (ROOM_NAME); a mainframe channel may carry the `ch:` prefix of #579's address grammar. */
   createRoom(name: string, members: string[], by: string, policy?: FanOut): number {
     return this.tx(() => {
       if (this.get('SELECT 1 FROM rooms WHERE name = ?', name)) throw new Error(`Room "${name}" exists.`);
