@@ -15,6 +15,8 @@ import { Repo } from './repo.ts';
 import { exportRun } from './export.ts';
 import { appHtml, appMeta, appUri, viewOf } from './app.ts';
 import { pageText, type Page } from './page.ts';
+import { busHealth, healthText } from './health.ts';
+import { eventsSince, streamLine } from './watch.ts';
 import { activity, activityText, ACTIVITY_LIMIT } from './activity.ts';
 import { boardFrom, boardText } from './board.ts';
 import { inspect, inspectText } from './inspect.ts';
@@ -209,6 +211,8 @@ mcp.registerTool('board', {
     + 'The hub is not asked for agent states, so only a role nobody has counts as missing.',
   ...app('board'),
 }, () => appAttempt(() => boardFrom(store, config()), (b) => boardText(b as ReturnType<typeof boardFrom>)));
+mcp.registerTool('health', { description: 'Bus health (#584): per member and channel the unread depth, the oldest unread age, open claims and delivery latency (p50/p90), the worst three queues, the oldest stuck envelope and the slowest delivery, from the records alone (the hub need not be running).' },
+  () => attempt(() => healthText(busHealth(store, config().bus))));
 mcp.registerResource('board', appUri('board'), { title: 'agentbox board', mimeType: 'text/html' },
   (uri) => ({ contents: [{ uri: uri.href, mimeType: 'text/html', text: appHtml('board') }] }));
 
@@ -282,6 +286,16 @@ mcp.registerResource('help-requests', 'hub://help-requests', { title: 'open help
     return { contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(requests, null, 2) }] };
   });
 
+// The event stream (#585): read `hub://events/<seq>` for everything after that sequence, oldest first; a client that
+// wants it live reads again from the last sequence it saw. The push streams (SSE, WebSocket) are on the hub's `/events`.
+mcp.registerResource('events', 'hub://events/:since', { title: 'coordination events after a sequence', mimeType: 'application/json' },
+  (uri) => {
+    const since = Number(new URL(uri.href).pathname.split('/').pop()!);
+    const items = eventsSince(store.eventsAfter(Number.isFinite(since) ? since : store.lastSeq(), 200), {});
+    return { contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify({ items, last_seq: items.at(-1)?.seq ?? store.lastSeq() }) }] };
+  });
+mcp.registerResource('events-now', 'hub://events', { title: 'coordination events: the newest 50 as text', mimeType: 'text/plain' },
+  (uri) => ({ contents: [{ uri: uri.href, mimeType: 'text/plain', text: store.eventsAfter(Math.max(0, store.lastSeq() - 50), 50).map((e) => streamLine({ seq: e.seq, at: e.at, kind: e.kind, member: e.agent, task: e.task_id, text: e.summary })).join('\n') }] }));
 mcp.registerResource('task', 'hub://task/:id', { title: 'task detail', mimeType: 'application/json' },
   (uri) => {
     const id = parseInt(new URL(uri.href).pathname.split('/').pop()!, 10);
@@ -312,6 +326,10 @@ mcp.registerResource('findings', 'hub://findings', { title: 'newest findings', m
     const findings = store.openFindings().slice(-20);
     return { contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(findings, null, 2) }] };
   });
+
+// The comms mailbox (#574, deadlines #616): the open envelopes, headers only, each with its `by` deadline in ms.
+mcp.registerResource('mail', 'hub://mail', { title: 'the comms mailbox: open envelopes and their deadlines', mimeType: 'application/json' },
+  (uri) => ({ contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(store.commsOpen(), null, 2) }] }));
 
 // Prompts: hub-written templates for coordination tasks. Parameters filled in by the harness.
 // Templates are read from files in tools/autosaddler/agentbox_scenario/prompt_pack/.

@@ -92,7 +92,7 @@ test('rooms: unread is kept per agent and per room, survives a restart, and is c
   const all = store.history('dev', 'coder').length; // coder itself reads through history(): nothing is unread for it, others keep theirs
   assert.equal(unread('dev', 'coder'), 0);
   assert.equal(unread('dev', 'planner'), all);
-  assert.deepEqual((await call('planner', 'room_list', {})).data, { rooms: [{ name: 'dev', unread: all }] });
+  assert.deepEqual((await call('planner', 'room_list', {})).data, { rooms: [{ name: 'dev', unread: all, policy: 'all' }] });
   // Pagination with `since` delivers nothing twice, and reading a room one is not in is refused.
   const [first, second] = store.history('dev', 'planner');
   assert.deepEqual(store.history('dev', 'planner', first!.id).map((q) => q.id).slice(0, 1), [second!.id]);

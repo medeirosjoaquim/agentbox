@@ -11,7 +11,7 @@ import { mergeTree } from './mergetree.ts';
 import type { Store, Task } from './store.ts';
 
 const run = promisify(execFile);
-const branch = (taskId: number) => `task/${taskId}`;
+export const branch = (taskId: number) => `task/${taskId}`;
 
 /** How many uncommitted paths a refusal or a warning lists; the rest are counted. */
 const LISTED = 20;

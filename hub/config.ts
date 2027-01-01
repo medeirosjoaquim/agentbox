@@ -4,6 +4,8 @@ import { cpus } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import { TrackerConfig } from './tracker.ts';
+import { WatchdogConfig } from './watchdog.ts';
 
 /** "HH:MM", 00:00 to 23:59. */
 const Clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
@@ -59,7 +61,13 @@ const Agent = z.object({
    */
   durable: z.boolean().default(false),
   /** A named preset of tools and pattern for a live run (hub/lifecycle.ts): team, chat or review. */
-  kit: z.enum(['team', 'chat', 'review']).optional(),
+  kit: z.enum(['team', 'chat', 'review', 'mainframe']).optional(),
+  /**
+   * What the agent may use of the hub's tools (#575): `allow` is a whitelist (the others are not registered for it),
+   * `deny` takes names away, `no_human` refuses send_message to "human" (another role writes to the human),
+   * `lead` registers the orchestrator's tools for this agent too (what `allow` keeps of them), for a team's dispatcher.
+   */
+  tools: z.object({ allow: z.array(z.string()).optional(), deny: z.array(z.string()).optional(), no_human: z.boolean().optional(), lead: z.boolean().optional() }).strict().optional(),
   /** push: the hub gives an idle agent its next task itself. claim: the agent claims work with task claim; an idle agent is told to. Unset: `coordination.routing` of the hub. */
   routing: z.enum(['push', 'claim']).optional(),
   /** msb: inside the microVM called `name`. local: straight on the host, NO isolation. */
@@ -92,11 +100,36 @@ const Harness = Agent.omit({ name: true, role: true, orchestrator: true, ports: 
 const kimiHasModel = (a: { kind: string; command?: string[]; secrets: object; env: Record<string, string> }) =>
   a.kind !== 'kimi' || !!a.command || !('KIMI_MODEL_API_KEY' in a.secrets) || !!a.env.KIMI_MODEL_NAME;
 
+/** Workspace lifecycle hooks (#557, Symphony SPEC 5.3.4 and 9.4): shell scripts run in a local agent's workspace. */
+export const Hooks = z.object({
+  after_create: z.string().min(1).optional(),
+  before_run: z.string().min(1).optional(),
+  after_run: z.string().min(1).optional(),
+  before_remove: z.string().min(1).optional(),
+  timeout_ms: z.number().int().min(100).default(60_000),
+}).strict().prefault({});
+export type HookSet = z.infer<typeof Hooks>;
+
 const Config = z.object({
   port: z.number().int().default(7777),
   db: z.string().default('hub.db'),
   /** Your project. Agents get its branch; finished work lands in the mirror as task/<id>. */
-  repo: z.object({ path: z.string(), branch: z.string().default('main'), mirror: z.string().default('repo.git') }).optional(),
+  repo: z.object({ path: z.string(), branch: z.string().default('main'), mirror: z.string().default('repo.git'), humanMirror: z.object({ kind: z.enum(['orca', 'slack', 'discord', 'room']), target: z.string().min(1) }).optional() }).optional(),
+  /** The human mirror (#577): a channel's posts are mirrored to a room. Off unless `mirror.slack` is set (#607). */
+  mirror: z.object({
+    slack: z.object({
+      /** The hub-host env variable that holds the bot token; the value never reaches an agent, a file or a log. */
+      tokenEnv: z.string().min(1).default('SLACK_BOT_TOKEN'),
+      /** The channel a post with an empty room goes to (a Slack channel id such as C0123456789). */
+      channel: z.string().min(1).optional(),
+      /** Slack API base. Tests point it at a local fake server; never a real Slack call in tests. */
+      baseUrl: z.string().url().default('https://slack.com/api'),
+    }).strict().optional(),
+  }).strict().optional(),
+  /** The watchdog (#576): reports, alerts on ch:ops-alerts, pauses stalled members. Off with enabled false. */
+  watchdog: WatchdogConfig.prefault({}),
+  /** An issue tracker the hub reads work from and writes to for workers (#554, hub/tracker.ts). */
+  tracker: TrackerConfig.optional(),
   github: z.object({
     /** OWNER/REPO. Read from the project's origin remote when omitted. */
     repo: z.string().optional(),
@@ -157,6 +190,10 @@ const Config = z.object({
   orchestratorMaxTurnsPerHour: z.number().int().default(120),
   /** How many times in a row a turn may fail with the same error before the agent is paused and the human told once. */
   maxErrorRetries: z.number().int().default(3),
+  /** Workspaces (#557): with a root, every local agent's cwd must lie inside it. */
+  workspace: z.object({ root: z.string().optional() }).strict().prefault({}),
+  /** Run in a local agent's workspace: after_create once, before_run before every attempt (fatal), after_run and before_remove (logged). */
+  hooks: Hooks,
   /** How long the agents of a harness are paused after one of them fails on a rate limit or quota (#394). */
   quotaCooldownMs: z.number().default(20 * 60_000),
   /** What one run may spend, counted over every agent, lead included. Omitted means no limit. `cost` is spent by the
@@ -177,6 +214,13 @@ const Config = z.object({
     upstream: z.string().url().nullable().default(null),
   }).strict().prefault({}),
   maxMessagesPerTask: z.number().int().default(30),
+  /** The most members a coop: send may reach (#580); a larger cooperative is refused, so one message cannot flood the team. */
+  maxCoopFanout: z.number().int().min(1).default(20),
+  /** The agent runner's approval posture (#558): the default for every attempt, and one per coordination pattern. */
+  runner: z.object({
+    posture: z.enum(['manual', 'auto-approve-edit', 'full']).default('auto-approve-edit'),
+    byPattern: z.object({ solo: z.enum(['manual', 'auto-approve-edit', 'full']), pair: z.enum(['manual', 'auto-approve-edit', 'full']), swarm: z.enum(['manual', 'auto-approve-edit', 'full']) }).partial().default({}),
+  }).strict().prefault({}),
   /** At most this many messages, and this many bytes of their bodies, reach an agent in one turn or inbox call. The rest stay unread. */
   inboxPage: z.object({ messages: z.number().int().min(1).default(20), bytes: z.number().int().min(1).default(16_000) }).strict().prefault({}),
   /** Taskless messages two agents send each other in a row, each a reply to the previous one, before the hub ends the loop. */
@@ -195,6 +239,14 @@ const Config = z.object({
   /** How work reaches agents: push (the hub hands each task to a free agent), claim (agents claim for themselves), or auto (default): claim for a team of three or more, push below that. An agent's own `routing` wins. */
   coordination: z.object({ routing: z.enum(['push', 'claim', 'auto']).default('auto') }).prefault({}),
 
+  /** Bus health (#584): a queue is stuck when its oldest unread is older than `stuckMs`, a claim is stuck when a turn held it past `claimedExpiryMs`, a delivery slower than `slowMs` is named. */
+  bus: z.object({ stuckMs: z.number().default(10 * 60_000), claimedExpiryMs: z.number().default(60 * 60_000), slowMs: z.number().default(60_000) }).prefault({}),
+  /** Lazy start (#583): a declared member is started by its first message or a `bus.req`, opt-in here. */
+  lazy: z.object({
+    enabled: z.boolean().default(false),
+    members: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]*$/), z.object({ harness: z.string().min(1), role: z.string().min(1), profile: profileId.optional() }).strict()).default({}),
+    max: z.number().int().min(1).optional(),
+  }).strict().prefault({}),
   lead: z.object({
     stallMinutes: z.number().int().min(1).default(15),
     /** On a stall, idle agents are told to claim the unowned work themselves; what they claim stays theirs when the lead is back. */
@@ -204,6 +256,8 @@ const Config = z.object({
   humanNudgeMs: z.number().int().min(1000).default(15 * 60_000),
   /** A human wait this old is escalated (#478): the task is re-offered to another agent, or parked with one notice naming the command to answer. Four nudges' worth by default. */
   humanEscalateMs: z.number().int().min(1000).default(60 * 60_000),
+  /** Where WORKFLOW.md is (#555): the workflow policy, reloaded between ticks. Default: WORKFLOW.md at the repository's root. */
+  workflow: z.string().optional(),
   /** Wake the orchestrator if work is open and nothing has happened for this long. */
   checkInMs: z.number().default(20 * 60_000),
   /** A help request still open after this long is told to the lead once (ms; 0 never). */

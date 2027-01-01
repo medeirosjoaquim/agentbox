@@ -426,7 +426,7 @@ test('counter-offer: accepted as a re-pin of the offered task; a second round an
   };
   await run('coder', 'ANNOUNCE ts busy');
   await run('reviewer', 'ANNOUNCE git busy');
-  const open = store.createTask({ title: 'x', spec: 'LEAD-', role: 'planner', createdBy: 'human' });
+  const open = store.createTask({ title: 'x', spec: 'LEAD-', role: 'builder', createdBy: 'human' });
   const offered = await run('reviewer', `OFFER ${open} I can try`);
   assert.equal(offered.status, 'done'); // held: reviewer's skill is not in the task, so nothing is assigned yet
   assert.equal(store.task(open)!.assignee, null);
@@ -438,7 +438,8 @@ test('counter-offer: accepted as a re-pin of the offered task; a second round an
   assert.match(counter.summary!, /Task \d+ is yours: claim it now\./);
   assert.equal(store.task(open)!.assignee, 'coder'); // the board change, in the same tick
   assert.deepEqual(store.countersOf(open).map((c) => [c.agent, c.harness, c.model, c.outcome]), [['coder', 'fake', 'm-mini', 'repin']]);
-  assert.match(facts(store).at(-1)!, /counters task \d+ \("x"\) with fake\/m-mini: repin/);
+  await until(() => facts(store).some((fact) => /counters task \d+ \("x"\) with fake\/m-mini: repin/.test(fact)));
+  assert.equal(facts(store).filter((fact) => /counters task \d+ \("x"\) with fake\/m-mini: repin/.test(fact)).length, 1);
   assert.ok(store.history('coordination', 'hub').some((m) => m.author === 'hub' && m.body === `coder counters with fake/m-mini: task ${open} ("x") is re-pinned from its offer to coder`));
 
   // A second round: the task was settled by a counter-offer and the other offers are withdrawn, so there is nothing

@@ -2,16 +2,21 @@
 // Fleet, Scheduler and tokens stay consistent; the CLI and your own MCP client only forward them.
 // Authority is a key the hub writes next to its database, readable by your user only: a VM has it not, and the
 // agents' own tokens are refused here, as this key is refused on /mcp.
+import { resolveAddress } from './address.ts';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { humanPage } from './page.ts';
+import { busHealth, healthText } from './health.ts';
+import { MAINFRAME, mainframeDiff, mainframeStatus } from './mainframe.ts';
+import { incidentsOf, watchdogReport } from './watchdog.ts';
 import type { HubConfig } from './config.ts';
 import type { HubDeps } from './server.ts';
 import { boardFrom, boardText } from './board.ts';
 import { runsSummary } from './runs.ts';
 import { notify } from './notify.ts';
+import { oneLine } from './format.ts';
 import { DEFAULT_INTERVAL_MS, EVENTS, SOURCES, SOURCE_NAMES } from './sources.ts';
 import type { Monitor } from './sources.ts';
 
@@ -21,12 +26,23 @@ const role = z.string().regex(/^[a-z][a-z0-9-]{0,20}$/).refine((r) => r !== 'orc
 /** What each command takes. Checked by the hub, whatever the client is. */
 export const OPERATOR = {
   status: z.strictObject({}),
+  /** Live status panel data (#651): the existing status, health, watchdog, budget, mainframe and page reads in one call. */
+  ui_status: z.strictObject({}),
   spawn: z.strictObject({ harness: name, role, wait: z.boolean().default(false) }),
   pause: z.strictObject({ name, now: z.boolean().default(false) }),
   resume: z.strictObject({ name }),
-  send: z.strictObject({ to: name, body: z.string().min(1).max(8000), reply_to: z.number().int().optional() }),
+  // `to` is any address (#580): member:<name>, team:<id|name>, ch:<name>, coop: or human; a bare name is a member.
+  send: z.strictObject({ to: z.string().min(1).max(200), body: z.string().min(1).max(8000), reply_to: z.number().int().optional() }),
+  /** An interrupt from the human (#612): the same path as the agent tool. */
+  interrupt: z.strictObject({ name, text: z.string().min(1).max(2000), stop: z.boolean().default(false) }),
   page: z.strictObject({}),
+  health: z.strictObject({}),
+  costs: z.strictObject({}),
+  board: z.strictObject({}),
+  teams: z.strictObject({}),
+  channels: z.strictObject({}),
   cancel: z.strictObject({ id: z.number().int(), reason: z.string().min(1).max(500) }),
+  retry_task: z.strictObject({ id: z.number().int() }),
   claim: z.strictObject({ agent: name, label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional() }),
   drain: z.strictObject({ name }),
   remove: z.strictObject({ name }),
@@ -47,15 +63,38 @@ export const OPERATOR = {
 export type OperatorCommand = keyof typeof OPERATOR;
 type Parsed<C extends OperatorCommand> = z.output<(typeof OPERATOR)[C]>;
 
+const statusData = ({ cfg, store, scheduler, fleet, verify }: HubDeps) => ({
+  agents: scheduler.progress(),
+  verify: verify?.counts() ?? null,
+  creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
+  capacity: fleet.capacity(),
+  harnesses: Object.entries(cfg.harnesses).map(([n, h]) => ({ name: n, kind: h.kind })),
+  tasks: store.tasks().slice(-50).map((t) => ({ id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on })),
+});
+
 const commands = {
-  status: async ({ cfg, store, scheduler, fleet, verify }: HubDeps) => {
+  status: async (deps: HubDeps) => statusData(deps),
+
+  // The live status panel (#651) reads only what the hub already computes: status, health, watchdog report and
+  // incidents, the open budget, mainframe status/diff and the human page. No second source of truth.
+  ui_status: async (deps: HubDeps) => {
+    const { cfg, store } = deps;
+    const now = Date.now();
+    const wc = { ...cfg.watchdog, stallMs: cfg.watchdog.stallMs ?? cfg.stallMs };
+    const report = watchdogReport(store, cfg, wc, now);
     return {
-      agents: scheduler.progress(),
-      verify: verify?.counts() ?? null,
-      creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
-      capacity: fleet.capacity(),
-      harnesses: Object.entries(cfg.harnesses).map(([n, h]) => ({ name: n, kind: h.kind })),
-      tasks: store.tasks().slice(-50).map((t) => ({ id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on })),
+      now,
+      status: statusData(deps),
+      health: busHealth(store, cfg.bus, now),
+      watchdog: { ...report, incidents: incidentsOf(report, wc) },
+      budget: store.currentBudget(),
+      models: Object.fromEntries(cfg.agents.map((a) => [a.name, a.model ?? a.harness ?? a.kind])),
+      mainframe: {
+        active: store.teamByName(MAINFRAME.team) !== null || cfg.agents.some((a) => a.name.startsWith('mainframe-')),
+        roles: mainframeStatus(store, cfg, now),
+        diff: mainframeDiff(cfg),
+      },
+      page: humanPage(deps, undefined, now),
     };
   },
 
@@ -80,12 +119,75 @@ const commands = {
 
   /** Guidance from the human. Mail is queued; a paused agent reads it once resumed. */
   page: async (deps: HubDeps) => humanPage(deps),
+  health: ({ cfg, store }: HubDeps) => healthText(busHealth(store, cfg.bus)),
+  /** Structured reads for the live UI (#650): the same tasks, teams and rooms the text tools use. */
+  board: ({ store }: HubDeps) => ({ tasks: store.tasks().map((t) => ({ ...t, deps: store.dependencies(t.id).map((d) => d.id) })) }),
+  teams: ({ store }: HubDeps) => store.teams().map((t) => ({ ...t, members: store.teamMembers(t.id).map((m) => `${m.agent} (${m.role})`).join(', ') })),
+  channels: ({ store }: HubDeps) => store.rooms().map((r) => ({ channel_id: r.name, name: r.name, policy: r.policy, subscribers: r.members, members: r.members, history: store.roomSize(r.name) })),
 
-  send: ({ cfg, store, scheduler, fleet }: HubDeps, { to, body, reply_to }: Parsed<'send'>) => {
-    if (!cfg.agents.some((a) => a.name === to) && !fleet.isCreating(to)) throw new Error(`No agent "${to}".`);
-    store.send({ from: 'human', to, body, taskId: store.currentTask(to)?.id ?? null, replyTo: reply_to ?? null });
-    const w = cfg.agents.some((a) => a.name === to) ? scheduler.worker(to) : null;
-    return `Sent to ${to}.` + (fleet.isCreating(to) ? ' It reads it once its VM is ready.' : w?.paused ? ' It is paused and reads it once resumed.' : '');
+  /**
+   * The cost report the UI reads (#654): the open run's budget, the whole db's totals, and per member, task and team
+   * spend. It reuses the meter (#320) and the watchdog's report, so the numbers are the hub's own; an unpriced call
+   * is counted and flagged, never added as free.
+   */
+  costs: ({ cfg, store, scheduler }: HubDeps) => {
+    const now = Date.now();
+    const calls = store.callsAll();
+    const priced = (c: { priced: 0 | 1; cost_usd: number | null }) => c.priced && c.cost_usd !== null;
+    const total = calls.reduce((t, c) => ({ calls: t.calls + 1, tokens_in: t.tokens_in + c.tokens_in, tokens_out: t.tokens_out + c.tokens_out,
+      cost_usd: t.cost_usd + (priced(c) ? c.cost_usd! : 0), unpriced: t.unpriced + (priced(c) ? 0 : 1) }),
+      { calls: 0, tokens_in: 0, tokens_out: 0, cost_usd: 0, unpriced: 0 });
+    const byTask = new Map<number, { calls: number; tokens_in: number; tokens_out: number; cost_usd: number; priced: number; unpriced: number }>();
+    for (const c of calls) {
+      if (c.task_id === null) continue;
+      const s = byTask.get(c.task_id) ?? { calls: 0, tokens_in: 0, tokens_out: 0, cost_usd: 0, priced: 0, unpriced: 0 };
+      s.calls++; s.tokens_in += c.tokens_in; s.tokens_out += c.tokens_out; s.priced += priced(c) ? 1 : 0;
+      if (priced(c)) s.cost_usd += c.cost_usd!; else s.unpriced++;
+      byTask.set(c.task_id, s);
+    }
+    const titles = new Map(store.tasks().map((t) => [t.id, t.title]));
+    const report = watchdogReport(store, cfg, cfg.watchdog, now);
+    return {
+      generated_at: now,
+      total,
+      run: scheduler.budget(),
+      members: report.members.map((m) => ({ name: m.name, team: m.team, calls: m.priced + m.unpriced, priced: m.priced, unpriced: m.unpriced,
+        tokens_in: m.tokens_in, tokens_out: m.tokens_out, cost_usd: m.cost_usd, turns: m.turns, turn_limit: m.turn_limit, cost_limit: m.cost_limit, paused: m.paused })),
+      teams: report.teams,
+      tasks: [...byTask].map(([id, s]) => ({ id, title: titles.get(id) ?? null, calls: s.calls, tokens_in: s.tokens_in, tokens_out: s.tokens_out,
+        cost_usd: s.unpriced ? null : s.cost_usd, priced: s.priced, unpriced: s.unpriced })),
+    };
+  },
+
+  send: ({ cfg, store, scheduler, fleet, bots }: HubDeps, { to, body, reply_to }: Parsed<'send'>) => {
+    // Agents still being made are members too: they read the mail once their VM is ready, as before the grammar.
+    const target = resolveAddress(to, 'human', { members: [...cfg.agents.map((a) => a.name), ...store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)), ...(bots?.list().map((b) => b.name) ?? [])], store, maxCoopFanout: cfg.maxCoopFanout });
+    if ('problem' in target) throw new Error(target.problem);
+    if (!target.members.length) throw new Error('That address reaches nobody but you.');
+    if (target.members.length > 1 && reply_to !== undefined) throw new Error('reply_to needs one recipient: member:<name>.');
+    const ids = target.members.map((r) => store.send({ from: 'human', to: r, body, taskId: store.currentTask(r)?.id ?? null, replyTo: reply_to ?? null }));
+    const notes = target.members.map((r, i) => {
+      const w = cfg.agents.some((a) => a.name === r) ? scheduler.worker(r) : null;
+      return fleet.isCreating(r) ? `${r} reads it once its VM is ready` : w?.paused ? `${r} is paused and reads it once resumed` : null;
+    }).filter((n): n is string => n !== null);
+    return (target.members.length === 1 ? `Sent to ${target.members[0]} as message ${ids[0]}.` : `Sent to ${target.members.length} members (${target.text}): ${target.members.map((r, i) => `${r} ${ids[i]}`).join(', ')}.`) + (notes.length ? ' ' + notes.join('; ') + '.' : '');
+  },
+
+  /**
+   * An interrupt from the human (#612), on the same path as the agent tool: one pending per member, later ones join it,
+   * and it goes in at the member's next tool boundary. `--stop` ends the turn with the text as the reason; the task
+   * stays open and is not counted as a failed attempt. Recorded once as `interrupt.sent` by the human.
+   */
+  interrupt: async ({ cfg, store, scheduler }: HubDeps, { name: to, text, stop }: Parsed<'interrupt'>) => {
+    if (to === 'human') throw new Error('The human is never interrupted.');
+    if (!cfg.agents.some((a) => a.name === to)) throw new Error(`No agent "${to}".`);
+    const task = store.currentTask(to);
+    const id = store.send({ from: 'human', to, body: text, taskId: task?.id ?? null, urgent: true });
+    const how = await scheduler.interrupt(id, to, text, stop, 'human');
+    store.event('interrupt.sent', to, `interrupt ${id} sent by the human${stop ? ', to stop the turn' : ''}: ${oneLine(text).slice(0, 200)}`, task?.id ?? null);
+    return { id, status: how, by: 'human',
+      note: how === 'pending' ? `Delivered at ${to}'s next tool boundary${stop ? '; its turn then stops' : ''}.`
+        : how === 'coalesced' ? `${to} already had an interrupt pending; this one joins it.` : `${to} is not in a turn now; it reads this at its next turn.` };
   },
 
   claim: ({ cfg, store }: HubDeps, { agent, label, lane }: Parsed<'claim'>) => {
@@ -98,6 +200,10 @@ const commands = {
   cancel: async ({ scheduler }: HubDeps, { id, reason }: Parsed<'cancel'>) => {
     await scheduler.cancel(id, reason);
     return `Task ${id} cancelled.`;
+  },
+  retry_task: ({ store }: HubDeps, { id }: Parsed<'retry_task'>) => {
+    if (!store.retry(id)) throw new Error('Only failed tasks can be retried.');
+    return `Task ${id} queued.`;
   },
 
   drain: async ({ scheduler }: HubDeps, { name: agent }: Parsed<'drain'>) => {
@@ -241,6 +347,10 @@ export function operatorTools(mcp: McpServer, cfg: () => HubConfig) {
   }, (args) => run('pause', args));
   mcp.registerTool('resume_agent', { description: 'Resume a paused agent. The mail that waited is delivered once. ' + link, inputSchema: OPERATOR.resume.shape },
     ({ name }) => run('resume', { name }));
+  mcp.registerTool('interrupt_agent', {
+    description: 'Interrupt a busy agent (#612) from the human: the text reaches it at its next tool boundary, before the next tool call. With stop its turn then ends with the text as the reason; the task stays open and is not counted as a failed attempt. One pending per member: a second joins the first. ' + link,
+    inputSchema: OPERATOR.interrupt.shape,
+  }, (args) => run('interrupt', args));
   mcp.registerTool('send_message', {
     description: 'Guide any agent directly, without the orchestrator: a message it reads before its next step. Max 8000 characters. ' + link,
     inputSchema: OPERATOR.send.shape,

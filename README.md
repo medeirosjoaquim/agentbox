@@ -69,6 +69,19 @@ KVM for the VMs) to two agents working on one task. In short:
     agentbox build
     npm start                   # creates the orchestrator's VM on first run
 
+## OpenRouter
+
+One key, any model by slug. The client is `hub/openrouter.ts` (no dependency: OpenRouter speaks the OpenAI
+chat-completions API); models are listed at https://openrouter.ai/models.
+
+    export OPENROUTER_API_KEY_FILE=~/.config/openrouter/key   # or OPENROUTER_API_KEY=...
+    npm run openrouter:check -- --model anthropic/claude-opus-5.5 "Reply with the single word READY"
+
+The check script prints the model, the answer, tokens and reported cost; exit code 2 means the key is missing.
+Errors are typed: 401 invalid_key, 402 insufficient_credits, 429 rate_limited (honours Retry-After, retried),
+5xx provider_error (retried once), empty_reply when the model returned no text. Tests: `node --test
+test/openrouter.test.ts` (local fake server, no key or network). The key is never written to the repo or an event.
+
 ## The ten commands you use
 
 `agentbox help` lists all commands with their options; your MCP client has the same ones as tools. Every command and
@@ -89,7 +102,24 @@ you, what is stuck, what is in flight, each with the command that acts on it.
 | `agentbox pr <id>` | push a finished task and open a PR with your own `gh` login |
 
 The other commands: [running the team yourself](docs/operator.md), [secrets](docs/secrets.md), [budgets](docs/metering.md),
-[event sources](docs/event-sources.md), [goal runs](docs/runs.md).
+[event sources](docs/event-sources.md), [goal runs](docs/runs.md), [failures and recovery](docs/failures.md), `agentbox watch` for the live event stream.
+
+## The agent runner
+
+Every harness goes through one runner (`hub/runner.ts`, from Symphony's agent-runner contract): each turn is one
+*attempt*, and the runner streams typed events into the hub's log (`npm run cli -- inspect`): `attempt_started`,
+`turn_started`, `tool_call`, `token_usage`, `stall_warning`, `turn_ended` and `attempt_ended` with its reason.
+
+- **Why an attempt ended** is mapped from what the hub saw: `stall_timeout` (no sign of life for `stallTimeoutMs`;
+  the warning comes at `stallMs`), `worker_timeout` (the prompt ran out of `turnTimeoutMs`), `no_output` (the turn
+  ended with nothing said and nothing done), `crashed`, `cancelled`, `turn_failed`, or `done`. The board's
+  ATTEMPTS section shows each agent's last attempt with its elapsed time and tokens.
+- **Tokens:** taken from the harness's usage reports (thread totals win over deltas). They feed the meter per attempt,
+  unless the metering proxy already meters that agent.
+- **Approval posture:** the runner answers the agent's permission requests, never a prompt. `runner.posture` is the
+  default (`auto-approve-edit`: a workspace edit is approved once, a command is not) and `runner.byPattern` sets one
+  per coordination pattern. `full` approves everything once; `manual` refuses everything and tells you once. The
+  agent always goes on with a refusal, so nothing waits on you.
 
 ## Limits and safety
 
@@ -133,18 +163,22 @@ of the reference says its scope in the sentence where it makes a claim. The summ
 | [What is verified where](docs/verification.md) | one table: verified on real VMs, or scripted only |
 | [Setup, keys and the image](docs/setup.md) | Ubuntu setup, troubleshooting, more than one model, your project's tools |
 | [Secrets](docs/secrets.md) | the store, `hosts`, login records, rotation |
+| [Workflow policy](docs/workflow.md) | WORKFLOW.md in your repository: pattern, lanes, backoff, stall, prompt template, reloaded between ticks |
 | [Coordination](docs/coordination.md) | claiming work, the pattern of a task, the orchestrator, heartbeat turns, clocks |
 | [Communication](docs/communication.md) | notes, rooms, findings, mail, delivery mode and topology |
+| [Human mirror](docs/mirror.md) | mirror channel posts to an Orca group chat, Slack or Discord as a one-line envelope |
 | [Profiles](docs/profiles.md) | a mission and a way of working per agent |
 | [Limits and goal runs](docs/runs.md) | run limits, budgets, multi-step runs, one-call live runs |
 | [You and the hub](docs/operator.md) | the CLI, your own MCP client, the board and activity apps |
 | [Reference: commands and tools](docs/tools.md) | every CLI command and MCP tool with its flags, checked against the code |
 | [Budget and metering](docs/metering.md) | the verify budget, cost per task and per agent |
 | [Git](docs/git.md) | how commits travel, pull requests |
+| [Failures and recovery](docs/failures.md) | one table: each failure class, what the hub does, what you can do, what is never automatic; restart recovery |
 | [Event sources](docs/event-sources.md) | GitHub releases and checks as events, rules |
 | [Isolation](docs/isolation.md) | runners, the isolation gate, working on agentbox |
 | [Live checks](docs/live-checks.md) | Claude Code, sign-in, Kimi, Codex and Pi against the real thing |
 | [Comparing and evaluating](docs/comparison.md) | one agent against the team, the eval harness, AutoSaddler, a real run |
+| [Lazy start and RESET](docs/lazy-start.md) | BUSREQ: create a member on demand; RESET: clear a member's state, idempotent |
 | [Roadmap](docs/ROADMAP.md) | what is done and what remains |
 | [Auth proxy spec](docs/auth-proxy.md) | a design spec for using Pi sign-ins from agent VMs |
 

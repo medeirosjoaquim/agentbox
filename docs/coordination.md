@@ -203,6 +203,13 @@ steered (`steer: true` on the agent or harness in the config); the orchestrator'
 or delivered, with the time from sending to arriving. No built-in harness is known to support steering yet, so this was
 only tested with the scripted test agent. Everywhere else an urgent message waits for the next turn or inbox call, like any mail.
 
+An interrupt (`interrupt` tool, #582) is not a steer. It waits for the recipient's next tool boundary, the gap between two
+tool calls, and goes in there, before the next tool call; a normal message waits for the turn to end. With `stop: true`
+the turn then ends with the text as its reason: the task stays open, the attempt is not counted as failed, and the next
+turn is asked to go on. At most one interrupt is pending per agent; a second that arrives before the boundary joins the
+first, so the agent gets one notice with both messages. `status` shows each member as `idle`, `busy`, `waiting` or
+`paused` (`member_state`), and whether an interrupt is pending.
+
 It wakes when you write, a task ends or an agent is ready, and after `checkInMs` if work is open but quiet.
 It is also told when you queue or retry a task yourself.
 

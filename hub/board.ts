@@ -2,9 +2,12 @@
 // team has recorded, in one plain-text view. State lives here; mail and rooms are conversation.
 // Read-only, from the database alone: the CLI works while the hub is down (it then cannot see what agents are doing,
 // and says so), the agent tool and the human's MCP client show the same text.
+import { boardLine, busHealth, DEFAULT_BUS, type Bus } from './health.ts';
 import type { Store, Task, WorkerState } from './store.ts';
 import { describeCoordination } from './coordination.ts';
-import { prLabel } from './store.ts';
+import { attemptLine } from './runner.ts';
+import { prLabel, taskState } from './store.ts';
+import { resolverLines } from './address-render.ts';
 
 export type BoardOptions = {
   /** A claim older than this, with the task still open, is stalled. The hub's turnTimeoutMs. */
@@ -21,6 +24,9 @@ export type BoardOptions = {
   humanNudgeMs?: number;
   /** #481: the one-line diff summary of each finished task (files, +/−), from the mirror. Omitted: no diff shown. */
   diffs?: Map<number, string>;
+  /** #603: the members the RESOLVER section knows (agents and bots) and the coop: fan-out limit. */
+  resolverMembers?: string[];
+  maxCoopFanout?: number;
 };
 /** How a delivery mode is named on the board: the task's coordination block wins over the profile; none means mail as before. */
 export const DELIVERY_TEXT: Record<string, string> = { midturn: 'midturn', turn_boundary: 'turn_boundary', pull: 'pull' };
@@ -48,7 +54,7 @@ export function leadLine(l: LeadStatus) {
 }
 
 export type BoardSection = { title: string; lines: string[] };
-export type Board = { header: string[]; sections: BoardSection[]; counts: { open: number; unowned: number; claimed: number; stalled: number; findings: number; notes: number; decisions: number } };
+export type Board = { header: string[]; sections: BoardSection[]; counts: { open: number; unowned: number; claimed: number; stalled: number; merged: number; findings: number; notes: number; decisions: number } };
 
 /** `5m`, `2h`, `3d`: an age in one short word. */
 export const age = (ms: number | null, now: number): string => {
@@ -73,9 +79,12 @@ function claimedAt(store: Store, t: Task): number | null {
  * its claim is past the limit; a task without one is UNOWNED when its dependencies are done and an agent has the
  * role, and STALLED otherwise, with the reason on the line.
  */
-export function board(store: Store, workers: WorkerState[], harnesses: string[], opts: BoardOptions, now = Date.now()): Board {
+export function board(store: Store, workers: WorkerState[], harnesses: string[], opts: BoardOptions & { bus?: Bus }, now = Date.now()): Board {
+  const bus = opts.bus ?? DEFAULT_BUS;
   const ctx = store.blockerContext(workers, harnesses);
   const open = store.tasks().filter((t) => t.status !== 'done' && t.status !== 'failed').sort((a, b) => b.id - a.id);
+  // Tasks the tracker decided on (#619): merged or closed unmerged, shown with their state, never in the open counts.
+  const merged = store.mergedTasks();
   const unowned: string[] = [], claimed: string[] = [], stalled: string[] = [];
   for (const t of open) {
     const deps = ctx.deps.get(t.id) ?? [];
@@ -108,6 +117,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
   const findings = store.activeFindings();
   const notes = store.noteTitles(opts.notes);
   const decisions = store.decisions();
+  const busLine = boardLine(busHealth(store, bus, now));
   // #481: the three most recent finished tasks, each with title, agent, outcome, PR link, diff summary and link to the task.
   const taskById = new Map(store.tasks().map((t) => [t.id, t]));
   const lastResults = store.lastOutcomes(3).map((o) => {
@@ -126,13 +136,16 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
   const named = [...new Set([...workers.map((w) => w.name), ...subs.keys()])].sort();
   const push = named.filter((n) => (subs.get(n) ?? []).length), pull = named.filter((n) => !(subs.get(n) ?? []).length);
   const spend = store.spendLine();
+  const durable = store.durablePendingAll();
+  const resolver = resolverLines(store, opts.resolverMembers ?? [...new Set(workers.map((w) => w.name))], opts.maxCoopFanout ?? 20);
   const section = (title: string, lines: string[]) => ({ title: `${title} (${lines.length})`, lines });
   return {
-    counts: { open: open.length, unowned: unowned.length, claimed: claimed.length, stalled: stalled.length, findings: findings.length, notes: notes.length, decisions: decisions.length },
+    counts: { open: open.length, unowned: unowned.length, claimed: claimed.length, stalled: stalled.length, merged: merged.filter((t) => t.merged_at !== null).length, findings: findings.length, notes: notes.length, decisions: decisions.length },
     header: [
       `BOARD: ${open.length} open task${open.length === 1 ? '' : 's'}: ${unowned.length} unowned, ${claimed.length} claimed, ${stalled.length} stalled; `
         + `${findings.length} active finding${findings.length === 1 ? '' : 's'}, ${notes.length} newest notes, ${decisions.length} decision${decisions.length === 1 ? '' : 's'}.`,
       ...(opts.lead ? [leadLine(opts.lead)] : []),
+      ...durable.map((d) => `DURABLE: ${d.agent}: ${d.pending} pending run${d.pending === 1 ? '' : 's'}${d.oldest_at !== null ? ` (oldest ${age(d.oldest_at, now)})` : ''}`),
       ...(spend ? [spend] : []),
       // Team budget info (#440): show active team budgets
       ...store.teams().filter((t) => t.state !== 'dissolved').map((t) => {
@@ -142,6 +155,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
         const cost = budget.cost_limit !== null && budget.cost_limit !== undefined ? `$${budget.cost_limit.toFixed(2)}` : 'unlimited';
         return `TEAM BUDGET: ${t.name} — ${turns} turns, ${cost} cost`;
       }).filter((line): line is string => line !== null),
+      busLine,
       `Push (woken by events): ${push.length ? push.map((n) => `${n} [${(subs.get(n) ?? []).join(', ')}]`).join(', ') : 'none'}. Pull (next turn): ${pull.length ? pull.join(', ') : 'none'}.`,
       ...(workers.some((w) => w.state === 'unknown') ? ['Agent states are not known here (the hub is not asked); only a role nobody has counts as missing.'] : []),
       opts.verify ? `VERIFY RUNS: ${opts.verify.running} running, ${opts.verify.waiting} waiting (budget ${opts.verify.budget}).`
@@ -162,8 +176,13 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
         const stalledCount = teamTasks.filter((task) => { const at = claimedAt(store, task); return at !== null && now - at > opts.stalledMs; }).length;
         return `${t.name} [${t.state}]${t.lead ? ` lead ${t.lead}` : ''}: ${t.aim} — members: ${members}; ${teamOpen} open${stalledCount ? `, ${stalledCount} stalled` : ''}`;
       })),
+      section('RESOLVER', resolver), // what each address means right now (#603)
+      section('PAUSED', store.pausedAgents().map((p) => `${p.name}${p.pause_reason ? `: ${p.pause_reason}` : ''}`)), // who is paused, and why (#576)
       section('CLAIMED', claimed),
       section('STALLED', stalled),
+      section('MERGED', merged.map((t) => `#${t.id} "${t.title}": ${t.owner ?? t.created_by}, ${taskState(t)}${t.merged_at !== null ? ` ${age(t.merged_at, now)} ago` : ''}`)),
+      // The runner's last attempt per agent (#558): why it ended, after how long, and what it used.
+      section('ATTEMPTS', workers.flatMap((x) => (x.last_attempt ? [attemptLine(x.last_attempt, x.name)] : []))),
       section('FINDINGS', findings.map((f) => `#${f.id} by ${f.author}${f.task_id ? ` (task ${f.task_id})` : ''}: ${f.topic}`)),
       section('NOTES', notes.map((n) => `#${n.id} by ${n.author}: ${n.title}`)),
       section('DECISIONS', decisions.map((d) => `${when(d.at)} ${d.by}: ${d.text}`)),
@@ -182,12 +201,13 @@ export function boardText(b: Board): string {
 }
 
 /** One call for callers that have only the store and a config: workers come from the config with unknown state. */
-export function boardFrom(store: Store, cfg: { agents: { name: string; role: string; orchestrator?: boolean; profile?: string }[]; profiles?: Record<string, { delivery?: string }>; harnesses: Record<string, unknown>; turnTimeoutMs: number; lead?: { stallMinutes: number } }, opts?: Partial<BoardOptions>) {
+export function boardFrom(store: Store, cfg: { agents: { name: string; role: string; orchestrator?: boolean; profile?: string }[]; bots?: { name: string }[]; profiles?: Record<string, { delivery?: string }>; harnesses: Record<string, unknown>; turnTimeoutMs: number; maxCoopFanout?: number; lead?: { stallMinutes: number } }, opts?: Partial<BoardOptions>) {
   const workers: WorkerState[] = cfg.agents.map((a) => ({ name: a.name, role: a.role, state: 'unknown' as const }));
   const lead = cfg.agents.find((a) => a.orchestrator);
   const communication = cfg.profiles ? {
     agents: cfg.agents.map((a) => ({ name: a.name, mode: modeName(store.currentTask(a.name), a.profile ? cfg.profiles?.[a.profile]?.delivery : undefined) })),
     runs: store.openRuns().map((r) => ({ id: r.id, goal: r.goal, topology: r.topology })),
   } : undefined;
-  return board(store, workers, Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, humanNudgeMs: (cfg as { humanNudgeMs?: number }).humanNudgeMs, ...(lead ? { lead: leadStatus(store, lead.name, { stalledMs: (cfg.lead?.stallMinutes ?? 15) * 60_000 }) } : {}), ...(communication ? { communication } : {}), ...opts });
+  const resolverMembers = [...cfg.agents.map((a) => a.name), ...(cfg.bots ?? []).map((b) => b.name)];
+  return board(store, workers, Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, humanNudgeMs: (cfg as { humanNudgeMs?: number }).humanNudgeMs, resolverMembers, maxCoopFanout: cfg.maxCoopFanout, ...(lead ? { lead: leadStatus(store, lead.name, { stalledMs: (cfg.lead?.stallMinutes ?? 15) * 60_000 }) } : {}), ...(communication ? { communication } : {}), ...opts });
 }

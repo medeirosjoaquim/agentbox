@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>agentbox live</title>
+  <link rel="stylesheet" href="/ui/ui.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">◉</span>
+      <h1>agentbox <span>live</span></h1>
+    </div>
+    <div class="status-group">
+      <span id="connection" class="pill" role="status" aria-live="polite">connecting…</span>
+      <span id="auth-status" class="auth-note">Read-only unless opened with <code>?key=&lt;operator key from &lt;db&gt;.operator&gt;</code>.</span>
+    </div>
+  </header>
+  <main id="panels" aria-label="agentbox live panels">
+    <noscript><p class="empty">This live view needs JavaScript. Without the operator key it is read-only.</p></noscript>
+  </main>
+  <footer class="foot">
+    <span>agentbox hub</span>
+    <span>live stream: <code>/events</code></span>
+  </footer>
+  <script src="/ui/ui.js"></script>
+  <!-- PANELS -->
+</body>
+</html>

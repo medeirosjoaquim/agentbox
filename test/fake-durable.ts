@@ -26,7 +26,7 @@ const LIMIT = Number(process.env.DURABLE_RESTART_LIMIT ?? 5);
 const STORE = process.env.DURABLE_STORE ?? '.durable-store';
 const LOG = process.env.STEP_LOG ?? 'steps.log';
 type Step = { state: 'running' | 'done' | 'aborted'; attempt: number };
-type Run = { id: string; prompt: string; conversation?: string; steps: Record<string, Step>; status?: string; reason?: string };
+type Run = { id: string; prompt: string; conversation?: string; at?: number; steps: Record<string, Step>; status?: string; reason?: string };
 const runs = new Map<string, Run>();
 
 function open() {
@@ -39,7 +39,7 @@ function open() {
     const ev = JSON.parse(line);
     const run: Run = runs.get(ev.id) ?? { id: ev.id, prompt: '', steps: {} };
     runs.set(ev.id, run);
-    if (ev.e === 'admit') { run.prompt = ev.prompt; run.conversation = ev.conversation; }
+    if (ev.e === 'admit') { run.prompt = ev.prompt; run.conversation = ev.conversation; if (typeof ev.at === 'number') run.at = ev.at; }
     else if (ev.e === 'step') run.steps[ev.name] = { state: ev.state, attempt: ev.attempt };
     else if (ev.e === 'end') { run.status = ev.status; run.reason = ev.reason; }
   }
@@ -47,6 +47,11 @@ function open() {
 /** Stored first, then shown: the hub hears of an entry only once it cannot be lost. */
 const commit = (ev: object) => appendFileSync(`${STORE}/journal.jsonl`, JSON.stringify(ev) + '\n');
 const unfinished = () => [...runs.values()].filter((r) => !r.status);
+const pendingInfo = () => {
+  const open = unfinished();
+  const times = open.map((r) => r.at).filter((t): t is number => typeof t === 'number');
+  return { pending: open.length, ...(times.length ? { oldest_at: Math.min(...times) } : {}) };
+};
 const end = (run: Run, status: string, reason?: string) => { run.status = status; run.reason = reason; commit({ e: 'end', id: run.id, status, reason }); };
 
 // --- the scripted run: a text, a tool step that leaves a trace, and a text ---
@@ -93,13 +98,13 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   const fail = (e: Error & { storage?: boolean }) => send({ id, error: { code: e.storage ? -32000 : -32001, message: e.message } });
   const reply = (fn: () => unknown) => Promise.resolve().then(fn).then((result) => send({ id, result }), fail);
   switch (method) {
-    case 'open': return void reply(() => { open(); return { pending: unfinished().length }; });
+    case 'open': return void reply(() => { open(); return pendingInfo(); });
     case 'conversation/new': return void reply(() => ({ conversationId: `c-${process.pid}-${Date.now()}` }));
     case 'conversation/open': return void reply(() => ({ found: [...runs.values()].some((r) => r.conversation === params.conversationId) }));
     case 'submit': return void reply(() => {
       // The same ID is the same input: it gets the same run, never a second one.
       if (runs.has(params.requestId)) return { submissionId: params.requestId, reused: true };
-      commit({ e: 'admit', id: params.requestId, conversation: params.conversation, prompt: params.prompt[0].text });
+      commit({ e: 'admit', id: params.requestId, conversation: params.conversation, prompt: params.prompt[0].text, at: Date.now() });
       open();
       return { submissionId: params.requestId, reused: false };
     });
@@ -107,7 +112,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       const run = runs.get(params.submissionId);
       if (!run) return fail(new Error('unknown submission'));
       try { if (!run.status) await continueRun(run); } catch (e) { return fail(e as Error); }
-      send({ id, result: { status: run.status, reason: run.reason } });
+      send({ id, result: { status: run.status, reason: run.reason, ...pendingInfo() } });
     })();
     case 'abort': return void reply(() => {
       let aborted = 0;

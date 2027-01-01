@@ -1,6 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
+import { withoutTrackerSecrets } from './tracker.ts';
+import { permissionDecision, usageReportOf, type PermissionDecision, type Posture, type UsageReport } from './runner.ts';
+
 type Json = Record<string, any>;
 type Pending = { resolve: (v: any) => void; reject: (e: Error) => void };
 
@@ -21,9 +24,17 @@ export interface AgentChannel {
   prompt(text: string, timeoutMs: number, requestId?: string): Promise<string>;
   /** ACP agents only: bring a text into the prompt in flight. `toolRunning`: a tool call is open, so silence is work. */
   steer?(text: string): Promise<void>;
+  /** End the open turn (#582); the prompt then answers "cancelled". */
+  cancel?(): Promise<void>;
   toolRunning?: boolean;
   /** ACP agents only: each tool call the agent starts, by title. */
   onTool?: (title: string) => void;
+  /** The approval posture of the current attempt (#558): the runner answers the agent's permission requests with it. */
+  posture?: Posture;
+  /** Called with each token report the agent sends: a usage update, or a prompt's result. */
+  onUsage?: (report: UsageReport) => void;
+  /** ACP agents only: called with the decision the posture reached for a permission request. */
+  onPermission?: (decision: PermissionDecision) => void;
   kill(): void;
   /** Durable workers only: after `initialize`, the runs the storage holds that no turn finished, and how to end them. */
   unfinished?: number;
@@ -51,6 +62,9 @@ export class AcpAgent implements AgentChannel {
   toolRunning = false;
   /** Called with the title of each tool call the agent starts. */
   onTool: (title: string) => void = () => {};
+  posture: Posture | undefined;
+  onUsage: (report: UsageReport) => void = () => {};
+  onPermission: (decision: PermissionDecision) => void = () => {};
   private messageId: unknown;
 
   private hub: { url: string; token: string };
@@ -64,7 +78,8 @@ export class AcpAgent implements AgentChannel {
   }) {
     this.hub = hub;
     this.cwd = cwd;
-    this.proc = spawn(argv[0]!, argv.slice(1), { env: { ...process.env, ...env }, cwd: spawnCwd });
+    // A tracker credential on the host never reaches an agent's process (#554, SPEC 15.3).
+    this.proc = spawn(argv[0]!, argv.slice(1), { env: { ...withoutTrackerSecrets(process.env), ...env }, cwd: spawnCwd });
     this.proc.stderr.on('data', (d) => { this.stderr = (this.stderr + d).slice(-2000); });
     this.proc.stdin.on('error', () => {}); // reported through 'close'
     if (stdin) this.proc.stdin.write(stdin);
@@ -108,15 +123,22 @@ export class AcpAgent implements AgentChannel {
         if (u.messageId !== this.messageId) this.onBreak(); // optional in ACP
         this.messageId = u.messageId;
         this.onText(u.content.text);
+      } else if (u?.sessionUpdate === 'usage') {
+        const report = usageReportOf(u.usage ?? u, u.cumulative !== false);
+        if (report) this.onUsage(report);
       } else if (['agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan'].includes(u?.sessionUpdate)) {
         if (u.sessionUpdate === 'tool_call') { this.toolRunning = true; this.onTool(u.title ?? u.toolCallId ?? 'tool'); }
         if (u.sessionUpdate === 'tool_call_update' && ['completed', 'failed'].includes(toolStatus(u))) this.toolRunning = false;
         this.onBreak();
       }
     } else if (m.method === 'session/request_permission') {
-      // The VM is the boundary, so approve once. Never pick "always".
-      const opt = m.params?.options?.find((o: Json) => o.kind === 'allow_once');
-      this.write({ id: m.id, result: { outcome: opt ? { outcome: 'selected', optionId: opt.optionId } : { outcome: 'cancelled' } } });
+      // The runner's posture decides (#558, SPEC 10.5). Approved once at most, never "always"; without a posture the VM
+      // is the boundary and a call is approved once.
+      const d: PermissionDecision = this.posture ? permissionDecision(this.posture, m.params ?? {})
+        : permissionDecision('full', m.params ?? {});
+      this.permission = d;
+      this.onPermission(d);
+      this.write({ id: m.id, result: { outcome: { outcome: d.outcome, ...(d.optionId ? { optionId: d.optionId } : {}) } } });
     } else if (m.method && m.id !== undefined) {
       this.write({ id: m.id, error: { code: -32601, message: 'Method not found' } });
     } else if (m.id !== undefined) {
@@ -162,8 +184,18 @@ export class AcpAgent implements AgentChannel {
     await this.request('session/steer', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] }, 10_000);
   }
 
+  /** End the open turn at the agent's next step: it answers the prompt with stopReason "cancelled". */
+  async cancel(): Promise<void> {
+    await this.request('session/cancel', { sessionId: this.sessionId }, 10_000);
+  }
+
+  /** The last permission request's decision, for the attempt's record. */
+  permission: PermissionDecision | null = null;
+
   async prompt(text: string, timeoutMs: number): Promise<string> {
     const r = await this.request('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] }, timeoutMs);
+    const report = usageReportOf(r?.usage, true);
+    if (report) this.onUsage(report);
     return r.stopReason;
   }
 

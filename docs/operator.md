@@ -68,7 +68,7 @@ For Kimi that is `~/.kimi-code/mcp.json`.
 | `open_pr` | Push a finished task and open a PR with your GitHub login |
 | `spawn_agent` | Create an agent from a configured harness; with `wait`, once it is ready |
 | `agents` | Every agent and what it is doing: waiting for its VM, idle, active, paused |
-| `send_message` | Guide one agent directly, without the orchestrator |
+| `send_message` | Guide a member, a team, a channel or the whole cooperative directly, without the orchestrator (`member:<name>`, `team:<id\|name>`, `ch:<name>`, `coop:`, `human`) |
 | `cancel_task` | Stop an open task; what its agent committed is kept |
 | `claim` | Claim a task for an agent, as its own `task_claim` does: the oldest open task of its role with all dependencies done and no claim. Optional `label` and `lane` |
 | `pause_agent` | Pause an agent: no new turn, its mail waits. `now` cuts off a running turn, excused |
@@ -95,6 +95,18 @@ Good to know:
   what is wrong, usually in `hub.config.json`.
 
 This is separate from the MCP server the hub offers to agents inside the VMs, which is set up for you.
+
+## Watch: one live stream of everything
+
+`npm run cli -- watch` is the front panel: every coordination event the hub records, in order, each with the event
+log's sequence number, as it happens. `--kind task,turn` keeps kinds (a prefix matches: `task` is `task.created`
+and `task.done`), `--member coder` one agent, `--task 3` one task, `--since 123` starts after a sequence you
+already saw, `--ws` takes the WebSocket instead of server-sent events. A reconnecting client resumes exactly where
+it stopped: nothing twice, nothing missing. The stream is read-only; commands stay on the CLI and your MCP client.
+
+The same stream is on the hub at `GET /events` (server-sent events) and as a WebSocket on the same path, opened
+with the hub's operator key (`Authorization: Bearer`, or `?key=` for a browser client). Your MCP client reads the
+backlog as the resource `hub://events/<seq>`. The hub sends nothing while nothing happens.
 
 ## Board and activity as apps
 

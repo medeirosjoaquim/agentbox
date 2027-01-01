@@ -421,10 +421,12 @@ test('a port in use ends the hub with one line, before any VM work', async () =>
 
 test('a VM that never had a turn is stopped when idle, but not one that another hub made', async () => {
   const msb = fakeMsb();
+  const c = clock();
   await withPath(msb.PATH, async () => {
-    const { store, cfg } = await hub({ idleStopMs: 500, agents: [agent('coder', { runner: 'msb' }), agent('reviewer', { runner: 'msb' })] });
+    const { store, cfg } = await hub({ idleStopMs: 500, agents: [agent('coder', { runner: 'msb' }), agent('reviewer', { runner: 'msb' })] }, c.now);
     await createVm(cfg.agents[0]!, cfg, store);
     await createVm(cfg.agents[1]!, { ...cfg, db: '/elsewhere/hub.db' }, store);
+    c.advance(501); // past the idle limit: the next tick stops ours, never another hub's
     await until(() => !msb.has('vms/coder/up'));
     await settle();
     assert.equal(msb.has('vms/reviewer/up'), true);
@@ -819,7 +821,7 @@ test('from the CLI: spawn, inspect readiness, pin work, steer, cancel, drain and
   assert.equal(store.task(id)!.summary, 'ok');
 
   // Guidance reaches the agent, and is told apart from what the orchestrator says.
-  assert.match(ok(await cli('send', 'coder-2', 'the login must go first')), /^Sent to coder-2\.\n$/);
+  assert.match(ok(await cli('send', 'coder-2', 'the login must go first')), /^Sent to coder-2 as message \d+\.\n$/);
   await until(() => !store.hasUnread('coder-2'));
 
   // Cancel interrupts a hung agent; the task is failed as cancelled and what it committed is kept.
@@ -877,8 +879,8 @@ test('from your own MCP client: spawn, inspect, pin, steer, cancel, drain and re
   assert.equal(store.task(queued.id)!.owner, 'coder-1');
   assert.match((await human.call('add_task', { title: 'x', spec: 'x', role: 'coder', agent: 'nope' })).text, /No agent "nope" with role "coder"/);
 
-  assert.equal((await human.call('send_message', { to: 'coder-1', body: 'keep the login first' })).text, 'Sent to coder-1.');
-  assert.equal((await human.call('send_message', { to: 'nobody', body: 'x' })).text, 'No agent "nobody".');
+  assert.match((await human.call('send_message', { to: 'coder-1', body: 'keep the login first' })).text, /^Sent to coder-1 as message \d+\.$/);
+  assert.match((await human.call('send_message', { to: 'nobody', body: 'x' })).text, /^Unknown member "nobody"\. Use list_agents for the names\.$/);
   await until(() => !store.hasUnread('coder-1'));
 
   const hung = store.createTask({ title: 'hang', spec: 'HANG', role: 'coder', assignee: 'coder-1', createdBy: 'human' });
@@ -956,7 +958,7 @@ test('from the CLI: a paused agent gets no turn and its mail waits; an unknown n
   assert.equal(ok(await cli('pause', 'coder')), 'coder: paused\n');
   assert.equal(stateOf(scheduler, 'coder'), 'paused');
   ok(await cli('send', 'coder', 'first note'));
-  assert.match(ok(await cli('send', 'coder', 'second note')), /^Sent to coder\. It is paused and reads it once resumed\.\n$/);
+  assert.match(ok(await cli('send', 'coder', 'second note')), /^Sent to coder as message \d+\. coder is paused and reads it once resumed\.\n$/);
   await settle();
   assert.equal(store.turnsLastHour('coder'), turns);
   assert.equal(store.recentMessages().filter((m) => m.recipient === 'coder' && m.read_at === null).length, 2);

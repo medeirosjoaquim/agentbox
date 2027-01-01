@@ -4,15 +4,24 @@ import { CONFIG_PATH, loadConfig } from './config.ts';
 import { Fleet, forgetMissing, restoreSpawned } from './fleet.ts';
 import { Verify } from './verify.ts';
 import { Repo, cwdProblem, repoProblem } from './repo.ts';
+import { workspaceProblem } from './workspace.ts';
 import { Scheduler } from './scheduler.ts';
 import { keyUsers, missingKeys } from './secrets.ts';
 import { startServer } from './server.ts';
 import { Store } from './store.ts';
 import { Tokens } from './tokens.ts';
 import { doctor } from './doctor.ts';
+import { uiUrl } from './ui.ts';
 import { dirname } from 'node:path';
 
 const cfg = loadConfig(CONFIG_PATH);
+// `agentbox ui --port N` starts the hub on another port when it is not already running.
+const portAt = process.argv.indexOf('--port');
+if (portAt >= 0) {
+  const raw = process.argv[portAt + 1];
+  if (!raw || !/^\d+$/.test(raw) || Number(raw) < 1 || Number(raw) > 65535) { console.error('--port takes a number from 1 to 65535'); process.exit(1); }
+  cfg.port = Number(raw);
+}
 const store = new Store(cfg.db);
 // No turn of an earlier run is live, so all mail it claimed is delivered again, under the same ids.
 store.recoverClaims();
@@ -33,7 +42,7 @@ if (cfg.repo) {
 }
 // Before anything listens or a VM is made: a local agent working in the hub's own directories would check the mirror out over them (#347).
 {
-  const problems = cfg.agents.map((a) => cwdProblem(a, cfg.repo)).filter((p): p is string => p !== null);
+  const problems = cfg.agents.map((a) => cwdProblem(a, cfg.repo) ?? workspaceProblem(a, cfg.workspace.root)).filter((p): p is string => p !== null);
   if (problems.length) {
     await refuse(problems.join('\n') + '\nGive each of these agents its own "cwd" (an empty directory).');
   }
@@ -113,4 +122,5 @@ scheduler.onRunFinished = () => {
 if (!stopping) {
   scheduler.start();
   console.log(`hub on 127.0.0.1:${cfg.port}: ${cfg.agents.map((a) => a.name).join(', ')}`);
+  console.log(`ui on ${uiUrl(cfg.port)}`);
 }

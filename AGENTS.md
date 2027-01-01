@@ -22,12 +22,18 @@ pull request and on every push to `main`.
 | `hub/config.ts` | Zod schema for `hub.config.json` |
 | `hub/schema.sql`, `hub/store.ts` | SQLite; the only place that contains SQL |
 | `hub/scheduler.ts` | Plain code that decides who runs next; prompts, retries, limits, idle stop |
+| `hub/watchdog.ts` | The watchdog (#576): spend, latency percentiles, stalls and retry storms from the hub's records; one alert per incident on ch:ops-alerts; pauses a member with the reason; read-only otherwise |
+| `hub/tracker.ts` | The issue-tracker contract (#554): adapters (GitHub through the host's `gh`, a JSON file) normalize issues, the hub puts dispatchable ones on the board, and writes to the tracker for a worker with the host's credential; no tracker token reaches a VM |
 | `hub/blockers.ts` | Says once why a ready task cannot start (failed prerequisite, no agent with the role) and once when it can again |
+| `hub/recovery.ts` | Restart recovery: every open task resumed, re-offered or queued at start, with its reason and one summary (docs/failures.md) |
+| `hub/health.ts` | Bus health (#584): per member and channel the unread depth, oldest unread age, open claims and delivery latency, from the records; the `health` command, the board's BUS line and one `bus.alert`/`bus.clear` per queue |
+| `hub/stream.ts`, `hub/stream-http.ts` | The live event stream (#585): every event of the log, in order, by sequence; SSE and WebSocket on `/events`, resumed from a sequence, read-only |
+| `hub/watch.ts` | `watch`: the stream printed, with filters and from a sequence |
 | `hub/board.ts` | One board read: every open task once as UNOWNED, CLAIMED or STALLED (with the reason), then findings, notes and decisions; CLI, agent tool and human MCP show the same text |
 | `hub/runs.ts` | Goal runs: a validated plan of steps, each one task; moved on from the database on every tick, so restarts resume |
 | `hub/fleet.ts` | Spawns and removes agents while the hub runs |
 | `hub/events.ts` | Push wake-ups: the event classes an agent can subscribe to, and the one-line prompt it is woken with |
-| `hub/notify.ts` | Sends hub events to the orchestrator, or to the human if there is none |
+| `hub/notify.ts` | Sends hub events to the orchestrator, or to the human if there is none; mirrors a channel post to its human mirror (docs/mirror.md) |
 | `hub/acp.ts` | ACP client: hub to agent, JSON-RPC over stdio |
 | `hub/server.ts` | MCP server: agent to hub, the tools agents call |
 | `hub/durable.ts` | The same interface for a durable worker (prototype): it commits each step to storage it keeps |
@@ -47,6 +53,7 @@ pull request and on every push to `main`.
 | `scripts/compare-runs.ts` | Issue #46: runs one goal solo and as a mixed team, recording quality, wall time and turns; `npm run compare:runs` |
 | `hub/export.ts` | Redacted export of one run for sharing: structure, times and counts; never a body, spec or answer |
 | `hub/report.ts` | The run report from the event log: agents, task timeline, who talked to whom, claims, stalls, cost and the rubric, as markdown and HTML; `npm run cli -- report` |
+| `docs/lazy-start.md` | Lazy start (BUSREQ) and idempotent RESET of a member's state; docs only, no code |
 | `template/Dockerfile` | Base VM image with pinned agent CLIs |
 | `test/fake-agent.ts` | Scripted ACP agent; keywords in a task's spec select its behaviour |
 | `test/fake-durable.ts` | Scripted durable worker for the protocol in `hub/durable.ts`, with a JSONL journal as its storage |
@@ -74,7 +81,7 @@ pull request and on every push to `main`.
 - `runner: "local"` has no isolation. Use it in tests, never as a default.
 - The orchestrator is an untrusted agent too. Enforce limits in code, never only in its prompt. It must not be able
   to choose keys, hosts, VM size or runner.
-- Approve agent permission requests once, never "always".
+- Approve agent permission requests once, never "always", as the runner's posture says (SPEC 10.5): `full` approves any call once, `auto-approve-edit` (the default) only a change to the workspace, `manual` refuses everything and tells the human. The agent always goes on, so nothing stalls.
 
 ## Behaviour to preserve
 
@@ -102,6 +109,9 @@ pull request and on every push to `main`.
 - An agent's heartbeat can be disabled, paused until a time, or woken by hand (CLI and the human MCP, state in
   `heartbeat_control`). A paused or disabled agent never gets a scheduled turn; a wake runs one turn now without
   moving the schedule (#67).
+- A room with a fan-out policy is a channel (#581): `all` (every member reads it), `one-of` (one live claim at a
+  time; an expired claim puts the post back), `quorum:<k>`. A claim is one atomic statement; a late joiner reads past posts
+  as history, never as unread.
 - A `done` with uncommitted changes in the working tree is refused once. The next `done` goes through and tells the human and the orchestrator.
 
 ## Common changes
