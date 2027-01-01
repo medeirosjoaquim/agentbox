@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { TrackerConfig } from './tracker.ts';
+import { WatchdogConfig } from './watchdog.ts';
 
 /** "HH:MM", 00:00 to 23:59. */
 const Clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
@@ -60,7 +61,13 @@ const Agent = z.object({
    */
   durable: z.boolean().default(false),
   /** A named preset of tools and pattern for a live run (hub/lifecycle.ts): team, chat or review. */
-  kit: z.enum(['team', 'chat', 'review']).optional(),
+  kit: z.enum(['team', 'chat', 'review', 'mainframe']).optional(),
+  /**
+   * What the agent may use of the hub's tools (#575): `allow` is a whitelist (the others are not registered for it),
+   * `deny` takes names away, `no_human` refuses send_message to "human" (another role writes to the human),
+   * `lead` registers the orchestrator's tools for this agent too (what `allow` keeps of them), for a team's dispatcher.
+   */
+  tools: z.object({ allow: z.array(z.string()).optional(), deny: z.array(z.string()).optional(), no_human: z.boolean().optional(), lead: z.boolean().optional() }).strict().optional(),
   /** push: the hub gives an idle agent its next task itself. claim: the agent claims work with task claim; an idle agent is told to. Unset: `coordination.routing` of the hub. */
   routing: z.enum(['push', 'claim']).optional(),
   /** msb: inside the microVM called `name`. local: straight on the host, NO isolation. */
@@ -108,6 +115,8 @@ const Config = z.object({
   db: z.string().default('hub.db'),
   /** Your project. Agents get its branch; finished work lands in the mirror as task/<id>. */
   repo: z.object({ path: z.string(), branch: z.string().default('main'), mirror: z.string().default('repo.git') }).optional(),
+  /** The watchdog (#576): reports, alerts on ch:ops-alerts, pauses stalled members. Off with enabled false. */
+  watchdog: WatchdogConfig.prefault({}),
   /** An issue tracker the hub reads work from and writes to for workers (#554, hub/tracker.ts). */
   tracker: TrackerConfig.optional(),
   github: z.object({
@@ -219,6 +228,8 @@ const Config = z.object({
   /** How work reaches agents: push (the hub hands each task to a free agent), claim (agents claim for themselves), or auto (default): claim for a team of three or more, push below that. An agent's own `routing` wins. */
   coordination: z.object({ routing: z.enum(['push', 'claim', 'auto']).default('auto') }).prefault({}),
 
+  /** Bus health (#584): a queue is stuck when its oldest unread is older than `stuckMs`, a claim is stuck when a turn held it past `claimedExpiryMs`, a delivery slower than `slowMs` is named. */
+  bus: z.object({ stuckMs: z.number().default(10 * 60_000), claimedExpiryMs: z.number().default(60 * 60_000), slowMs: z.number().default(60_000) }).prefault({}),
   lead: z.object({
     stallMinutes: z.number().int().min(1).default(15),
     /** On a stall, idle agents are told to claim the unowned work themselves; what they claim stays theirs when the lead is back. */

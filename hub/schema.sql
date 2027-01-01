@@ -52,7 +52,39 @@ CREATE TABLE IF NOT EXISTS messages (
   delivered_ms INTEGER, -- when an urgent message reached the agent
   acknowledged_ms INTEGER, -- when the agent acknowledged it acted on the urgent message
   msg_id TEXT UNIQUE, -- client-generated idempotency key; same msg_id returns original result (refs #512)
-  body_summary TEXT -- first 80 chars of body for envelope display (refs #511)
+  body_summary TEXT, -- first 80 chars of body for envelope display (refs #511)
+  channel_id TEXT, -- a channel post's envelope; NULL for a direct message (AMP-1, #573)
+  msg_type TEXT, -- 'direct' or 'channel' (#573)
+  subject TEXT, -- the header line of an envelope (#573)
+  mail_status TEXT CHECK (mail_status IN ('unread', 'claimed', 'done')), -- NULL on mail from before #573: then derived from read_at
+  claimed_at INTEGER -- ms, when mail_status became claimed; the claim TTL counts from it
+);
+CREATE INDEX IF NOT EXISTS messages_mailbox ON messages (recipient, mail_status, created_at);
+-- The unified mailbox (#573): one row per envelope with its status, old mail included. Tools read this; the store writes the columns.
+CREATE VIEW IF NOT EXISTS mailboxes AS
+  SELECT id, msg_id, sender, recipient, channel_id, msg_type, subject, body_summary, length(body) AS chars, created_at, claimed_at,
+    CASE WHEN mail_status = 'claimed' THEN 'claimed' WHEN mail_status = 'done' OR read_at IS NOT NULL THEN 'done' ELSE 'unread' END AS status
+  FROM messages;
+
+-- Channels of the AMP mainframe (#573): a named group of bots; a post is one envelope per member.
+CREATE TABLE IF NOT EXISTS channels (
+  channel_id TEXT PRIMARY KEY,
+  topic TEXT NOT NULL DEFAULT '',
+  human_mirror_id TEXT, -- the optional human mirror: a room, an Orca group chat, a Slack channel
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+-- The TTL of each mailbox claim (#573); the row goes when the claim is done or expired.
+CREATE TABLE IF NOT EXISTS mail_claims (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id),
+  bot_id TEXT NOT NULL,
+  ttl_ms INTEGER NOT NULL,
+  claimed_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS channel_members (
+  channel_id TEXT NOT NULL REFERENCES channels(channel_id),
+  bot_id TEXT NOT NULL,
+  joined_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  PRIMARY KEY (channel_id, bot_id)
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (recipient) WHERE read_at IS NULL;
 
@@ -143,7 +175,8 @@ CREATE TABLE IF NOT EXISTS rooms (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL UNIQUE,
   created_by TEXT NOT NULL,
-  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  policy TEXT NOT NULL DEFAULT 'all' -- channel fan-out (#581): all | one-of | quorum:<k>
 );
 
 CREATE TABLE IF NOT EXISTS room_members (
@@ -164,6 +197,18 @@ CREATE TABLE IF NOT EXISTS room_messages (
 CREATE INDEX IF NOT EXISTS room_messages_room ON room_messages (room_id, id);
 -- A post the sender may send twice (a lost reply): the same key, in the same room, by the same author is stored once.
 -- The author is part of the key, so two members may each use a key string of their own.
+-- A claim on a channel item (#581): a room post under one-of or quorum:2..k. A claim is live until it expires or
+-- is answered; an expired claim returns the item to the queue, an answered one closes it (one-of) or counts toward k.
+CREATE TABLE IF NOT EXISTS channel_claims (
+  message_id INTEGER NOT NULL REFERENCES room_messages(id),
+  room_id INTEGER NOT NULL REFERENCES rooms(id),
+  agent TEXT NOT NULL,
+  claimed_at INTEGER NOT NULL, -- ms
+  expires_at INTEGER NOT NULL, -- ms
+  answered_at INTEGER, -- ms; null while the claim is open
+  PRIMARY KEY (message_id, agent)
+);
+
 CREATE TABLE IF NOT EXISTS room_receipts (
   room_id INTEGER NOT NULL REFERENCES rooms(id),
   author TEXT NOT NULL,
@@ -623,3 +668,22 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   PRIMARY KEY (op, caller, msg_id)
 );
+
+-- Comms (#574): the envelopes of mail_send and channel_post. Channels are rooms (room_members are the subscribers).
+-- A channel post writes one envelope per member, msg_id `<msgId>:<member>`; a direct mail one, msg_id `msgId`.
+-- Same msgId and sender twice: the primary key keeps one envelope. Claimed, then done when the hub is told; the
+-- `mailboxes` tables of #573 may replace this through the Mailbox interface.
+CREATE TABLE IF NOT EXISTS comms_envelopes (
+  msg_id TEXT PRIMARY KEY,
+  root_id TEXT NOT NULL, -- the sender's msgId, the same for every envelope of one channel post
+  kind TEXT NOT NULL CHECK (kind IN ('mail', 'channel')),
+  sender TEXT NOT NULL,
+  recipient TEXT NOT NULL,
+  channel_id TEXT,
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'unread' CHECK (status IN ('unread', 'claimed', 'done')),
+  created_at INTEGER NOT NULL,
+  claimed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS comms_recipient ON comms_envelopes (recipient, status, created_at);

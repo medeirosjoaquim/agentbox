@@ -11,6 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { restoreSpawned } from './fleet.ts';
 import { freeName, login, pickStrategies, providerStates, RECORD_NOTE, secretNames, STRATEGIES } from './login.ts';
 import { openPr } from './github.ts';
+import { MAINFRAME, bootMainframe, mainframeConfigPatch } from './mainframe.ts';
 import { buildImage } from './image.ts';
 import { buildReport, reportHtml, reportMarkdown } from './report.ts';
 import { boardFrom, boardText } from './board.ts';
@@ -29,6 +30,8 @@ import { Meter, usd } from './metering.ts';
 import { doctor, doctorText } from './doctor.ts';
 import { Store, prLabel, type WorkerState } from './store.ts';
 import { WorkflowWatcher, workflowPath } from './workflow.ts';
+import { busHealth, healthText } from './health.ts';
+import { watch } from './watch.ts';
 
 const USAGE = `usage:
   agentbox <command> [options]
@@ -41,6 +44,10 @@ RUN
   spawn <harness> <role> [--wait]       create an agent from a harness; --wait until it is ready
   build                                 build the VM template
   up [agent...]                         create missing VMs
+  mainframe up [--repo <path>] [--tracker <label,...>]
+                                         boot the AMP mainframe (#575): the team with the supervisor as lead, the three
+                                         shared channels and the eight roles as durable workers, each in its own workspace
+                                         with its own tools; written into the config, so restart the hub to run them
   rm <agent...>                         delete VMs and any work not collected by the hub
 
 TALK
@@ -52,6 +59,9 @@ TALK
 SEE STATE
   status                                list tasks, with what each one cost and why one is not running
   board                                 one read: unowned, claimed and stalled tasks, findings, notes, decisions
+  health                                bus health: queue depth, oldest unread, open claims, delivery latency, stuck envelopes
+  watch [--kind a,b] [--member x] [--task n] [--since seq] [--ws]
+                                       the live event stream, in order, from a sequence; read-only
   agents                                the agents of the running hub: state, task, unread mail
   report [run|latest|all] [--out DIR] [--live [--for MS]]
                                          the run report from the event log: agents, task timeline, who talked to whom,
@@ -480,6 +490,15 @@ switch (cmd) {
     process.stdout.write('\n' + render(run).md);
     break;
   }
+  case 'watch': {
+    const flag = (name: string) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
+    const num = (v: string | undefined, what: string) => { if (v === undefined) return undefined; if (!/^\d+$/.test(v)) die(`${what} takes a number`); return Number(v); };
+    await watch(cfg, { kinds: flag('--kind')?.split(',').map((k) => k.trim()).filter(Boolean), member: flag('--member'), task: num(flag('--task'), '--task'), since: num(flag('--since'), '--since'), ws: args.includes('--ws') });
+    break;
+  }
+  case 'health':
+    console.log(printable(healthText(busHealth(store, cfg.bus))));
+    break;
   case 'board': {
     // Verification runs are known to the running hub only; without it, the board says so.
     const live = await operator(cfg, 'status', {}).then((s) => (s as { verify?: { running: number; waiting: number; budget: number } | null }).verify ?? undefined, () => undefined);
@@ -762,6 +781,23 @@ Pi            pi mcp add agentbox -- ${run}
 
 Kimi (~/.kimi-code/mcp.json), Cursor, Claude Desktop and others:
 ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [server] } } }, null, 2)}`);
+    break;
+  }
+  case 'mainframe': {
+    if (args[0] !== 'up') die(USAGE);
+    const opt = (flag: string) => { const i = args.indexOf(flag); return i === -1 ? undefined : args[i + 1]; };
+    const repo = opt('--repo'), tracker = opt('--tracker');
+    const labels = tracker?.split(',').map((x) => x.trim()).filter(Boolean);
+    if (args.includes('--tracker') && !labels?.length) die('--tracker takes a scope: one or more labels, comma-separated');
+    const booted = await bootMainframe(cfg, store, { root: opt('--root') });
+    const patch = mainframeConfigPatch(cfg, booted, booted.root, { repo, tracker: labels });
+    const file = CONFIG_PATH;
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    writeFileSync(file, JSON.stringify({ ...raw, ...patch }, null, 2) + '\n');
+    console.log(`Mainframe booted: team "${MAINFRAME.team}" #${booted.team}${booted.created ? ' (new)' : ''}, lead mainframe-supervisor.`);
+    for (const c of booted.channels) console.log(`  channel ${c.name} (#${c.id})${c.created ? ' created' : ''}`);
+    for (const w of booted.workspaces) console.log(`  workspace ${w} created`);
+    console.log(`Eight members with their tools are in ${file}; restart the hub to run them.`);
     break;
   }
   case 'team': {

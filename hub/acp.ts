@@ -24,6 +24,8 @@ export interface AgentChannel {
   prompt(text: string, timeoutMs: number, requestId?: string): Promise<string>;
   /** ACP agents only: bring a text into the prompt in flight. `toolRunning`: a tool call is open, so silence is work. */
   steer?(text: string): Promise<void>;
+  /** End the open turn (#582); the prompt then answers "cancelled". */
+  cancel?(): Promise<void>;
   toolRunning?: boolean;
   /** ACP agents only: each tool call the agent starts, by title. */
   onTool?: (title: string) => void;
@@ -180,6 +182,11 @@ export class AcpAgent implements AgentChannel {
   /** Bring a message into the open turn. Fails when the agent does not take it; the turn itself is never touched. */
   async steer(text: string): Promise<void> {
     await this.request('session/steer', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] }, 10_000);
+  }
+
+  /** End the open turn at the agent's next step: it answers the prompt with stopReason "cancelled". */
+  async cancel(): Promise<void> {
+    await this.request('session/cancel', { sessionId: this.sessionId }, 10_000);
   }
 
   /** The last permission request's decision, for the attempt's record. */

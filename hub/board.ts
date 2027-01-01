@@ -2,6 +2,7 @@
 // team has recorded, in one plain-text view. State lives here; mail and rooms are conversation.
 // Read-only, from the database alone: the CLI works while the hub is down (it then cannot see what agents are doing,
 // and says so), the agent tool and the human's MCP client show the same text.
+import { boardLine, busHealth, DEFAULT_BUS, type Bus } from './health.ts';
 import type { Store, Task, WorkerState } from './store.ts';
 import { describeCoordination } from './coordination.ts';
 import { attemptLine } from './runner.ts';
@@ -74,7 +75,8 @@ function claimedAt(store: Store, t: Task): number | null {
  * its claim is past the limit; a task without one is UNOWNED when its dependencies are done and an agent has the
  * role, and STALLED otherwise, with the reason on the line.
  */
-export function board(store: Store, workers: WorkerState[], harnesses: string[], opts: BoardOptions, now = Date.now()): Board {
+export function board(store: Store, workers: WorkerState[], harnesses: string[], opts: BoardOptions & { bus?: Bus }, now = Date.now()): Board {
+  const bus = opts.bus ?? DEFAULT_BUS;
   const ctx = store.blockerContext(workers, harnesses);
   const open = store.tasks().filter((t) => t.status !== 'done' && t.status !== 'failed').sort((a, b) => b.id - a.id);
   const unowned: string[] = [], claimed: string[] = [], stalled: string[] = [];
@@ -109,6 +111,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
   const findings = store.activeFindings();
   const notes = store.noteTitles(opts.notes);
   const decisions = store.decisions();
+  const busLine = boardLine(busHealth(store, bus, now));
   // #481: the three most recent finished tasks, each with title, agent, outcome, PR link, diff summary and link to the task.
   const taskById = new Map(store.tasks().map((t) => [t.id, t]));
   const lastResults = store.lastOutcomes(3).map((o) => {
@@ -143,6 +146,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
         const cost = budget.cost_limit !== null && budget.cost_limit !== undefined ? `$${budget.cost_limit.toFixed(2)}` : 'unlimited';
         return `TEAM BUDGET: ${t.name} — ${turns} turns, ${cost} cost`;
       }).filter((line): line is string => line !== null),
+      busLine,
       `Push (woken by events): ${push.length ? push.map((n) => `${n} [${(subs.get(n) ?? []).join(', ')}]`).join(', ') : 'none'}. Pull (next turn): ${pull.length ? pull.join(', ') : 'none'}.`,
       ...(workers.some((w) => w.state === 'unknown') ? ['Agent states are not known here (the hub is not asked); only a role nobody has counts as missing.'] : []),
       opts.verify ? `VERIFY RUNS: ${opts.verify.running} running, ${opts.verify.waiting} waiting (budget ${opts.verify.budget}).`
@@ -163,6 +167,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
         const stalledCount = teamTasks.filter((task) => { const at = claimedAt(store, task); return at !== null && now - at > opts.stalledMs; }).length;
         return `${t.name} [${t.state}]${t.lead ? ` lead ${t.lead}` : ''}: ${t.aim} — members: ${members}; ${teamOpen} open${stalledCount ? `, ${stalledCount} stalled` : ''}`;
       })),
+      section('PAUSED', store.pausedAgents().map((p) => `${p.name}${p.pause_reason ? `: ${p.pause_reason}` : ''}`)), // who is paused, and why (#576)
       section('CLAIMED', claimed),
       section('STALLED', stalled),
       // The runner's last attempt per agent (#558): why it ended, after how long, and what it used.

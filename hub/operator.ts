@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { humanPage } from './page.ts';
+import { busHealth, healthText } from './health.ts';
 import type { HubConfig } from './config.ts';
 import type { HubDeps } from './server.ts';
 import { boardFrom, boardText } from './board.ts';
@@ -28,6 +29,7 @@ export const OPERATOR = {
   // `to` is any address (#580): member:<name>, team:<id|name>, ch:<name>, coop: or human; a bare name is a member.
   send: z.strictObject({ to: z.string().min(1).max(200), body: z.string().min(1).max(8000), reply_to: z.number().int().optional() }),
   page: z.strictObject({}),
+  health: z.strictObject({}),
   cancel: z.strictObject({ id: z.number().int(), reason: z.string().min(1).max(500) }),
   claim: z.strictObject({ agent: name, label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional() }),
   drain: z.strictObject({ name }),
@@ -82,6 +84,7 @@ const commands = {
 
   /** Guidance from the human. Mail is queued; a paused agent reads it once resumed. */
   page: async (deps: HubDeps) => humanPage(deps),
+  health: ({ cfg, store }: HubDeps) => healthText(busHealth(store, cfg.bus)),
 
   send: ({ cfg, store, scheduler, fleet }: HubDeps, { to, body, reply_to }: Parsed<'send'>) => {
     const target = resolveAddress(to, 'human', { members: [...cfg.agents.map((a) => a.name)], store, maxCoopFanout: cfg.maxCoopFanout });

@@ -99,10 +99,21 @@ export const PRIORITY_ORDER = '(t.priority IS NULL OR t.priority < 1 OR t.priori
 export const EVENT_SUMMARY = 200;
 
 export type Note = { id: number; author: string; title: string; body: string; created_at: number };
-export type Room = { id: number; name: string; created_by: string; members: string[] };
+export type Room = { id: number; name: string; created_by: string; members: string[]; policy: FanOut };
+/** A channel's fan-out policy (#581): every subscriber gets the post; exactly one claims it; or k claims close it. */
+export type FanOut = 'all' | 'one-of' | `quorum:${number}`;
+export const parseFanOut = (policy: unknown): FanOut => {
+  if (policy === undefined || policy === 'all' || policy === 'one-of') return (policy ?? 'all') as FanOut;
+  const m = /^quorum:(\d+)$/.exec(String(policy));
+  if (m && Number(m[1]) >= 2 && Number(m[1]) <= 50) return `quorum:${Number(m[1])}` as FanOut;
+  throw new Error(`A room policy is "all", "one-of" or "quorum:<k>" with k from 2 to 50, not ${JSON.stringify(policy)}.`);
+};
+export type ChannelItem = { message: number; policy: FanOut; open: boolean; claims: { agent: string; claimed_at: number; expires_at: number; answered: boolean }[]; needed: number | null };
 export type RoomMessage = { id: number; room_id: number; author: string; thread: number | null; body: string; created_at: number };
 /** page bounds one read of a room: the rest comes with `since` set to the last id read. body bounds one message. */
-export const ROOM_LIMITS = { page: 50, body: 4000 };
+export const ROOM_LIMITS = { page: 50, body: 4000, claimTtl: 30 * 60_000 };
+/** A room or channel name. `ch:` names a mainframe channel (#575, #579); the rest is as before (#356). */
+export const ROOM_NAME = /^(ch:)?[a-z0-9][a-z0-9-]{0,30}$/;
 /** The room the hub's self-organization talks in (#354); made on first use. */
 export const COORDINATION_ROOM = 'coordination';
 
@@ -134,8 +145,13 @@ const STEP_FIELDS = new Set(['version', 'title', 'spec', 'kind', 'role', 'depend
  */
 export const NOTE_LIMITS = { title: 100, body: 4000, count: 100, perAuthor: 20, promptTitles: 20 };
 
+/** One envelope of the unified mailbox (#573), as `Store.mailbox` lists it: headers only, no body. */
+export type MailboxEnvelope = { id: number; msg_id: string | null; sender: string; recipient: string; channel_id: string | null; msg_type: string | null;
+    subject: string | null; body_summary: string | null; chars: number; created_at: number; claimed_at: number | null; status: 'unread' | 'claimed' | 'done' };
+
 /** Columns a later version added to `messages`, with their type as in schema.sql. */
-const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER'], ['acknowledged_ms', 'INTEGER'], ['delivery_id', 'TEXT'], ['msg_id', 'TEXT'], ['body_summary', 'TEXT']] as const;
+const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'], ['delivered_ms', 'INTEGER'], ['acknowledged_ms', 'INTEGER'], ['delivery_id', 'TEXT'], ['msg_id', 'TEXT'], ['body_summary', 'TEXT'],
+  ['channel_id', 'TEXT'], ['msg_type', 'TEXT'], ['subject', 'TEXT'], ['mail_status', 'TEXT'], ['claimed_at', 'INTEGER']] as const;
 
 /** `PR #12` from a GitHub pull request url, else the url as it is (#340). */
 export const prLabel = (url: string | null | undefined) => (url ? (/pull\/(\d+)/.exec(url) ? `PR #${/pull\/(\d+)/.exec(url)![1]}` : url) : '');
@@ -151,6 +167,15 @@ export class Store {
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA busy_timeout = 5000');
+    const addMessageColumns = () => {
+      const have = new Set(this.all<{ name: string }>('PRAGMA table_info(messages)').map((c) => c.name));
+      for (const [column, type] of ADDED) {
+        if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
+      }
+    };
+    const hadMessages = !!this.get("SELECT 1 FROM sqlite_master WHERE name = 'messages'");
+    // schema.sql's mailbox view and index name columns added later: an old messages table needs them first.
+    if (hadMessages) addMessageColumns();
     // Only a database without the newest table gets the schema, which takes a write lock: the CLI, the human's MCP client
     // and tests open a database the hub is writing to all the time.
     // `event_log` is the newest table (#329): a database from between the two gets the schema too, since every statement in it is IF NOT EXISTS.
@@ -159,17 +184,19 @@ export class Store {
     }
     // A database from before `messages` grew these columns gets them here. Reading them takes no lock; the write
     // happens only for such a database, whatever else it already has.
-    const have = new Set(this.all<{ name: string }>('PRAGMA table_info(messages)').map((c) => c.name));
-    for (const [column, type] of ADDED) {
-      if (!have.has(column)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} ${type}`);
-    }
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'messages'")) addMessageColumns();
     // Create unique index for msg_id (SQLite doesn't allow UNIQUE on ALTER TABLE ADD COLUMN, so we use an index instead)
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS messages_msg_id_unique ON messages (msg_id)');
+    // The mailbox of #573 on any database: its index, and its view over the columns just added.
+    this.db.exec('CREATE INDEX IF NOT EXISTS messages_mailbox ON messages (recipient, mail_status, created_at)');
+    this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').replace(/--.*$/gm, '').match(/CREATE VIEW IF NOT EXISTS mailboxes[\s\S]*?;/)?.[0] ?? 'SELECT 1');
     // The governance tables (#407) on a database from before them, or one whose schema file failed midway
     // (#414 review): created one by one here, so each is there whatever the rest of the file did.
     {
       const blocks = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').replace(/--.*$/gm, '').split(/\n(?=CREATE TABLE IF NOT EXISTS )/);
-      for (const table of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes']) {
+      // agents.pause_reason (#576): a database from before gets the column; a reason is kept only while paused.
+      if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'agents'") && !this.all<{ name: string }>('PRAGMA table_info(agents)').some((c) => c.name === 'pause_reason')) this.db.exec('ALTER TABLE agents ADD COLUMN pause_reason TEXT');
+      for (const table of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes', 'channel_claims', 'channels', 'channel_members', 'mail_claims']) {
         if (this.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table)) continue;
         const block = blocks.find((b: string) => b.includes(` ${table} (`));
         const make = block && /CREATE TABLE IF NOT EXISTS [\s\S]*?;/.exec(block);
@@ -177,6 +204,8 @@ export class Store {
       }
     }
     // A veto from before #440 stands until it is lifted; its lift columns are added here.
+    // Rooms from before the channel policies (#581) fan out to every subscriber, as they always did.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'rooms'") && !this.all<{ name: string }>('PRAGMA table_info(rooms)').some((c) => c.name === 'policy')) this.db.exec('ALTER TABLE rooms ADD COLUMN policy TEXT NOT NULL DEFAULT \'all\'');
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'vetoes'")) {
       const cols = new Set(this.all<{ name: string }>('PRAGMA table_info(vetoes)').map((c) => c.name));
       for (const [column, type] of [['lifted_at', 'INTEGER'], ['lifted_by', 'TEXT']]) {
@@ -281,9 +310,13 @@ export class Store {
    * Append what happened to the log, in the current hub run or outside any. `summary` is one bounded line; the
    * caller keeps message bodies, prompts and secrets out of it. Returns the sequence number, the cursor of `inspect`.
    */
+  /** Called for every event written, with its row, in order (#585: the live stream reads the log through it). */
+  onEvent?: (e: LogEvent) => void;
   event(kind: string, agent: string | null, summary: string, taskId: number | null = null): number {
-    return Number(this.run('INSERT INTO event_log (run, at, kind, agent, task_id, summary) VALUES (?, ?, ?, ?, ?, ?)',
+    const seq = Number(this.run('INSERT INTO event_log (run, at, kind, agent, task_id, summary) VALUES (?, ?, ?, ?, ?, ?)',
       this.runId, Date.now(), kind, agent, taskId, oneLine(summary).slice(0, EVENT_SUMMARY)).lastInsertRowid);
+    this.onEvent?.({ seq, run: this.runId, at: Date.now(), kind, agent, task_id: taskId, summary: oneLine(summary).slice(0, EVENT_SUMMARY) });
+    return seq;
   }
   /** The newest sequence number: what `inspect --after-seq` starts from to see only what comes next. */
   lastSeq(): number { return this.get<{ seq: number }>('SELECT coalesce(max(seq), 0) seq FROM event_log')!.seq; }
@@ -342,8 +375,14 @@ export class Store {
 
   // --- agents ---
   /** A paused agent gets no turn. Saved, so it stays paused across a hub restart. */
-  setPaused(name: string) { this.run('UPDATE agents SET paused = 1 WHERE name = ?', name); }
-  unpause(name: string) { this.run('UPDATE agents SET paused = 0 WHERE name = ?', name); }
+  /** Paused, with why: by the human (no reason kept) or by the watchdog with its evidence (#576). */
+  setPaused(name: string, reason: string | null = null) { this.run('UPDATE agents SET paused = 1, pause_reason = ? WHERE name = ?', reason, name); }
+  pauseReason(name: string) { return this.get<{ pause_reason: string | null }>('SELECT pause_reason FROM agents WHERE name = ?', name)?.pause_reason ?? null; }
+  /** Every paused agent with its reason, for the board. */
+  pausedAgents() { return this.all<{ name: string; pause_reason: string | null }>('SELECT name, pause_reason FROM agents WHERE paused = 1 ORDER BY name'); }
+  /** Every model call of every run, oldest first: the watchdog's spend and latency. */
+  callsAll() { return this.all<import('./metering.ts').Call>('SELECT * FROM llm_calls ORDER BY id'); }
+  unpause(name: string) { this.run('UPDATE agents SET paused = 0, pause_reason = NULL WHERE name = ?', name); }
   isPaused(name: string) { return !!this.get<{ paused: number }>('SELECT paused FROM agents WHERE name = ?', name)?.paused; }
   registerAgent(name: string) { this.run('INSERT OR IGNORE INTO agents (name) VALUES (?)', name); }
   sessionOf(name: string) {
@@ -539,6 +578,37 @@ export class Store {
   /** Every agent with a subscription and its classes; agents not in it are pull agents. */
   eventSubs(): Map<string, string[]> {
     return new Map(this.all<{ agent: string; classes: string }>('SELECT agent, classes FROM event_subs ORDER BY agent').map((r) => [r.agent, JSON.parse(r.classes) as string[]]));
+  }
+
+  // --- bus health (hub/health.ts): queues and latencies from the records, nothing self-reported ---
+  /** Every member that ever got mail, or reads a channel; the hub and the human are the ends of the bus, not queues (the human is told, and reads when they read). */
+  busMembers(): string[] {
+    return [...new Set([...this.all<{ n: string }>("SELECT DISTINCT recipient n FROM messages WHERE recipient NOT IN ('hub', 'human')").map((r) => r.n),
+      ...this.all<{ n: string }>('SELECT DISTINCT agent n FROM room_members').map((r) => r.n)])].sort();
+  }
+  /** A member's unread mail: when each was sent, in ms. */
+  busUnreadOf(member: string): { at: number }[] {
+    return this.all<{ at: number }>(`SELECT coalesce(m.sent_ms, m.created_at * 1000) at FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') ORDER BY m.id`, member);
+  }
+  /** Claims a turn took and neither settled nor released. */
+  busOpenClaimsOf(member: string): { at: number }[] {
+    return this.all<{ at: number }>("SELECT claimed_at at FROM claims WHERE recipient = ? AND state = 'claimed' ORDER BY claimed_at", member);
+  }
+  /** Delivery times of the last hour for a member: sent to delivered, and sent to claimed, in ms where measured. */
+  busLatenciesOf(member: string, sinceMs: number): { delivered: number | null; claimed: number | null }[] {
+    return this.all<{ sent: number; delivered: number | null; claimed: number | null }>(`SELECT m.sent_ms sent, m.delivered_ms delivered,
+        (SELECT c.claimed_at FROM claims c WHERE c.message_id = m.id AND c.recipient = m.recipient ORDER BY c.claimed_at LIMIT 1) claimed
+      FROM messages m WHERE m.recipient = ? AND m.sent_ms >= ?`, member, sinceMs)
+      .map((r) => ({ delivered: r.delivered === null ? null : Math.max(0, r.delivered - r.sent), claimed: r.claimed === null ? null : Math.max(0, r.claimed - r.sent) }));
+  }
+  /** Every member's cursor in every channel. */
+  busRoomCursors(): { room_id: number; room: string; agent: string }[] {
+    return this.all<{ room_id: number; room: string; agent: string }>('SELECT r.id room_id, r.name room, m.agent FROM rooms r JOIN room_members m ON m.room_id = r.id ORDER BY r.id, m.agent');
+  }
+  /** A member's unread posts in a channel: when each was posted, in ms. */
+  busRoomUnreadRows(roomId: number, agent: string): { at: number }[] {
+    return this.all<{ at: number }>('SELECT x.created_at * 1000 at FROM room_messages x JOIN room_members m ON m.room_id = x.room_id WHERE x.room_id = ? AND m.agent = ? AND x.id > m.last_read ORDER BY x.id', roomId, agent);
   }
 
   // --- report (hub/report.ts): who talked to whom, and every event ---
@@ -1181,6 +1251,41 @@ export class Store {
     return after > before ? this.history(COORDINATION_ROOM, author).at(-1)!.id : null;
   }
 
+  // --- comms (#574): the envelopes of the comms tools, over rooms as channels ---
+  /** A direct envelope, once per (sender, msgId). Returns whether it was written now. */
+  commsSend(m: { msgId: string; from: string; to: string; subject: string; body: string }): boolean {
+    return Number(this.run('INSERT OR IGNORE INTO comms_envelopes (msg_id, root_id, kind, sender, recipient, channel_id, subject, body, created_at) VALUES (?, ?, \'mail\', ?, ?, NULL, ?, ?, ?)',
+      m.msgId, m.msgId, m.from, m.to, m.subject, m.body, Date.now()).changes) > 0;
+  }
+  /** One envelope per member of the channel, `<msgId>:<member>`, each once. Returns who has one now or from before. */
+  commsPost(m: { msgId: string; from: string; channelId: string; subject: string; body: string }): { created: boolean; delivered: string[] } {
+    return this.tx(() => {
+      // The subscribers other than the sender: a post is fanned out to them, and wakes them and nobody else.
+      const members = (this.room(m.channelId)?.members ?? []).filter((member) => member !== m.from);
+      if (!members.length) throw new Error(`No channel "${m.channelId}" with other members. Open it with room_open first.`);
+      let written = 0;
+      for (const member of members) {
+        written += Number(this.run('INSERT OR IGNORE INTO comms_envelopes (msg_id, root_id, kind, sender, recipient, channel_id, subject, body, created_at) VALUES (?, ?, \'channel\', ?, ?, ?, ?, ?, ?)',
+          `${m.msgId}:${member}`, m.msgId, m.from, member, m.channelId, m.subject, m.body, Date.now()).changes);
+      }
+      return { created: written > 0, delivered: members };
+    });
+  }
+  commsCheck(bot: string): import('./comms.ts').Envelope[] {
+    return this.all<Omit<import('./comms.ts').Envelope, 'chars'> & { body: string }>(`SELECT msg_id msgId, channel_id channelId, sender, subject, kind, status, created_at createdAt, body
+      FROM comms_envelopes WHERE recipient = ? AND status != 'done' ORDER BY created_at, msg_id`, bot)
+      .map(({ body, ...e }) => ({ ...e, channelId: e.channelId, chars: body.length }));
+  }
+  /** The atomic claim: unread becomes claimed under the recipient's name; a letter claimed already is returned again. */
+  commsRead(msgId: string, bot: string): import('./comms.ts').Letter | null {
+    return this.tx(() => {
+      this.run("UPDATE comms_envelopes SET status = 'claimed', claimed_at = ? WHERE msg_id = ? AND recipient = ? AND status = 'unread'", Date.now(), msgId, bot);
+      const row = this.get<Omit<import('./comms.ts').Letter, 'chars'> & { body: string }>(`SELECT msg_id msgId, channel_id channelId, sender, subject, kind, status, created_at createdAt, body
+        FROM comms_envelopes WHERE msg_id = ? AND recipient = ?`, msgId, bot);
+      return row ? { ...row, chars: row.body.length } : null;
+    });
+  }
+
   // --- notes ---
   addNote(author: string, title: string, body: string): number {
     return this.tx(() => {
@@ -1203,11 +1308,12 @@ export class Store {
 
   // --- rooms ---
   /** A named room with its first members. The maker is a member too. Names are unique, members are not empty. */
-  createRoom(name: string, members: string[], by: string): number {
+  /** A room's name (ROOM_NAME); a mainframe channel may carry the `ch:` prefix of #579's address grammar. */
+  createRoom(name: string, members: string[], by: string, policy?: FanOut): number {
     return this.tx(() => {
       if (this.get('SELECT 1 FROM rooms WHERE name = ?', name)) throw new Error(`Room "${name}" exists.`);
-      const id = Number(this.run('INSERT INTO rooms (name, created_by) VALUES (?, ?)', name, by).lastInsertRowid);
-      for (const m of new Set([by, ...members])) this.run('INSERT OR IGNORE INTO room_members (room_id, agent) VALUES (?, ?)', id, m); // by column: the table grew `last_read`
+      const id = Number(this.run('INSERT INTO rooms (name, created_by, policy) VALUES (?, ?, ?)', name, by, policy ?? 'all').lastInsertRowid);
+      for (const m of new Set([by, ...members])) this.run('INSERT OR IGNORE INTO room_members (room_id, agent, last_read) VALUES (?, ?, (SELECT coalesce(max(id), 0) FROM room_messages))', id, m); // by column: the table grew `last_read`
       return id;
     });
   }
@@ -1237,7 +1343,8 @@ export class Store {
     return !!this.get('SELECT 1 FROM room_members m JOIN rooms r ON r.id = m.room_id WHERE r.name = ? AND m.agent = ?', name, agent);
   }
   /** Membership changes take effect at once: a member who left reads nothing more and can post nothing. */
-  joinRoom(name: string, agent: string) { this.run('INSERT OR IGNORE INTO room_members (room_id, agent) SELECT id, ? FROM rooms WHERE name = ?', agent, name); }
+  /** A late joiner (#581) reads what was posted before as history, not as unread: its cursor starts at the newest message. */
+  joinRoom(name: string, agent: string) { this.run('INSERT OR IGNORE INTO room_members (room_id, agent, last_read) SELECT id, ?, (SELECT coalesce(max(id), 0) FROM room_messages WHERE room_id = rooms.id) FROM rooms WHERE name = ?', agent, name); }
   /** Leaving a room one is not in (or that does not exist) is a mistake, not a silent success. */
   leaveRoom(name: string, agent: string) {
     if (!this.isMember(name, agent)) throw new Error(`You are not a member of room "${name}".`);
@@ -1264,6 +1371,55 @@ export class Store {
       return id;
     });
   }
+  // --- channels (#581): fan-out policies on a room ---
+  /** The item state of a room post: who holds a live claim, and how many are needed. */
+  channelItem(message: number, now = Date.now()): ChannelItem | null {
+    const m = this.get<{ id: number; room_id: number }>('SELECT id, room_id FROM room_messages WHERE id = ?', message);
+    if (!m) return null;
+    const policy = (this.get<{ policy: string }>('SELECT policy FROM rooms WHERE id = ?', m.room_id)?.policy ?? 'all') as FanOut;
+    const rows = this.all<{ agent: string; claimed_at: number; expires_at: number; answered_at: number | null }>('SELECT agent, claimed_at, expires_at, answered_at FROM channel_claims WHERE message_id = ? ORDER BY claimed_at, agent', message);
+    const claims = rows.map((c) => ({ agent: c.agent, claimed_at: c.claimed_at, expires_at: c.expires_at, answered: c.answered_at !== null }));
+    const live = claims.filter((c) => !c.answered && c.expires_at > now).length; // holding the item now
+    const needed = policy === 'one-of' ? 1 : policy.startsWith('quorum:') ? Number(policy.slice(7)) : null;
+    const answered = claims.filter((c) => c.answered).length;
+    return { message, policy, open: needed === null || (live < needed && answered < needed), claims, needed };
+  }
+  /**
+   * Claim a room post for its policy (#581), exactly once per agent. one-of: one live claim at a time, so the first
+   * claimer has it and the others see it taken; quorum: k, up to k live claims, a further one is refused. A claim
+   * that expired, or was answered, no longer holds the item: an expired one-of claim puts the post back in the queue.
+   * Returns false when the item is not claimable by this agent now, with the reason in `reason`.
+   */
+  claimRoomPost(name: string, message: number, agent: string, now = Date.now(), ttlMs = ROOM_LIMITS.claimTtl): { claimed: boolean; reason?: string; item: ChannelItem } {
+    return this.tx(() => {
+      const item = this.channelItem(message, now)!;
+      const fail = (reason: string) => ({ claimed: false, reason, item });
+      if (!item) return fail(`No message ${message}.`);
+      if (!this.isMember(name, agent)) return fail(`You are not a member of room "${name}".`);
+      if (item.needed === null) return fail(`Room "${name}" takes every reply: nothing to claim.`);
+      const mine = item.claims.find((c) => c.agent === agent);
+      if (mine && !mine.answered && mine.expires_at > now) return fail(`You already hold message ${message}.`);
+      const answered = item.claims.filter((c) => c.answered).length;
+      if (answered >= item.needed) return fail(`Message ${message} is closed: ${answered} of ${item.needed} answered.`);
+      const holders = item.claims.filter((c) => !c.answered && c.expires_at > now && c.agent !== agent);
+      if (holders.length >= item.needed) return fail(item.needed === 1 ? `Message ${message} is taken by ${holders[0]!.agent}.` : `Message ${message} has its ${item.needed} claims (${holders.map((c) => c.agent).join(', ')}).`);
+      if (item.claims.length && holders.length === 0 && !mine) { /* every earlier claim expired: the post is back in the queue */ }
+      this.run('INSERT OR REPLACE INTO channel_claims (message_id, room_id, agent, claimed_at, expires_at, answered_at) VALUES (?, (SELECT id FROM rooms WHERE name = ?), ?, ?, ?, NULL)', message, name, agent, now, now + ttlMs);
+      return { claimed: true, item: this.channelItem(message, now)! };
+    });
+  }
+  /** The claim's answer: a post in the room's thread on the item, and the claim marked answered. The item closes with it (one-of) or at k answers. */
+  answerRoomPost(name: string, message: number, agent: string, body: string, now = Date.now()): { id: number; item: ChannelItem } {
+    return this.tx(() => {
+      const item = this.channelItem(message, now)!;
+      const mine = item?.claims.find((c) => c.agent === agent && !c.answered && c.expires_at > now);
+      if (!mine) throw new Error(`You hold no live claim on message ${message} in room "${name}".`);
+      const id = this.post(name, agent, body, message);
+      this.run('UPDATE channel_claims SET answered_at = ? WHERE message_id = ? AND agent = ?', now, message, agent);
+      return { id, item: this.channelItem(message, now)! };
+    });
+  }
+
   /**
    * What was posted after message `since`, oldest first, at most one page: read again with the last id to go on.
    * Reading takes nothing away, so the same `since` gives the same messages, and none is delivered twice.
@@ -1420,6 +1576,82 @@ export class Store {
     this.run('INSERT OR REPLACE INTO reply_stops VALUES (?, ?, ?)', pair[0], pair[1], replyTo ?? this.lastMessageId());
     return `Message not sent: you and "${to}" sent each other ${n} replies in a row without a task. The hub told the human; do not message "${to}" again until the human or a task gives you a reason.`;
   }
+  // --- channels and the unified mailbox (AMP-1, #573) ---
+  createChannel(channelId: string, topic = '', humanMirrorId: string | null = null) {
+    this.run('INSERT OR IGNORE INTO channels (channel_id, topic, human_mirror_id) VALUES (?, ?, ?)', channelId, topic, humanMirrorId);
+  }
+  channel(channelId: string) { return this.get<{ channel_id: string; topic: string; human_mirror_id: string | null; created_at: number }>('SELECT * FROM channels WHERE channel_id = ?', channelId) ?? null; }
+  joinChannel(channelId: string, botId: string) {
+    if (!this.channel(channelId)) throw new Error(`No channel "${channelId}".`);
+    this.run('INSERT OR IGNORE INTO channel_members (channel_id, bot_id) VALUES (?, ?)', channelId, botId);
+  }
+  leaveChannel(channelId: string, botId: string) { this.run('DELETE FROM channel_members WHERE channel_id = ? AND bot_id = ?', channelId, botId); }
+  channelMembers(channelId: string): string[] {
+    return this.all<{ bot_id: string }>('SELECT bot_id FROM channel_members WHERE channel_id = ? ORDER BY joined_at, bot_id', channelId).map((r) => r.bot_id);
+  }
+  channelsOf(botId: string): string[] {
+    return this.all<{ channel_id: string }>('SELECT channel_id FROM channel_members WHERE bot_id = ? ORDER BY channel_id', botId).map((r) => r.channel_id);
+  }
+
+
+  /** An envelope's id: the one an earlier call with this msg_id wrote, or a new one. Never two for one key. */
+  sendMail(m: { msgId: string; from: string; to: string; subject?: string; body: string; channelId?: string | null; taskId?: number | null }): { id: number; replayed: boolean } {
+    if (!m.msgId.trim()) throw new Error('sendMail: msgId is required.');
+    const before = this.get<{ id: number }>('SELECT id FROM messages WHERE msg_id = ?', m.msgId);
+    if (before) return { id: before.id, replayed: true };
+    const msg_type = m.channelId ? 'channel' : 'direct';
+    this.event('delivery', m.from, `to ${m.to}${m.channelId ? ` (channel ${m.channelId})` : ''}: ${m.subject ?? ''}`, m.taskId ?? null);
+    const id = Number(this.run(`INSERT INTO messages (sender, recipient, task_id, body, body_summary, msg_id, channel_id, msg_type, subject, mail_status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread')`, m.from, m.to, m.taskId ?? null, m.body, m.body.slice(0, 80), m.msgId, m.channelId ?? null, msg_type, m.subject ?? null).lastInsertRowid);
+    return { id, replayed: false };
+  }
+  /**
+   * One envelope per current member of the channel, other than the sender, each under `<msgId>:<member>`, so the
+   * same post sent twice makes none twice. Returns the envelopes, made or replayed.
+   */
+  postToChannel(m: { msgId: string; from: string; channelId: string; subject?: string; body: string; taskId?: number | null }): { id: number; to: string; replayed: boolean }[] {
+    if (!this.channel(m.channelId)) throw new Error(`No channel "${m.channelId}".`);
+    return this.tx(() => this.channelMembers(m.channelId).filter((bot) => bot !== m.from)
+      .map((to) => ({ to, ...this.sendMail({ msgId: `${m.msgId}:${to}`, from: m.from, to, subject: m.subject, body: m.body, channelId: m.channelId, taskId: m.taskId }) })));
+  }
+  /** The envelope headers of a bot's mailbox, newest last: no bodies. `status` limits it; default is what is open. */
+  mailbox(botId: string, status: ('unread' | 'claimed' | 'done')[] = ['unread', 'claimed']): MailboxEnvelope[] {
+    if (!status.length) return [];
+    return this.all<MailboxEnvelope>(`SELECT * FROM mailboxes WHERE recipient = ? AND status IN (${status.map(() => '?').join(', ')}) ORDER BY created_at, id`, botId, ...status);
+  }
+  /**
+   * Claims an envelope for its addressee and returns its body: once, since the claim is one UPDATE on the unread
+   * row. `ttlMs` bounds the claim; an expired one is back to unread by `expireMailClaims`. Null when there is no
+   * such unread envelope for this bot.
+   */
+  claimMail(msgId: string, botId: string, ttlMs: number, now = Date.now()): string | null {
+    const row = this.tx(() => {
+      const got = this.get<{ id: number; body: string }>(`UPDATE messages SET mail_status = 'claimed', claimed_at = ?, read_at = unixepoch()
+        WHERE msg_id = ? AND recipient = ? AND read_at IS NULL AND (mail_status = 'unread' OR mail_status IS NULL) RETURNING id, body`, now, msgId, botId);
+      if (!got) return null;
+      this.run('INSERT OR REPLACE INTO mail_claims (message_id, bot_id, ttl_ms, claimed_at) VALUES (?, ?, ?, ?)', got.id, botId, ttlMs, now);
+      return got;
+    });
+    if (!row) return null;
+    return this.get<{ body: string }>('SELECT body FROM messages WHERE id = ?', row.id)!.body;
+  }
+  /** Claims past their TTL are unread again, to be claimed by the next reader. Returns how many went back. */
+  expireMailClaims(now: number): number {
+    return this.tx(() => {
+      const n = Number(this.run(`UPDATE messages SET mail_status = 'unread', read_at = NULL, claimed_at = NULL
+        WHERE mail_status = 'claimed' AND id IN (SELECT message_id FROM mail_claims WHERE claimed_at + ttl_ms <= ?)`, now).changes);
+      this.run('DELETE FROM mail_claims WHERE claimed_at + ttl_ms <= ?', now);
+      return n;
+    });
+  }
+  /** The addressee is done with the envelope. */
+  mailDone(msgId: string, botId: string) {
+    this.tx(() => {
+      this.run("UPDATE messages SET mail_status = 'done', read_at = coalesce(read_at, unixepoch()) WHERE msg_id = ? AND recipient = ?", msgId, botId);
+      this.run('DELETE FROM mail_claims WHERE message_id IN (SELECT id FROM messages WHERE msg_id = ? AND recipient = ?)', msgId, botId);
+    });
+  }
+
   message(id: number) { return this.get<Message>('SELECT * FROM messages WHERE id = ?', id); }
   /** Counts a message an agent sends without a task, and tells how many it sent in the last hour. The limit is per sender; the human and hub events never pass here. */
   countSend(name: string) {
