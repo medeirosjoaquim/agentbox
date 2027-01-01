@@ -19,7 +19,7 @@ export const MAINFRAME = {
   } as Record<string, string[]>,
 };
 
-type Tools = { allow?: string[]; deny?: string[]; no_human?: boolean };
+type Tools = { allow?: string[]; deny?: string[]; no_human?: boolean; lead?: boolean };
 
 const ROOMS = ['room_open', 'room_post', 'room_history', 'room_list', 'room_join'];
 const COMMON = ['get_task', 'finish_task', 'send_message', 'inbox', 'read_since', 'note_add', 'note_list', 'help_list', 'help', 'board', 'status', 'list_agents', ...ROOMS];
@@ -34,14 +34,14 @@ export const READ_TOOLS = ['board', 'status', 'list_agents', 'list_profiles', 'g
 /** What each role may use. An `allow` list is a whitelist: everything else is not registered for that agent. */
 export const ROLE_TOOLS: Record<string, Tools> = {
   // Dispatches: tasks, claims, the tracker and the team. It never touches the work itself: no verify, no PR.
-  supervisor: { allow: [...DISPATCH, ...WORK, 'team_call', 'team_roster', 'offer', 'counter_offer', 'request_help', 'announce', 'finding_promote', 'finding_search', 'tracker_comment', 'tracker_label', 'tracker_state'], no_human: true },
+  supervisor: { lead: true, allow: [...DISPATCH, ...WORK, 'create_task', 'cancel_task', 'retry_task', 'team_call', 'team_roster', 'offer', 'counter_offer', 'request_help', 'announce', 'finding_promote', 'finding_search', 'tracker_comment', 'tracker_label', 'tracker_state'], no_human: true },
   // Data, never code: it finishes its own tasks, but verifies nothing.
   storage: { allow: [...COMMON, ...WORK, 'finding_promote', 'finding_search'], no_human: true },
   net: { allow: [...COMMON, ...WORK, 'finding_search'], no_human: true },
   // The only role that writes to the human.
   io: { allow: COMMON },
   // Read-only plus its reports (the pause tool itself is the watchdog's own issue).
-  watchdog: { allow: [...READ_TOOLS, 'send_message', 'note_add', 'room_open', 'room_post', 'room_join', 'offer', 'request_help'], no_human: true },
+  watchdog: { lead: true, allow: [...READ_TOOLS, 'send_message', 'note_add', 'room_open', 'room_post', 'room_join', 'offer', 'request_help'], no_human: true },
   'batch-1': BATCH(), 'batch-2': BATCH(), 'batch-3': BATCH(),
 };
 function BATCH(): Tools {

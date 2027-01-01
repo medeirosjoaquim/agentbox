@@ -63,9 +63,10 @@ const Agent = z.object({
   kit: z.enum(['team', 'chat', 'review', 'mainframe']).optional(),
   /**
    * What the agent may use of the hub's tools (#575): `allow` is a whitelist (the others are not registered for it),
-   * `deny` takes names away, `no_human` refuses send_message to "human" (another role writes to the human).
+   * `deny` takes names away, `no_human` refuses send_message to "human" (another role writes to the human),
+   * `lead` registers the orchestrator's tools for this agent too (what `allow` keeps of them), for a team's dispatcher.
    */
-  tools: z.object({ allow: z.array(z.string()).optional(), deny: z.array(z.string()).optional(), no_human: z.boolean().optional() }).strict().optional(),
+  tools: z.object({ allow: z.array(z.string()).optional(), deny: z.array(z.string()).optional(), no_human: z.boolean().optional(), lead: z.boolean().optional() }).strict().optional(),
   /** push: the hub gives an idle agent its next task itself. claim: the agent claims work with task claim; an idle agent is told to. Unset: `coordination.routing` of the hub. */
   routing: z.enum(['push', 'claim']).optional(),
   /** msb: inside the microVM called `name`. local: straight on the host, NO isolation. */
