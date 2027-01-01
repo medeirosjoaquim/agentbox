@@ -1,11 +1,10 @@
 // The lazy-start surface (#601, part of #583): the `lazy` agent tool and `agentbox lazy` say what a member's start
 // state is, and asking for a start is one BUSREQ entry in the log that #583's scheduler hook reads.
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { agent, assert, client, finishFile, hub, led, test } from './hub-helpers.ts';
+import { agent, assert, client, finishFile, hub, led, scratch, test } from './hub-helpers.ts';
 import { Store } from '../hub/store.ts';
 import { BUSREQ, BUSREQ_DONE, RESET, RESET_DONE } from '../hub/lazy-cli.ts';
 
@@ -61,7 +60,7 @@ test('the agent tool shows a member state and asks for a start once', async () =
 });
 
 test('agentbox lazy prints the same words with the hub up and with it down', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'lazy-cli-'));
+  const dir = scratch(); // removed when this file ends (#455)
   const config = join(dir, 'hub.config.json');
   writeFileSync(config, JSON.stringify({ ...led, db: 'hub.db', agents: [agent('planner')] }));
   const store = new Store(join(dir, 'hub.db'));
