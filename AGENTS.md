@@ -25,6 +25,7 @@ pull request and on every push to `main`.
 | `hub/tracker.ts` | The issue-tracker contract (#554): adapters (GitHub through the host's `gh`, a JSON file) normalize issues, the hub puts dispatchable ones on the board, and writes to the tracker for a worker with the host's credential; no tracker token reaches a VM |
 | `hub/blockers.ts` | Says once why a ready task cannot start (failed prerequisite, no agent with the role) and once when it can again |
 | `hub/recovery.ts` | Restart recovery: every open task resumed, re-offered or queued at start, with its reason and one summary (docs/failures.md) |
+| `hub/health.ts` | Bus health (#584): per member and channel the unread depth, oldest unread age, open claims and delivery latency, from the records; the `health` command, the board's BUS line and one `bus.alert`/`bus.clear` per queue |
 | `hub/board.ts` | One board read: every open task once as UNOWNED, CLAIMED or STALLED (with the reason), then findings, notes and decisions; CLI, agent tool and human MCP show the same text |
 | `hub/runs.ts` | Goal runs: a validated plan of steps, each one task; moved on from the database on every tick, so restarts resume |
 | `hub/fleet.ts` | Spawns and removes agents while the hub runs |

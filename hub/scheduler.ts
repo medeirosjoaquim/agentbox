@@ -6,6 +6,7 @@ import { workflowPath, WorkflowWatcher, withTemplate } from './workflow.ts';
 import { canSteer, ensureVm, hubLabel, hubUrl, launchSpec, listVms, removeVm, startVm, stopVm, vmsToStop } from './agents.ts';
 import { age, leadStatus, type LeadStatus } from './board.ts';
 import { DEFAULT_PUSH, eventPrompt, type EventClass, type HubEvent } from './events.ts';
+import { alertText, busHealth, clearText, type Queue } from './health.ts';
 import { bestOffer, matchHelpers, skillsIn, words } from './swarm.ts';
 import { proxyEnv, proxyManaged } from './llm.ts';
 import { AttemptRunner, attemptLine, endReason, postureFor, type Attempt } from './runner.ts';
@@ -471,6 +472,39 @@ export class Scheduler {
       }
     } catch (e) { console.log(`[hub] team calls not swept: ${(e as Error).message}`); }
   }
+  /** The queues whose alert is up (#584): one event per queue when it sticks, one when it clears, never one per tick. */
+  private busAlerts = new Map<string, Queue>();
+  private busCheckedAt = 0;
+
+  /**
+   * Bus health, the watchdog of the flow: every few seconds the queues are read; a queue that is stuck raises one
+   * `bus.alert` (to the event log and to the lead, or the human) until it catches up, which raises one `bus.clear`.
+   */
+  checkBus() {
+    const now = this.now();
+    if (now - this.busCheckedAt < Math.max(2000, this.cfg.tickMs * 4)) return;
+    this.busCheckedAt = now;
+    const health = busHealth(this.store, this.cfg.bus, now);
+    const key = (q: Queue) => `${q.kind}|${q.name}`;
+    const up = new Map(health.alerts.map((q) => [key(q), q] as const));
+    const lead = this.workers.find((w) => w.cfg.orchestrator);
+    const leadLive = !!lead && !lead.paused && this.leadStatus()?.state !== 'dead';
+    const to = (q: Queue) => leadLive && q.name !== lead!.cfg.name ? lead!.cfg.name : 'human'; // a stuck or dead lead is told through the human
+    for (const [k, q] of up) {
+      if (this.busAlerts.has(k)) continue; // said once
+      this.busAlerts.set(k, q);
+      this.store.event('bus.alert', q.kind === 'member' ? q.name : null, alertText(q));
+      this.store.send({ from: 'hub', to: to(q), taskId: null, body: alertText(q) });
+      console.log(`[hub] ${alertText(q)}`);
+    }
+    for (const [k, q] of this.busAlerts) {
+      if (up.has(k)) continue;
+      this.busAlerts.delete(k);
+      const nowQ = health.queues.find((x) => key(x) === k) ?? q;
+      this.store.event('bus.clear', q.kind === 'member' ? q.name : null, clearText(nowQ));
+    }
+  }
+
   /** The part of shutdown that cannot wait: no new turns, and the running ones are cut off and excused. */
   quit() {
     if (this.active) return;
@@ -902,6 +936,7 @@ export class Scheduler {
     try { this.checkLeadStall(); } catch (e) { console.log(`[hub] lead stall not checked: ${(e as Error).message}`); }
     try { this.checkRunEnd(); } catch (e) { console.log(`[hub] run end not checked: ${(e as Error).message}`); }
     try { this.nudgeHumanWaits(); } catch (e) { console.log(`[hub] human waits not nudged: ${(e as Error).message}`); }
+    try { this.checkBus(); } catch (e) { console.log(`[hub] bus health not checked: ${(e as Error).message}`); }
     try { this.escalateHumanWaits(); } catch (e) { console.log(`[hub] human waits not escalated: ${(e as Error).message}`); }
     // The tracker (if any): new issues become tasks on the board; a tracker error skips this tick, never the others.
     if (this.cfg.tracker && !this.trackerBusy) {
