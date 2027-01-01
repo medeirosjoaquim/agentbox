@@ -7,7 +7,8 @@ import { canSteer, ensureVm, hubLabel, hubUrl, launchSpec, listVms, removeVm, st
 import { age, leadStatus, type LeadStatus } from './board.ts';
 import { DEFAULT_PUSH, eventPrompt, type EventClass, type HubEvent } from './events.ts';
 import { bestOffer, matchHelpers, skillsIn, words } from './swarm.ts';
-import { proxyEnv } from './llm.ts';
+import { proxyEnv, proxyManaged } from './llm.ts';
+import { AttemptRunner, attemptLine, endReason, postureFor, type Attempt } from './runner.ts';
 import { budgetLimits, deliveryOf, routingFor, routingOf, type AgentConfig, type DeliveryMode, type HubConfig } from './config.ts';
 import { Meter } from './metering.ts';
 import { oneLine, tail } from './format.ts';
@@ -27,7 +28,7 @@ import type { Tokens } from './tokens.ts';
 import { nextCron, parseCron } from './cron.ts';
 
 type Job = { task?: Task; prompt: string; mail?: number[]; turn?: number; helped?: number };
-type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number; /** Consecutive turns that failed with the same error (#339); 0 after a turn that did not. */ sameError: number; turnTask?: number; /** A help turn booked inside a running turn (#396): the task_turns row, and the helped task. */ helpRow?: number; helpedNow?: number; /** The task a wake-up turn is already booked on as help. */ helpedJob?: number; /** Said once that there is no work for it; again only after it had work (#354). */ noWorkTold?: boolean; /** Said once that an owner veto stopped this worker's team (#407). */ vetoTold?: boolean; /** Set while its harness is paused for a provider fault (#394): until when, and why. */ quota?: { fault: 'over quota' | 'sign-in error'; provider: string; until: number };
+type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy: boolean; idleSince: number; retryAt: number; limited: boolean; output: string; lastError: string | null; mail: number[]; halting?: Promise<void>; cancelled?: boolean; turn?: Promise<void>; live?: boolean; failedAt?: number; unmade?: boolean; up: boolean; toldPausedAt?: number; turnId?: number; collecting?: Promise<void>; heartbeatDue?: number; heartbeats: number; /** Consecutive turns that failed with the same error (#339); 0 after a turn that did not. */ sameError: number; turnTask?: number; /** The typed attempt of the current or last turn (#558). */ runner?: AttemptRunner; stopReason?: string; lastAttempt?: Attempt; permissionAsked?: boolean; /** A help turn booked inside a running turn (#396): the task_turns row, and the helped task. */ helpRow?: number; helpedNow?: number; /** The task a wake-up turn is already booked on as help. */ helpedJob?: number; /** Said once that there is no work for it; again only after it had work (#354). */ noWorkTold?: boolean; /** Said once that an owner veto stopped this worker's team (#407). */ vetoTold?: boolean; /** Set while its harness is paused for a provider fault (#394): until when, and why. */ quota?: { fault: 'over quota' | 'sign-in error'; provider: string; until: number };
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
     lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** The event that wakes an idle agent on its next tick (#314). */ wake?: HubEvent; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** #556: the last turn was ended by the stall timeout, after this many ms of silence, until its failure is recorded. */ stalledOut?: number; /** The task last requeued for want of a slot, so it is said once. */ noSlotFor?: number; /** Hub time after which a task turn may start again: a backoff in progress (#556). */ holdUntil?: number; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; /** Under turn_boundary and pull: the last message id before the prompt started; inbox in the turn reads nothing newer (#319). */ mailCutoff?: number; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout } };
 
@@ -338,6 +339,7 @@ export class Scheduler {
           : this.store.currentTask(w.cfg.name)?.status === 'waiting' ? 'waiting' : w.acp ? 'idle' : 'sleeping VM',
         quiet_ms: w.prompting ? this.quietFor(w) : null,
         stall_ms: this.stallMs(),
+        last_attempt: w.lastAttempt ?? null,
         task: this.store.currentTask(w.cfg.name)?.id ?? null,
         turns_last_hour: this.store.turnsLastHour(w.cfg.name),
         last_error: w.lastError,
@@ -998,6 +1000,7 @@ export class Scheduler {
       w.live = true;
       w.turn = this.turn(w, job)
         .catch(async (e: Error) => {
+          this.finishAttempt(w, { error: e, cancelled: w.cancelled });
           // Ctrl-C also reaches the agent's process, whose exit can be seen before the hub's own signal.
           await sleep(100);
           w.live = false;
@@ -1139,6 +1142,7 @@ export class Scheduler {
     w.stalled = true;
     const task = this.store.currentTask(w.cfg.name);
     const quiet = this.quietFor(w);
+    w.runner?.stallWarning(quiet);
     this.hubPost(`${w.cfg.name}: no activity for ${Math.round(quiet / 1000)} s${task ? ` on task ${task.id}` : ''}`, `stall:${w.cfg.name}:${w.turnId}`);
     const ends = new Date(w.turnStarted + this.cfg.turnTimeoutMs).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
     this.log(w, `no activity for ${lasted(quiet)}: telling the human once`);
@@ -1158,6 +1162,7 @@ export class Scheduler {
     if (quiet < this.cfg.stallTimeoutMs) return;
     const task = this.store.currentTask(w.cfg.name);
     w.stalledOut = quiet;
+    w.runner?.stalledOut(quiet);
     this.store.event('turn', w.cfg.name, `stalled: no activity for ${Math.round(quiet / 1000)} s${task ? ` on task ${task.id}` : ''}; the agent was stopped`);
     this.log(w, `no activity for ${lasted(quiet)}: past the stall timeout, the agent is stopped and its task retried`);
     w.acp.kill();
@@ -1485,13 +1490,29 @@ export class Scheduler {
     acp.onBreak = () => { gap = true; this.seen(w); this.observed(w, 'acp', 'tool call or thought'); };
     acp.toolRunning = false; // counted per turn: a call of an earlier turn is not still running
     w.lastTool = null;
-    acp.onTool = (title) => { w.lastTool = title; this.observed(w, 'acp', `tool call: ${title}`); };
+    acp.onTool = (title) => { w.lastTool = title; w.runner?.toolCall(title); this.observed(w, 'acp', `tool call: ${title}`); };
     acp.onText = (t) => {
       this.seen(w);
+      w.runner?.activity();
       w.output = (w.output + (gap && w.output ? ' | ' : '') + t).slice(-4000);
       gap = false;
       this.observed(w, 'acp', t);
     };
+    // The runner contract (#558): one typed attempt per turn, its events in the log, its posture from the task's pattern.
+    const runner = w.runner = new AttemptRunner((line) => { try { this.store.event('runner', w.cfg.name, line, w.turnTask ?? null); } catch (e) { this.log(w, `runner event not saved: ${(e as Error).message}`); } }, this.now);
+    runner.start({ agent: w.cfg.name, task: w.turnTask ?? null, session: acp.sessionId, harness: w.cfg.harness ?? w.cfg.kind });
+    acp.posture = postureFor(this.cfg, (job.task?.coordination?.pattern ?? 'solo') as 'solo' | 'pair' | 'swarm');
+    acp.onUsage = (report) => runner.usage(report);
+    acp.onPermission = (d) => {
+      this.store.event('runner', w.cfg.name, `permission ${JSON.stringify({ outcome: d.outcome, option: d.optionId ?? null, input_required: d.inputRequired, because: d.because })}`, w.turnTask ?? null);
+      if (!d.inputRequired) return;
+      runner.askedHuman();
+      if (!(w.permissionAsked ?? false)) {
+        w.permissionAsked = true;
+        this.store.send({ from: 'hub', to: 'human', taskId: w.turnTask ?? null, body: `${w.cfg.name} asked for a tool call the posture leaves to you (manual): ${d.because}. The agent goes on with the refusal; to allow such calls, set runner.posture or runner.byPattern.` });
+      }
+    };
+    w.permissionAsked = false;
     if (w.cfg.durable) await this.recover(w, acp);
     await this.request(w, acp, job.prompt, job.task?.id ?? null);
     this.store.event('turn', w.cfg.name, 'turn ended'); // a failed one is recorded as such by onError
@@ -1531,10 +1552,13 @@ export class Scheduler {
     w.turnStarted = Date.now();
     w.prompting = true;
     w.mailCutoff = before;
+    w.runner?.turnStarted();
     this.seen(w);
     let reason = '';
     try { reason = await acp.prompt(prompt, this.cfg.turnTimeoutMs, requestId); }
     finally { w.prompting = false; w.stalled = false; } // the incident ended with the turn
+    w.stopReason = reason;
+    w.runner?.turnEnded(reason);
     if (w.cfg.durable) this.store.endRequest(w.cfg.name);
     this.log(w, `turn ended (${reason}) ${tail(oneLine(w.output), 300)}`);
     w.lastError = null;
@@ -1544,6 +1568,25 @@ export class Scheduler {
     // The turn ended on its own, so the mail it delivered was acted on: it is read for good. Only a failed turn
     // puts its mail back (the handler above); without this, a mail turn with no task kept its claims open for ever.
     this.settle(w.cfg.name);
+    this.finishAttempt(w, {});
+  }
+
+  /**
+   * Ends the typed attempt (#558) with the reason mapped from what was seen, records its tokens in the meter when the
+   * proxy does not already meter this agent, and keeps it for the board. Once per attempt; a turn that failed calls it
+   * from its handler first.
+   */
+  private finishAttempt(w: Worker, seen: { error?: Error; cancelled?: boolean }) {
+    if (!w.runner) return;
+    const task = w.turnTask === undefined ? undefined : this.store.task(w.turnTask);
+    const taskFinished = !!task && (task.status === 'done' || task.status === 'failed');
+    const attempt = w.runner.end({ ...seen, output: w.output, stopReason: w.stopReason, taskFinished });
+    w.lastAttempt = attempt;
+    const tokens = w.runner.tokens();
+    if (tokens.input + tokens.output > 0 && !proxyManaged(w.cfg, this.cfg)) {
+      try { this.meter.record(w.cfg.name, w.turnTask ?? null, { model: w.cfg.harness ?? w.cfg.kind, tokens_in: tokens.input, tokens_out: tokens.output, latency_ms: attempt.elapsed_ms }); }
+      catch (e) { this.log(w, `runner tokens not metered: ${(e as Error).message}`); }
+    }
   }
 
   /** The human never sees turn text, so pass it on if a message from the human got no reply. */

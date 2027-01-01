@@ -41,6 +41,10 @@ export function proxyEnv(a: ProxyAgent, cfg: Pick<HubConfig, 'port' | 'vm' | 'me
   return Object.fromEntries(vars.map((v) => [v, `${hubBase(a, cfg.port)}/llm/${key}/${host}`]));
 }
 
+/** Whether the metering proxy is in this agent's variables, so its model calls are already metered (#393). */
+export const proxyManaged = (a: { kind: string; secrets?: Record<string, { hosts: string[] }>; proxyEnv?: string[] }, cfg: { metering: { proxy: boolean } }) =>
+  cfg.metering.proxy !== false && ((PROXY_ENV[a.kind]?.length ?? 0) > 0 || (a.proxyEnv?.length ?? 0) > 0) && Object.keys(a.secrets ?? {}).length > 0;
+
 export const newProxyKey = () => randomBytes(16).toString('hex');
 
 export type Usage = { model: string | null; tokens_in: number; tokens_out: number };

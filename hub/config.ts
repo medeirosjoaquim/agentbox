@@ -194,6 +194,11 @@ const Config = z.object({
     upstream: z.string().url().nullable().default(null),
   }).strict().prefault({}),
   maxMessagesPerTask: z.number().int().default(30),
+  /** The agent runner's approval posture (#558): the default for every attempt, and one per coordination pattern. */
+  runner: z.object({
+    posture: z.enum(['manual', 'auto-approve-edit', 'full']).default('auto-approve-edit'),
+    byPattern: z.object({ solo: z.enum(['manual', 'auto-approve-edit', 'full']), pair: z.enum(['manual', 'auto-approve-edit', 'full']), swarm: z.enum(['manual', 'auto-approve-edit', 'full']) }).partial().default({}),
+  }).strict().prefault({}),
   /** At most this many messages, and this many bytes of their bodies, reach an agent in one turn or inbox call. The rest stay unread. */
   inboxPage: z.object({ messages: z.number().int().min(1).default(20), bytes: z.number().int().min(1).default(16_000) }).strict().prefault({}),
   /** Taskless messages two agents send each other in a row, each a reply to the previous one, before the hub ends the loop. */

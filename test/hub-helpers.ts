@@ -570,3 +570,7 @@ export const near = (a: number, b: number) => Math.abs(a - b) < 1e-9;
 export { createArgs, launchSpec } from '../hub/agents.ts';
 export { PROXY_ENV, proxyEnv, usageOf, allowedHosts, type ProxyAgent } from '../hub/llm.ts';
 export type { AgentConfig } from '../hub/config.ts';
+
+// --- For the agent-runner tests (#558) ---
+export { AttemptRunner, endReason, permissionDecision, postureFor, usageReportOf, attemptLine, END_REASONS } from '../hub/runner.ts';
+export { boardFrom, boardText } from '../hub/board.ts';

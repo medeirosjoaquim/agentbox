@@ -10,7 +10,14 @@ import { quotaMarker } from './quota-marker.ts';
 
 const send = (m: object) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
 let hub: { url: string; headers: { name: string; value: string }[] };
+let nextRequestId = 1000;
+const answers = new Map<number, (r: any) => void>();
+/** A request this agent sends to the hub on its own protocol, as a real harness asks permission. */
+function ask(method: string, params: object): Promise<any> {
+  return new Promise((resolve) => { const id = nextRequestId++; answers.set(id, resolve); send({ id, method, params }); });
+}
 let session = 'new'; // the session of the current turn: made new, or loaded
+let sessionId = ''; // its id as the hub knows it
 
 async function call(name: string, args: Record<string, unknown> = {}) {
   const client = new Client({ name: 'fake', version: '0' });
@@ -133,6 +140,22 @@ async function act(prompt: string) {
     const burst = JSON.stringify(bodies);
     await call('note_add', { title: `burst ${bodies.length}`, body: burst });
     return void await call('finish_task', { status: 'done', summary: `burst ${burst}` });
+  }
+  if (prompt.includes('RUNNER-USAGE')) { // reports tokens as a harness does: a delta mid-turn, then the thread total with the result
+    send({ method: 'session/update', params: { update: { sessionUpdate: 'usage', usage: { inputTokens: 5, outputTokens: 2, cachedInputTokens: 1 }, cumulative: false } } });
+    await call('finish_task', { status: 'done', summary: 'used some' });
+    usage = { inputTokens: 12, outputTokens: 7, cachedInputTokens: 3 };
+  }
+  if (prompt.includes('RUNNER-FAIL')) { stopReason = 'error'; return; } // the harness ends the turn as a failure
+  if (prompt.includes('RUNNER-SILENT')) return; // ends its turn with nothing said and nothing done
+  if (prompt.includes('RUNNER-PERMISSION')) { // asks the hub to approve a workspace edit and a command, as a real harness does
+    const outcomes: string[] = [];
+    for (const kind of ['edit', 'execute']) {
+      const r = await ask('session/request_permission', { sessionId, toolCall: { toolCallId: kind, title: `${kind} it`, kind },
+        options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'no', kind: 'reject_once' }] });
+      outcomes.push(`${kind}:${r.outcome.outcome}${r.outcome.optionId ? `/${r.outcome.optionId}` : ''}`);
+    }
+    return void await call('finish_task', { status: 'done', summary: outcomes.join(' ') });
   }
   if (prompt.includes('PROMPT-SECTIONS')) { // peer content is a section apart from operator commands
     // Read with inbox in this turn: peers come first, the operator after, as in a mail prompt's sections.
@@ -547,18 +570,22 @@ async function act(prompt: string) {
   }
 }
 
+let usage: Record<string, number> | undefined;
+let stopReason = 'end_turn';
 createInterface({ input: process.stdin }).on('line', async (line) => {
-  const { id, method, params } = JSON.parse(line);
+  const { id, method, params, result, error } = JSON.parse(line);
+  if (method === undefined && id !== undefined && answers.has(id)) { const r = answers.get(id)!; answers.delete(id); r(result ?? { error }); return; }
   switch (method) {
     case 'initialize':
       return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } } } });
     case 'session/new': case 'session/load':
       session = method === 'session/load' ? 'load' : 'new';
       hub = params.mcpServers[0];
-      return send({ id, result: { sessionId: params.sessionId ?? `s-${process.pid}-${Date.now()}` } });
+      sessionId = params.sessionId ?? `s-${process.pid}-${Date.now()}`;
+      return send({ id, result: { sessionId: sessionId } });
     case 'session/prompt':
       await act(params.prompt[0].text);
-      return send({ id, result: { stopReason: 'end_turn' } });
+      return send({ id, result: { stopReason: stopReason, ...(usage ? { usage } : {}) } });
     case 'session/steer': // only agents configured with steer: true should be asked; this one takes it
       steered = params.prompt[0].text;
       return send({ id, result: {} });

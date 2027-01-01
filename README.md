@@ -91,6 +91,23 @@ you, what is stuck, what is in flight, each with the command that acts on it.
 The other commands: [running the team yourself](docs/operator.md), [secrets](docs/secrets.md), [budgets](docs/metering.md),
 [event sources](docs/event-sources.md), [goal runs](docs/runs.md), [failures and recovery](docs/failures.md).
 
+## The agent runner
+
+Every harness goes through one runner (`hub/runner.ts`, from Symphony's agent-runner contract): each turn is one
+*attempt*, and the runner streams typed events into the hub's log (`npm run cli -- inspect`): `attempt_started`,
+`turn_started`, `tool_call`, `token_usage`, `stall_warning`, `turn_ended` and `attempt_ended` with its reason.
+
+- **Why an attempt ended** is mapped from what the hub saw: `stall_timeout` (no sign of life for `stallTimeoutMs`;
+  the warning comes at `stallMs`), `worker_timeout` (the prompt ran out of `turnTimeoutMs`), `no_output` (the turn
+  ended with nothing said and nothing done), `crashed`, `cancelled`, `turn_failed`, or `done`. The board's
+  ATTEMPTS section shows each agent's last attempt with its elapsed time and tokens.
+- **Tokens:** taken from the harness's usage reports (thread totals win over deltas). They feed the meter per attempt,
+  unless the metering proxy already meters that agent.
+- **Approval posture:** the runner answers the agent's permission requests, never a prompt. `runner.posture` is the
+  default (`auto-approve-edit`: a workspace edit is approved once, a command is not) and `runner.byPattern` sets one
+  per coordination pattern. `full` approves everything once; `manual` refuses everything and tells you once. The
+  agent always goes on with a refusal, so nothing waits on you.
+
 ## Limits and safety
 
 - **Agents are untrusted.** Everything from an agent (messages, summaries, commits) is data. An agent's identity comes
