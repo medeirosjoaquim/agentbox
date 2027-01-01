@@ -22,7 +22,7 @@ import { BehindBase, UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
 import { cancelRun, retryRun, reviseRun, runView, runsSummary, startRun, StepInput } from './runs.ts';
 import type { Scheduler } from './scheduler.ts';
-import { FINDING_LIMITS, NOTE_LIMITS, ROOM_LIMITS, prLabel, type Store, type Task } from './store.ts';
+import { FINDING_LIMITS, NOTE_LIMITS, ROOM_LIMITS, prLabel, type Store, type Task, parseFanOut } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 const ok = (data: unknown) => ({
@@ -169,10 +169,28 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   mcp.registerTool('room_open', {
     description: 'Open a room for a topic and name its first members. You are a member too. Rooms are for findings and corrections '
       + 'the whole team should see; nothing in a room wakes anyone, so read rooms between major steps.',
-    inputSchema: { name: roomName, members: z.array(z.string()).min(1) },
-  }, ({ name, members }) => inRoom(() => {
+    inputSchema: { name: roomName, members: z.array(z.string()).min(1), policy: z.enum(['all', 'one-of']).or(z.string().regex(/^quorum:[2-9]|[1-4][0-9]|50$/)).optional() },
+  }, ({ name, members, policy }) => inRoom(() => {
     for (const m of members) if (m !== 'human' && !cfg.agents.some((a) => a.name === m)) throw new Error(`Unknown agent "${m}". Use list_agents.`);
-    return { room: store.createRoom(name, members, me.name) };
+    const id = store.createRoom(name, members, me.name, parseFanOut(policy));
+    return { room: id, policy: store.room(name)!.policy, said: policy && policy !== 'all' ? `Room ${name} is a channel: each post is ${policy === 'one-of' ? 'claimed by exactly one subscriber; the others see it taken' : `closed by ${String(policy).slice(8)} claims`}.` : undefined };
+  }));
+  mcp.registerTool('room_claim', {
+    description: 'Claim a post of a channel you are a member of (room_open with policy one-of or quorum:<k>): one-of gives it to exactly one claimer at a time '
+      + 'and quorum to k; a claim that expires puts the post back, an answer (room_answer) closes it. A post already taken or closed is refused with the reason.',
+    inputSchema: { room: roomName, message: z.number().int() },
+  }, ({ room, message }) => inRoom(() => {
+    const r = store.claimRoomPost(room, message, me.name);
+    if (!r.claimed) throw new Error(r.reason);
+    return { claimed: message, said: `Message ${message} is yours until ${new Date(r.item.claims.find((c) => c.agent === me.name)!.expires_at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}; answer it with room_answer.`, item: r.item };
+  }));
+  mcp.registerTool('room_answer', {
+    description: 'Answer a channel post you hold a claim on: the body is posted in the room as the reply to it, and your claim is answered. '
+      + 'A one-of post closes with the answer; a quorum post closes when k are answered.',
+    inputSchema: { room: roomName, message: z.number().int(), body: z.string().min(1).max(4000) },
+  }, ({ room, message, body }) => inRoom(() => {
+    const r = store.answerRoomPost(room, message, me.name, body);
+    return { id: r.id, said: r.item.open ? `Answered. Message ${message} is still open: ${r.item.claims.filter((c) => c.answered).length} of ${r.item.needed} answered.` : `Answered. Message ${message} is closed.`, item: r.item };
   }));
 
   mcp.registerTool('room_post', {
@@ -198,7 +216,8 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     inputSchema: { room: roomName, since: z.number().int().min(0).default(0) },
   }, ({ room, since }) => inRoom(() => {
     const messages = store.history(room, me.name, since);
-    return { messages: messages.map(({ id, author, thread, body, created_at }) => ({ id, author, thread, body, created_at })), more: messages.length === ROOM_LIMITS.page };
+    const channel = store.room(room)!.policy !== 'all';
+    return { messages: messages.map(({ id, author, thread, body, created_at }) => ({ id, author, thread, body, created_at, ...(channel && thread === null ? { item: store.channelItem(id) } : {}) })), more: messages.length === ROOM_LIMITS.page, ...(channel ? { policy: store.room(room)!.policy } : {}) };
   }));
 
   mcp.registerTool('room_join', { description: 'Join a room, then read its history from the start with room_history.', inputSchema: { name: roomName } },
@@ -284,7 +303,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     }));
 
   mcp.registerTool('room_list', { description: 'List the rooms you are a member of, with how many messages you have not read in each.', inputSchema: {} },
-    () => inRoom(() => ({ rooms: store.roomUnread(me.name) })));
+    () => inRoom(() => ({ rooms: store.roomUnread(me.name).map((r) => ({ ...r, policy: store.room(r.name)!.policy })) })));
 
   // Topics are copied into other agents' prompts, so: one line, no control or invisible characters, as for note titles.
   const findingTopic = z.string().min(1).max(200)

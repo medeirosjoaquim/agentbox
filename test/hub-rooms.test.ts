@@ -41,7 +41,7 @@ import { goalTasks, parseRoster, rosterAgents } from '../hub/lifecycle.ts';
 import { evalRoster, loadEvalConfig, partsOf, runEval, standInMsb } from '../eval/harness.ts';
 import { keyUsers, missingKeys, secretConf } from '../hub/secrets.ts';
 import { gateConfig } from '../scripts/gate-isolation.ts';
-import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, Store } from '../hub/store.ts';
+import { ROOM_LIMITS, parseFanOut, Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 import { Verify } from '../hub/verify.ts';
 import { livePlan, redact } from './kimi-live.ts';
@@ -104,7 +104,7 @@ test('rooms: unread is kept per agent and per room, survives a restart, and is c
   const all = store.history('dev', 'coder').length; // coder itself reads through history(): nothing is unread for it, others keep theirs
   assert.equal(unread('dev', 'coder'), 0);
   assert.equal(unread('dev', 'planner'), all);
-  assert.deepEqual((await call('planner', 'room_list', {})).data, { rooms: [{ name: 'dev', unread: all }] });
+  assert.deepEqual((await call('planner', 'room_list', {})).data, { rooms: [{ name: 'dev', unread: all, policy: 'all' }] });
   // Pagination with `since` delivers nothing twice, and reading a room one is not in is refused.
   const [first, second] = store.history('dev', 'planner');
   assert.deepEqual(store.history('dev', 'planner', first!.id).map((q) => q.id).slice(0, 1), [second!.id]);
@@ -226,7 +226,7 @@ test('three workers share a finding in a room and thread a correction without th
   const coderClient = await client(cfg.port, tokens.of('coder'));
   const coderText = async (name: string, args: Record<string, unknown>) => ((await coderClient.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
   const coderList = JSON.parse(await coderText('room_list', {}));
-  assert.deepEqual(coderList.rooms, [{ name: 'findings', unread: 0 }]); // names with what was not read; its own posts are read
+  assert.deepEqual(coderList.rooms, [{ name: 'findings', unread: 0, policy: 'all' }]); // names with what was not read, and the fan-out policy; its own posts are read
   await coderClient.close();
 
   // Who is not in the room neither reads nor posts, and a thread must be a message of that room.
@@ -365,6 +365,110 @@ test('no message storm: with N agents announcing, requesting, offering and repea
   assert.ok(roomSize(store) >= agents + requests + 1);
   const seen = new Set(facts(store));
   assert.equal(seen.size, roomSize(store)); // nothing twice
+});
+
+// --- Channels (#581): fan-out policies on a room: all, one-of, quorum: k; claims, expiry, late join ---
+
+test('channel one-of: three subscribers, exactly one live claim; the others see it taken; an expired claim puts the post back', () => {
+  const store = new Store(join(mkdtempSync(join(tmpdir(), 'channel-')), 'hub.db'));
+  store.createRoom('orders', ['a', 'b', 'c'], 'human', 'one-of');
+  assert.equal(store.room('orders')!.policy, 'one-of');
+  const t0 = 1_000_000;
+  const item = store.post('orders', 'human', 'build the docs');
+  const first = store.claimRoomPost('orders', item, 'a', t0);
+  assert.equal(first.claimed, true);
+  assert.equal(first.item.open, false);
+  for (const other of ['b', 'c']) {
+    const r = store.claimRoomPost('orders', item, other, t0 + 1);
+    assert.equal(r.claimed, false);
+    assert.match(r.reason!, /^Message \d+ is taken by a\.$/);
+    assert.deepEqual(r.item.claims.map((c) => [c.agent, c.answered]), [['a', false]]);
+  }
+  assert.equal(store.claimRoomPost('orders', item, 'a', t0 + 2).claimed, false); // the holder does not take it twice
+  // The answer closes the item for good: nobody gets it afterwards.
+  const answered = store.answerRoomPost('orders', item, 'a', 'on it', t0 + 3);
+  assert.equal(answered.item.claims[0]!.answered, true);
+  assert.equal(store.channelItem(item, t0 + 4)!.open, false);
+  assert.match(store.claimRoomPost('orders', item, 'b', t0 + 4).reason!, /closed: 1 of 1 answered/);
+  // A claim that expires returns the post to the queue: another subscriber takes it, and the late holder is refused.
+  const two = store.post('orders', 'human', 'review the pr');
+  assert.equal(store.claimRoomPost('orders', two, 'b', t0).claimed, true);
+  assert.equal(store.channelItem(two, t0 + ROOM_LIMITS.claimTtl - 1)!.open, false);
+  assert.equal(store.channelItem(two, t0 + ROOM_LIMITS.claimTtl + 1)!.open, true); // expired: back in the queue
+  assert.equal(store.claimRoomPost('orders', two, 'b', t0 + ROOM_LIMITS.claimTtl + 2).claimed, true); // the expired holder may take it again, like anyone
+  assert.equal(store.channelItem(two, t0 + ROOM_LIMITS.claimTtl + 3)!.claims.filter((x) => !x.answered && x.expires_at > t0 + ROOM_LIMITS.claimTtl + 3).map((x) => x.agent).join(), 'b');
+  assert.equal(store.claimRoomPost('orders', two, 'c', t0 + ROOM_LIMITS.claimTtl + 4).claimed, false, 'b holds it again'); // one live claim at a time
+  // A plain room has nothing to claim.
+  store.createRoom('plain', ['a'], 'human');
+  const plain = store.post('plain', 'human', 'fyi');
+  assert.match(store.claimRoomPost('plain', plain, 'a').reason!, /nothing to claim/);
+  store.close();
+});
+
+test('channel quorum: 2: two claims are needed, a third is refused; the post closes when two are answered', () => {
+  const store = new Store(join(mkdtempSync(join(tmpdir(), 'channel-')), 'hub.db'));
+  store.createRoom('review', ['a', 'b', 'c', 'd'], 'human', 'quorum:2');
+  assert.equal(store.room('review')!.policy, 'quorum:2');
+  const t0 = 1_000_000;
+  const item = store.post('review', 'human', 'two reviews for the schema');
+  assert.equal(store.channelItem(item, t0)!.needed, 2);
+  assert.equal(store.claimRoomPost('review', item, 'a', t0).claimed, true);
+  assert.equal(store.claimRoomPost('review', item, 'b', t0 + 1).claimed, true);
+  const third = store.claimRoomPost('review', item, 'c', t0 + 2);
+  assert.equal(third.claimed, false);
+  assert.match(third.reason!, /has its 2 claims \(a, b\)/);
+  // One answer is not enough: the post stays open until a second answer comes.
+  const one = store.answerRoomPost('review', item, 'a', 'looks good', t0 + 3);
+  assert.equal(one.item.open, true);
+  assert.equal(one.item.claims.filter((c) => c.answered).length, 1);
+  const two = store.answerRoomPost('review', item, 'b', 'one nit', t0 + 5);
+  assert.equal(two.item.open, false);
+  assert.deepEqual(two.item.claims.map((c) => [c.agent, c.answered]), [['a', true], ['b', true]]);
+  assert.match(store.claimRoomPost('review', item, 'c', t0 + 6).reason!, /closed: 2 of 2 answered/);
+  assert.throws(() => store.answerRoomPost('review', item, 'a', 'again', t0 + 6), /hold no live claim/);
+  // A policy is checked when given.
+  assert.throws(() => parseFanOut('quorum:1'), /k from 2 to 50/);
+  assert.throws(() => parseFanOut('some'), /not "some"/);
+  assert.equal(parseFanOut(undefined), 'all');
+  store.close();
+});
+
+test('channel late join: what was posted before is readable as history and not counted unread; the MCP tools claim and answer', async () => {
+  const { cfg, store, tokens } = await hub({ ...led, agents: [agent('a'), agent('b'), agent('c')] });
+  const a = await client(cfg.port, tokens.of('a')), b = await client(cfg.port, tokens.of('b')), c = await client(cfg.port, tokens.of('c'));
+  const call = async (cl: typeof a, name: string, args: Record<string, unknown> = {}) => { const r = await cl.callTool({ name, arguments: args }); return { error: !!r.isError, text: (r.content as { text: string }[])[0]!.text, data: r.structuredContent as Record<string, unknown> | undefined }; };
+  const opened = await call(a, 'room_open', { name: 'jobs', members: ['b'], policy: 'one-of' });
+  assert.ok(!opened.error, opened.text);
+  assert.match(opened.text, /"policy": "one-of"/);
+  assert.match(opened.text, /claimed by exactly one subscriber/);
+  assert.match(await call(a, 'room_open', { name: 'bad', members: ['b'], policy: 'quorum:1' }).then((r) => r.text), /Invalid|quorum/);
+  const posted = await call(a, 'room_post', { room: 'jobs', body: 'write the changelog' });
+  const message = Number(/(\d+)/.exec(posted.text)?.[1] ?? (posted.data as { id: number } | undefined)?.id);
+  assert.ok(message > 0, posted.text);
+  // c joins late: the post is history for it, not unread; b, a member from the start, has it unread.
+  await call(c, 'room_join', { name: 'jobs' });
+  assert.equal(store.unread('jobs', 'c'), 0);
+  assert.equal(store.unread('jobs', 'b'), 1);
+  const hist = await call(c, 'room_history', { room: 'jobs' });
+  assert.match(hist.text, /write the changelog/);
+  assert.equal(store.unread('jobs', 'c'), 0); // reading what is not unread adds nothing
+  // b claims through the tool; c sees it taken.
+  const claim = await call(b, 'room_claim', { room: 'jobs', message });
+  assert.ok(!claim.error, claim.text);
+  assert.match(claim.text, /Message \d+ is yours until/);
+  const refused = await call(c, 'room_claim', { room: 'jobs', message });
+  assert.equal(refused.error, true);
+  assert.match(refused.text, /taken by b/);
+  // History shows the item state on the channel's posts, and the policy.
+  const seen = await call(c, 'room_history', { room: 'jobs' });
+  assert.match(seen.text, /"policy": "one-of"/);
+  assert.match(seen.text, /"open": false/);
+  const answered = await call(b, 'room_answer', { room: 'jobs', message, body: 'changelog is in' });
+  assert.ok(!answered.error, answered.text);
+  assert.match(answered.text, /closed/);
+  assert.equal(store.channelItem(message)!.open, false);
+  assert.equal(store.channelItem(message)!.claims[0]!.answered, true);
+  await a.close(); await b.close(); await c.close();
 });
 
 finishFile();
