@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from './hub-helpers.ts';
 import { boardFrom, boardText, cliRun, client, hub, agent, assert, parseConfig, until } from './hub-helpers.ts';
-import { MAINFRAME, READ_TOOLS, bootMainframe, mainframeAgents, mainframeProfiles } from '../hub/mainframe.ts';
+import { MAINFRAME, READ_TOOLS, bootMainframe, mainframeAgents, mainframeProfiles, mainframeStatus, statusLine, mainframeDiff } from '../hub/mainframe.ts';
 import { MAINFRAME_ROLES } from '../hub/lifecycle.ts';
 import { Store } from '../hub/store.ts';
 
@@ -107,4 +107,65 @@ test('agentbox mainframe up writes the eight members, their profiles, the repo a
   assert.match(again.stdout, /#1, lead mainframe-supervisor\./);
   assert.doesNotMatch(again.stdout, /created/);
   assert.equal((JSON.parse(readFileSync(file, 'utf8')) as { agents: unknown[] }).agents.length, 9); // no second copy
+});
+
+test('mainframe status shows a role with no event in ten minutes as down; mainframe diff prints nothing on the kit and names one edit', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mf-status-'));
+  const file = join(dir, 'hub.config.json');
+  const root = join(dir, 'workspaces');
+  writeFileSync(file, JSON.stringify({ db: join(dir, 'hub.db'), agents: [agent('x')], workspace: { root } }));
+  const up = cliRun(file, 'mainframe', 'up');
+  assert.equal(up.status, 0, up.stderr);
+  const cfg = parseConfig(JSON.parse(readFileSync(file, 'utf8')));
+  const store = new Store(join(dir, 'hub.db'));
+  // Boot writes member.joined events for every role; a role with an event right now is up, one ten minutes stale is down.
+  const now = Date.now();
+  store.event('turn', 'mainframe-io', 'turn started');
+  const rows = mainframeStatus(store, cfg, now, 10 * 60_000);
+  assert.equal(rows.length, 8);
+  const io = rows.find((r) => r.role === 'io')!;
+  assert.equal(io.up, true);
+  assert.ok(io.channels.includes('ch:ops-alerts'));
+  const net = rows.find((r) => r.role === 'net')!;
+  // Boot just wrote member.joined for net: it is up now; ten minutes later the same event makes it down.
+  assert.equal(net.up, true, JSON.stringify(net));
+  const later = mainframeStatus(store, cfg, net.last_event! + 10 * 60_000 + 1000, 10 * 60_000).find((r) => r.role === 'net')!;
+  assert.equal(later.up, false, JSON.stringify(later));
+  assert.match(statusLine(later), /down \(\d+s\)/);
+  // Pending steps of the role show on its line.
+  const run = store.createRun('goal', 'human', [{ n: 1, title: 'store it', spec: 'x', kind: 'work', role: 'storage', max_fixes: 0, wait_seconds: null, question: null, depends_on: [] }]);
+  const after = mainframeStatus(store, cfg, Date.now(), 10 * 60_000).find((r) => r.role === 'storage')!;
+  assert.deepEqual(after.pending, [{ run, step: 1, title: 'store it' }]);
+  assert.match(statusLine(after), /pending: run \d+ step 1/);
+  // A paused role is said so (the agents table has no row until the hub registers it, so register first).
+  for (const r of ROLES) store.registerAgent(`mainframe-${r}`);
+  store.setPaused('mainframe-io', 'watchdog: test');
+  assert.equal(mainframeStatus(store, cfg, Date.now(), 10 * 60_000).find((r) => r.role === 'io')!.paused, true);
+  // The CLI prints one line per role (the events above are minutes old by now, so every line shows an age).
+  const st = cliRun(file, 'mainframe', 'status');
+  assert.equal(st.status, 0, st.stderr);
+  assert.equal(st.stdout.trim().split('\n').length, 8);
+  assert.match(st.stdout, /mainframe-net\s+(up|down)/);
+  // The diff of the kit against itself is nothing.
+  assert.deepEqual(cliRun(file, 'mainframe', 'diff').status, 0);
+  assert.equal(cliRun(file, 'mainframe', 'diff').stdout.trim(), '');
+  // One edit in the config: the diff names that role and that field, and exits 1.
+  const raw = JSON.parse(readFileSync(file, 'utf8')) as { agents: Record<string, unknown>[]; profiles: Record<string, { mission: string }> };
+  raw.profiles['mainframe-io']!.mission = 'edited away from the kit';
+  writeFileSync(file, JSON.stringify(raw, null, 2));
+  const d = cliRun(file, 'mainframe', 'diff');
+  assert.equal(d.status, 1);
+  assert.match(d.stdout, /agent mainframe-io: profile mainframe-io: prompt differs \([0-9a-f]{12}\)/);
+  // A tool taken from the allow list is named as such; the edited profile is still named.
+  const raw2 = JSON.parse(readFileSync(file, 'utf8')) as { agents: { name: string; tools?: { allow?: string[] } }[] };
+  const netAgent = raw2.agents.find((a) => a.name === 'mainframe-net')!;
+  netAgent.tools!.allow = netAgent.tools!.allow!.filter((t) => t !== 'finding_search');
+  writeFileSync(file, JSON.stringify(raw2, null, 2));
+  const d2 = cliRun(file, 'mainframe', 'diff');
+  assert.equal(d2.status, 1);
+  assert.match(d2.stdout, /agent mainframe-net: tools\.allow lacks finding_search/);
+  assert.match(d2.stdout, /agent mainframe-io: profile mainframe-io: prompt differs/);
+  // The kit function itself, for the hub and tests: the two edits are the only differences.
+  const all = mainframeDiff(parseConfig(JSON.parse(readFileSync(file, 'utf8'))));
+  assert.deepEqual(all.filter((l) => !l.includes('mainframe-net') && !l.includes('mainframe-io')), []);
 });

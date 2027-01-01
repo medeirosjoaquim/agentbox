@@ -12,7 +12,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { restoreSpawned } from './fleet.ts';
 import { freeName, login, pickStrategies, providerStates, RECORD_NOTE, secretNames, STRATEGIES } from './login.ts';
 import { openPr } from './github.ts';
-import { MAINFRAME, bootMainframe, mainframeConfigPatch } from './mainframe.ts';
+import { MAINFRAME, bootMainframe, mainframeConfigPatch, mainframeStatus, statusLine, mainframeDiff } from './mainframe.ts';
 import { buildImage } from './image.ts';
 import { buildReport, reportHtml, reportMarkdown } from './report.ts';
 import { boardFrom, boardText } from './board.ts';
@@ -52,6 +52,9 @@ RUN
                                          boot the AMP mainframe (#575): the team with the supervisor as lead, the three
                                          shared channels and the eight roles as durable workers, each in its own workspace
                                          with its own tools; written into the config, so restart the hub to run them
+  mainframe status                      one line per role: up or down from its last event and its age, pending runs,
+                                         its channels and its paused state (#618)
+  mainframe diff                        the kit against the config: every drift, one per line; exits 1 on a difference (#618)
   rm <agent...>                         delete VMs and any work not collected by the hub
 
 TALK
@@ -866,11 +869,20 @@ ${JSON.stringify({ mcpServers: { agentbox: { command: process.execPath, args: [s
     break;
   }
   case 'mainframe': {
-    if (args[0] !== 'up') die(USAGE);
+    if (!['up', 'status', 'diff'].includes(args[0] ?? '')) die(USAGE);
     const opt = (flag: string) => { const i = args.indexOf(flag); return i === -1 ? undefined : args[i + 1]; };
     const repo = opt('--repo'), tracker = opt('--tracker');
     const labels = tracker?.split(',').map((x) => x.trim()).filter(Boolean);
     if (args.includes('--tracker') && !labels?.length) die('--tracker takes a scope: one or more labels, comma-separated');
+    if (args[0] === 'status') {
+      for (const s of mainframeStatus(store, cfg)) console.log(statusLine(s));
+      break;
+    }
+    if (args[0] === 'diff') {
+      const out = mainframeDiff(cfg);
+      if (out.length) { for (const l of out) console.log(l); process.exitCode = 1; }
+      break;
+    }
     const booted = await bootMainframe(cfg, store, { root: opt('--root') });
     const patch = mainframeConfigPatch(cfg, booted, booted.root, { repo, tracker: labels });
     const file = CONFIG_PATH;
