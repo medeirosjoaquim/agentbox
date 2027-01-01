@@ -1,6 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
+import { withoutTrackerSecrets } from './tracker.ts';
+
 type Json = Record<string, any>;
 type Pending = { resolve: (v: any) => void; reject: (e: Error) => void };
 
@@ -64,7 +66,8 @@ export class AcpAgent implements AgentChannel {
   }) {
     this.hub = hub;
     this.cwd = cwd;
-    this.proc = spawn(argv[0]!, argv.slice(1), { env: { ...process.env, ...env }, cwd: spawnCwd });
+    // A tracker credential on the host never reaches an agent's process (#554, SPEC 15.3).
+    this.proc = spawn(argv[0]!, argv.slice(1), { env: { ...withoutTrackerSecrets(process.env), ...env }, cwd: spawnCwd });
     this.proc.stderr.on('data', (d) => { this.stderr = (this.stderr + d).slice(-2000); });
     this.proc.stdin.on('error', () => {}); // reported through 'close'
     if (stdin) this.proc.stdin.write(stdin);

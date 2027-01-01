@@ -13,6 +13,7 @@ import { Meter } from './metering.ts';
 import { oneLine, tail } from './format.ts';
 import { checkBlockers } from './blockers.ts';
 import { afterRun, beforeRun, ensureWorkspace } from './workspace.ts';
+import { trackerFrom, trackerTick } from './tracker.ts';
 import { pollSources } from './sources.ts';
 import { runSummary } from './lifecycle.ts';
 import { deliverEvents, notify } from './notify.ts';
@@ -193,6 +194,7 @@ export class Scheduler {
   private parkedSince: number | null = null;
   private startedAt = Date.now();
   runFinished = false;
+  private trackerBusy: Promise<void> | null = null;
   /** Called with the summary when a live run ends by itself or by run_stop. */
   onRunFinished: ((summary: ReturnType<typeof runSummary>) => void) | undefined;
   /** The time the heartbeat works with. Tests pass a clock of their own. */
@@ -895,6 +897,13 @@ export class Scheduler {
     try { this.checkRunEnd(); } catch (e) { console.log(`[hub] run end not checked: ${(e as Error).message}`); }
     try { this.nudgeHumanWaits(); } catch (e) { console.log(`[hub] human waits not nudged: ${(e as Error).message}`); }
     try { this.escalateHumanWaits(); } catch (e) { console.log(`[hub] human waits not escalated: ${(e as Error).message}`); }
+    // The tracker (if any): new issues become tasks on the board; a tracker error skips this tick, never the others.
+    if (this.cfg.tracker && !this.trackerBusy) {
+      this.trackerBusy = trackerTick(trackerFrom(this.cfg.tracker), this.store, this.cfg)
+        .then((made) => { if (made.length) this.store.event('tracker', null, `${made.length} issue(s) became tasks: ${made.join(', ')}`); })
+        .catch((e: Error) => console.log(`[hub] tracker not read: ${e.message}`))
+        .finally(() => { this.trackerBusy = null; });
+    }
     try { this.takeoverStale(); } catch (e) { console.log(`[hub] stale claims not checked: ${(e as Error).message}`); }
     try { this.expireStaleTeamCalls(); } catch (e) { console.log(`[hub] stale team calls not checked: ${(e as Error).message}`); }
     // Resolve team decisions: tally votes and check deadlines (#440)
