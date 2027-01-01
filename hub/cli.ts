@@ -1,4 +1,5 @@
 import { resolveAddress, type Address } from './address.ts';
+import { spawn } from 'node:child_process';
 import { ensureVm, listVms, removeVm } from './agents.ts';
 import { CONFIG_PATH, budgetLimits, loadConfig, profileSummaries } from './config.ts';
 import { KITS, MAINFRAME_ROLES, startLiveRun } from './lifecycle.ts';
@@ -16,7 +17,8 @@ import { MAINFRAME, bootMainframe, mainframeConfigPatch, mainframeStatus, status
 import { buildImage } from './image.ts';
 import { buildReport, reportHtml, reportMarkdown } from './report.ts';
 import { boardFrom, boardText } from './board.ts';
-import { NOT_RUNNING, operator, type OperatorCommand } from './operator.ts';
+import { NOT_RUNNING, operator, OPERATOR_FILE, type OperatorCommand } from './operator.ts';
+import { uiUrl } from './ui.ts';
 import { pageText, type Page } from './page.ts';
 import { inspect, inspectText } from './inspect.ts';
 import { replayRun, replayText } from './replay.ts';
@@ -70,6 +72,7 @@ SEE STATE
   resolve <address>                     who an address reaches right now: member:<name>, team:<id|name>, ch:<name>, coop: or human
   lazy <member> [--busreq]              a member's start state (running, idle, reset pending); --busreq asks the hub to
                                         start an idle one, once
+  ui [--port N]                         the live web UI; reuses a running hub, or starts its HTTP surface on port N
   watch [--kind a,b] [--member x] [--task n] [--since seq] [--ws]
                                        the live event stream, in order, from a sequence; read-only
   agents                                the agents of the running hub: state, task, unread mail
@@ -515,6 +518,34 @@ switch (cmd) {
       await sleep(1000);
     }
     process.stdout.write('\n' + render(run).md);
+    break;
+  }
+  case 'ui': {
+    const flag = (name: string) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
+    const rawPort = flag('--port');
+    let port = cfg.port;
+    if (rawPort !== undefined) {
+      if (!/^\d+$/.test(rawPort) || Number(rawPort) < 1 || Number(rawPort) > 65535) die('--port takes a number from 1 to 65535');
+      port = Number(rawPort);
+    }
+    const up = await operator(cfg, 'status', {}).then(() => true, () => false);
+    if (up) {
+      if (port !== cfg.port) die(`The hub is already running on port ${cfg.port}; use that UI or stop it first.`);
+      console.log(`ui on ${uiUrl(cfg.port)} (read-only without the operator key; key file: ${OPERATOR_FILE(cfg.db)})`);
+      break;
+    }
+    const child = spawn(process.execPath, [fileURLToPath(new URL('./main.ts', import.meta.url)), ...(port !== cfg.port ? ['--port', String(port)] : [])],
+      { detached: true, stdio: 'ignore', env: { ...process.env, HUB_CONFIG: CONFIG_PATH } });
+    child.unref();
+    const end = Date.now() + 20_000;
+    let running = false;
+    while (Date.now() < end) {
+      if (child.exitCode !== null) break;
+      try { const r = await fetch(`http://127.0.0.1:${port}/ui`); if (r.ok) { running = true; break; } } catch { /* not listening yet */ }
+      await sleep(100);
+    }
+    if (!running) die(`The hub did not start on port ${port}.`);
+    console.log(`ui on ${uiUrl(port)} (read-only without the operator key; key file: ${OPERATOR_FILE(cfg.db)})`);
     break;
   }
   case 'watch': {

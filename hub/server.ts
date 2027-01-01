@@ -4,6 +4,7 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { canSteer } from './agents.ts';
 import { StreamHub } from './stream.ts';
 import { isEventRequest, operatorKeyOf, sseRoute, wsUpgrade } from './stream-http.ts';
+import { isUiRequest, serveUi } from './ui.ts';
 import { nextCron, parseAt, parseCron, parseDuration } from './cron.ts';
 import { Verify } from './verify.ts';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -955,6 +956,24 @@ async function operatorRoute(req: IncomingMessage, res: ServerResponse, deps: Hu
   }
 }
 
+/** `GET /ui/mail/<msgId>` or `/ui/mail?seq=<seq>`: the body behind a communications row, for the UI (#650). */
+function uiMailRoute(req: IncomingMessage, res: ServerResponse, deps: HubDeps, key: string) {
+  const reply = (code: number, body: unknown) => res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body));
+  if (operatorKeyOf(req) !== key) return reply(401, { error: 'Unauthorized: not the human' });
+  if (req.method !== 'GET') return reply(405, { error: 'GET only.' });
+  const url = new URL(req.url ?? '/', 'http://x');
+  if (url.pathname.startsWith('/ui/mail/')) {
+    const msgId = decodeURIComponent(url.pathname.slice('/ui/mail/'.length));
+    const msg = deps.store.recentMessages(100_000).find((m) => m.msg_id === msgId);
+    if (!msg) return reply(404, { error: 'No such message.' });
+    return reply(200, { msg_id: msg.msg_id, id: msg.id, sender: msg.sender, recipient: msg.recipient, body: msg.body, created_at: msg.created_at });
+  }
+  const seq = Number(url.searchParams.get('seq'));
+  const event = Number.isInteger(seq) ? deps.store.eventsAfter(Math.max(0, seq - 1), 1).find((e) => e.seq === seq) : undefined;
+  if (!event) return reply(404, { error: 'No such event.' });
+  return reply(200, { seq, kind: event.kind, member: event.agent, task: event.task_id, text: event.summary, body: event.summary });
+}
+
 /** Room-scoped MCP tools for external agents (#493). The room name comes from the URL, not tool input. */
 function roomToolsFor(me: AgentConfig, room: string, { cfg, store, scheduler }: HubDeps) {
   const mcp = new McpServer({ name: `hub-room-${room}`, version: '0.1.0' });
@@ -1065,6 +1084,9 @@ export function startServer(deps: HubDeps): Promise<Server> {
     const reject = (code: number) => res.writeHead(code, { 'content-type': 'text/plain' }).end(code === 401 ? 'Unauthorized: unknown token' : '');
     try {
       if (req.url === '/operator') return await operatorRoute(req, res, deps, key);
+      const uiPath = new URL(req.url ?? '/', 'http://x').pathname;
+      if (uiPath === '/ui/mail' || uiPath.startsWith('/ui/mail/')) return uiMailRoute(req, res, deps, key);
+      if (isUiRequest(req)) return serveUi(req, res);
       if (isEventRequest(req)) return sseRoute(req, res, deps, stream, key);
       // The comms tools for a pi extension in a worker (`/comms`), under the agent's token: the one implementation.
       if (req.url === '/comms') return await commsRoute(req, res, deps);

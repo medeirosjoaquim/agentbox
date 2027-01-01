@@ -38,7 +38,11 @@ export const OPERATOR = {
   page: z.strictObject({}),
   health: z.strictObject({}),
   costs: z.strictObject({}),
+  board: z.strictObject({}),
+  teams: z.strictObject({}),
+  channels: z.strictObject({}),
   cancel: z.strictObject({ id: z.number().int(), reason: z.string().min(1).max(500) }),
+  retry_task: z.strictObject({ id: z.number().int() }),
   claim: z.strictObject({ agent: name, label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional() }),
   drain: z.strictObject({ name }),
   remove: z.strictObject({ name }),
@@ -116,6 +120,10 @@ const commands = {
   /** Guidance from the human. Mail is queued; a paused agent reads it once resumed. */
   page: async (deps: HubDeps) => humanPage(deps),
   health: ({ cfg, store }: HubDeps) => healthText(busHealth(store, cfg.bus)),
+  /** Structured reads for the live UI (#650): the same tasks, teams and rooms the text tools use. */
+  board: ({ store }: HubDeps) => ({ tasks: store.tasks().map((t) => ({ ...t, deps: store.dependencies(t.id).map((d) => d.id) })) }),
+  teams: ({ store }: HubDeps) => store.teams().map((t) => ({ ...t, members: store.teamMembers(t.id).map((m) => `${m.agent} (${m.role})`).join(', ') })),
+  channels: ({ store }: HubDeps) => store.rooms().map((r) => ({ channel_id: r.name, name: r.name, policy: r.policy, subscribers: r.members, members: r.members, history: store.roomSize(r.name) })),
 
   /**
    * The cost report the UI reads (#654): the open run's budget, the whole db's totals, and per member, task and team
@@ -192,6 +200,10 @@ const commands = {
   cancel: async ({ scheduler }: HubDeps, { id, reason }: Parsed<'cancel'>) => {
     await scheduler.cancel(id, reason);
     return `Task ${id} cancelled.`;
+  },
+  retry_task: ({ store }: HubDeps, { id }: Parsed<'retry_task'>) => {
+    if (!store.retry(id)) throw new Error('Only failed tasks can be retried.');
+    return `Task ${id} queued.`;
   },
 
   drain: async ({ scheduler }: HubDeps, { name: agent }: Parsed<'drain'>) => {
