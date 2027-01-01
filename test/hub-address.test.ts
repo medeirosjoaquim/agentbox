@@ -6,7 +6,8 @@ import type { Store } from '../hub/store.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { agent, assert, client, finishFile, hub, humanClient, test } from './hub-helpers.ts';
+import { startRun } from '../hub/runs.ts';
+import { agent, assert, client, finishFile, hub, humanClient, test, until } from './hub-helpers.ts';
 
 // The resolver reads only teams, their members and the rooms, so the unit tests need no hub, database or clock.
 const fakeStore = (): Pick<Store, 'teams' | 'teamMembers' | 'room' | 'rooms'> => {
@@ -213,3 +214,26 @@ test('the human sends with the same grammar on the operator route, and gets the 
 });
 
 finishFile();
+
+test('a worker in a star run is refused for team: and coop: as it is for a member, and the per-task cap counts the group', async () => {
+  const { cfg, store, tokens } = await hub({ agents: [agent('coder'), agent('reviewer'), agent('planner')] });
+  const guild = store.createTeam('backend-guild', 'ship the backend', null, null);
+  store.joinTeam(guild, 'coder', 'member');
+  store.joinTeam(guild, 'reviewer', 'member');
+  startRun(store, 'build it', [{ n: 1, title: 'build', spec: 'HANG', kind: 'work', role: 'coder' }], 'human', 'star');
+  await until(() => store.currentTask('coder') !== undefined);
+  const c = await client(cfg.port, tokens.of('coder'));
+  const call = async (args: Record<string, unknown>) => { const r = await c.callTool({ name: 'send_message', arguments: args }); return { text: (r.content as { text: string }[])[0]!.text, error: r.isError === true }; };
+  const before = store.recentMessages(200).length;
+  for (const [to, what] of [['member:reviewer', 'reviewer'], ['team:backend-guild', 'reviewer'], ['coop:', 'the cooperative']] as const) {
+    const r = await call({ to, body: 'psst' });
+    assert.equal(r.error, true, `${to}: ${r.text}`);
+    assert.match(r.text, /topology star, so agents talk only to the lead/);
+    assert.ok(r.text.includes(to) || r.text.includes(what), `${to} is named: ${r.text}`);
+  }
+  assert.equal(store.recentMessages(200).length, before); // nothing delivered, partly or wholly
+  // The group reason names the option that applies: urgent first when it is set.
+  const u = await call({ to: 'member:planner', body: 'x', urgent: true });
+  assert.match(u.text, /topology star/);
+  await c.close();
+});

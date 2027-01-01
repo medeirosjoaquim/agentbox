@@ -86,8 +86,9 @@ const commands = {
   page: async (deps: HubDeps) => humanPage(deps),
   health: ({ cfg, store }: HubDeps) => healthText(busHealth(store, cfg.bus)),
 
-  send: ({ cfg, store, scheduler, fleet }: HubDeps, { to, body, reply_to }: Parsed<'send'>) => {
-    const target = resolveAddress(to, 'human', { members: [...cfg.agents.map((a) => a.name)], store, maxCoopFanout: cfg.maxCoopFanout });
+  send: ({ cfg, store, scheduler, fleet, bots }: HubDeps, { to, body, reply_to }: Parsed<'send'>) => {
+    // Agents still being made are members too: they read the mail once their VM is ready, as before the grammar.
+    const target = resolveAddress(to, 'human', { members: [...cfg.agents.map((a) => a.name), ...store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)), ...(bots?.list().map((b) => b.name) ?? [])], store, maxCoopFanout: cfg.maxCoopFanout });
     if ('problem' in target) throw new Error(target.problem);
     if (!target.members.length) throw new Error('That address reaches nobody but you.');
     if (target.members.length > 1 && reply_to !== undefined) throw new Error('reply_to needs one recipient: member:<name>.');
