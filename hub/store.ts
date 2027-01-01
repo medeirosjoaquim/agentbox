@@ -318,6 +318,11 @@ export class Store {
     this.onEvent?.({ seq, run: this.runId, at: Date.now(), kind, agent, task_id: taskId, summary: oneLine(summary).slice(0, EVENT_SUMMARY) });
     return seq;
   }
+  /** The log entries of `kinds` about one member, oldest first: what `lazy` reads (#601). */
+  memberEvents(name: string, kinds: string[]) {
+    if (!kinds.length) return [];
+    return this.all<{ seq: number; kind: string }>(`SELECT seq, kind FROM event_log WHERE agent = ? AND kind IN (${kinds.map(() => '?').join(', ')}) ORDER BY seq`, name, ...kinds);
+  }
   /** The newest sequence number: what `inspect --after-seq` starts from to see only what comes next. */
   lastSeq(): number { return this.get<{ seq: number }>('SELECT coalesce(max(seq), 0) seq FROM event_log')!.seq; }
   /** Everything after `seq`, oldest first, at most `limit`; `run` keeps one run only. */
