@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { quotaMarker } from './quota-marker.ts';
 
 const send = (m: object) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
 let hub: { url: string; headers: { name: string; value: string }[] };
@@ -200,7 +201,7 @@ async function act(prompt: string) {
     if (!existsSync(marker)) { writeFileSync(marker, ''); process.exit(3); }
   } else if (prompt.includes('CRASH')) process.exit(3);
   if (prompt.includes('QUOTA')) { // the first run dies on a 429 as a real agent on a dry provider does; a later one succeeds
-    const marker = `/tmp/agentbox-quota-${new URL(hub.url).port}`;
+    const marker = quotaMarker(new URL(hub.url).port); // removed before and after by every test that runs QUOTA (#560)
     if (!existsSync(marker)) { writeFileSync(marker, ''); console.error('Error: 429 {"error":{"message":"Token Plan usage limit reached, quota exceeded","type":"rate_limit_error"}}'); process.exit(1); }
     return void await call('finish_task', { status: 'done', summary: 'recovered' });
   }
