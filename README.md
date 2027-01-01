@@ -133,6 +133,7 @@ of the reference says its scope in the sentence where it makes a claim. The summ
 | [What is verified where](docs/verification.md) | one table: verified on real VMs, or scripted only |
 | [Setup, keys and the image](docs/setup.md) | Ubuntu setup, troubleshooting, more than one model, your project's tools |
 | [Secrets](docs/secrets.md) | the store, `hosts`, login records, rotation |
+| [Workflow policy](docs/workflow.md) | WORKFLOW.md in your repository: pattern, lanes, backoff, stall, prompt template, reloaded between ticks |
 | [Coordination](docs/coordination.md) | claiming work, the pattern of a task, the orchestrator, heartbeat turns, clocks |
 | [Communication](docs/communication.md) | notes, rooms, findings, mail, delivery mode and topology |
 | [Profiles](docs/profiles.md) | a mission and a way of working per agent |
