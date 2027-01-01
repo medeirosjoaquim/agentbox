@@ -102,7 +102,7 @@ you, what is stuck, what is in flight, each with the command that acts on it.
 | `agentbox pr <id>` | push a finished task and open a PR with your own `gh` login |
 
 The other commands: [running the team yourself](docs/operator.md), [secrets](docs/secrets.md), [budgets](docs/metering.md),
-[event sources](docs/event-sources.md), [goal runs](docs/runs.md), [failures and recovery](docs/failures.md).
+[event sources](docs/event-sources.md), [goal runs](docs/runs.md), [failures and recovery](docs/failures.md), `agentbox watch` for the live event stream.
 
 ## The agent runner
 

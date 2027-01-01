@@ -668,3 +668,22 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   PRIMARY KEY (op, caller, msg_id)
 );
+
+-- Comms (#574): the envelopes of mail_send and channel_post. Channels are rooms (room_members are the subscribers).
+-- A channel post writes one envelope per member, msg_id `<msgId>:<member>`; a direct mail one, msg_id `msgId`.
+-- Same msgId and sender twice: the primary key keeps one envelope. Claimed, then done when the hub is told; the
+-- `mailboxes` tables of #573 may replace this through the Mailbox interface.
+CREATE TABLE IF NOT EXISTS comms_envelopes (
+  msg_id TEXT PRIMARY KEY,
+  root_id TEXT NOT NULL, -- the sender's msgId, the same for every envelope of one channel post
+  kind TEXT NOT NULL CHECK (kind IN ('mail', 'channel')),
+  sender TEXT NOT NULL,
+  recipient TEXT NOT NULL,
+  channel_id TEXT,
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'unread' CHECK (status IN ('unread', 'claimed', 'done')),
+  created_at INTEGER NOT NULL,
+  claimed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS comms_recipient ON comms_envelopes (recipient, status, created_at);

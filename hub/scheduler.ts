@@ -17,6 +17,7 @@ import { checkBlockers } from './blockers.ts';
 import { afterRun, beforeRun, ensureWorkspace } from './workspace.ts';
 import { reconcileAtStart } from './recovery.ts';
 import { trackerFrom, trackerTick } from './tracker.ts';
+import { ALERTS, Watchdog } from './watchdog.ts';
 import { pollSources } from './sources.ts';
 import { runSummary } from './lifecycle.ts';
 import { deliverEvents, notify } from './notify.ts';
@@ -200,6 +201,9 @@ export class Scheduler {
   private startedAt = Date.now();
   runFinished = false;
   private trackerBusy: Promise<void> | null = null;
+  /** The watchdog (#576): one pass per tick while enabled; its tools read the same records. */
+  readonly watchdog: Watchdog;
+  private watchdogBusy = false;
   /** Called with the summary when a live run ends by itself or by run_stop. */
   onRunFinished: ((summary: ReturnType<typeof runSummary>) => void) | undefined;
   /** The time the heartbeat works with. Tests pass a clock of their own. */
@@ -220,6 +224,16 @@ export class Scheduler {
     this.meter = new Meter(store, cfg.prices, cfg.metering.rawDir);
     this.now = now;
     for (const a of cfg.agents) this.add(a);
+    this.watchdog = new Watchdog({ cfg, store, wc: { ...cfg.watchdog, stallMs: cfg.watchdog.stallMs ?? cfg.stallMs },
+      pause: (name, reason) => this.pause(name, true, reason), resume: (name) => this.resume(name),
+      reoffer: (task, what, by) => {
+        if (!this.store.task(task) || this.store.task(task)!.status === 'done' || this.store.task(task)!.status === 'failed') return;
+        const id = this.store.requestHelp(task, by, what);
+        const text = `${by} offers task ${task} again: ${what} (request ${id}).`;
+        this.store.coordinationPost(by, text, `help:${id}`);
+        for (const name of this.matchHelpers(what, by)) this.fire({ class: 'help.requested', by, text, only: name });
+      },
+      author: () => cfg.agents.find((a) => a.role === 'watchdog')?.name ?? 'hub' });
   }
 
   add(a: AgentConfig) {
@@ -271,9 +285,9 @@ export class Scheduler {
    * "after its turn". With `now`, the turn is cut off at once: the task is excused that attempt and the mail the turn
    * had read goes back to unread, so a resume delivers it once. Resolves when the agent is idle.
    */
-  pause(name: string, now = false): Promise<void> {
+  pause(name: string, now = false, reason: string | null = null): Promise<void> {
     const w = this.worker(name);
-    this.store.setPaused(name);
+    this.store.setPaused(name, reason);
     w.paused = true;
     w.draining = false;
     if (!w.busy) return Promise.resolve();
@@ -991,6 +1005,12 @@ export class Scheduler {
         .then((made) => { if (made.length) this.store.event('tracker', null, `${made.length} issue(s) became tasks: ${made.join(', ')}`); })
         .catch((e: Error) => console.log(`[hub] tracker not read: ${e.message}`))
         .finally(() => { this.trackerBusy = null; });
+    }
+    // The watchdog: a stalled member or an overrun is announced once per incident, and the member paused with the reason.
+    if (this.cfg.watchdog.enabled && !this.watchdogBusy) {
+      this.watchdogBusy = true;
+      void this.watchdog.tick().then((r) => { for (const i of r.announced) this.log({ cfg: { name: i.member ?? 'hub' } } as unknown as Worker, `watchdog: ${i.kind}: ${i.evidence}`); })
+        .catch((e: Error) => console.log(`[hub] watchdog not run: ${e.message}`)).finally(() => { this.watchdogBusy = false; });
     }
     try { this.takeoverStale(); } catch (e) { console.log(`[hub] stale claims not checked: ${(e as Error).message}`); }
     try { this.expireStaleTeamCalls(); } catch (e) { console.log(`[hub] stale team calls not checked: ${(e as Error).message}`); }
