@@ -73,7 +73,15 @@ export function hookFailure(r: HookResult): Error | null {
  * Makes sure the workspace directory exists and, when this call created it, runs `after_create` there. A failure of
  * that hook is fatal (the directory stays for inspection). Returns whether the directory was created now.
  */
-export async function ensureWorkspace(dir: string, hooks: HookSet, opts: { env?: NodeJS.ProcessEnv } = {}): Promise<boolean> {
+const ensuring = new Map<string, Promise<boolean>>(); // one creation per workspace, whatever asks at the same time
+export function ensureWorkspace(dir: string, hooks: HookSet, opts: { env?: NodeJS.ProcessEnv } = {}): Promise<boolean> {
+  const running = ensuring.get(dir);
+  if (running) return running; // a second caller of the same moment waits for the first: one directory, one after_create
+  const made = ensureWorkspaceOnce(dir, hooks, opts).finally(() => ensuring.delete(dir));
+  ensuring.set(dir, made);
+  return made;
+}
+async function ensureWorkspaceOnce(dir: string, hooks: HookSet, opts: { env?: NodeJS.ProcessEnv }): Promise<boolean> {
   if (existsSync(dir)) return false;
   mkdirSync(dir, { recursive: true });
   if (hooks.after_create) {
