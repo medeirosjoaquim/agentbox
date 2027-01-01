@@ -11,9 +11,17 @@ import { startServer } from './server.ts';
 import { Store } from './store.ts';
 import { Tokens } from './tokens.ts';
 import { doctor } from './doctor.ts';
+import { uiUrl } from './ui.ts';
 import { dirname } from 'node:path';
 
 const cfg = loadConfig(CONFIG_PATH);
+// `agentbox ui --port N` starts the hub on another port when it is not already running.
+const portAt = process.argv.indexOf('--port');
+if (portAt >= 0) {
+  const raw = process.argv[portAt + 1];
+  if (!raw || !/^\d+$/.test(raw) || Number(raw) < 1 || Number(raw) > 65535) { console.error('--port takes a number from 1 to 65535'); process.exit(1); }
+  cfg.port = Number(raw);
+}
 const store = new Store(cfg.db);
 // No turn of an earlier run is live, so all mail it claimed is delivered again, under the same ids.
 store.recoverClaims();
@@ -114,4 +122,5 @@ scheduler.onRunFinished = () => {
 if (!stopping) {
   scheduler.start();
   console.log(`hub on 127.0.0.1:${cfg.port}: ${cfg.agents.map((a) => a.name).join(', ')}`);
+  console.log(`ui on ${uiUrl(cfg.port)}`);
 }

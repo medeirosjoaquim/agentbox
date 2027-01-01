@@ -4,6 +4,7 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { canSteer } from './agents.ts';
 import { StreamHub } from './stream.ts';
 import { isEventRequest, operatorKeyOf, sseRoute, wsUpgrade } from './stream-http.ts';
+import { isUiRequest, serveUi } from './ui.ts';
 import { nextCron, parseAt, parseCron, parseDuration } from './cron.ts';
 import { Verify } from './verify.ts';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -1065,6 +1066,7 @@ export function startServer(deps: HubDeps): Promise<Server> {
     const reject = (code: number) => res.writeHead(code, { 'content-type': 'text/plain' }).end(code === 401 ? 'Unauthorized: unknown token' : '');
     try {
       if (req.url === '/operator') return await operatorRoute(req, res, deps, key);
+      if (isUiRequest(req)) return serveUi(req, res);
       if (isEventRequest(req)) return sseRoute(req, res, deps, stream, key);
       // The comms tools for a pi extension in a worker (`/comms`), under the agent's token: the one implementation.
       if (req.url === '/comms') return await commsRoute(req, res, deps);
