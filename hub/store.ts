@@ -294,9 +294,13 @@ export class Store {
    * Append what happened to the log, in the current hub run or outside any. `summary` is one bounded line; the
    * caller keeps message bodies, prompts and secrets out of it. Returns the sequence number, the cursor of `inspect`.
    */
+  /** Called for every event written, with its row, in order (#585: the live stream reads the log through it). */
+  onEvent?: (e: LogEvent) => void;
   event(kind: string, agent: string | null, summary: string, taskId: number | null = null): number {
-    return Number(this.run('INSERT INTO event_log (run, at, kind, agent, task_id, summary) VALUES (?, ?, ?, ?, ?, ?)',
+    const seq = Number(this.run('INSERT INTO event_log (run, at, kind, agent, task_id, summary) VALUES (?, ?, ?, ?, ?, ?)',
       this.runId, Date.now(), kind, agent, taskId, oneLine(summary).slice(0, EVENT_SUMMARY)).lastInsertRowid);
+    this.onEvent?.({ seq, run: this.runId, at: Date.now(), kind, agent, task_id: taskId, summary: oneLine(summary).slice(0, EVENT_SUMMARY) });
+    return seq;
   }
   /** The newest sequence number: what `inspect --after-seq` starts from to see only what comes next. */
   lastSeq(): number { return this.get<{ seq: number }>('SELECT coalesce(max(seq), 0) seq FROM event_log')!.seq; }

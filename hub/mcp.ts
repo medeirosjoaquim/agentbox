@@ -16,6 +16,7 @@ import { exportRun } from './export.ts';
 import { appHtml, appMeta, appUri, viewOf } from './app.ts';
 import { pageText, type Page } from './page.ts';
 import { busHealth, healthText } from './health.ts';
+import { eventsSince, streamLine } from './watch.ts';
 import { activity, activityText, ACTIVITY_LIMIT } from './activity.ts';
 import { boardFrom, boardText } from './board.ts';
 import { inspect, inspectText } from './inspect.ts';
@@ -285,6 +286,16 @@ mcp.registerResource('help-requests', 'hub://help-requests', { title: 'open help
     return { contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(requests, null, 2) }] };
   });
 
+// The event stream (#585): read `hub://events/<seq>` for everything after that sequence, oldest first; a client that
+// wants it live reads again from the last sequence it saw. The push streams (SSE, WebSocket) are on the hub's `/events`.
+mcp.registerResource('events', 'hub://events/:since', { title: 'coordination events after a sequence', mimeType: 'application/json' },
+  (uri) => {
+    const since = Number(new URL(uri.href).pathname.split('/').pop()!);
+    const items = eventsSince(store.eventsAfter(Number.isFinite(since) ? since : store.lastSeq(), 200), {});
+    return { contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify({ items, last_seq: items.at(-1)?.seq ?? store.lastSeq() }) }] };
+  });
+mcp.registerResource('events-now', 'hub://events', { title: 'coordination events: the newest 50 as text', mimeType: 'text/plain' },
+  (uri) => ({ contents: [{ uri: uri.href, mimeType: 'text/plain', text: store.eventsAfter(Math.max(0, store.lastSeq() - 50), 50).map((e) => streamLine({ seq: e.seq, at: e.at, kind: e.kind, member: e.agent, task: e.task_id, text: e.summary })).join('\n') }] }));
 mcp.registerResource('task', 'hub://task/:id', { title: 'task detail', mimeType: 'application/json' },
   (uri) => {
     const id = parseInt(new URL(uri.href).pathname.split('/').pop()!, 10);

@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { canSteer } from './agents.ts';
+import { StreamHub } from './stream.ts';
+import { isEventRequest, operatorKeyOf, sseRoute, wsUpgrade } from './stream-http.ts';
 import { nextCron, parseAt, parseCron, parseDuration } from './cron.ts';
 import { Verify } from './verify.ts';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -980,11 +982,15 @@ export function startServer(deps: HubDeps): Promise<Server> {
   const file = OPERATOR_FILE(cfg.db);
   writeFileSync(`${file}.tmp`, key, { mode: 0o600 });
   renameSync(`${file}.tmp`, file);
+  // The live event stream (#585): every event the hub records, in order, from the log and then live.
+  const stream = new StreamHub(deps.store);
+  deps.store.onEvent = (e) => stream.push(e);
   const http = createServer(async (req, res) => {
     // A body with the reason, so a client that never got a response body cannot tell a refused token from a dead hub.
     const reject = (code: number) => res.writeHead(code, { 'content-type': 'text/plain' }).end(code === 401 ? 'Unauthorized: unknown token' : '');
     try {
       if (req.url === '/operator') return await operatorRoute(req, res, deps, key);
+      if (isEventRequest(req)) return sseRoute(req, res, deps, stream, key);
       // The comms tools for a pi extension in a worker (`/comms`), under the agent's token: the one implementation.
       if (req.url === '/comms') return await commsRoute(req, res, deps);
       // A model call on its way to the provider (#393): named by the agent's proxy key and the host, not by a bearer token.
@@ -1032,6 +1038,12 @@ export function startServer(deps: HubDeps): Promise<Server> {
       if (!res.headersSent) reject(500);
     }
   });
+  // The same path, upgraded: one text message per event. Only this path is upgraded; anything else is left to hang up.
+  http.on('upgrade', (req, socket, head) => {
+    if (!isEventRequest(req) || (req.headers.upgrade ?? '').toLowerCase() !== 'websocket') { socket.destroy(); return; }
+    try { wsUpgrade(req, socket, head, deps, stream, key); } catch { socket.destroy(); }
+  });
+  http.on('close', () => { deps.store.onEvent = undefined; });
   return new Promise((resolve, rejectStart) => {
     http.once('error', (e) => {
       // Another hub may own the port and the file: only a key this run wrote is removed.
