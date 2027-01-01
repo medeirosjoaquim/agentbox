@@ -100,7 +100,8 @@ test('in the hub: before_run runs before every attempt and after_create once; a 
   const b = s2.createTask({ title: 'y', spec: 'LEAD-OK', role: 'coder2', createdBy: 'human' });
   await until(() => sch2.progress()[0]!.last_error !== null);
   assert.match(sch2.progress()[0]!.last_error!, /^workspace hook before_run timed out after 300ms/);
-  assert.equal(s2.turnsLastHour('coder2'), 1); // the failed attempt is one turn
+  assert.ok(s2.turnsLastHour('coder2') >= 1); // the failed attempt was a turn; its retry fails the same way, so more may follow
+  assert.equal(existsSync(log), false); // the hanging hook wrote nothing: no after_create, and before_run never got past its sleep
   assert.notEqual(s2.task(b)!.status, 'done');
   void scheduler; void pause;
 });
