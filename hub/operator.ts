@@ -9,6 +9,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { humanPage } from './page.ts';
 import { busHealth, healthText } from './health.ts';
+import { watchdogReport } from './watchdog.ts';
 import type { HubConfig } from './config.ts';
 import type { HubDeps } from './server.ts';
 import { boardFrom, boardText } from './board.ts';
@@ -33,6 +34,7 @@ export const OPERATOR = {
   interrupt: z.strictObject({ name, text: z.string().min(1).max(2000), stop: z.boolean().default(false) }),
   page: z.strictObject({}),
   health: z.strictObject({}),
+  costs: z.strictObject({}),
   cancel: z.strictObject({ id: z.number().int(), reason: z.string().min(1).max(500) }),
   claim: z.strictObject({ agent: name, label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional() }),
   drain: z.strictObject({ name }),
@@ -88,6 +90,40 @@ const commands = {
   /** Guidance from the human. Mail is queued; a paused agent reads it once resumed. */
   page: async (deps: HubDeps) => humanPage(deps),
   health: ({ cfg, store }: HubDeps) => healthText(busHealth(store, cfg.bus)),
+
+  /**
+   * The cost report the UI reads (#654): the open run's budget, the whole db's totals, and per member, task and team
+   * spend. It reuses the meter (#320) and the watchdog's report, so the numbers are the hub's own; an unpriced call
+   * is counted and flagged, never added as free.
+   */
+  costs: ({ cfg, store, scheduler }: HubDeps) => {
+    const now = Date.now();
+    const calls = store.callsAll();
+    const priced = (c: { priced: 0 | 1; cost_usd: number | null }) => c.priced && c.cost_usd !== null;
+    const total = calls.reduce((t, c) => ({ calls: t.calls + 1, tokens_in: t.tokens_in + c.tokens_in, tokens_out: t.tokens_out + c.tokens_out,
+      cost_usd: t.cost_usd + (priced(c) ? c.cost_usd! : 0), unpriced: t.unpriced + (priced(c) ? 0 : 1) }),
+      { calls: 0, tokens_in: 0, tokens_out: 0, cost_usd: 0, unpriced: 0 });
+    const byTask = new Map<number, { calls: number; tokens_in: number; tokens_out: number; cost_usd: number; priced: number; unpriced: number }>();
+    for (const c of calls) {
+      if (c.task_id === null) continue;
+      const s = byTask.get(c.task_id) ?? { calls: 0, tokens_in: 0, tokens_out: 0, cost_usd: 0, priced: 0, unpriced: 0 };
+      s.calls++; s.tokens_in += c.tokens_in; s.tokens_out += c.tokens_out; s.priced += priced(c) ? 1 : 0;
+      if (priced(c)) s.cost_usd += c.cost_usd!; else s.unpriced++;
+      byTask.set(c.task_id, s);
+    }
+    const titles = new Map(store.tasks().map((t) => [t.id, t.title]));
+    const report = watchdogReport(store, cfg, cfg.watchdog, now);
+    return {
+      generated_at: now,
+      total,
+      run: scheduler.budget(),
+      members: report.members.map((m) => ({ name: m.name, team: m.team, calls: m.priced + m.unpriced, priced: m.priced, unpriced: m.unpriced,
+        tokens_in: m.tokens_in, tokens_out: m.tokens_out, cost_usd: m.cost_usd, turns: m.turns, turn_limit: m.turn_limit, cost_limit: m.cost_limit, paused: m.paused })),
+      teams: report.teams,
+      tasks: [...byTask].map(([id, s]) => ({ id, title: titles.get(id) ?? null, calls: s.calls, tokens_in: s.tokens_in, tokens_out: s.tokens_out,
+        cost_usd: s.unpriced ? null : s.cost_usd, priced: s.priced, unpriced: s.unpriced })),
+    };
+  },
 
   send: ({ cfg, store, scheduler, fleet, bots }: HubDeps, { to, body, reply_to }: Parsed<'send'>) => {
     // Agents still being made are members too: they read the mail once their VM is ready, as before the grammar.
