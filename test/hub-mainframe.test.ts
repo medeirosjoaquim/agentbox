@@ -54,7 +54,7 @@ test('each role gets only its tools: the supervisor never verifies or opens a PR
   for (const r of ['batch-1', 'batch-2', 'batch-3']) assert.ok(tools[r]!.includes('verify') && tools[r]!.includes('task_claim') && !tools[r]!.includes('create_task'), r);
   assert.ok(!tools.storage!.includes('verify') && tools.storage!.includes('finish_task'));
   const watchdogOnly = tools.watchdog!.filter((t) => !READ_TOOLS.includes(t)).sort();
-  assert.deepEqual(watchdogOnly, ['note_add', 'offer', 'request_help', 'room_join', 'room_open', 'room_post', 'send_message']);
+  assert.deepEqual(watchdogOnly, ['note_add', 'offer', 'request_help', 'room_join', 'room_open', 'room_post', 'send_message', 'watchdog_alert', 'watchdog_pause', 'watchdog_report', 'watchdog_resume']); // read plus pause and resume (#576)
   for (const r of ROLES) assert.ok(!tools[r]!.includes('spawn_agent') && !tools[r]!.includes('remove_agent'), `${r} leads nobody: ${tools[r]!.join(',')}`);
   // Every role carries its prompt as a profile.
   for (const r of ROLES) assert.equal(cfg.profiles[`mainframe-${r}`]!.mission, MAINFRAME_ROLES.find((x) => x.role === r)!.hint);

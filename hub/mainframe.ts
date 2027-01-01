@@ -40,8 +40,9 @@ export const ROLE_TOOLS: Record<string, Tools> = {
   net: { allow: [...COMMON, ...WORK, 'finding_search'], no_human: true },
   // The only role that writes to the human.
   io: { allow: COMMON },
-  // Read-only plus its reports (the pause tool itself is the watchdog's own issue).
-  watchdog: { lead: true, allow: [...READ_TOOLS, 'send_message', 'note_add', 'room_open', 'room_post', 'room_join', 'offer', 'request_help'], no_human: true },
+  // Read-only plus its reports, and the pause and resume of a member (#576).
+  watchdog: { lead: true, allow: [...READ_TOOLS, 'watchdog_report', 'watchdog_pause', 'watchdog_resume', 'watchdog_alert', 'send_message', 'note_add', 'room_open', 'room_post', 'room_join', 'offer', 'request_help'], no_human: true },
+>>>>>>> origin/dev
   'batch-1': BATCH(), 'batch-2': BATCH(), 'batch-3': BATCH(),
 };
 function BATCH(): Tools {

@@ -69,6 +69,19 @@ KVM for the VMs) to two agents working on one task. In short:
     agentbox build
     npm start                   # creates the orchestrator's VM on first run
 
+## OpenRouter
+
+One key, any model by slug. The client is `hub/openrouter.ts` (no dependency: OpenRouter speaks the OpenAI
+chat-completions API); models are listed at https://openrouter.ai/models.
+
+    export OPENROUTER_API_KEY_FILE=~/.config/openrouter/key   # or OPENROUTER_API_KEY=...
+    npm run openrouter:check -- --model anthropic/claude-opus-5.5 "Reply with the single word READY"
+
+The check script prints the model, the answer, tokens and reported cost; exit code 2 means the key is missing.
+Errors are typed: 401 invalid_key, 402 insufficient_credits, 429 rate_limited (honours Retry-After, retried),
+5xx provider_error (retried once), empty_reply when the model returned no text. Tests: `node --test
+test/openrouter.test.ts` (local fake server, no key or network). The key is never written to the repo or an event.
+
 ## The ten commands you use
 
 `agentbox help` lists all commands with their options; your MCP client has the same ones as tools. Every command and
@@ -89,7 +102,7 @@ you, what is stuck, what is in flight, each with the command that acts on it.
 | `agentbox pr <id>` | push a finished task and open a PR with your own `gh` login |
 
 The other commands: [running the team yourself](docs/operator.md), [secrets](docs/secrets.md), [budgets](docs/metering.md),
-[event sources](docs/event-sources.md), [goal runs](docs/runs.md), [failures and recovery](docs/failures.md).
+[event sources](docs/event-sources.md), [goal runs](docs/runs.md), [failures and recovery](docs/failures.md), `agentbox watch` for the live event stream.
 
 ## The agent runner
 

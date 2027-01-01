@@ -96,6 +96,18 @@ Good to know:
 
 This is separate from the MCP server the hub offers to agents inside the VMs, which is set up for you.
 
+## Watch: one live stream of everything
+
+`npm run cli -- watch` is the front panel: every coordination event the hub records, in order, each with the event
+log's sequence number, as it happens. `--kind task,turn` keeps kinds (a prefix matches: `task` is `task.created`
+and `task.done`), `--member coder` one agent, `--task 3` one task, `--since 123` starts after a sequence you
+already saw, `--ws` takes the WebSocket instead of server-sent events. A reconnecting client resumes exactly where
+it stopped: nothing twice, nothing missing. The stream is read-only; commands stay on the CLI and your MCP client.
+
+The same stream is on the hub at `GET /events` (server-sent events) and as a WebSocket on the same path, opened
+with the hub's operator key (`Authorization: Bearer`, or `?key=` for a browser client). Your MCP client reads the
+backlog as the resource `hub://events/<seq>`. The hub sends nothing while nothing happens.
+
 ## Board and activity as apps
 
 In an MCP client that supports MCP Apps, `board` and `activity` on your own MCP client also show a small page:
