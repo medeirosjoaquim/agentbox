@@ -34,6 +34,8 @@ import { WorkflowWatcher, workflowPath } from './workflow.ts';
 import { busHealth, healthText } from './health.ts';
 import { knownMembers, lazyModule, lazyText } from './lazy-cli.ts';
 import { watch } from './watch.ts';
+import { syncMerges } from './tracker.ts';
+import { buildLedger, buildTeamLedger, formatLedger, formatTeamLedger, taskLedger } from './ledger.ts';
 
 const USAGE = `usage:
   agentbox <command> [options]
@@ -128,6 +130,8 @@ MAINTAIN
   veto list                              the vetoes recorded, with which still stand
   veto lift <id>                        lift a veto: the teams it stopped may work again
   retry <id>                            requeue a failed task
+  tracker sync [--label #N]             read the pull request of each task from the tracker: mark it merged or closed (#619)
+  ledger [--member|--team|--task <id>]  contribution per member and team; one task's state and merged credit (#619)
   run decide <id> <answer>              answer the step that waits for you
   run retry <id> [step]                 queue a failed step again; without a step, every failed one
   run cancel <id>                       stop a run
@@ -531,6 +535,39 @@ switch (cmd) {
   case 'health':
     console.log(printable(healthText(busHealth(store, cfg.bus))));
     break;
+  case 'ledger': {
+    // The contribution ledger (#619 for `--task`): merged work per member, team and task, from the event log.
+    const ledger = buildLedger(store);
+    const taskFlag = args.indexOf('--task');
+    if (taskFlag >= 0) {
+      const id = Number(args[taskFlag + 1]);
+      const t = Number.isInteger(id) ? taskLedger(store, id) : null;
+      if (!t) die(`No task ${args[taskFlag + 1] ?? ''}.`);
+      const when = t.merged_at ? `, merged ${new Date(t.merged_at).toISOString()}` : t.closed_at ? `, closed ${new Date(t.closed_at).toISOString()}` : '';
+      console.log(`task ${t.task_id} "${printable(t.title)}": ${t.state}${t.owner ? `, ${t.owner}` : ', unowned'}${when}`);
+      if (t.member) console.log(`  ${t.member.member}: ${t.member.tasksCompleted} done, ${t.member.tasksMerged} merged, ${t.member.reviewsGiven} reviews`);
+      break;
+    }
+    if (args.includes('--team')) {
+      const teams = new Map<string, string[]>([['all', [...ledger.keys()]]]);
+      console.log(formatTeamLedger(buildTeamLedger(ledger, teams)));
+      break;
+    }
+    console.log(formatLedger(ledger));
+    break;
+  }
+  case 'tracker': {
+    // The tracker is the source of truth for a pull request's outcome (#619): read it on the host, with the user's own gh.
+    const [action] = args;
+    if (action !== 'sync') die(USAGE);
+    const labelFlag = args.indexOf('--label');
+    const label = labelFlag >= 0 ? args[labelFlag + 1] : undefined;
+    if (labelFlag >= 0 && (!label || !label.startsWith('#'))) die('--label takes an issue label, e.g. --label #619');
+    const synced = await syncMerges(store, label ? { label } : {});
+    const ids = (xs: number[]) => (xs.length ? xs.map((i) => `#${i}`).join(', ') : 'none');
+    console.log(`Tracker sync: ${synced.merged.length} merged (${ids(synced.merged)}), ${synced.closed.length} closed (${ids(synced.closed)}), ${synced.open.length} still open.`);
+    break;
+  }
   case 'resolve': {
     // #604: the human's preview - the canonical address and the members it reaches right now; a bad one is refused.
     const [to, ...rest] = args;

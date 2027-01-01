@@ -15,7 +15,7 @@ import { Scheduler } from '../hub/scheduler.ts';
 import { startServer } from '../hub/server.ts';
 import { Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
-import { computeMetrics, mergedGreen, type GreenTask, type MergeGreen } from './metrics.ts';
+import { computeMetrics, mergedGreen, mergedPerDollar, type GreenTask, type MergeGreen } from './metrics.ts';
 import { CAN } from './solver.ts';
 import { mergedTree } from '../hub/mergetree.ts';
 
@@ -150,6 +150,8 @@ export type RunResult = {
   messages: number; room_posts: number; reassignments: number; interventions: number;
   /** 0 to 100, from the event log; eval/metrics.ts says how. */
   communication: number;
+  /** Tasks whose pull request the tracker saw merged (#619), and that over the meter's dollars; null: no priced cost. */
+  merged: number; merged_per_dollar: number | null;
 };
 
 /** One run: a fresh hub, the task set once, the metrics from its records. */
@@ -276,12 +278,15 @@ export async function runOnce(c: EvalConfig, tasks: string[], repetition: number
     const cost = calls.length && calls.every((x) => x.priced) ? calls.reduce((t, x) => t + (x.cost_usd ?? 0), 0) : null;
     const log = store.eventsAfter(0, 100_000);
     const communication = computeMetrics(log).communication;
+    // Merged work (#619): what the tracker decided, over the meter's dollars. The board counts the same tasks.
+    const merged = store.tasks().filter((t) => t.merged_at !== null).length;
     return {
       config: c.name, repetition, dir, success: results.filter((r) => r.ok).length, tasks: results, merge_green: mergedGreen(results, calls),
       coordination: c.coordination, merge: c.merge, routing: routingOf(cfg),
       wall_ms: Date.now() - startedAt, turns, turns_mean: metrics.reduce((n, m) => n + m.turns, 0) / Math.max(1, cfg.agents.length),
       tokens_in: calls.reduce((t, x) => t + x.tokens_in, 0), tokens_out: calls.reduce((t, x) => t + x.tokens_out, 0), cost_usd: cost,
       messages: store.recentMessages(100_000).length, room_posts: store.roomSize('coordination'), communication,
+      merged, merged_per_dollar: mergedPerDollar(merged, calls).per_dollar,
       reassignments: (() => { const per = new Map<number, number>(); for (const e of log) if (e.kind === 'dispatch' && e.task_id !== null) per.set(e.task_id, (per.get(e.task_id) ?? 0) + 1); return [...per.values()].reduce((n, c) => n + Math.max(0, c - 1), 0); })(), // claims beyond the first, per task
       interventions: log.filter((e) => e.kind === 'decision' || e.kind === 'operator').length,
       ...({ timeline: store.timeline(), log } as object),

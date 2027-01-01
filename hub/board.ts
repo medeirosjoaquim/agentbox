@@ -6,7 +6,7 @@ import { boardLine, busHealth, DEFAULT_BUS, type Bus } from './health.ts';
 import type { Store, Task, WorkerState } from './store.ts';
 import { describeCoordination } from './coordination.ts';
 import { attemptLine } from './runner.ts';
-import { prLabel } from './store.ts';
+import { prLabel, taskState } from './store.ts';
 import { resolverLines } from './address-render.ts';
 
 export type BoardOptions = {
@@ -54,7 +54,7 @@ export function leadLine(l: LeadStatus) {
 }
 
 export type BoardSection = { title: string; lines: string[] };
-export type Board = { header: string[]; sections: BoardSection[]; counts: { open: number; unowned: number; claimed: number; stalled: number; findings: number; notes: number; decisions: number } };
+export type Board = { header: string[]; sections: BoardSection[]; counts: { open: number; unowned: number; claimed: number; stalled: number; merged: number; findings: number; notes: number; decisions: number } };
 
 /** `5m`, `2h`, `3d`: an age in one short word. */
 export const age = (ms: number | null, now: number): string => {
@@ -83,6 +83,8 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
   const bus = opts.bus ?? DEFAULT_BUS;
   const ctx = store.blockerContext(workers, harnesses);
   const open = store.tasks().filter((t) => t.status !== 'done' && t.status !== 'failed').sort((a, b) => b.id - a.id);
+  // Tasks the tracker decided on (#619): merged or closed unmerged, shown with their state, never in the open counts.
+  const merged = store.mergedTasks();
   const unowned: string[] = [], claimed: string[] = [], stalled: string[] = [];
   for (const t of open) {
     const deps = ctx.deps.get(t.id) ?? [];
@@ -138,7 +140,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
   const resolver = resolverLines(store, opts.resolverMembers ?? [...new Set(workers.map((w) => w.name))], opts.maxCoopFanout ?? 20);
   const section = (title: string, lines: string[]) => ({ title: `${title} (${lines.length})`, lines });
   return {
-    counts: { open: open.length, unowned: unowned.length, claimed: claimed.length, stalled: stalled.length, findings: findings.length, notes: notes.length, decisions: decisions.length },
+    counts: { open: open.length, unowned: unowned.length, claimed: claimed.length, stalled: stalled.length, merged: merged.filter((t) => t.merged_at !== null).length, findings: findings.length, notes: notes.length, decisions: decisions.length },
     header: [
       `BOARD: ${open.length} open task${open.length === 1 ? '' : 's'}: ${unowned.length} unowned, ${claimed.length} claimed, ${stalled.length} stalled; `
         + `${findings.length} active finding${findings.length === 1 ? '' : 's'}, ${notes.length} newest notes, ${decisions.length} decision${decisions.length === 1 ? '' : 's'}.`,
@@ -178,6 +180,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       section('PAUSED', store.pausedAgents().map((p) => `${p.name}${p.pause_reason ? `: ${p.pause_reason}` : ''}`)), // who is paused, and why (#576)
       section('CLAIMED', claimed),
       section('STALLED', stalled),
+      section('MERGED', merged.map((t) => `#${t.id} "${t.title}": ${t.owner ?? t.created_by}, ${taskState(t)}${t.merged_at !== null ? ` ${age(t.merged_at, now)} ago` : ''}`)),
       // The runner's last attempt per agent (#558): why it ended, after how long, and what it used.
       section('ATTEMPTS', workers.flatMap((x) => (x.last_attempt ? [attemptLine(x.last_attempt, x.name)] : []))),
       section('FINDINGS', findings.map((f) => `#${f.id} by ${f.author}${f.task_id ? ` (task ${f.task_id})` : ''}: ${f.topic}`)),
