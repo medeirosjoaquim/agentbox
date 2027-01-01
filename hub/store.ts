@@ -1231,6 +1231,41 @@ export class Store {
     return after > before ? this.history(COORDINATION_ROOM, author).at(-1)!.id : null;
   }
 
+  // --- comms (#574): the envelopes of the comms tools, over rooms as channels ---
+  /** A direct envelope, once per (sender, msgId). Returns whether it was written now. */
+  commsSend(m: { msgId: string; from: string; to: string; subject: string; body: string }): boolean {
+    return Number(this.run('INSERT OR IGNORE INTO comms_envelopes (msg_id, root_id, kind, sender, recipient, channel_id, subject, body, created_at) VALUES (?, ?, \'mail\', ?, ?, NULL, ?, ?, ?)',
+      m.msgId, m.msgId, m.from, m.to, m.subject, m.body, Date.now()).changes) > 0;
+  }
+  /** One envelope per member of the channel, `<msgId>:<member>`, each once. Returns who has one now or from before. */
+  commsPost(m: { msgId: string; from: string; channelId: string; subject: string; body: string }): { created: boolean; delivered: string[] } {
+    return this.tx(() => {
+      // The subscribers other than the sender: a post is fanned out to them, and wakes them and nobody else.
+      const members = (this.room(m.channelId)?.members ?? []).filter((member) => member !== m.from);
+      if (!members.length) throw new Error(`No channel "${m.channelId}" with other members. Open it with room_open first.`);
+      let written = 0;
+      for (const member of members) {
+        written += Number(this.run('INSERT OR IGNORE INTO comms_envelopes (msg_id, root_id, kind, sender, recipient, channel_id, subject, body, created_at) VALUES (?, ?, \'channel\', ?, ?, ?, ?, ?, ?)',
+          `${m.msgId}:${member}`, m.msgId, m.from, member, m.channelId, m.subject, m.body, Date.now()).changes);
+      }
+      return { created: written > 0, delivered: members };
+    });
+  }
+  commsCheck(bot: string): import('./comms.ts').Envelope[] {
+    return this.all<Omit<import('./comms.ts').Envelope, 'chars'> & { body: string }>(`SELECT msg_id msgId, channel_id channelId, sender, subject, kind, status, created_at createdAt, body
+      FROM comms_envelopes WHERE recipient = ? AND status != 'done' ORDER BY created_at, msg_id`, bot)
+      .map(({ body, ...e }) => ({ ...e, channelId: e.channelId, chars: body.length }));
+  }
+  /** The atomic claim: unread becomes claimed under the recipient's name; a letter claimed already is returned again. */
+  commsRead(msgId: string, bot: string): import('./comms.ts').Letter | null {
+    return this.tx(() => {
+      this.run("UPDATE comms_envelopes SET status = 'claimed', claimed_at = ? WHERE msg_id = ? AND recipient = ? AND status = 'unread'", Date.now(), msgId, bot);
+      const row = this.get<Omit<import('./comms.ts').Letter, 'chars'> & { body: string }>(`SELECT msg_id msgId, channel_id channelId, sender, subject, kind, status, created_at createdAt, body
+        FROM comms_envelopes WHERE msg_id = ? AND recipient = ?`, msgId, bot);
+      return row ? { ...row, chars: row.body.length } : null;
+    });
+  }
+
   // --- notes ---
   addNote(author: string, title: string, body: string): number {
     return this.tx(() => {
