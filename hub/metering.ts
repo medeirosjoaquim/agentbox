@@ -80,7 +80,10 @@ export class Meter {
       appendFileSync(join(this.rawDir, 'index.jsonl'), JSON.stringify({ id, file }) + '\n');
       this.store.setCallRawPath(id, file);
     }
-    return this.store.call(id)!;
+    const made = this.store.call(id)!;
+    // A metering event: one per recorded call, so a live client (#654) refreshes as calls complete without polling.
+    this.store.event('call', agent, `${call.model}: ${call.tokens_in}+${call.tokens_out} tokens${made.priced && made.cost_usd !== null ? `, ${usd(made.cost_usd)}` : ', unpriced'}`, taskId);
+    return made;
   }
 
   /** Per task and per agent, from the recorded calls; `unpriced` counts the calls with no price, whose cost is unknown. */
