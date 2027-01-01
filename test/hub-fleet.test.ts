@@ -421,10 +421,12 @@ test('a port in use ends the hub with one line, before any VM work', async () =>
 
 test('a VM that never had a turn is stopped when idle, but not one that another hub made', async () => {
   const msb = fakeMsb();
+  const c = clock();
   await withPath(msb.PATH, async () => {
-    const { store, cfg } = await hub({ idleStopMs: 500, agents: [agent('coder', { runner: 'msb' }), agent('reviewer', { runner: 'msb' })] });
+    const { store, cfg } = await hub({ idleStopMs: 500, agents: [agent('coder', { runner: 'msb' }), agent('reviewer', { runner: 'msb' })] }, c.now);
     await createVm(cfg.agents[0]!, cfg, store);
     await createVm(cfg.agents[1]!, { ...cfg, db: '/elsewhere/hub.db' }, store);
+    c.advance(501); // past the idle limit: the next tick stops ours, never another hub's
     await until(() => !msb.has('vms/coder/up'));
     await settle();
     assert.equal(msb.has('vms/reviewer/up'), true);
