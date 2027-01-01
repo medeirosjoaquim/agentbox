@@ -9,7 +9,7 @@ import { resolverLines } from './address-render.ts';
 
 export type Action = {
   /** The human's MCP tool, or `cli` for a command. */
-  tool: 'send_message' | 'resume_agent' | 'pause_agent' | 'cancel_task' | 'retry_task' | 'open_pr' | 'drain_agent' | 'cli';
+  tool: 'send_message' | 'resume_agent' | 'pause_agent' | 'interrupt_agent' | 'cancel_task' | 'retry_task' | 'open_pr' | 'drain_agent' | 'cli';
   label: string;
   args: Record<string, unknown>;
   /** The same action as a terminal command. */
@@ -89,9 +89,16 @@ export function humanPage(deps: HubDeps, boardOpts?: Partial<BoardOptions>, now 
     const own = metrics.filter((m) => m.agents?.split(',').includes(p.name));
     return { name: p.name, turns: own.reduce((n, m) => n + m.turns, 0), ms: own.reduce((n, m) => n + (m.active_ms ?? 0), 0) };
   });
+  // #612: a busy member gets an Interrupt next to its task's Cancel, as the tool a client asks before calling.
+  const busyRows: Row[] = progress.filter((p) => p.member_state === 'busy').map((p): Row => ({
+    text: `${p.name}: ${p.state}${p.task !== null ? ` in task ${p.task} "${oneLine(store.task(p.task)?.title ?? '')}"` : ''}`
+      + (p.interrupt_pending ? `; ${p.interrupt_pending} interrupt${p.interrupt_pending === 1 ? '' : 's'} pending${p.interrupt_by ? ` by ${p.interrupt_by}` : ''}` : ''),
+    action: { tool: 'interrupt_agent', label: 'Interrupt', args: { name: p.name, text: '', stop: false }, command: `${CLI} interrupt ${p.name} <text>` },
+  }));
   const inflight: Row[] = [
     ...claimed.sort((a, b) => (a.claimed_at ?? 0) - (b.claimed_at ?? 0)).map((t): Row => ({ text: `task ${t.id} "${t.title}": ${t.owner}, ${t.status}${t.status === 'waiting' ? ` for ${t.waiting_on}` : ''}`,
       action: { tool: 'cancel_task', label: 'Cancel', args: { id: t.id, reason: 'cancelled from the page' }, command: `${CLI} cancel ${t.id} 'cancelled from the page'` } })),
+    ...busyRows,
     ...results,
     { text: `Spend: ${spend.map((s) => `${s.name} ${s.turns} turns, ${age(now - s.ms, now)}`).join('; ')}`, action: null },
   ];

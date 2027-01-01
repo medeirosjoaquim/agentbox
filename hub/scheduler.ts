@@ -34,7 +34,7 @@ type Worker = { cfg: AgentConfig; token: string; acp: AgentChannel | null; busy:
     /** In a turn: when text, a tool call or a hub tool was last seen, and when the prompt started. `stalled`: the human was told about the silence, once per incident. */
     lastActivity: number; turnStarted: number; prompting: boolean; stalled: boolean; /** The event that wakes an idle agent on its next tick (#314). */ wake?: HubEvent; /** Claimable tasks seen at the last idle-claim turn; -1 after a finished task, so the next turn may claim. */ claimableSeen: number; /** The task of the last turn this agent started, so a first turn is told from a retry. */ lastTask: number | null; /** #556: the last turn was ended by the stall timeout, after this many ms of silence, until its failure is recorded. */ stalledOut?: number; /** The task last requeued for want of a slot, so it is said once. */ noSlotFor?: number; /** Hub time after which a task turn may start again: a backoff in progress (#556). */ holdUntil?: number; /** The last tool call of this turn over ACP, by title, for a stall alert; a hub tool call is activity, shown in status. */ lastTool: string | null; dueAt: number; paused: boolean; /** Under turn_boundary and pull: the last message id before the prompt started; inbox in the turn reads nothing newer (#319). */ mailCutoff?: number; draining?: boolean; runPaused?: boolean; beatAt?: number; beat?: { timer: NodeJS.Timeout };
     /** The interrupt pending for the running turn (#582): one at most, later ones join it. Delivered at the next tool boundary. */
-    interrupt?: { ids: number[]; stop: boolean }; interruptStop?: boolean };
+    interrupt?: { ids: number[]; stop: boolean; by?: string }; interruptStop?: boolean };
 
 /** A duration for a message to the human: seconds to a tenth, minutes from 90 s. */
 const lasted = (ms: number) => (ms >= 90_000 ? `${(ms / 60_000).toFixed(1)}min` : `${(ms / 1000).toFixed(1)}s`);
@@ -361,6 +361,8 @@ export class Scheduler {
           : this.store.currentTask(w.cfg.name)?.status === 'waiting' ? 'waiting' : 'idle',
         /** The interrupt waiting for this member's next tool boundary, if any. */
         interrupt_pending: w.interrupt ? w.interrupt.ids.length : 0,
+        /** Who sent the pending interrupt (#612): 'human' for the operator route, else the agent's name. */
+        interrupt_by: w.interrupt?.by ?? null,
         quiet_ms: w.prompting ? this.quietFor(w) : null,
         stall_ms: this.stallMs(),
         last_attempt: w.lastAttempt ?? null,
@@ -450,17 +452,18 @@ export class Scheduler {
    * arrives before the boundary joins the first, so the member gets one notice with both messages.
    * Returns how it went. One not delivered now stays unread mail for the next turn.
    */
-  async interrupt(id: number, to: string, text: string, stop: boolean): Promise<'pending' | 'coalesced' | 'queued'> {
+  async interrupt(id: number, to: string, text: string, stop: boolean, by = 'hub'): Promise<'pending' | 'coalesced' | 'queued'> {
     const w = this.workers.find((x) => x.cfg.name === to);
     const busy = !!w?.prompting && !!w.acp?.steer && !w.acp.exited && canSteer(w.cfg);
     if (!busy) { this.store.event('interrupt', to, `interrupt ${id} queued: not in a turn`, null); return 'queued'; }
     if (w.interrupt) {
       w.interrupt.ids.push(id);
       w.interrupt.stop ||= stop;
+      if (by === 'human') w.interrupt.by = 'human'; // the human's interrupt is shown as theirs when status asks (#612)
       this.store.event('interrupt', to, `interrupt ${id} joined the pending one (${w.interrupt.ids.length})`, null);
       return 'coalesced';
     }
-    w.interrupt = { ids: [id], stop };
+    w.interrupt = { ids: [id], stop, by };
     this.store.event('interrupt', to, `interrupt ${id} pending for the next tool boundary${stop ? ', to stop the turn' : ''}`, null);
     return 'pending';
   }

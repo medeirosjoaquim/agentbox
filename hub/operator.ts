@@ -14,6 +14,7 @@ import type { HubDeps } from './server.ts';
 import { boardFrom, boardText } from './board.ts';
 import { runsSummary } from './runs.ts';
 import { notify } from './notify.ts';
+import { oneLine } from './format.ts';
 import { DEFAULT_INTERVAL_MS, EVENTS, SOURCES, SOURCE_NAMES } from './sources.ts';
 import type { Monitor } from './sources.ts';
 
@@ -28,6 +29,8 @@ export const OPERATOR = {
   resume: z.strictObject({ name }),
   // `to` is any address (#580): member:<name>, team:<id|name>, ch:<name>, coop: or human; a bare name is a member.
   send: z.strictObject({ to: z.string().min(1).max(200), body: z.string().min(1).max(8000), reply_to: z.number().int().optional() }),
+  /** An interrupt from the human (#612): the same path as the agent tool. */
+  interrupt: z.strictObject({ name, text: z.string().min(1).max(2000), stop: z.boolean().default(false) }),
   page: z.strictObject({}),
   health: z.strictObject({}),
   cancel: z.strictObject({ id: z.number().int(), reason: z.string().min(1).max(500) }),
@@ -98,6 +101,23 @@ const commands = {
       return fleet.isCreating(r) ? `${r} reads it once its VM is ready` : w?.paused ? `${r} is paused and reads it once resumed` : null;
     }).filter((n): n is string => n !== null);
     return (target.members.length === 1 ? `Sent to ${target.members[0]} as message ${ids[0]}.` : `Sent to ${target.members.length} members (${target.text}): ${target.members.map((r, i) => `${r} ${ids[i]}`).join(', ')}.`) + (notes.length ? ' ' + notes.join('; ') + '.' : '');
+  },
+
+  /**
+   * An interrupt from the human (#612), on the same path as the agent tool: one pending per member, later ones join it,
+   * and it goes in at the member's next tool boundary. `--stop` ends the turn with the text as the reason; the task
+   * stays open and is not counted as a failed attempt. Recorded once as `interrupt.sent` by the human.
+   */
+  interrupt: async ({ cfg, store, scheduler }: HubDeps, { name: to, text, stop }: Parsed<'interrupt'>) => {
+    if (to === 'human') throw new Error('The human is never interrupted.');
+    if (!cfg.agents.some((a) => a.name === to)) throw new Error(`No agent "${to}".`);
+    const task = store.currentTask(to);
+    const id = store.send({ from: 'human', to, body: text, taskId: task?.id ?? null, urgent: true });
+    const how = await scheduler.interrupt(id, to, text, stop, 'human');
+    store.event('interrupt.sent', to, `interrupt ${id} sent by the human${stop ? ', to stop the turn' : ''}: ${oneLine(text).slice(0, 200)}`, task?.id ?? null);
+    return { id, status: how, by: 'human',
+      note: how === 'pending' ? `Delivered at ${to}'s next tool boundary${stop ? '; its turn then stops' : ''}.`
+        : how === 'coalesced' ? `${to} already had an interrupt pending; this one joins it.` : `${to} is not in a turn now; it reads this at its next turn.` };
   },
 
   claim: ({ cfg, store }: HubDeps, { agent, label, lane }: Parsed<'claim'>) => {
@@ -253,6 +273,10 @@ export function operatorTools(mcp: McpServer, cfg: () => HubConfig) {
   }, (args) => run('pause', args));
   mcp.registerTool('resume_agent', { description: 'Resume a paused agent. The mail that waited is delivered once. ' + link, inputSchema: OPERATOR.resume.shape },
     ({ name }) => run('resume', { name }));
+  mcp.registerTool('interrupt_agent', {
+    description: 'Interrupt a busy agent (#612) from the human: the text reaches it at its next tool boundary, before the next tool call. With stop its turn then ends with the text as the reason; the task stays open and is not counted as a failed attempt. One pending per member: a second joins the first. ' + link,
+    inputSchema: OPERATOR.interrupt.shape,
+  }, (args) => run('interrupt', args));
   mcp.registerTool('send_message', {
     description: 'Guide any agent directly, without the orchestrator: a message it reads before its next step. Max 8000 characters. ' + link,
     inputSchema: OPERATOR.send.shape,
