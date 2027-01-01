@@ -12,6 +12,7 @@ import { z } from 'zod';
 import type { Bots } from './bots.ts';
 import { deliveryOf, profileSummaries, type AgentConfig, type HubConfig } from './config.ts';
 import { trackerFrom, trackerTools } from './tracker.ts';
+import { resolveAddress } from './address.ts';
 import { ALERTS, watchdogSchemas, watchdogTools } from './watchdog.ts';
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
@@ -22,6 +23,7 @@ import { EVENT_CLASSES, type EventClass } from './events.ts';
 import { accepts, newKey, OPERATOR_FILE, runOperator } from './operator.ts';
 import { drain, llmRoute } from './llm.ts';
 import { commsTools, type Wake } from './comms.ts';
+import { lazyModule, lazyText, knownMembers } from './lazy-cli.ts';
 import { mailboxOf } from './comms-store.ts';
 import { BehindBase, UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
@@ -111,6 +113,16 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   }
   const once = operationOnce(store, tokens, me.name);
   const withTail = tailFor(store, me.name);
+
+  mcp.registerTool('resolve', {
+    description: 'Resolve an address to the members it reaches right now: member:<name>, team:<id|name>, ch:<name>, coop: or human. ' +
+      'An unknown or ambiguous address is refused, never guessed. Use it before a send when you are not sure who a team or channel holds.',
+    inputSchema: { address: z.string().min(1).max(200) },
+  }, ({ address }) => {
+    const r = resolveAddress(address, me.name, { members: [...cfg.agents.map((a) => a.name), ...bots.list().map((b) => b.name)], store, maxCoopFanout: cfg.maxCoopFanout });
+    if ('problem' in r) return fail(r.problem);
+    return ok({ address: r.text, kind: r.address.kind, members: r.members });
+  });
 
   mcp.registerTool('list_agents', { description: 'List the agents and bots you can message, with their roles.' }, async () =>
     ok([...cfg.agents.map(({ name, role }) => ({ name, role })), ...bots.list().map(({ name, role }) => ({ name, role, bot: true })), { name: 'human', role: 'owner' }]));
@@ -484,7 +496,9 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   });
 
   mcp.registerTool('send_message', {
-    description: 'Message another agent, or "human". Set wait_for_reply if you cannot continue without an answer, ' +
+    description: 'Message a member, a team, a channel or the whole cooperative: member:<name>, team:<id|name>, ch:<name>, coop:, or "human"; ' +
+      'a bare agent name is member:<name>. The same envelope reaches each, and a group is resolved before anything is sent. ' +
+      'Set wait_for_reply if you cannot continue without an answer, ' +
       'then end your turn: you will be resumed when a reply to that message arrives. Refer to code by commit, do not paste it. ' +
       'To answer a question, set reply_to to its id (inbox lists ids): only a reply that names the question resumes the one waiting for it. ' +
       'A message without reply_to is delivered like any other; it never resumes a waiting agent. ' +
@@ -492,13 +506,43 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
       'where that is possible, and otherwise read at its next turn or inbox call. Status shows when it arrived. ' +
       'An urgent message is neither a question nor an answer: urgent cannot be combined with wait_for_reply or reply_to.',
     inputSchema: { to: z.string(), body: z.string().min(1).max(8000), wait_for_reply: z.boolean().default(false), reply_to: z.number().int().optional(), urgent: z.boolean().default(false), operationId: OPERATION_ID.optional() },
-  }, ({ to, body, wait_for_reply, reply_to, urgent, operationId }) => once(operationId, 'send_message', { to, body, wait_for_reply, reply_to, urgent }, async () => {
+  }, ({ to: toAddress, body, wait_for_reply, reply_to, urgent, operationId }) => once(operationId, 'send_message', { to: toAddress, body, wait_for_reply, reply_to, urgent }, async () => {
+    // One send surface (#580): a member, a team, a channel or the whole cooperative, resolved completely before anything is written.
+    const target = resolveAddress(toAddress, me.name, { members: [...cfg.agents.map((a) => a.name), ...bots.list().map((b) => b.name)], store, maxCoopFanout: cfg.maxCoopFanout });
+    if ('problem' in target) return fail(target.problem);
+    const recipients = target.members;
+    if (!recipients.length) return fail(`You cannot message yourself: ${target.text} is only you.`);
+    const named = (kind: string) => `${kind} "${'name' in target.address ? target.address.name : 'key' in target.address ? target.address.key : ''}"`;
+    if (recipients.length > 1) {
+      if (wait_for_reply || reply_to !== undefined || urgent) {
+        // The reason that applies first is named first.
+        const why = urgent ? 'urgent' : wait_for_reply ? 'wait_for_reply' : 'reply_to';
+        return fail(`${target.text} reaches ${recipients.length} members, so it is plain mail: ${why} needs one recipient (member:<name>).`);
+      }
+      if (me.tools?.no_human && recipients.includes('human')) return fail('Only the io role writes to the human. Post to ch:ops-alerts, or message the supervisor.');
+      const task = store.currentTask(me.name);
+      // Topology of the sender's run (#319), for every member of the group, as for one recipient.
+      const run = task ? store.runOfTask(task.id) : null;
+      const leadName = cfg.agents.find((a) => a.orchestrator)?.name ?? 'human';
+      const peer = run && run.topology !== 'mesh' && !me.orchestrator ? recipients.find((r) => r !== 'human' && r !== leadName) : undefined;
+      if (run && peer) return fail(run.topology === 'star'
+        ? `Refused: run ${run.id} has topology star, so agents talk only to the lead. Send it to "${leadName}", who relays it to ${target.text}, or post it to a room.`
+        : `Refused: run ${run.id} has topology none (board only): no agent-to-agent mail. Post it to a room or a note; the members of ${target.text} read the board.`);
+      // The caps count the group as what it is: one message per member.
+      if (task && store.messagesOnTask(task.id) + recipients.length > cfg.maxMessagesPerTask)
+        return fail(`Message limit for this task reached: ${recipients.length} messages to ${target.text} would pass ${cfg.maxMessagesPerTask}. Finish it, or call finish_task with status "failed".`);
+      if (!task && store.countSend(me.name) + recipients.length > cfg.maxMessagesPerTask)
+        return fail(`Message limit reached: ${recipients.length} messages to ${target.text} would pass the ${cfg.maxMessagesPerTask} you may send without a task in an hour. Wait, or ask "human".`);
+      const ids = recipients.map((r) => store.send({ from: me.name, to: r, body, taskId: task?.id ?? null, msgId: operationId ? `${operationId}:${r}` : undefined }));
+      for (const [i, r] of recipients.entries()) if (scheduler.deliveryOf(r) !== 'pull') scheduler.fire({ class: 'mail.arrived', by: me.name, only: r, text: `Message ${ids[i]} from ${me.name} to ${target.text}${task ? ` (task ${task.id})` : ''}.` });
+      return ok(`Sent as ${recipients.length} messages to ${target.address.kind === 'coop' ? 'the cooperative' : named(target.address.kind)}: ${recipients.map((r, i) => `${r} ${ids[i]}`).join(', ')}. Each reads it at its next turn or inbox call.`);
+    }
+    const to = recipients[0]!;
     if (to === me.name) return fail('You cannot message yourself.');
     if (to === 'human' && me.tools?.no_human) return fail('Only the io role writes to the human. Post to ch:ops-alerts, or message the supervisor.');
     if (urgent && to === 'human') return fail('The human reads every message; urgent is for agents.');
     if (urgent && wait_for_reply) return fail('urgent and wait_for_reply exclude each other: an urgent message goes into the current turn, a question ends yours.');
     if (urgent && reply_to !== undefined) return fail('An urgent message is a correction for the current turn, not an answer: leave reply_to out.');
-    if (to !== 'human' && !cfg.agents.some((a) => a.name === to) && !bots.list().some((b) => b.name === to)) return fail(`Unknown agent "${to}". Use list_agents.`);
     const task = store.currentTask(me.name);
     // Topology of the sender's run (#319): the lead may always message; a worker's peer mail is refused under star and none.
     const run = task ? store.runOfTask(task.id) : null;
@@ -694,6 +738,20 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
         : taken ? ok(`Task ${taken.id} "${taken.title}" is not yours to claim again: your claim on it was taken over. Only the human or the lead can give it back.`)
         : ok('No task to claim.');
     } catch (e) { return fail((e as Error).message); }
+  });
+
+  // Lazy start (#601): the state of a member that may not be running yet, and the one request that starts it. The
+  // surface is the same one `agentbox lazy` shows, so an agent and the human read the same words.
+  mcp.registerTool('lazy', {
+    description: 'The start state of a member: running, idle or reset pending, and with busreq the request that starts an idle one. '
+      + 'A member that is running, resetting or already requested is not asked again: one BUSREQ per member.',
+    inputSchema: { member: z.string().min(1).max(64), busreq: z.boolean().optional() },
+  }, async ({ member, busreq }) => {
+    const live = new Map(scheduler.progress().map((a) => [a.name, a.member_state as string]));
+    const known = knownMembers(store, cfg);
+    const lazy = lazyModule({ store, known, live: (name) => live.get(name) ?? null });
+    const r = busreq ? lazy.busreq(member, me.name) : { member, state: lazy.state(member), requested: false, why: 'read only' };
+    return r.state ? ok(lazyText(r, known)) : fail(lazyText(r, known));
   });
 
   return mcp;

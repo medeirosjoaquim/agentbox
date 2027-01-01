@@ -167,6 +167,11 @@ const ADDED = [['urgent', 'INTEGER NOT NULL DEFAULT 0'], ['sent_ms', 'INTEGER'],
 /** `PR #12` from a GitHub pull request url, else the url as it is (#340). */
 export const prLabel = (url: string | null | undefined) => (url ? (/pull\/(\d+)/.exec(url) ? `PR #${/pull\/(\d+)/.exec(url)![1]}` : url) : '');
 
+/** When a `by` (minutes from now, #616) deadline lands, in ms; null when none was given. */
+const deadlineOf = (by?: number) => (by === undefined ? null : Date.now() + by * 60_000);
+/** Whole minutes an envelope is past its deadline at `now`, or null when it has none or is not overdue yet (#616). */
+const overdueMin = (deadline: number | null, now: number) => (deadline !== null && now > deadline ? Math.max(1, Math.floor((now - deadline) / 60_000)) : null);
+
 export class Store {
   private db: DatabaseSync;
   /** The hub run this process started with `startHubRun`; null in the CLI and before the scheduler starts. */
@@ -207,7 +212,7 @@ export class Store {
       const blocks = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').replace(/--.*$/gm, '').split(/\n(?=CREATE TABLE IF NOT EXISTS )/);
       // agents.pause_reason (#576): a database from before gets the column; a reason is kept only while paused.
       if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'agents'") && !this.all<{ name: string }>('PRAGMA table_info(agents)').some((c) => c.name === 'pause_reason')) this.db.exec('ALTER TABLE agents ADD COLUMN pause_reason TEXT');
-      for (const table of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes', 'channel_claims', 'channels', 'channel_members', 'mail_claims']) {
+      for (const table of ['team_charter', 'team_roster_407', 'decisions', 'team_budgets', 'member_budgets', 'vetoes', 'channel_claims', 'channels', 'channel_members', 'mail_claims', 'durable_pending', 'comms_envelopes']) {
         if (this.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table)) continue;
         const block = blocks.find((b: string) => b.includes(` ${table} (`));
         const make = block && /CREATE TABLE IF NOT EXISTS [\s\S]*?;/.exec(block);
@@ -286,6 +291,11 @@ export class Store {
           message_id INTEGER NOT NULL REFERENCES room_messages(id),
           PRIMARY KEY (room_id, author, key))`);
     }
+    // Comms envelopes (#616): a database from before deadlines gets the column; without one an envelope is never overdue.
+    if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'comms_envelopes'")
+      && !this.all<{ name: string }>('PRAGMA table_info(comms_envelopes)').some((c) => c.name === 'deadline_at')) {
+      this.db.exec('ALTER TABLE comms_envelopes ADD COLUMN deadline_at INTEGER');
+    }
   }
 
   // --- idempotency (#512) ---
@@ -328,6 +338,11 @@ export class Store {
       this.runId, Date.now(), kind, agent, taskId, oneLine(summary).slice(0, EVENT_SUMMARY)).lastInsertRowid);
     this.onEvent?.({ seq, run: this.runId, at: Date.now(), kind, agent, task_id: taskId, summary: oneLine(summary).slice(0, EVENT_SUMMARY) });
     return seq;
+  }
+  /** The log entries of `kinds` about one member, oldest first: what `lazy` reads (#601). */
+  memberEvents(name: string, kinds: string[]) {
+    if (!kinds.length) return [];
+    return this.all<{ seq: number; kind: string }>(`SELECT seq, kind FROM event_log WHERE agent = ? AND kind IN (${kinds.map(() => '?').join(', ')}) ORDER BY seq`, name, ...kinds);
   }
   /** The newest sequence number: what `inspect --after-seq` starts from to see only what comes next. */
   lastSeq(): number { return this.get<{ seq: number }>('SELECT coalesce(max(seq), 0) seq FROM event_log')!.seq; }
@@ -437,6 +452,7 @@ export class Store {
   forget(name: string) {
     return this.tx(() => {
       this.run('DELETE FROM spawned WHERE name = ?', name);
+      this.run('DELETE FROM durable_pending WHERE agent = ?', name);
       this.run("UPDATE tasks SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ? AND status IN ('ready', 'running', 'waiting')", name);
       this.run('UPDATE tasks SET assignee = NULL WHERE assignee = ?', name);
       this.run(`UPDATE tasks SET status = 'ready', owner = NULL, prepared = 0, waiting_on = NULL, waiting_for = NULL, waiting_since = NULL
@@ -447,6 +463,23 @@ export class Store {
   pendingRequest(name: string) {
     return this.get<{ id: string; task_id: number | null; prompt: string }>('SELECT id, task_id, prompt FROM requests WHERE agent = ?', name) ?? null;
   }
+  /** The unfinished runs a durable worker reported (#617); zero removes the row so only pending work is listed. */
+  reportDurablePending(agent: string, pending: number, oldestAt: number | null = null) {
+    const n = Math.max(0, Math.floor(pending));
+    if (!n) { this.run('DELETE FROM durable_pending WHERE agent = ?', agent); return; }
+    const prev = this.get<{ oldest_at: number | null }>('SELECT oldest_at FROM durable_pending WHERE agent = ?', agent);
+    const oldest = oldestAt ?? prev?.oldest_at ?? Date.now();
+    this.run(`INSERT INTO durable_pending (agent, pending, oldest_at, updated_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(agent) DO UPDATE SET pending = excluded.pending, oldest_at = excluded.oldest_at, updated_at = excluded.updated_at`,
+      agent, n, oldest, Date.now());
+  }
+  durablePending(agent: string) {
+    return this.get<{ agent: string; pending: number; oldest_at: number | null; updated_at: number }>('SELECT * FROM durable_pending WHERE agent = ? AND pending > 0', agent) ?? null;
+  }
+  durablePendingAll() {
+    return this.all<{ agent: string; pending: number; oldest_at: number | null; updated_at: number }>('SELECT * FROM durable_pending WHERE pending > 0 ORDER BY pending DESC, agent');
+  }
+  clearDurablePending(agent: string) { this.run('DELETE FROM durable_pending WHERE agent = ?', agent); }
   /** Recorded before the request is sent; a crash in between is covered because the ID goes with the next attempt. */
   beginRequest(name: string, id: string, taskId: number | null, prompt: string) {
     this.run('INSERT OR REPLACE INTO requests (agent, id, task_id, prompt) VALUES (?, ?, ?, ?)', name, id, taskId, prompt);
@@ -595,12 +628,21 @@ export class Store {
   /** Every member that ever got mail, or reads a channel; the hub and the human are the ends of the bus, not queues (the human is told, and reads when they read). */
   busMembers(): string[] {
     return [...new Set([...this.all<{ n: string }>("SELECT DISTINCT recipient n FROM messages WHERE recipient NOT IN ('hub', 'human')").map((r) => r.n),
+      // A member whose only mail is a comms envelope (#616) is a queue too.
+      ...this.all<{ n: string }>("SELECT DISTINCT recipient n FROM comms_envelopes WHERE recipient NOT IN ('hub', 'human')").map((r) => r.n),
       ...this.all<{ n: string }>('SELECT DISTINCT agent n FROM room_members').map((r) => r.n)])].sort();
   }
-  /** A member's unread mail: when each was sent, in ms. */
+  /** A member's unread comms envelopes that carry a deadline, soonest first: what the bus health may call missed (#616). */
+  busCommsDeadlinesOf(member: string): { due: number; sender: string; subject: string }[] {
+    return this.all<{ due: number; sender: string; subject: string }>("SELECT deadline_at due, sender, subject FROM comms_envelopes WHERE recipient = ? AND status = 'unread' AND deadline_at IS NOT NULL ORDER BY deadline_at", member);
+  }
+  /** A member's unread mail: when each was sent, in ms. Comms envelopes (#574) count too, at their created time. */
   busUnreadOf(member: string): { at: number }[] {
     return this.all<{ at: number }>(`SELECT coalesce(m.sent_ms, m.created_at * 1000) at FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
-      AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') ORDER BY m.id`, member);
+      AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released')
+      UNION ALL
+      SELECT e.created_at at FROM comms_envelopes e WHERE e.recipient = ? AND e.status = 'unread'
+      ORDER BY at`, member, member);
   }
   /** Claims a turn took and neither settled nor released. */
   busOpenClaimsOf(member: string): { at: number }[] {
@@ -1289,38 +1331,45 @@ export class Store {
   }
 
   // --- comms (#574): the envelopes of the comms tools, over rooms as channels ---
-  /** A direct envelope, once per (sender, msgId). Returns whether it was written now. */
-  commsSend(m: { msgId: string; from: string; to: string; subject: string; body: string }): boolean {
-    return Number(this.run('INSERT OR IGNORE INTO comms_envelopes (msg_id, root_id, kind, sender, recipient, channel_id, subject, body, created_at) VALUES (?, ?, \'mail\', ?, ?, NULL, ?, ?, ?)',
-      m.msgId, m.msgId, m.from, m.to, m.subject, m.body, Date.now()).changes) > 0;
+  /** A direct envelope, once per (sender, msgId). `by` (minutes from now, #616) sets a deadline. Returns whether it was written now. */
+  commsSend(m: { msgId: string; from: string; to: string; subject: string; body: string; by?: number }): boolean {
+    return Number(this.run('INSERT OR IGNORE INTO comms_envelopes (msg_id, root_id, kind, sender, recipient, channel_id, subject, body, deadline_at, created_at) VALUES (?, ?, \'mail\', ?, ?, NULL, ?, ?, ?, ?)',
+      m.msgId, m.msgId, m.from, m.to, m.subject, m.body, deadlineOf(m.by), Date.now()).changes) > 0;
   }
-  /** One envelope per member of the channel, `<msgId>:<member>`, each once. Returns who has one now or from before. */
-  commsPost(m: { msgId: string; from: string; channelId: string; subject: string; body: string }): { created: boolean; delivered: string[] } {
+  /** One envelope per member of the channel, `<msgId>:<member>`, each once. `by` sets the same deadline on each (#616). Returns who has one now or from before. */
+  commsPost(m: { msgId: string; from: string; channelId: string; subject: string; body: string; by?: number }): { created: boolean; delivered: string[] } {
     return this.tx(() => {
       // The subscribers other than the sender: a post is fanned out to them, and wakes them and nobody else.
       const members = (this.room(m.channelId)?.members ?? []).filter((member) => member !== m.from);
       if (!members.length) throw new Error(`No channel "${m.channelId}" with other members. Open it with room_open first.`);
+      const deadline = deadlineOf(m.by);
       let written = 0;
       for (const member of members) {
-        written += Number(this.run('INSERT OR IGNORE INTO comms_envelopes (msg_id, root_id, kind, sender, recipient, channel_id, subject, body, created_at) VALUES (?, ?, \'channel\', ?, ?, ?, ?, ?, ?)',
-          `${m.msgId}:${member}`, m.msgId, m.from, member, m.channelId, m.subject, m.body, Date.now()).changes);
+        written += Number(this.run('INSERT OR IGNORE INTO comms_envelopes (msg_id, root_id, kind, sender, recipient, channel_id, subject, body, deadline_at, created_at) VALUES (?, ?, \'channel\', ?, ?, ?, ?, ?, ?, ?)',
+          `${m.msgId}:${member}`, m.msgId, m.from, member, m.channelId, m.subject, m.body, deadline, Date.now()).changes);
       }
       return { created: written > 0, delivered: members };
     });
   }
-  commsCheck(bot: string): import('./comms.ts').Envelope[] {
-    return this.all<Omit<import('./comms.ts').Envelope, 'chars'> & { body: string }>(`SELECT msg_id msgId, channel_id channelId, sender, subject, kind, status, created_at createdAt, body
+  commsCheck(bot: string, now = Date.now()): import('./comms.ts').Envelope[] {
+    return this.all<Omit<import('./comms.ts').Envelope, 'chars' | 'overdueMin'> & { body: string; deadline: number | null }>(`SELECT msg_id msgId, channel_id channelId, sender, subject, kind, status, created_at createdAt, deadline_at deadline, body
       FROM comms_envelopes WHERE recipient = ? AND status != 'done' ORDER BY created_at, msg_id`, bot)
-      .map(({ body, ...e }) => ({ ...e, channelId: e.channelId, chars: body.length }));
+      .map(({ body, deadline, ...e }) => ({ ...e, channelId: e.channelId, deadline, overdueMin: overdueMin(deadline, now), chars: body.length }));
   }
   /** The atomic claim: unread becomes claimed under the recipient's name; a letter claimed already is returned again. */
-  commsRead(msgId: string, bot: string): import('./comms.ts').Letter | null {
+  commsRead(msgId: string, bot: string, now = Date.now()): import('./comms.ts').Letter | null {
     return this.tx(() => {
       this.run("UPDATE comms_envelopes SET status = 'claimed', claimed_at = ? WHERE msg_id = ? AND recipient = ? AND status = 'unread'", Date.now(), msgId, bot);
-      const row = this.get<Omit<import('./comms.ts').Letter, 'chars'> & { body: string }>(`SELECT msg_id msgId, channel_id channelId, sender, subject, kind, status, created_at createdAt, body
+      const row = this.get<Omit<import('./comms.ts').Letter, 'chars' | 'overdueMin'> & { body: string; deadline: number | null }>(`SELECT msg_id msgId, channel_id channelId, sender, subject, kind, status, created_at createdAt, deadline_at deadline, body
         FROM comms_envelopes WHERE msg_id = ? AND recipient = ?`, msgId, bot);
-      return row ? { ...row, chars: row.body.length } : null;
+      return row ? { ...row, deadline: row.deadline, overdueMin: overdueMin(row.deadline, now), chars: row.body.length } : null;
     });
+  }
+  /** Every open comms envelope, headers only, with its deadline: the `hub://mail` resource (#616). */
+  commsOpen(limit = 200) {
+    return this.all<{ msgId: string; recipient: string; sender: string; subject: string; kind: string; channelId: string | null; status: string; createdAt: number; deadline: number | null }>(
+      `SELECT msg_id msgId, recipient, sender, subject, kind, channel_id channelId, status, created_at createdAt, deadline_at deadline
+        FROM comms_envelopes WHERE status != 'done' ORDER BY created_at DESC, msg_id LIMIT ?`, limit);
   }
 
   // --- notes ---
@@ -1357,6 +1406,11 @@ export class Store {
   room(name: string): Room | undefined {
     const r = this.get<Omit<Room, 'members'>>('SELECT * FROM rooms WHERE name = ?', name);
     return r && { ...r, members: this.all<{ agent: string }>('SELECT agent FROM room_members WHERE room_id = ? ORDER BY rowid', r.id).map((m) => m.agent) };
+  }
+  /** Every channel (room) with its members, oldest first. */
+  rooms(): Room[] {
+    return this.all<Omit<Room, 'members'>>('SELECT * FROM rooms ORDER BY id')
+      .map((r) => ({ ...r, members: this.all<{ agent: string }>('SELECT agent FROM room_members WHERE room_id = ? ORDER BY rowid', r.id).map((m) => m.agent) }));
   }
   /** The rooms an agent is a member of. */
   roomsOf(agent: string) { return this.all<{ name: string }>('SELECT r.name FROM rooms r JOIN room_members m ON m.room_id = r.id WHERE m.agent = ? ORDER BY r.id', agent).map((r) => r.name); }

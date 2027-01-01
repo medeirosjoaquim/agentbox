@@ -114,7 +114,7 @@ export function appHtml(view: AppView): string {
       + (rows.length ? rows.map((r) => '<div class="item"><span class="k"></span><span>' + esc(r.text) + '</span><span>'
         + (r.action ? '<button data-i="' + key + ':' + rows.indexOf(r) + '">' + esc(r.action.label) + '</button> <span class="mute">' + esc(r.action.command) + '</span>' : '') + '</span></div>').join('') : '<div class="mute">none</div>');
     $('view').innerHTML = '<p class="mute">' + (d.header || []).map(esc).join('<br>') + '</p>'
-      + section('Waiting on you', d.waiting, 'waiting') + section('Stuck or over quota', d.stuck, 'stuck') + section('Last results', d.results, 'results') + section('In flight', d.inflight, 'inflight');
+      + section('Waiting on you', d.waiting, 'waiting') + section('Stuck or over quota', d.stuck, 'stuck') + section('Last results', d.results, 'results') + section('In flight', d.inflight, 'inflight') + section('RESOLVER', d.resolver || [], 'resolver');
     let all = null;
     $('view').querySelectorAll('button[data-i]').forEach((b) => b.onclick = () => {
       if (!all) { const p = data(lastResult); all = p; }

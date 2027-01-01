@@ -21,8 +21,10 @@ export type Report = {
   teams: { team: string; members: number; tokens_in: number; tokens_out: number; cost_usd: number | null; cost_limit: number | null; turns: number; turn_limit: number | null }[];
   /** Tasks retried at least `retryStorm` times inside `retryWindowMs`. */
   retry_storms: { task: number; retries: number; agents: string[] }[];
+  /** The open incidents with their evidence time, including those restored after a restart (#634). */
+  open: Incident[];
 };
-export type Incident = { key: string; kind: 'budget' | 'stall' | 'retry-storm'; member: string | null; task: number | null; evidence: string };
+export type Incident = { key: string; kind: 'budget' | 'stall' | 'retry-storm'; member: string | null; task: number | null; evidence: string; evidence_at?: number };
 
 export const WatchdogConfig = z.object({
   /** Off: no scan, no alerts, no pauses. The tools stay for the member. */
@@ -76,7 +78,40 @@ export function watchdogReport(store: Store, cfg: HubConfig, wc: WatchdogConfig,
     r.n++; if (e.agent) r.agents.add(e.agent);
     retries.set(task, r);
   }
-  return { members, teams: teamRows, retry_storms: [...retries].filter(([, r]) => r.n >= wc.retryStorm).map(([task, r]) => ({ task, retries: r.n, agents: [...r.agents] })) };
+  return { members, teams: teamRows, retry_storms: [...retries].filter(([, r]) => r.n >= wc.retryStorm).map(([task, r]) => ({ task, retries: r.n, agents: [...r.agents] })),
+    open: openIncidentRows(store, ALERTS) };
+}
+
+/**
+ * The open incidents with their evidence time (#634): read back from ch:ops-alerts, so a restored incident is listed
+ * as open since its first alert, not only since the last restart. An incident closed with `CLEAR` is not open.
+ */
+function openIncidentRows(store: Store, room: string): Incident[] {
+  if (!store.room(room)) return [];
+  const reader = store.isMember(room, 'hub') ? 'hub' : store.isMember(room, 'watchdog') ? 'watchdog' : null;
+  if (!reader) return [];
+  const open = new Map<string, { body: string; at: number }>();
+  let since = 0;
+  for (;;) {
+    const page = store.history(room, reader, since, 500);
+    for (const m of page) {
+      since = Math.max(since, m.id);
+      const alert = /^ALERT (\S+) \[([^\]]+)\]:/.exec(m.body);
+      if (alert && ['stall', 'budget', 'retry-storm'].includes(alert[1]!)) { open.set(alert[2]!, { body: m.body, at: m.created_at }); continue; }
+      const clear = /^CLEAR \[([^\]]+)\]/.exec(m.body);
+      if (clear) open.delete(clear[1]!);
+    }
+    if (page.length < 500) break;
+  }
+  return [...open].map(([key, { body, at }]) => {
+    const kind = key.startsWith('budget:') ? 'budget' : key.startsWith('stall:') ? 'stall' : 'retry-storm';
+    const member = /^budget:(?:cost|turns):team:(.+)$/.exec(key) ?? /^budget:(?:cost|turns):(.+)$/.exec(key);
+    const stall = /^stall:([^:]+):(\d+)$/.exec(key);
+    const storm = /^retry-storm:(\d+)$/.exec(key);
+    return { key, kind: kind as Incident['kind'], member: kind === 'retry-storm' ? null : member ? member[1]! : null,
+      task: stall ? Number(stall[2]) : storm ? Number(storm[1]) : null,
+      evidence: body.slice(body.indexOf(']') + 2), evidence_at: at };
+  });
 }
 
 /** What the report shows as wrong: a member over its turn or cost limit, a stalled member, a task in a retry storm. */
@@ -111,11 +146,44 @@ type Deps = { cfg: HubConfig; store: Store; wc: WatchdogConfig;
 export class Watchdog {
   private open = new Map<string, Incident>();
   private readonly deps: Deps;
-  constructor(deps: Deps) { this.deps = deps; }
+  constructor(deps: Deps) { this.deps = deps; this.restore(); }
+
+  /**
+   * After a restart the map is empty; the alerts of the last run are still in ch:ops-alerts, keyed `alert:<incident key>`
+   * (#613). An incident whose last alert was never closed with `CLEAR` is still open: it is restored, so it is not
+   * announced again. `watchdog_report` then lists it as open since its first alert.
+   */
+  private restore() {
+    const { store } = this.deps;
+    if (!store.room(ALERTS)) return;
+    const reader = store.isMember(ALERTS, 'hub') ? 'hub' : store.isMember(ALERTS, 'watchdog') ? 'watchdog' : null;
+    if (!reader) return;
+    const open = new Map<string, { key: string; body: string; at: number }>();
+    let since = 0;
+    for (;;) {
+      const page = store.history(ALERTS, reader, since, 500);
+      for (const m of page) {
+        since = Math.max(since, m.id);
+        const alert = /^ALERT (\S+) \[([^\]]+)\]:/.exec(m.body);
+        if (alert && ['stall', 'budget', 'retry-storm'].includes(alert[1]!)) { open.set(alert[2]!, { key: alert[2]!, body: m.body, at: m.created_at }); continue; }
+        const clear = /^CLEAR \[([^\]]+)\]/.exec(m.body);
+        if (clear) open.delete(clear[1]!);
+      }
+      if (page.length < 500) break;
+    }
+    for (const { key, body, at } of open.values()) {
+      const kind = key.startsWith('budget:') ? 'budget' : key.startsWith('stall:') ? 'stall' : 'retry-storm';
+      const member = /^budget:(?:cost|turns):team:(.+)$/.exec(key) ?? /^budget:(?:cost|turns):(.+)$/.exec(key);
+      const stall = /^stall:([^:]+):(\d+)$/.exec(key);
+      const storm = /^retry-storm:(\d+)$/.exec(key);
+      this.open.set(key, { key, kind, member: kind === 'retry-storm' ? null : member ? member[1]! : null,
+        task: stall ? Number(stall[2]) : storm ? Number(storm[1]) : null,
+        evidence: body.slice(body.indexOf(']') + 2), evidence_at: at });
+    }
+  }
 
   /** True while the incident is open. */
   isOpen(key: string) { return this.open.has(key); }
-  openIncidents(): Incident[] { return [...this.open.values()]; }
 
   /** Announces an incident to ch:ops-alerts, once; pauses the member of a stall or an overrun; re-offers a stalled task. */
   async announce(i: Incident): Promise<number | null> {
@@ -129,8 +197,12 @@ export class Watchdog {
     } else if (i.kind === 'budget' && i.member) await this.deps.pause(i.member, `watchdog: ${i.evidence}`);
     return posted;
   }
-  /** The incident is gone: the member may be resumed, and a later occurrence is a new incident. */
-  cleared(i: Incident) { this.open.delete(i.key); }
+  /** The incident is gone: a `CLEAR` line is posted, the member may be resumed, and a later occurrence is a new incident. */
+  cleared(i: Incident) {
+    const { store } = this.deps;
+    if (store.room(ALERTS)) store.post(ALERTS, this.deps.author(), `CLEAR [${i.key}]`, null, `clear:${i.key}`);
+    this.open.delete(i.key);
+  }
 
   private ensureChannel(): boolean {
     const { cfg, store } = this.deps;
@@ -150,6 +222,11 @@ export class Watchdog {
     for (const i of found) if (!this.open.has(i.key)) { announced.push(i); await this.announce(i); }
     for (const [key, i] of this.open) if (!found.some((f) => f.key === key)) { cleared.push(i); this.cleared(i); }
     return { announced, cleared };
+  }
+
+  /** The open incidents as the report shows them: the key, kind, member, task, evidence and when the evidence was seen. */
+  openIncidents(): Incident[] {
+    return [...this.open.values()];
   }
 }
 

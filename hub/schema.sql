@@ -260,6 +260,14 @@ CREATE TABLE IF NOT EXISTS requests (
   prompt TEXT NOT NULL
 );
 
+-- Durable workers' unfinished runs (#617): the count reported at open and after each wait, with the oldest run's time.
+CREATE TABLE IF NOT EXISTS durable_pending (
+  agent TEXT PRIMARY KEY,
+  pending INTEGER NOT NULL DEFAULT 0,
+  oldest_at INTEGER, -- ms, when the oldest pending run was admitted (or first seen)
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
 -- When each agent's next heartbeat turn is due, in ms. Survives a restart, so a hub that was down does not fire
 -- one per interval it missed (#67). `last_run` and `occurrences` track opt-in heartbeat turns for non-lead agents.
 CREATE TABLE IF NOT EXISTS heartbeats (
@@ -686,6 +694,8 @@ CREATE TABLE IF NOT EXISTS comms_envelopes (
   body TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'unread' CHECK (status IN ('unread', 'claimed', 'done')),
   created_at INTEGER NOT NULL,
+  -- A deadline (#616): ms since the epoch, set by `by` (minutes from now) on mail_send/channel_post; NULL when none.
+  deadline_at INTEGER,
   claimed_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS comms_recipient ON comms_envelopes (recipient, status, created_at);

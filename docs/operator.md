@@ -68,7 +68,7 @@ For Kimi that is `~/.kimi-code/mcp.json`.
 | `open_pr` | Push a finished task and open a PR with your GitHub login |
 | `spawn_agent` | Create an agent from a configured harness; with `wait`, once it is ready |
 | `agents` | Every agent and what it is doing: waiting for its VM, idle, active, paused |
-| `send_message` | Guide one agent directly, without the orchestrator |
+| `send_message` | Guide a member, a team, a channel or the whole cooperative directly, without the orchestrator (`member:<name>`, `team:<id\|name>`, `ch:<name>`, `coop:`, `human`) |
 | `cancel_task` | Stop an open task; what its agent committed is kept |
 | `claim` | Claim a task for an agent, as its own `task_claim` does: the oldest open task of its role with all dependencies done and no claim. Optional `label` and `lane` |
 | `pause_agent` | Pause an agent: no new turn, its mail waits. `now` cuts off a running turn, excused |
