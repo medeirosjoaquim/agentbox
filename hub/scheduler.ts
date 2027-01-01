@@ -240,7 +240,7 @@ export class Scheduler {
   add(a: AgentConfig) {
     this.store.registerAgent(a.name);
     this.workers.push({
-      cfg: a, token: this.tokens.of(a.name), acp: null, busy: false, idleSince: Date.now(), retryAt: 0, limited: false, output: '', lastError: null, mail: [],
+      cfg: a, token: this.tokens.of(a.name), acp: null, busy: false, idleSince: this.now(), retryAt: 0, limited: false, output: '', lastError: null, mail: [],
       lastActivity: 0, turnStarted: 0, prompting: false, stalled: false, sameError: 0, claimableSeen: -1, lastTask: null, lastTool: null, up: a.runner === 'msb', // just created, or left running by an earlier run
       dueAt: 0, heartbeatDue: nextHeartbeat(a, this.now()) ?? undefined, heartbeats: 0, // in memory: the store keeps only the orchestrator's
       paused: this.store.isPaused(a.name),
@@ -314,7 +314,7 @@ export class Scheduler {
     w.paused = false;
     w.quota = undefined;
     this.store.clearQuota(name);
-    w.idleSince = Date.now();
+    w.idleSince = this.now();
   }
 
   /** The agent finishes its current turn, then is paused: it takes no new work until resumed. Resolves once it is idle. */
@@ -1153,7 +1153,7 @@ export class Scheduler {
           const halted = this.onError(w, e);
           await halted; // no new turn while the VM is going down
         })
-        .finally(() => { void this.workspaceHooks(w, 'after_run'); w.turnId = undefined; w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); if (w.helpRow !== undefined) this.store.touchTaskTurn(w.helpRow); w.collecting = undefined;
+        .finally(() => { void this.workspaceHooks(w, 'after_run'); w.turnId = undefined; w.live = false; w.busy = false; w.idleSince = this.now(); endTiming?.(); if (w.helpRow !== undefined) this.store.touchTaskTurn(w.helpRow); w.collecting = undefined;
           try { this.store.endTurn(reserved!.id, Date.now() - spentAt); } catch (e) { this.log(w, `run time not saved: ${(e as Error).message}`); }
         }); // a later turn must not wait on this one's collection
   }
@@ -1939,13 +1939,13 @@ export class Scheduler {
       } catch (e) { this.log(w, `task ${taskId}: work not collected: ${(e as Error).message}`); }
       // Whatever went wrong, a VM started only to be read does not stay up.
       if (down) await this.halt(w);
-    })().finally(() => { if (idle) { w.busy = false; w.idleSince = Date.now(); w.collecting = undefined; } });
+    })().finally(() => { if (idle) { w.busy = false; w.idleSince = this.now(); w.collecting = undefined; } });
     if (idle) { w.busy = true; w.turn = reading; } // shutdown waits for the read, then stops the VM
     return reading;
   }
 
   private maybeSleep(w: Worker) {
-    if ((!w.acp && !w.up) || Date.now() - w.idleSince < this.cfg.idleStopMs) return;
+    if ((!w.acp && !w.up) || this.now() - w.idleSince < this.cfg.idleStopMs) return;
     w.busy = true; // do not start a turn while the VM is going down
     void this.sleep(w)
       .catch((e: Error) => this.log(w, `idle stop failed: ${e.message}`))
