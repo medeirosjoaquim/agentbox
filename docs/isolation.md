@@ -5,6 +5,19 @@
 `"runner": "local"` runs an agent on this machine with your permissions and **no isolation**.
 The hub approves every permission request once, so use `local` only for trusted tests.
 
+## Workspaces and hooks
+
+A local agent's working directory (`cwd`, where the hub checks the task branch out) is its workspace. With `workspace.root`
+set in `hub.config.json`, every local agent's `cwd` must lie inside that root, as absolute normalized paths; the hub
+refuses to start otherwise and names the agent and the path. Agents in VMs work in `/work` inside their VM and are not
+checked. A workspace directory named from a task or agent identifier keeps only `[A-Za-z0-9._-]`; anything else becomes
+`_`, and when that changed the name a stable 64-bit hash of the original is appended (`hub/workspace.ts`).
+
+`hooks` in the config are shell scripts run with the workspace as cwd and a timeout (`timeout_ms`, default 60 s), as
+Symphony's SPEC 9.4 defines them: `after_create` once when the hub creates a missing workspace, `before_run` before every
+attempt (its failure or timeout fails that attempt, with the hook's name), `after_run` after each attempt and
+`before_remove` before a workspace is deleted (both logged only). Nothing from a task or an agent goes into a script.
+
 ## Verifying isolation in real VMs
 
 `npm test` runs the hub against a stand-in `msb`; it proves nothing about real VMs. The isolation gate

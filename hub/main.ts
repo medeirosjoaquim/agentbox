@@ -4,6 +4,7 @@ import { CONFIG_PATH, loadConfig } from './config.ts';
 import { Fleet, forgetMissing, restoreSpawned } from './fleet.ts';
 import { Verify } from './verify.ts';
 import { Repo, cwdProblem, repoProblem } from './repo.ts';
+import { workspaceProblem } from './workspace.ts';
 import { Scheduler } from './scheduler.ts';
 import { keyUsers, missingKeys } from './secrets.ts';
 import { startServer } from './server.ts';
@@ -33,7 +34,7 @@ if (cfg.repo) {
 }
 // Before anything listens or a VM is made: a local agent working in the hub's own directories would check the mirror out over them (#347).
 {
-  const problems = cfg.agents.map((a) => cwdProblem(a, cfg.repo)).filter((p): p is string => p !== null);
+  const problems = cfg.agents.map((a) => cwdProblem(a, cfg.repo) ?? workspaceProblem(a, cfg.workspace.root)).filter((p): p is string => p !== null);
   if (problems.length) {
     await refuse(problems.join('\n') + '\nGive each of these agents its own "cwd" (an empty directory).');
   }
