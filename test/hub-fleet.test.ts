@@ -46,6 +46,7 @@ import { Verify } from '../hub/verify.ts';
 import {
   CLI, MCP, MSB, PROCESS_WAIT_MS, SETTLE_MS, WAIT_MS, advance, after, agent, assertInterrupted, cliWith, client, clock, collecting, exitsSoon, failedTask, fake, fakeMsb, filedHub, finishFile, freePort, gitHub, gitProject, hub, hubProcess, humanClient, led, ownTmp, pause, ports, resting, scratch, settle, solo, stateOf, test, ticks, toHuman, toLead, until, untilHub, withPath,
 } from './hub-helpers.ts';
+import { quotaMarker } from './quota-marker.ts';
 
 /** The ports of hubs this file starts as their own process: above the counter's start, so parallel area files never share one. */
 ports.next += 1000;
@@ -1408,15 +1409,15 @@ test('the cool-off outlives a restart: a hub that starts again finds the pause, 
   await until(() => store.task(a)!.status === 'done');
   await advance(c, 5 * 60_000);
   const notices = toHuman(store).length;
-  // The restart: a new scheduler over the same database, as `npm start` after a crash makes one.
-  scheduler.stop();
+  // The restart: the old scheduler is let to finish stopping (a crash leaves nothing running), then a new one over the same database, as `npm start` makes one.
+    await scheduler.stop();
   const again = new Scheduler(cfg, store, tokens, undefined, c.now);
   again.start();
   try {
     const row = again.progress().find((p) => p.name === 'coder-one')!;
     assert.match(row.state, /^pi over quota, resumes in 15 min$/);
     const turns = store.turnsLastHour('coder-one');
-    await pause(300);
+    await advance(c, 60_000); // the hub's clock: a minute of passes, not a real sleep
     assert.equal(store.turnsLastHour('coder-one'), turns); // still paused
     assert.equal(toHuman(store).length, notices); // no second notice
     // The cool-off ends by itself on the restarted hub too, and the record goes with it.
@@ -1480,7 +1481,7 @@ test('every agent of the harness is paused for the cool-off, which ends by itsel
   assert.equal(store.allEvents().filter((e) => e.kind === 'decision' && e.summary === 'resumed after over quota').length, 2);
   assert.equal(toHuman(store).filter(([, b]) => b.includes('over quota')).length, 1);
   // A task only the dry harness can do is re-offered, but nobody may take it from its own agent: after the cool-off it is its own again.
-  rmSync(`/tmp/agentbox-quota-${cfg.port}`, { force: true });
+  rmSync(quotaMarker(cfg.port), { force: true });
   const b = store.createTask({ title: 'y', spec: 'QUOTA', role: 'reviewer', createdBy: 'human' });
   await until(() => /over quota/.test(row('coder-two').state));
   assert.equal(store.task(b)!.status, 'ready');
