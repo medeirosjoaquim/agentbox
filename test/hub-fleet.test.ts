@@ -254,7 +254,7 @@ for (const signal of ['SIGINT', 'SIGKILL'] as const) {
 for (const signal of ['SIGINT', 'SIGKILL'] as const) {
   test(`${signal} with a task mid-flight on a VM: the next hub recovers the task on the same VM`, async () => {
     const msb = fakeMsb();
-    writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: ports.take(), tickMs: 20, maxAttempts: 2, agents: [agent('coder', { runner: 'msb', cwd: msb.dir })] }));
+    writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: ports.take(), tickMs: 20, retryBaseMs: 0, maxAttempts: 2, agents: [agent('coder', { runner: 'msb', cwd: msb.dir })] }));
     const store = new Store(join(msb.dir, 'hub.db'));
     const first = hubProcess(msb.dir, msb.PATH);
     const a = store.createTask({ title: 'x', spec: 'HANG-THEN', role: 'coder', createdBy: 'human' });
@@ -272,7 +272,7 @@ for (const signal of ['SIGINT', 'SIGKILL'] as const) {
 
 test('a task waiting on a half-made VM is dispatched only after the VM is replaced', async () => {
   const msb = fakeMsb();
-  writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: ports.take(), tickMs: 20, maxAttempts: 2, agents: [agent('coder', { runner: 'msb', cwd: msb.dir })] }));
+  writeFileSync(join(msb.dir, 'hub.config.json'), JSON.stringify({ port: ports.take(), tickMs: 20, retryBaseMs: 0, maxAttempts: 2, agents: [agent('coder', { runner: 'msb', cwd: msb.dir })] }));
   writeFileSync(join(msb.dir, 'hang'), '');
   const store = new Store(join(msb.dir, 'hub.db'));
   const first = hubProcess(msb.dir, msb.PATH);
@@ -323,7 +323,7 @@ test('shutdown stops a running VM that had no turn', async () => {
 
 test('restarts do not use up attempts, but a task that keeps failing still gives up', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'restart-'));
-  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ port: ports.take(), tickMs: 20, maxAttempts: 2, agents: [agent('coder')] }));
+  writeFileSync(join(dir, 'hub.config.json'), JSON.stringify({ port: ports.take(), tickMs: 20, retryBaseMs: 0, maxAttempts: 2, agents: [agent('coder')] }));
   const store = new Store(join(dir, 'hub.db'));
   const a = store.createTask({ title: 'x', spec: 'HANG', role: 'coder', createdBy: 'human' });
   // Six hub processes start one after another; under load each takes a while to come up and take its turn, so every

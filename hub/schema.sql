@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   profile_text TEXT, -- the agent's profile as the session began: a change applies to the next new task
   label TEXT, -- free-form, for an agent's claim filter
   lane INTEGER, -- 0..lanes-1, so parallel agents can split work by lane
+  priority INTEGER, -- 1..4: taken lowest first; anything else and null come after those, oldest first (#556)
   coordination TEXT, -- JSON, the task's coordination pattern (#279), parsed from the spec; enforced by the hub
   claimed_by TEXT, -- who claimed it, by push or by task claim; NULL once it ends or the claimer is gone
   claimed_at INTEGER, -- ms

@@ -21,7 +21,7 @@ import { BehindBase, UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
 import { cancelRun, retryRun, reviseRun, runView, runsSummary, startRun, StepInput } from './runs.ts';
 import type { Scheduler } from './scheduler.ts';
-import { FINDING_LIMITS, NOTE_LIMITS, ROOM_LIMITS, prLabel, type Store } from './store.ts';
+import { FINDING_LIMITS, NOTE_LIMITS, ROOM_LIMITS, prLabel, type Store, type Task } from './store.ts';
 import type { Tokens } from './tokens.ts';
 
 const ok = (data: unknown) => ({
@@ -584,7 +584,11 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
     inputSchema: claimFilter,
   }, ({ label, lane }) => {
     try {
-      const t = store.claim(me.name, me.role, { label, lane, fullLanes: scheduler.fullLanes() });
+      // A slot limit (#556) holds a claim too. Checked on the claim itself, so two agents claiming at once cannot both
+      // take one: the second claim is requeued with the reason and the task stays on the board for when a slot frees.
+      let t: Task | undefined | null = store.claim(me.name, me.role, { label, lane, fullLanes: scheduler.fullLanes() });
+      const wait = t ? scheduler.slotWait(me.role) : null;
+      if (t && wait && scheduler.slotsFull(me.role, t.id)) { store.reoffer(t.id, `${me.name}: ${wait}`); return ok(`${wait}. Try again later.`); }
       const taken = !t && store.takeoverRefusal(me.name, me.role, { label, lane });
       return t ? ok({ id: t.id, title: t.title, claimed_at: t.claimed_at, said: `Task ${t.id} "${t.title}" is yours. End your turn; it starts next.` })
         : taken ? ok(`Task ${taken.id} "${taken.title}" is not yours to claim again: your claim on it was taken over. Only the human or the lead can give it back.`)
@@ -660,10 +664,11 @@ function leadTools(mcp: McpServer, me: AgentConfig, { cfg, store, scheduler, fle
       agent: z.string().optional(), depends_on: z.array(id).default([]), operationId: OPERATION_ID.optional(),
       label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional(),
       needs: z.string().max(300).optional(),
+      priority: z.number().int().min(1).max(4).optional(), // 1 is taken before 2, and both before every task without one
     },
-  }, ({ title, spec, role, agent, depends_on, operationId, label, lane, needs }) => once(operationId, 'create_task', { title, spec, role, agent, depends_on, label, lane, needs }, async () => {
+  }, ({ title, spec, role, agent, depends_on, operationId, label, lane, priority, needs }) => once(operationId, 'create_task', { title, spec, role, agent, depends_on, label, lane, priority, needs }, async () => {
     if (agent && !cfg.agents.some((a) => a.name === agent && a.role === role)) throw new Error(`No agent "${agent}" with role "${role}".`);
-    const task = store.createTask({ title, spec, role, assignee: agent, createdBy: me.name, dependsOn: depends_on, label, lane, needs });
+    const task = store.createTask({ title, spec, role, assignee: agent, createdBy: me.name, dependsOn: depends_on, label, lane, priority, needs });
     const needs_ = store.task(task)!.needs;
     if (!depends_on.length) scheduler.fire({ class: 'task.claimable', by: me.name, text: `Task ${task} "${title}" (${role})${agent ? ` is for ${agent}` : ' is open to claim'}${needs_ ? `; needs ${needs_}` : ''}. Details: get_task ${task}.` });
     return tailFor(store, me.name)(ok({ id: task, needs: needs_, ...(cfg.agents.some((a) => a.role === role) ? {} : { warning: `No agent has the role "${role}" yet. Spawn one.` }) }));
