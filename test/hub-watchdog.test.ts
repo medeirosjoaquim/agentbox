@@ -125,4 +125,30 @@ test('a stalled incident survives a restart: one alert in the channel, listed as
   assert.deepEqual(r4.announced, []);
 });
 
+test('the report lists restored open incidents with their evidence time (follow-up of #613)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wd-report-'));
+  const cfg = parseConfig({ agents: [agent('coder'), agent('watchdog', { role: 'watchdog', command: fake })], watchdog: { stallMs: 100 } });
+  const store = new Store(join(dir, 'hub.db'));
+  store.openBudget({ turns: 10, timeMs: null, cost: null });
+  for (const n of ['coder', 'watchdog']) store.registerAgent(n);
+  const t = store.createTask({ title: 'hang', spec: 'HANG', role: 'coder', createdBy: 'human' });
+  store.claim('coder', 'coder');
+  await new Promise((r) => setTimeout(r, 300));
+  const deps = { cfg, store, wc: { ...cfg.watchdog, stallMs: 100 }, pause: async () => {}, resume: () => {}, reoffer: () => {}, author: () => 'watchdog' };
+  const wd1 = new Watchdog(deps);
+  await wd1.tick();
+  const firstAlert = store.history('ch:ops-alerts', 'watchdog').find((m) => m.body.startsWith('ALERT stall'))!;
+  // A restart: the report lists the incident as open since its first alert.
+  const r = watchdogReport(store, cfg, cfg.watchdog, Date.now());
+  const open = r.open.find((i) => i.key === `stall:coder:${t}`);
+  assert.ok(open, `no open incident in the report: ${JSON.stringify(r.open)}`);
+  assert.equal(open!.evidence, firstAlert.body.slice(firstAlert.body.indexOf(']') + 2));
+  assert.equal(open!.evidence_at, firstAlert.created_at);
+  // Closed with CLEAR: not open any more.
+  const wd2 = new Watchdog(deps);
+  store.setActivity('coder', 'acp: back');
+  await wd2.tick();
+  assert.ok(!watchdogReport(store, cfg, cfg.watchdog, Date.now()).open.some((i) => i.key === `stall:coder:${t}`));
+});
+
 finishFile();

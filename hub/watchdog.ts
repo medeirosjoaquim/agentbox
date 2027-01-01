@@ -21,6 +21,8 @@ export type Report = {
   teams: { team: string; members: number; tokens_in: number; tokens_out: number; cost_usd: number | null; cost_limit: number | null; turns: number; turn_limit: number | null }[];
   /** Tasks retried at least `retryStorm` times inside `retryWindowMs`. */
   retry_storms: { task: number; retries: number; agents: string[] }[];
+  /** The open incidents with their evidence time, including those restored after a restart (#634). */
+  open: Incident[];
 };
 export type Incident = { key: string; kind: 'budget' | 'stall' | 'retry-storm'; member: string | null; task: number | null; evidence: string; evidence_at?: number };
 
@@ -76,7 +78,40 @@ export function watchdogReport(store: Store, cfg: HubConfig, wc: WatchdogConfig,
     r.n++; if (e.agent) r.agents.add(e.agent);
     retries.set(task, r);
   }
-  return { members, teams: teamRows, retry_storms: [...retries].filter(([, r]) => r.n >= wc.retryStorm).map(([task, r]) => ({ task, retries: r.n, agents: [...r.agents] })) };
+  return { members, teams: teamRows, retry_storms: [...retries].filter(([, r]) => r.n >= wc.retryStorm).map(([task, r]) => ({ task, retries: r.n, agents: [...r.agents] })),
+    open: openIncidentRows(store, ALERTS) };
+}
+
+/**
+ * The open incidents with their evidence time (#634): read back from ch:ops-alerts, so a restored incident is listed
+ * as open since its first alert, not only since the last restart. An incident closed with `CLEAR` is not open.
+ */
+function openIncidentRows(store: Store, room: string): Incident[] {
+  if (!store.room(room)) return [];
+  const reader = store.isMember(room, 'hub') ? 'hub' : store.isMember(room, 'watchdog') ? 'watchdog' : null;
+  if (!reader) return [];
+  const open = new Map<string, { body: string; at: number }>();
+  let since = 0;
+  for (;;) {
+    const page = store.history(room, reader, since, 500);
+    for (const m of page) {
+      since = Math.max(since, m.id);
+      const alert = /^ALERT (\S+) \[([^\]]+)\]:/.exec(m.body);
+      if (alert && ['stall', 'budget', 'retry-storm'].includes(alert[1]!)) { open.set(alert[2]!, { body: m.body, at: m.created_at }); continue; }
+      const clear = /^CLEAR \[([^\]]+)\]/.exec(m.body);
+      if (clear) open.delete(clear[1]!);
+    }
+    if (page.length < 500) break;
+  }
+  return [...open].map(([key, { body, at }]) => {
+    const kind = key.startsWith('budget:') ? 'budget' : key.startsWith('stall:') ? 'stall' : 'retry-storm';
+    const member = /^budget:(?:cost|turns):team:(.+)$/.exec(key) ?? /^budget:(?:cost|turns):(.+)$/.exec(key);
+    const stall = /^stall:([^:]+):(\d+)$/.exec(key);
+    const storm = /^retry-storm:(\d+)$/.exec(key);
+    return { key, kind: kind as Incident['kind'], member: kind === 'retry-storm' ? null : member ? member[1]! : null,
+      task: stall ? Number(stall[2]) : storm ? Number(storm[1]) : null,
+      evidence: body.slice(body.indexOf(']') + 2), evidence_at: at };
+  });
 }
 
 /** What the report shows as wrong: a member over its turn or cost limit, a stalled member, a task in a retry storm. */
