@@ -166,6 +166,7 @@ of the reference says its scope in the sentence where it makes a claim. The summ
 | [Workflow policy](docs/workflow.md) | WORKFLOW.md in your repository: pattern, lanes, backoff, stall, prompt template, reloaded between ticks |
 | [Coordination](docs/coordination.md) | claiming work, the pattern of a task, the orchestrator, heartbeat turns, clocks |
 | [Communication](docs/communication.md) | notes, rooms, findings, mail, delivery mode and topology |
+| [Human mirror](docs/mirror.md) | mirror channel posts to an Orca group chat, Slack or Discord as a one-line envelope |
 | [Profiles](docs/profiles.md) | a mission and a way of working per agent |
 | [Limits and goal runs](docs/runs.md) | run limits, budgets, multi-step runs, one-call live runs |
 | [You and the hub](docs/operator.md) | the CLI, your own MCP client, the board and activity apps |
