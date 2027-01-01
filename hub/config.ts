@@ -222,6 +222,8 @@ const Config = z.object({
   /** How work reaches agents: push (the hub hands each task to a free agent), claim (agents claim for themselves), or auto (default): claim for a team of three or more, push below that. An agent's own `routing` wins. */
   coordination: z.object({ routing: z.enum(['push', 'claim', 'auto']).default('auto') }).prefault({}),
 
+  /** Bus health (#584): a queue is stuck when its oldest unread is older than `stuckMs`, a claim is stuck when a turn held it past `claimedExpiryMs`, a delivery slower than `slowMs` is named. */
+  bus: z.object({ stuckMs: z.number().default(10 * 60_000), claimedExpiryMs: z.number().default(60 * 60_000), slowMs: z.number().default(60_000) }).prefault({}),
   lead: z.object({
     stallMinutes: z.number().int().min(1).default(15),
     /** On a stall, idle agents are told to claim the unowned work themselves; what they claim stays theirs when the lead is back. */

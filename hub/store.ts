@@ -552,6 +552,37 @@ export class Store {
     return new Map(this.all<{ agent: string; classes: string }>('SELECT agent, classes FROM event_subs ORDER BY agent').map((r) => [r.agent, JSON.parse(r.classes) as string[]]));
   }
 
+  // --- bus health (hub/health.ts): queues and latencies from the records, nothing self-reported ---
+  /** Every member that ever got mail, or reads a channel; the hub and the human are the ends of the bus, not queues (the human is told, and reads when they read). */
+  busMembers(): string[] {
+    return [...new Set([...this.all<{ n: string }>("SELECT DISTINCT recipient n FROM messages WHERE recipient NOT IN ('hub', 'human')").map((r) => r.n),
+      ...this.all<{ n: string }>('SELECT DISTINCT agent n FROM room_members').map((r) => r.n)])].sort();
+  }
+  /** A member's unread mail: when each was sent, in ms. */
+  busUnreadOf(member: string): { at: number }[] {
+    return this.all<{ at: number }>(`SELECT coalesce(m.sent_ms, m.created_at * 1000) at FROM messages m WHERE m.recipient = ? AND m.read_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.recipient = m.recipient AND c.message_id = m.id AND c.state != 'released') ORDER BY m.id`, member);
+  }
+  /** Claims a turn took and neither settled nor released. */
+  busOpenClaimsOf(member: string): { at: number }[] {
+    return this.all<{ at: number }>("SELECT claimed_at at FROM claims WHERE recipient = ? AND state = 'claimed' ORDER BY claimed_at", member);
+  }
+  /** Delivery times of the last hour for a member: sent to delivered, and sent to claimed, in ms where measured. */
+  busLatenciesOf(member: string, sinceMs: number): { delivered: number | null; claimed: number | null }[] {
+    return this.all<{ sent: number; delivered: number | null; claimed: number | null }>(`SELECT m.sent_ms sent, m.delivered_ms delivered,
+        (SELECT c.claimed_at FROM claims c WHERE c.message_id = m.id AND c.recipient = m.recipient ORDER BY c.claimed_at LIMIT 1) claimed
+      FROM messages m WHERE m.recipient = ? AND m.sent_ms >= ?`, member, sinceMs)
+      .map((r) => ({ delivered: r.delivered === null ? null : Math.max(0, r.delivered - r.sent), claimed: r.claimed === null ? null : Math.max(0, r.claimed - r.sent) }));
+  }
+  /** Every member's cursor in every channel. */
+  busRoomCursors(): { room_id: number; room: string; agent: string }[] {
+    return this.all<{ room_id: number; room: string; agent: string }>('SELECT r.id room_id, r.name room, m.agent FROM rooms r JOIN room_members m ON m.room_id = r.id ORDER BY r.id, m.agent');
+  }
+  /** A member's unread posts in a channel: when each was posted, in ms. */
+  busRoomUnreadRows(roomId: number, agent: string): { at: number }[] {
+    return this.all<{ at: number }>('SELECT x.created_at * 1000 at FROM room_messages x JOIN room_members m ON m.room_id = x.room_id WHERE x.room_id = ? AND m.agent = ? AND x.id > m.last_read ORDER BY x.id', roomId, agent);
+  }
+
   // --- report (hub/report.ts): who talked to whom, and every event ---
   /** Every event of the log, oldest first. */
   allEvents(): LogEvent[] { return this.all<LogEvent>('SELECT * FROM event_log ORDER BY seq'); }

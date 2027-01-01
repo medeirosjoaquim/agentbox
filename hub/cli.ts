@@ -30,6 +30,7 @@ import { Meter, usd } from './metering.ts';
 import { doctor, doctorText } from './doctor.ts';
 import { Store, prLabel, type WorkerState } from './store.ts';
 import { WorkflowWatcher, workflowPath } from './workflow.ts';
+import { busHealth, healthText } from './health.ts';
 
 const USAGE = `usage:
   agentbox <command> [options]
@@ -57,6 +58,7 @@ TALK
 SEE STATE
   status                                list tasks, with what each one cost and why one is not running
   board                                 one read: unowned, claimed and stalled tasks, findings, notes, decisions
+  health                                bus health: queue depth, oldest unread, open claims, delivery latency, stuck envelopes
   agents                                the agents of the running hub: state, task, unread mail
   report [run|latest|all] [--out DIR] [--live [--for MS]]
                                          the run report from the event log: agents, task timeline, who talked to whom,
@@ -485,6 +487,9 @@ switch (cmd) {
     process.stdout.write('\n' + render(run).md);
     break;
   }
+  case 'health':
+    console.log(printable(healthText(busHealth(store, cfg.bus))));
+    break;
   case 'board': {
     // Verification runs are known to the running hub only; without it, the board says so.
     const live = await operator(cfg, 'status', {}).then((s) => (s as { verify?: { running: number; waiting: number; budget: number } | null }).verify ?? undefined, () => undefined);
