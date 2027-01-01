@@ -4,6 +4,7 @@
 // and says so), the agent tool and the human's MCP client show the same text.
 import type { Store, Task, WorkerState } from './store.ts';
 import { describeCoordination } from './coordination.ts';
+import { attemptLine } from './runner.ts';
 import { prLabel } from './store.ts';
 
 export type BoardOptions = {
@@ -164,6 +165,8 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
       })),
       section('CLAIMED', claimed),
       section('STALLED', stalled),
+      // The runner's last attempt per agent (#558): why it ended, after how long, and what it used.
+      section('ATTEMPTS', workers.flatMap((x) => (x.last_attempt ? [attemptLine(x.last_attempt, x.name)] : []))),
       section('FINDINGS', findings.map((f) => `#${f.id} by ${f.author}${f.task_id ? ` (task ${f.task_id})` : ''}: ${f.topic}`)),
       section('NOTES', notes.map((n) => `#${n.id} by ${n.author}: ${n.title}`)),
       section('DECISIONS', decisions.map((d) => `${when(d.at)} ${d.by}: ${d.text}`)),

@@ -75,7 +75,7 @@ pull request and on every push to `main`.
 - `runner: "local"` has no isolation. Use it in tests, never as a default.
 - The orchestrator is an untrusted agent too. Enforce limits in code, never only in its prompt. It must not be able
   to choose keys, hosts, VM size or runner.
-- Approve agent permission requests once, never "always".
+- Approve agent permission requests once, never "always", as the runner's posture says (SPEC 10.5): `full` approves any call once, `auto-approve-edit` (the default) only a change to the workspace, `manual` refuses everything and tells the human. The agent always goes on, so nothing stalls.
 
 ## Behaviour to preserve
 

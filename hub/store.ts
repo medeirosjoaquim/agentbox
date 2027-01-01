@@ -55,7 +55,7 @@ export type Message = {
 export type UrgentMessage = Pick<Message, 'id' | 'sender' | 'recipient' | 'task_id' | 'body' | 'sent_ms' | 'delivered_ms' | 'acknowledged_ms'>;
 
 /** What an agent is doing, as `Scheduler.progress()` and the CLI report it. */
-export type WorkerState = { name: string; role: string; state: string };
+export type WorkerState = { name: string; role: string; state: string; last_attempt?: import('./runner.ts').Attempt | null };
 export type RunLimits = { turns: number | null; timeMs: number | null; cost: number | null };
 /** One row of `budgets`: the limits as columns, what was spent, and why it is paused, if it is. */
 export type Budget = { id: number; turns_limit: number | null; time_limit_ms: number | null; cost_limit: number | null; turns_used: number; active_ms: number; cost_used: number; paused_reason: string | null; started_at: number; ended_at: number | null };
