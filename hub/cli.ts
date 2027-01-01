@@ -31,6 +31,7 @@ import { doctor, doctorText } from './doctor.ts';
 import { Store, prLabel, type WorkerState } from './store.ts';
 import { WorkflowWatcher, workflowPath } from './workflow.ts';
 import { busHealth, healthText } from './health.ts';
+import { watch } from './watch.ts';
 
 const USAGE = `usage:
   agentbox <command> [options]
@@ -59,6 +60,8 @@ SEE STATE
   status                                list tasks, with what each one cost and why one is not running
   board                                 one read: unowned, claimed and stalled tasks, findings, notes, decisions
   health                                bus health: queue depth, oldest unread, open claims, delivery latency, stuck envelopes
+  watch [--kind a,b] [--member x] [--task n] [--since seq] [--ws]
+                                       the live event stream, in order, from a sequence; read-only
   agents                                the agents of the running hub: state, task, unread mail
   report [run|latest|all] [--out DIR] [--live [--for MS]]
                                          the run report from the event log: agents, task timeline, who talked to whom,
@@ -485,6 +488,12 @@ switch (cmd) {
       await sleep(1000);
     }
     process.stdout.write('\n' + render(run).md);
+    break;
+  }
+  case 'watch': {
+    const flag = (name: string) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
+    const num = (v: string | undefined, what: string) => { if (v === undefined) return undefined; if (!/^\d+$/.test(v)) die(`${what} takes a number`); return Number(v); };
+    await watch(cfg, { kinds: flag('--kind')?.split(',').map((k) => k.trim()).filter(Boolean), member: flag('--member'), task: num(flag('--task'), '--task'), since: num(flag('--since'), '--since'), ws: args.includes('--ws') });
     break;
   }
   case 'health':
