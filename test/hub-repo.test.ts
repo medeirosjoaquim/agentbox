@@ -25,7 +25,7 @@ import { createArgs, createVm, ensureVm, execPrefix, launchSpec, MSB_TIMEOUTS, r
 import { openPr, quote, repoFromUrl } from '../hub/github.ts';
 import type { AgentConfig } from '../hub/config.ts';
 import { deliverEvents } from '../hub/notify.ts';
-import { Repo, BehindBase, UncommittedChanges, cwdProblem } from '../hub/repo.ts';
+import { Repo, BehindBase, UncommittedChanges, cwdProblem, mergeTreeOutcome } from '../hub/repo.ts';
 import { advanceRuns, decideRun, retryRun, runView, startRun } from '../hub/runs.ts';
 import { prLabel } from '../hub/store.ts';
 import { board, boardFrom, boardText, leadLine, modeName } from '../hub/board.ts';
@@ -849,37 +849,34 @@ test('mergeChecks refreshes the mirror once for many tasks and checks each read-
 });
 
 test('a missing branch or base is logged, where it used to pass as clean in silence', async (t) => {
-  const { dir } = collecting();
+  const { code, dir } = collecting();
+  await code('one');
   const { repo, store } = await mirrorOf(dir);
   const error = t.mock.method(console, 'error', () => {});
+  const said = () => error.mock.calls.map((c) => String(c.arguments[0]));
   const all = await repo.mergeChecks([99]);
   assert.equal(all.get(99)!.clean, true); // nothing to merge: still clean, but now it is said
-  const said = () => error.mock.calls.map((c) => String(c.arguments[0]));
-  assert.ok(said().some((m) => /merge check of task 99: ref refs\/heads\/task\/99\^\{commit\} is missing in the mirror/.test(m)), 'the missing branch is logged');
-  // A missing base (a mirror that could not fetch) is logged too, by name.
-  const empty = new Repo({ path: join(dir, 'no-such-src'), mirror: join(dir, 'empty.git'), branch: 'main' }, store);
-  await empty.mergeChecks([1]);
-  assert.ok(said().some((m) => /merge check of task 1: ref refs\/heads\/main\^\{commit\} is missing in the mirror/.test(m)), 'the missing base is logged');
+  assert.ok(said().some((m) => /merge check of task 99: ref refs\/heads\/task\/99 is missing in the mirror/.test(m)), 'the missing branch is logged');
+  // A missing base (a mirror that never fetched today's branch) is logged too, by name.
+  const main = (repo as unknown as { main: string }).main;
+  (repo as unknown as { main: string }).main = 'nope';
+  const one = await repo.mergeChecks([1]);
+  (repo as unknown as { main: string }).main = main;
+  assert.equal(one.get(1)!.clean, true);
+  assert.ok(said().some((m) => /merge check of task 1: ref refs\/heads\/nope is missing in the mirror/.test(m)), 'the missing base is logged');
   error.mock.restore();
   store.close();
 });
 
-test('a merge-tree exit code other than 0 or 1 is an error naming it, never a conflict', async (t) => {
-  const { sh, code, dir } = collecting();
-  const a = await code('one');
-  const { repo, store } = await mirrorOf(dir);
-  // The base commit is there, but the tree it points at is gone from the mirror: git itself fails, not a conflict.
-  const git = `git --git-dir ${join(dir, 'repo.git')}`;
-  const tree = sh(`${git} rev-parse refs/heads/main^{tree}`);
-  sh(`${git} update-ref refs/heads/main refs/heads/task/${a.id}`); // the task's own commit stands in for the base
-  const treeFile = join(dir, 'repo.git', 'objects', tree.slice(0, 2), tree.slice(2));
-  rmSync(treeFile, { force: true });
-  const error = t.mock.method(console, 'error', () => {});
-  const lone = await repo.mergeChecks([a.id]);
-  assert.equal(lone.size, 0); // left out: neither clean nor in conflict
-  assert.ok(error.mock.calls.map((c) => String(c.arguments[0])).some((m) => /merge check of task \d+ failed: git merge-tree exited with 128:/.test(m)), 'the failure is logged with its exit code');
-  error.mock.restore();
-  store.close();
+test('a merge-tree exit code other than 0 or 1 is an error naming it, never a conflict', () => {
+  // git itself failing (a bad object, a corrupt mirror): named with its exit code, never read as a conflict.
+  assert.throws(() => mergeTreeOutcome(128, '', 'fatal: not a git repository\n'), /git merge-tree exited with 128: fatal: not a git repository/);
+  assert.throws(() => mergeTreeOutcome(-1 as unknown as number, 'partial', ''), /exited with -1: partial/);
+  assert.throws(() => mergeTreeOutcome(2, '', ''), /exited with 2: no output/);
+  // 0 is clean; 1 is a conflict, with the paths after the tree line, each once.
+  assert.deepEqual(mergeTreeOutcome(0, 'abc\n', ''), { clean: true, conflicts: [] });
+  assert.deepEqual(mergeTreeOutcome(1, 'abc\nsrc/a.ts\nsrc/b.ts\nsrc/a.ts\n\nCONFLICT (content): Merge conflict in src/a.ts\n', ''),
+    { clean: false, conflicts: ['src/a.ts', 'src/b.ts'] });
 });
 
 test('a refusal says "conflicts with the base" when nothing of others moved, and "behind" otherwise', () => {
