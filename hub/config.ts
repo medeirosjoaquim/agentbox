@@ -194,6 +194,8 @@ const Config = z.object({
     upstream: z.string().url().nullable().default(null),
   }).strict().prefault({}),
   maxMessagesPerTask: z.number().int().default(30),
+  /** The most members a coop: send may reach (#580); a larger cooperative is refused, so one message cannot flood the team. */
+  maxCoopFanout: z.number().int().min(1).default(20),
   /** The agent runner's approval posture (#558): the default for every attempt, and one per coordination pattern. */
   runner: z.object({
     posture: z.enum(['manual', 'auto-approve-edit', 'full']).default('auto-approve-edit'),
