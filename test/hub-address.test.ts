@@ -2,14 +2,22 @@
 // is written, so an empty, unknown or ambiguous address delivers nothing and is never guessed; the members `resolve`
 // names right now are exactly the members a send reaches, with the same envelope for every kind of address.
 import { identifier, parseAddress, resolveAddress } from '../hub/address.ts';
-import type { Store } from '../hub/store.ts';
+import type { Room } from '../hub/store.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { agent, assert, client, finishFile, hub, humanClient, test } from './hub-helpers.ts';
 
 // The resolver reads only teams, their members and the rooms, so the unit tests need no hub, database or clock.
-const fakeStore = (): Pick<Store, 'teams' | 'teamMembers' | 'room' | 'rooms'> => {
+// The store is typed structurally, not as a Pick of Store: `rooms()` is the resolver's own addition (#580), so the
+// test file must not require it of Store.
+type AddressStore = {
+  teams: () => Array<{ id: number; name: string; aim: string; lead: string | null; state: string }>;
+  teamMembers: (id: number) => Array<{ agent: string; role: string; joined_at: number }>;
+  room: (name: string) => Room | undefined;
+  rooms: () => Room[];
+};
+const fakeStore = (): AddressStore => {
   const teams = [
     { id: 1, name: 'Backend Guild', aim: 'ship the backend', lead: null, state: 'formed' },
     { id: 2, name: 'backend-guild', aim: '', lead: null, state: 'forming' },
@@ -27,7 +35,7 @@ const fakeStore = (): Pick<Store, 'teams' | 'teamMembers' | 'room' | 'rooms'> =>
     teamMembers: (id: number) => (roster[id] ?? []).map((agent) => ({ agent, role: 'member', joined_at: 0 })),
     room: (name: string) => rooms.find((r) => r.name === name),
     rooms: () => rooms,
-  } as unknown as Pick<Store, 'teams' | 'teamMembers' | 'room' | 'rooms'>;
+  };
 };
 
 const ALL = ['coder', 'reviewer', 'planner', 'human'];
