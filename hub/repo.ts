@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { execPrefix, inAgent } from './agents.ts';
 import type { AgentConfig, HubConfig } from './config.ts';
+import { mergeTree } from './mergetree.ts';
 import type { Store, Task } from './store.ts';
 
 const run = promisify(execFile);
@@ -304,31 +305,9 @@ export class Repo {
       const merged = (await this.git('rev-list', `${start}..${base}`).catch(() => '')).split('\n').filter(Boolean);
       for (const sha of merged) for (const t of this.store.tasks()) if (t.commit_sha === sha) since.push({ task: t.id, title: t.title });
     }
-    // Output on a conflict: the tree, then the conflicted paths one per line, then an empty line, then messages in git's locale.
-    // git 2.25 does not know --write-tree; fall back to the temp-index three-arg form.
-    let out: { code: number; stdout: string; stderr: string };
-    try {
-      const res = await run('git', ['--git-dir', this.dir, 'merge-tree', '--write-tree', '--name-only', base, task], { timeout: 60_000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } })
-      out = { code: 0, stdout: res.stdout, stderr: '' };
-    } catch (e) {
-      const err = e as { code?: number; stdout?: string; stderr?: string };
-      if (err.code === 129) {
-        // git 2.25: merge-tree <base-tree> <branch1> <branch2> — no --write-tree, no --name-only
-        const res = await run('git', ['--git-dir', this.dir, 'merge-tree', base, task], { timeout: 60_000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } })
-          .then(({ stdout }) => ({ code: 0, stdout, stderr: '' }), (e2: { code?: number; stdout?: string; stderr?: string }) => ({ code: e2.code ?? 1, stdout: e2.stdout ?? '', stderr: String(e2.stderr ?? '') }));
-        out = res;
-      } else {
-        out = { code: err.code ?? 1, stdout: err.stdout ?? '', stderr: String(err.stderr ?? '') };
-      }
-    }
-    if (out.code !== 0 && out.code !== 1) {
-      // Only 1 means a conflict. Anything else is git failing (a bad object, a corrupt mirror): never read as one.
-      throw new Error(`git merge-tree exited with ${out.code}: ${(out.stderr || out.stdout).split('\n')[0]!.slice(0, 200) || 'no output'}`);
-    }
-    if (out.code === 0) return { behind, clean: true, conflicts: [], since };
-    const conflicts: string[] = [];
-    for (const l of out.stdout.split('\n').slice(1).map((s) => s.trim())) { if (l === '') break; conflicts.push(l); }
-    return { behind, clean: false, conflicts: [...new Set(conflicts)], since };
+    // One check for every git, new form or old: 2.25 has no --write-tree (#549).
+    const { clean, conflicts } = await mergeTree(this.dir, base, task);
+    return clean ? { behind, clean: true, conflicts: [], since } : { behind, clean: false, conflicts, since };
   }
 
   private contains(sha: string, part: string) {

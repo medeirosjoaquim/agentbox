@@ -17,6 +17,7 @@ import { Store } from '../hub/store.ts';
 import { Tokens } from '../hub/tokens.ts';
 import { computeMetrics, mergedGreen, type GreenTask, type MergeGreen } from './metrics.ts';
 import { CAN } from './solver.ts';
+import { mergedTree } from '../hub/mergetree.ts';
 
 export const EVAL_ROOT = fileURLToPath(new URL('.', import.meta.url));
 
@@ -254,8 +255,8 @@ export async function runOnce(c: EvalConfig, tasks: string[], repetition: number
         let merged: string | null = base;
         for (const o of everyone) {
           if (merged === null) break;
-          const m = spawnSync('git', ['-C', scratch, 'merge-tree', '--write-tree', merged, `w-${o}`], { encoding: 'utf8' });
-          const tree: string = m.status === 0 ? m.stdout.split('\n')[0]!.trim() : '';
+          // One merge for every git: 2.25 cannot write the tree, so the helper merges for real there (#549).
+          const tree = await mergedTree(scratch, merged, `w-${o}`);
           merged = tree ? sh('git', ['-C', scratch, 'commit-tree', tree, '-p', merged, '-p', `w-${o}`], scratch).stdout.trim() : null;
         }
         const treeDir = join(scratch, 'tree');
