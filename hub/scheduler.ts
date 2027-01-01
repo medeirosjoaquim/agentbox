@@ -556,6 +556,7 @@ export class Scheduler {
       this.busAlerts.set(k, q);
       this.store.event('bus.alert', q.kind === 'member' ? q.name : null, alertText(q));
       this.store.send({ from: 'hub', to: to(q), taskId: null, body: alertText(q) });
+      this.interruptStuckMember(q);
       console.log(`[hub] ${alertText(q)}`);
     }
     for (const [k, q] of this.busAlerts) {
@@ -564,6 +565,27 @@ export class Scheduler {
       const nowQ = health.queues.find((x) => key(x) === k) ?? q;
       this.store.event('bus.clear', q.kind === 'member' ? q.name : null, clearText(nowQ));
     }
+  }
+
+  /**
+   * A busy member whose own queue went stuck gets one interrupt at its next tool boundary (#615), where a plain
+   * message would wait for the turn to end: the notice names the backlog and `mail_check`. A paused or idle member
+   * is left to the usual wake-up (its mail is read on its next turn), it never goes to the human, and an envelope
+   * older than the running turn is not sent back into that turn. It rides the same incident as the alert above.
+   */
+  private interruptStuckMember(q: Queue) {
+    if (q.kind !== 'member' || q.oldest_ms === null || q.oldest_ms <= this.cfg.bus.stuckMs) return;
+    const w = this.workers.find((x) => x.cfg.name === q.name);
+    if (!w || w.paused || !w.prompting || !w.acp?.steer || w.acp.exited || !canSteer(w.cfg)) return;
+    // The envelope must have arrived inside this turn: one that was already waiting when the turn began is the turn's
+    // own reading to do, not a backlog this turn created. Both times are the store's own clock. A message records its
+    // send time to the second unless it is urgent, so the turn's start is compared at the same precision.
+    const oldest = this.store.busUnreadOf(q.name);
+    const turnStart = w.turnStarted && w.turnStarted - (w.turnStarted % 1000);
+    if (oldest.length && turnStart && Math.min(...oldest.map((u) => u.at)) < turnStart) return;
+    const body = `${q.depth} unread, oldest ${age(-q.oldest_ms, 0)}: mail_check`;
+    const id = this.store.send({ from: 'hub', to: q.name, taskId: null, body, urgent: true });
+    void this.interrupt(id, q.name, body, false);
   }
 
   /** The part of shutdown that cannot wait: no new turns, and the running ones are cut off and excused. */
