@@ -692,6 +692,8 @@ CREATE TABLE IF NOT EXISTS comms_envelopes (
   body TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'unread' CHECK (status IN ('unread', 'claimed', 'done')),
   created_at INTEGER NOT NULL,
+  -- A deadline (#616): ms since the epoch, set by `by` (minutes from now) on mail_send/channel_post; NULL when none.
+  deadline_at INTEGER,
   claimed_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS comms_recipient ON comms_envelopes (recipient, status, created_at);

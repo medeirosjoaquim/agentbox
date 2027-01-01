@@ -6,6 +6,6 @@ import type { Store } from './store.ts';
 export const mailboxOf = (store: Store): Mailbox => ({
   send: (m) => ({ msgId: m.msgId, created: store.commsSend(m) }),
   post: (m) => ({ msgId: m.msgId, ...store.commsPost(m) }),
-  check: (bot) => store.commsCheck(bot),
-  read: (msgId, bot) => store.commsRead(msgId, bot),
+  check: (bot, now) => store.commsCheck(bot, now),
+  read: (msgId, bot, now) => store.commsRead(msgId, bot, now),
 });

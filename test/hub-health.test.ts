@@ -1,13 +1,16 @@
 // Bus health (#584, the watchdog of the flow in #579): queue depth, oldest unread age, open claims and delivery
 // latency per member and channel, derived from the records; one alert per stuck queue, one clear when it catches up.
-import { assert, test, finishFile, agent, clock, hub, until, advance, toHuman, boardFrom, boardText, ticks } from './hub-helpers.ts';
+import { assert, test, finishFile, agent, clock, hub, until, advance, toHuman, boardFrom, boardText, ticks, scratch } from './hub-helpers.ts';
 import { busHealth, healthText } from '../hub/health.ts';
 import { operator } from '../hub/operator.ts';
 import type { Store } from '../hub/store.ts';
 import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const alerts = (store: Store) => store.allEvents().filter((e) => e.kind === 'bus.alert');
 const clears = (store: Store) => store.allEvents().filter((e) => e.kind === 'bus.clear');
+const interrupts = (store: Store) => store.allEvents().filter((e) => e.kind === 'interrupt');
 
 test('a member that never reads is named in one bus.alert after the threshold, with the count; one that catches up clears it; health and the board show the queues', async () => {
   const c = clock();
@@ -78,6 +81,42 @@ test('a claim a turn never settled is a stuck queue too, and a slow delivery is 
   const k = busHealth(store, cfg.bus, c.now()).queues.find((x) => x.name === 'coder')!;
   assert.equal(k.open_claims, 1);
   assert.match(k.why!, /^1 claimed 6m ago by a turn that never ended \(limit 5m\)$/);
+});
+
+test('a busy member with a stuck queue gets one interrupt at its next tool boundary; an idle member is only woken (#615)', async () => {
+  const c = clock();
+  const dir = scratch();
+  const { store, cfg, scheduler } = await hub({
+    agents: [agent('coder', { steer: true, cwd: dir }), agent('idler', { role: 'planner' })],
+    bus: { stuckMs: 60_000 },
+  }, c.now);
+  const coder = () => scheduler.progress().find((p) => p.name === 'coder')!;
+  // The envelope lands inside the running turn, so the backlog is this turn's doing, not the member's silence.
+  const task = store.createTask({ title: 'checkpoint', spec: 'CHECKPOINT', role: 'coder', createdBy: 'human' });
+  await until(() => coder().last_progress === 'acp: tool call: slow');
+  assert.equal(coder().member_state, 'busy');
+  store.send({ from: 'idler', to: 'coder', body: 'note', taskId: null });
+  await advance(c, 61_000);
+  await ticks({ cfg }, 3);
+  await until(() => interrupts(store).some((e) => /pending for the next tool boundary/.test(e.summary)));
+  // One incident, one interrupt: later checks see the same stuck queue and add nothing.
+  await advance(c, 5 * 60_000);
+  await ticks({ cfg }, 3);
+  assert.equal(interrupts(store).filter((e) => /pending for the next tool boundary/.test(e.summary)).length, 1, interrupts(store).map((e) => e.summary).join('\n'));
+  // It reaches the member at the next tool boundary, before the next tool call, and is read inside the turn.
+  await until(() => store.task(task)!.status === 'done');
+  assert.match(readFileSync(join(dir, 'checkpoint.txt'), 'utf8'), /INTERRUPT from the hub:\\n1 unread, oldest 1m: mail_check/);
+  const notice = store.recentMessages(50).find((m) => m.sender === 'hub' && m.recipient === 'coder' && /mail_check$/.test(m.body))!;
+  assert.ok(notice, 'the interrupt notice was sent');
+  assert.notEqual(notice.read_at, null, 'the member read the notice inside the turn');
+  await until(() => coder().member_state === 'idle');
+  // An idle member is not interrupted: the usual wake-up brings it the mail, as before.
+  store.send({ from: 'coder', to: 'idler', body: 'later', taskId: null });
+  await advance(c, 61_000);
+  await ticks({ cfg }, 3);
+  await until(() => store.unreadOf('idler').length === 0);
+  assert.equal(interrupts(store).filter((e) => e.summary.includes('idler')).length, 0, interrupts(store).map((e) => e.summary).join('\n'));
+  assert.equal(coder().interrupt_pending, 0);
 });
 
 finishFile();

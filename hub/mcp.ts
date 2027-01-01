@@ -327,6 +327,10 @@ mcp.registerResource('findings', 'hub://findings', { title: 'newest findings', m
     return { contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(findings, null, 2) }] };
   });
 
+// The comms mailbox (#574, deadlines #616): the open envelopes, headers only, each with its `by` deadline in ms.
+mcp.registerResource('mail', 'hub://mail', { title: 'the comms mailbox: open envelopes and their deadlines', mimeType: 'application/json' },
+  (uri) => ({ contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(store.commsOpen(), null, 2) }] }));
+
 // Prompts: hub-written templates for coordination tasks. Parameters filled in by the harness.
 // Templates are read from files in tools/autosaddler/agentbox_scenario/prompt_pack/.
 import { readFileSync } from 'node:fs';
