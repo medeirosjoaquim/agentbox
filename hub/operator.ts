@@ -2,6 +2,7 @@
 // Fleet, Scheduler and tokens stay consistent; the CLI and your own MCP client only forward them.
 // Authority is a key the hub writes next to its database, readable by your user only: a VM has it not, and the
 // agents' own tokens are refused here, as this key is refused on /mcp.
+import { resolveAddress } from './address.ts';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -26,7 +27,8 @@ export const OPERATOR = {
   spawn: z.strictObject({ harness: name, role, wait: z.boolean().default(false) }),
   pause: z.strictObject({ name, now: z.boolean().default(false) }),
   resume: z.strictObject({ name }),
-  send: z.strictObject({ to: name, body: z.string().min(1).max(8000), reply_to: z.number().int().optional() }),
+  // `to` is any address (#580): member:<name>, team:<id|name>, ch:<name>, coop: or human; a bare name is a member.
+  send: z.strictObject({ to: z.string().min(1).max(200), body: z.string().min(1).max(8000), reply_to: z.number().int().optional() }),
   /** An interrupt from the human (#612): the same path as the agent tool. */
   interrupt: z.strictObject({ name, text: z.string().min(1).max(2000), stop: z.boolean().default(false) }),
   page: z.strictObject({}),
@@ -87,11 +89,18 @@ const commands = {
   page: async (deps: HubDeps) => humanPage(deps),
   health: ({ cfg, store }: HubDeps) => healthText(busHealth(store, cfg.bus)),
 
-  send: ({ cfg, store, scheduler, fleet }: HubDeps, { to, body, reply_to }: Parsed<'send'>) => {
-    if (!cfg.agents.some((a) => a.name === to) && !fleet.isCreating(to)) throw new Error(`No agent "${to}".`);
-    store.send({ from: 'human', to, body, taskId: store.currentTask(to)?.id ?? null, replyTo: reply_to ?? null });
-    const w = cfg.agents.some((a) => a.name === to) ? scheduler.worker(to) : null;
-    return `Sent to ${to}.` + (fleet.isCreating(to) ? ' It reads it once its VM is ready.' : w?.paused ? ' It is paused and reads it once resumed.' : '');
+  send: ({ cfg, store, scheduler, fleet, bots }: HubDeps, { to, body, reply_to }: Parsed<'send'>) => {
+    // Agents still being made are members too: they read the mail once their VM is ready, as before the grammar.
+    const target = resolveAddress(to, 'human', { members: [...cfg.agents.map((a) => a.name), ...store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)), ...(bots?.list().map((b) => b.name) ?? [])], store, maxCoopFanout: cfg.maxCoopFanout });
+    if ('problem' in target) throw new Error(target.problem);
+    if (!target.members.length) throw new Error('That address reaches nobody but you.');
+    if (target.members.length > 1 && reply_to !== undefined) throw new Error('reply_to needs one recipient: member:<name>.');
+    const ids = target.members.map((r) => store.send({ from: 'human', to: r, body, taskId: store.currentTask(r)?.id ?? null, replyTo: reply_to ?? null }));
+    const notes = target.members.map((r, i) => {
+      const w = cfg.agents.some((a) => a.name === r) ? scheduler.worker(r) : null;
+      return fleet.isCreating(r) ? `${r} reads it once its VM is ready` : w?.paused ? `${r} is paused and reads it once resumed` : null;
+    }).filter((n): n is string => n !== null);
+    return (target.members.length === 1 ? `Sent to ${target.members[0]} as message ${ids[0]}.` : `Sent to ${target.members.length} members (${target.text}): ${target.members.map((r, i) => `${r} ${ids[i]}`).join(', ')}.`) + (notes.length ? ' ' + notes.join('; ') + '.' : '');
   },
 
   /**

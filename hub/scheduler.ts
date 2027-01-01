@@ -250,6 +250,7 @@ export class Scheduler {
 
   remove(name: string) {
     this.workers.find((w) => w.cfg.name === name)?.acp?.kill();
+    this.store.clearDurablePending(name);
     // What it left in the group's hands is said again before it is forgotten (#354).
     try { this.reannounce(name, 'is gone'); this.store.forgetAnnouncement(name); } catch (e) { console.log(`[hub] ${name}: nothing re-announced: ${(e as Error).message}`); }
     this.workers = this.workers.filter((w) => w.cfg.name !== name);
@@ -347,8 +348,10 @@ export class Scheduler {
   /** What each agent is doing, for the orchestrator. */
   progress() {
     const activity = new Map(this.store.activity().map((a) => [a.name, a]));
+    const pending = new Map(this.store.durablePendingAll().map((p) => [p.agent, p]));
     return this.workers.map((w) => {
       const loop = this.store.replyStop(w.cfg.name);
+      const durable = w.cfg.durable ? pending.get(w.cfg.name) : undefined;
       return {
         name: w.cfg.name, kind: w.cfg.kind, harness: w.cfg.harness ?? null, role: w.cfg.role, profile: w.cfg.profile ?? null,
         state: w.paused || w.draining || w.quota ? this.state(w) : w.unmade ? 'waiting for its VM' : loop ? `stopped (reply loop with ${loop.with})` : w.runPaused ? 'paused (run limit)' : (w.limited || this.overBudget(w.cfg.name)) ? 'paused (hourly limit)'
@@ -372,6 +375,7 @@ export class Scheduler {
         heartbeat: heartbeatControlLine(this.store.heartbeatControl(w.cfg.name), w.cfg.heartbeat?.timezone, this.now()) ?? heartbeatStatus(w.cfg, this.now()),
         paused: w.paused,
         unread: this.store.hasUnread(w.cfg.name),
+        ...(w.cfg.durable ? { durable_pending: durable?.pending ?? 0, durable_oldest_at: durable?.oldest_at ?? null } : {}),
       };
     });
   }
@@ -559,6 +563,7 @@ export class Scheduler {
       this.busAlerts.set(k, q);
       this.store.event('bus.alert', q.kind === 'member' ? q.name : null, alertText(q));
       this.store.send({ from: 'hub', to: to(q), taskId: null, body: alertText(q) });
+      this.interruptStuckMember(q);
       console.log(`[hub] ${alertText(q)}`);
     }
     for (const [k, q] of this.busAlerts) {
@@ -567,6 +572,27 @@ export class Scheduler {
       const nowQ = health.queues.find((x) => key(x) === k) ?? q;
       this.store.event('bus.clear', q.kind === 'member' ? q.name : null, clearText(nowQ));
     }
+  }
+
+  /**
+   * A busy member whose own queue went stuck gets one interrupt at its next tool boundary (#615), where a plain
+   * message would wait for the turn to end: the notice names the backlog and `mail_check`. A paused or idle member
+   * is left to the usual wake-up (its mail is read on its next turn), it never goes to the human, and an envelope
+   * older than the running turn is not sent back into that turn. It rides the same incident as the alert above.
+   */
+  private interruptStuckMember(q: Queue) {
+    if (q.kind !== 'member' || q.oldest_ms === null || q.oldest_ms <= this.cfg.bus.stuckMs) return;
+    const w = this.workers.find((x) => x.cfg.name === q.name);
+    if (!w || w.paused || !w.prompting || !w.acp?.steer || w.acp.exited || !canSteer(w.cfg)) return;
+    // The envelope must have arrived inside this turn: one that was already waiting when the turn began is the turn's
+    // own reading to do, not a backlog this turn created. Both times are the store's own clock. A message records its
+    // send time to the second unless it is urgent, so the turn's start is compared at the same precision.
+    const oldest = this.store.busUnreadOf(q.name);
+    const turnStart = w.turnStarted && w.turnStarted - (w.turnStarted % 1000);
+    if (oldest.length && turnStart && Math.min(...oldest.map((u) => u.at)) < turnStart) return;
+    const body = `${q.depth} unread, oldest ${age(-q.oldest_ms, 0)}: mail_check`;
+    const id = this.store.send({ from: 'hub', to: q.name, taskId: null, body, urgent: true });
+    void this.interrupt(id, q.name, body, false);
   }
 
   /** The part of shutdown that cannot wait: no new turns, and the running ones are cut off and excused. */
@@ -1723,9 +1749,13 @@ export class Scheduler {
     if (!w.acp || !running) {
       const { argv, env, stdin } = launchSpec(w.cfg, this.cfg.port, w.token, proxyEnv(w.cfg, this.cfg, this.store.proxyKey(w.cfg.name)));
       const spec = { argv, env, stdin, spawnCwd: w.cfg.runner === 'local' ? w.cfg.cwd : undefined };
-      w.acp = w.cfg.durable
-        ? new DurableAgent(spec)
-        : new AcpAgent({ ...spec, hub: { url: hubUrl(w.cfg, this.cfg.port), token: w.token }, cwd: w.cfg.cwd });
+      if (w.cfg.durable) {
+        const durable = new DurableAgent(spec);
+        durable.onPending = (pending, oldestAt) => this.store.reportDurablePending(w.cfg.name, pending, oldestAt);
+        w.acp = durable;
+      } else {
+        w.acp = new AcpAgent({ ...spec, hub: { url: hubUrl(w.cfg, this.cfg.port), token: w.token }, cwd: w.cfg.cwd });
+      }
       await w.acp.initialize();
     }
     if (!fresh && w.acp.sessionId) return { acp: w.acp, started: false };

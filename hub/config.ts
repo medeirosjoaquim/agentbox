@@ -115,6 +115,17 @@ const Config = z.object({
   db: z.string().default('hub.db'),
   /** Your project. Agents get its branch; finished work lands in the mirror as task/<id>. */
   repo: z.object({ path: z.string(), branch: z.string().default('main'), mirror: z.string().default('repo.git') }).optional(),
+  /** The human mirror (#577): a channel's posts are mirrored to a room. Off unless `mirror.slack` is set (#607). */
+  mirror: z.object({
+    slack: z.object({
+      /** The hub-host env variable that holds the bot token; the value never reaches an agent, a file or a log. */
+      tokenEnv: z.string().min(1).default('SLACK_BOT_TOKEN'),
+      /** The channel a post with an empty room goes to (a Slack channel id such as C0123456789). */
+      channel: z.string().min(1).optional(),
+      /** Slack API base. Tests point it at a local fake server; never a real Slack call in tests. */
+      baseUrl: z.string().url().default('https://slack.com/api'),
+    }).strict().optional(),
+  }).strict().optional(),
   /** The watchdog (#576): reports, alerts on ch:ops-alerts, pauses stalled members. Off with enabled false. */
   watchdog: WatchdogConfig.prefault({}),
   /** An issue tracker the hub reads work from and writes to for workers (#554, hub/tracker.ts). */
@@ -203,6 +214,8 @@ const Config = z.object({
     upstream: z.string().url().nullable().default(null),
   }).strict().prefault({}),
   maxMessagesPerTask: z.number().int().default(30),
+  /** The most members a coop: send may reach (#580); a larger cooperative is refused, so one message cannot flood the team. */
+  maxCoopFanout: z.number().int().min(1).default(20),
   /** The agent runner's approval posture (#558): the default for every attempt, and one per coordination pattern. */
   runner: z.object({
     posture: z.enum(['manual', 'auto-approve-edit', 'full']).default('auto-approve-edit'),

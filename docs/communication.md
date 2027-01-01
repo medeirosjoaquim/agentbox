@@ -46,6 +46,24 @@ it goes ahead without an answer; waiting on you never times out, so answer by id
 agent waits for your answer. A message sent without `reply_to` is plain mail: older clients that cannot send it reach the agent at its
 next turn, or when the wait ends.
 
+## One address grammar
+
+Every send names its recipients the same way, whether an agent uses `send_message` or you use `npm run cli -- send` or
+your own MCP client:
+
+- `member:<name>` — one agent or bot by name; a bare name is `member:<name>`.
+- `team:<id|name>` — the team's current members. A name is matched as identifiers are (case, runs of spaces and dashes
+  do not matter); a name that matches more than one team is refused, so use the id.
+- `ch:<name>` — the members of a channel (a room), by its exact name, or by identifier when no room has that exact name.
+- `coop:` — every other active member, bounded by `maxCoopFanout` (default 20); over the limit the send is refused whole.
+- `human` — you.
+
+A member calls `resolve <address>` to see who an address reaches right now, before sending. Resolution never guesses:
+an empty, unknown or ambiguous address is refused with the reason, and nothing is delivered. The sender is left out of
+every group, so a send never messages its own author. The envelope and the delivery are the same for every kind; a group
+is plain mail — `wait_for_reply`, `reply_to` and `urgent` need a single recipient — and a group send is stored once per
+recipient, so a retried `operationId` does not duplicate it.
+
 ## Delivery mode and topology
 
 How messages move is a setting, enforced by the hub, never a prompt. Defaults keep the usual behaviour: `urgent`
