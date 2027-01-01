@@ -33,7 +33,7 @@ pull request and on every push to `main`.
 | `hub/runs.ts` | Goal runs: a validated plan of steps, each one task; moved on from the database on every tick, so restarts resume |
 | `hub/fleet.ts` | Spawns and removes agents while the hub runs |
 | `hub/events.ts` | Push wake-ups: the event classes an agent can subscribe to, and the one-line prompt it is woken with |
-| `hub/notify.ts` | Sends hub events to the orchestrator, or to the human if there is none |
+| `hub/notify.ts` | Sends hub events to the orchestrator, or to the human if there is none; mirrors a channel post to its human mirror (docs/mirror.md) |
 | `hub/acp.ts` | ACP client: hub to agent, JSON-RPC over stdio |
 | `hub/server.ts` | MCP server: agent to hub, the tools agents call |
 | `hub/durable.ts` | The same interface for a durable worker (prototype): it commits each step to storage it keeps |
@@ -53,6 +53,7 @@ pull request and on every push to `main`.
 | `scripts/compare-runs.ts` | Issue #46: runs one goal solo and as a mixed team, recording quality, wall time and turns; `npm run compare:runs` |
 | `hub/export.ts` | Redacted export of one run for sharing: structure, times and counts; never a body, spec or answer |
 | `hub/report.ts` | The run report from the event log: agents, task timeline, who talked to whom, claims, stalls, cost and the rubric, as markdown and HTML; `npm run cli -- report` |
+| `docs/lazy-start.md` | Lazy start (BUSREQ) and idempotent RESET of a member's state; docs only, no code |
 | `template/Dockerfile` | Base VM image with pinned agent CLIs |
 | `test/fake-agent.ts` | Scripted ACP agent; keywords in a task's spec select its behaviour |
 | `test/fake-durable.ts` | Scripted durable worker for the protocol in `hub/durable.ts`, with a JSONL journal as its storage |

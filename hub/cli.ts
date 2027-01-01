@@ -31,6 +31,7 @@ import { doctor, doctorText } from './doctor.ts';
 import { Store, prLabel, type WorkerState } from './store.ts';
 import { WorkflowWatcher, workflowPath } from './workflow.ts';
 import { busHealth, healthText } from './health.ts';
+import { knownMembers, lazyModule, lazyText } from './lazy-cli.ts';
 import { watch } from './watch.ts';
 
 const USAGE = `usage:
@@ -60,6 +61,8 @@ SEE STATE
   status                                list tasks, with what each one cost and why one is not running
   board                                 one read: unowned, claimed and stalled tasks, findings, notes, decisions
   health                                bus health: queue depth, oldest unread, open claims, delivery latency, stuck envelopes
+  lazy <member> [--busreq]              a member's start state (running, idle, reset pending); --busreq asks the hub to
+                                        start an idle one, once
   watch [--kind a,b] [--member x] [--task n] [--since seq] [--ws]
                                        the live event stream, in order, from a sequence; read-only
   agents                                the agents of the running hub: state, task, unread mail
@@ -494,6 +497,18 @@ switch (cmd) {
     const flag = (name: string) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
     const num = (v: string | undefined, what: string) => { if (v === undefined) return undefined; if (!/^\d+$/.test(v)) die(`${what} takes a number`); return Number(v); };
     await watch(cfg, { kinds: flag('--kind')?.split(',').map((k) => k.trim()).filter(Boolean), member: flag('--member'), task: num(flag('--task'), '--task'), since: num(flag('--since'), '--since'), ws: args.includes('--ws') });
+    break;
+  }
+  case 'lazy': {
+    // One member's start state (#601). The running hub knows what it is doing; when it is not up, the records answer.
+    const member = args[0];
+    if (!member) die('usage: agentbox lazy <member> [--busreq]');
+    const live = await operator(cfg, 'status', {}).then((s) => new Map(s.agents.map((a) => [a.name, a.member_state])), () => new Map<string, string>());
+    const known = knownMembers(store, cfg);
+    const lazy = lazyModule({ store, known, live: (name) => live.get(name) ?? null });
+    const answered = args.includes('--busreq') ? lazy.busreq(member, 'human') : { member, state: lazy.state(member), requested: false, why: 'read only' };
+    console.log(printable(lazyText(answered, known)));
+    if (!answered.state) process.exitCode = 1;
     break;
   }
   case 'health':

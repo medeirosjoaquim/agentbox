@@ -225,7 +225,6 @@ test('a worker in a star run is refused for team: and coop: as it is for a membe
   const c = await client(cfg.port, tokens.of('coder'));
   const call = async (args: Record<string, unknown>) => { const r = await c.callTool({ name: 'send_message', arguments: args }); return { text: (r.content as { text: string }[])[0]!.text, error: r.isError === true }; };
   const before = store.recentMessages(200).length;
-  console.log('DBG', (await call({ to: 'noop' , body: 'x' })).text, JSON.stringify(store.spawned()), cfg.agents.map((a) => a.name));
   for (const [to, what] of [['member:reviewer', 'reviewer'], ['team:backend-guild', 'reviewer'], ['coop:', 'the cooperative']] as const) {
     const r = await call({ to, body: 'psst' });
     assert.equal(r.error, true, `${to}: ${r.text}`);
