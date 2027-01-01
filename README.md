@@ -177,6 +177,7 @@ of the reference says its scope in the sentence where it makes a claim. The summ
 | [Isolation](docs/isolation.md) | runners, the isolation gate, working on agentbox |
 | [Live checks](docs/live-checks.md) | Claude Code, sign-in, Kimi, Codex and Pi against the real thing |
 | [Comparing and evaluating](docs/comparison.md) | one agent against the team, the eval harness, AutoSaddler, a real run |
+| [Lazy start and RESET](docs/lazy-start.md) | BUSREQ: create a member on demand; RESET: clear a member's state, idempotent |
 | [Roadmap](docs/ROADMAP.md) | what is done and what remains |
 | [Auth proxy spec](docs/auth-proxy.md) | a design spec for using Pi sign-ins from agent VMs |
 
