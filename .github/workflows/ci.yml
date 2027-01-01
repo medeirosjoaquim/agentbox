@@ -11,6 +11,8 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    # The tests take about 2 minutes. Without a limit a stuck one holds a runner for 6 hours, and 20 of them block every repository.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

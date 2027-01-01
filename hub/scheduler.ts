@@ -12,12 +12,13 @@ import { budgetLimits, deliveryOf, routingFor, routingOf, type AgentConfig, type
 import { Meter } from './metering.ts';
 import { oneLine, tail } from './format.ts';
 import { checkBlockers } from './blockers.ts';
+import { afterRun, beforeRun, ensureWorkspace } from './workspace.ts';
 import { pollSources } from './sources.ts';
 import { runSummary } from './lifecycle.ts';
 import { deliverEvents, notify } from './notify.ts';
 import type { Repo } from './repo.ts';
 import { advanceRuns } from './runs.ts';
-import { writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ACTIVITY, FINDING_LIMITS, NOTE_LIMITS, type Budget, type Delivery, type Store, type Task, type Veto } from './store.ts';
 import type { Tokens } from './tokens.ts';
@@ -998,7 +999,7 @@ export class Scheduler {
           const halted = this.onError(w, e);
           await halted; // no new turn while the VM is going down
         })
-        .finally(() => { w.turnId = undefined; w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); if (w.helpRow !== undefined) this.store.touchTaskTurn(w.helpRow); w.collecting = undefined;
+        .finally(() => { void this.workspaceHooks(w, 'after_run'); w.turnId = undefined; w.live = false; w.busy = false; w.idleSince = Date.now(); endTiming?.(); if (w.helpRow !== undefined) this.store.touchTaskTurn(w.helpRow); w.collecting = undefined;
           try { this.store.endTurn(reserved!.id, Date.now() - spentAt); } catch (e) { this.log(w, `run time not saved: ${(e as Error).message}`); }
         }); // a later turn must not wait on this one's collection
   }
@@ -1464,6 +1465,7 @@ export class Scheduler {
     this.store.event('turn', w.cfg.name, `turn started: ${job.task ? `task ${job.task.id}` : job.helped ? `help with task ${job.helped}` : job.mail ? 'new messages' : 'no task'}`, job.task?.id ?? job.helped ?? null);
     // The hub's status post for the agent (#396): one per fact, whatever else is said.
     this.hubPost(`${w.cfg.name}: turn started${job.task ? ` on task ${job.task.id}` : job.helped ? ` to help with task ${job.helped}` : ''}`, `turn-start:${w.cfg.name}:${w.turnId}`);
+    await this.workspaceHooks(w, 'before_run'); // a failure here fails the attempt before any agent starts
     const { acp, started } = await this.connect(w, job.task);
     w.output = '';
     let gap = false;
@@ -1668,6 +1670,23 @@ export class Scheduler {
           + `The error: ${oneLine(e.message).slice(0, 300)}\nTo resume now: ${names.map((n) => `npm run cli -- resume ${n}`).join(', ')}` });
     }
     return true;
+  }
+
+  /**
+   * #557: the workspace hooks of a local agent. `before_run` runs before every attempt, after the workspace exists
+   * (after_create runs once, when the hub makes it); its failure or timeout is the attempt's failure. `after_run` runs
+   * after the attempt, whatever its end, and is only logged. Agents in VMs work in their VM, not on this file system.
+   */
+  private async workspaceHooks(w: Worker, phase: 'before_run' | 'after_run') {
+    if (w.cfg.runner === 'msb') return;
+    const hooks = this.cfg.hooks;
+    if (phase === 'before_run') {
+      if (!existsSync(w.cfg.cwd) && (hooks.after_create || hooks.before_run)) await ensureWorkspace(w.cfg.cwd, hooks);
+      await beforeRun(w.cfg.cwd, hooks);
+      return;
+    }
+    const problem = await afterRun(w.cfg.cwd, hooks);
+    if (problem) this.log(w, problem);
   }
 
   /** Try again after `ms`; a turn that only repeated an error gives its row back, so it does not pause the agent for the hour. */

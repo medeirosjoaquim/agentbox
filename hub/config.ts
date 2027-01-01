@@ -92,6 +92,16 @@ const Harness = Agent.omit({ name: true, role: true, orchestrator: true, ports: 
 const kimiHasModel = (a: { kind: string; command?: string[]; secrets: object; env: Record<string, string> }) =>
   a.kind !== 'kimi' || !!a.command || !('KIMI_MODEL_API_KEY' in a.secrets) || !!a.env.KIMI_MODEL_NAME;
 
+/** Workspace lifecycle hooks (#557, Symphony SPEC 5.3.4 and 9.4): shell scripts run in a local agent's workspace. */
+export const Hooks = z.object({
+  after_create: z.string().min(1).optional(),
+  before_run: z.string().min(1).optional(),
+  after_run: z.string().min(1).optional(),
+  before_remove: z.string().min(1).optional(),
+  timeout_ms: z.number().int().min(100).default(60_000),
+}).strict().prefault({});
+export type HookSet = z.infer<typeof Hooks>;
+
 const Config = z.object({
   port: z.number().int().default(7777),
   db: z.string().default('hub.db'),
@@ -157,6 +167,10 @@ const Config = z.object({
   orchestratorMaxTurnsPerHour: z.number().int().default(120),
   /** How many times in a row a turn may fail with the same error before the agent is paused and the human told once. */
   maxErrorRetries: z.number().int().default(3),
+  /** Workspaces (#557): with a root, every local agent's cwd must lie inside it. */
+  workspace: z.object({ root: z.string().optional() }).strict().prefault({}),
+  /** Run in a local agent's workspace: after_create once, before_run before every attempt (fatal), after_run and before_remove (logged). */
+  hooks: Hooks,
   /** How long the agents of a harness are paused after one of them fails on a rate limit or quota (#394). */
   quotaCooldownMs: z.number().default(20 * 60_000),
   /** What one run may spend, counted over every agent, lead included. Omitted means no limit. `cost` is spent by the
