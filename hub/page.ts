@@ -117,15 +117,16 @@ export function humanPage(deps: HubDeps, boardOpts?: Partial<BoardOptions>, now 
 
 /** The page as text, for the terminal and for a client without MCP Apps: under 20 lines when little is on. */
 export function pageText(p: Page, maxRows = 5): string {
-  const section = (title: string, rows: Row[]) => {
+  const section = (title: string, rows: Row[], limit = maxRows) => {
     if (!rows.length) return [`${title}: none`];
-    return [`${title} (${rows.length}):`, ...rows.slice(0, maxRows).map((r) => `  ${r.text}${r.action ? `  [${r.action.command}]` : ''}`), ...(rows.length > maxRows ? [`  … ${rows.length - maxRows} more`] : [])];
+    return [`${title} (${rows.length}):`, ...rows.slice(0, limit).map((r) => `  ${r.text}${r.action ? `  [${r.action.command}]` : ''}`), ...(rows.length > limit ? [`  … ${rows.length - limit} more`] : [])];
   };
   // The operator intervention points for what is stuck (#559): the row's action is the command; the class says what the hub does by itself and what it never does.
   const classes = [...new Set(p.stuck.map((r) => r.class).filter((c): c is string => !!c))];
   const interventions = classes.length ? [`Interventions (${classes.map((c) => `${c}: ${INTERVENTIONS[c]?.do ?? 'see the row'}`).join('; ')}). The hub never does these by itself: ${classes.map((c) => INTERVENTIONS[c]?.never ?? '').filter(Boolean).join('; ')}. Table: docs/failures.md`]
     : [];
-  return [...p.header, ...section('Waiting on you', p.waiting), ...section('Stuck or over quota', p.stuck), ...interventions, ...section('In flight', p.inflight), ...section('RESOLVER', p.resolver ?? [])].join('\n');
+  // RESOLVER is the last section and gets fewer rows by default, so the page stays under 20 lines when little is on (#639).
+  return [...p.header, ...section('Waiting on you', p.waiting), ...section('Stuck or over quota', p.stuck), ...interventions, ...section('In flight', p.inflight), ...section('RESOLVER', p.resolver ?? [], Math.max(1, maxRows - 2))].join('\n');
 }
 
 /** Per failure class of a stuck row (docs/failures.md): what the operator does, and what stays theirs. */

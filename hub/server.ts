@@ -26,6 +26,7 @@ import { commsTools, type Wake } from './comms.ts';
 import { lazyModule, lazyText, knownMembers } from './lazy-cli.ts';
 import { resetMember } from './lazy.ts';
 import { mailboxOf } from './comms-store.ts';
+import { mirrorFor, mirroringMailbox } from './mirror.ts';
 import { BehindBase, UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
 import { cancelRun, retryRun, reviseRun, runView, runsSummary, startRun, StepInput } from './runs.ts';
@@ -202,7 +203,7 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
 
   // Comms (#574): mail_send, channel_post, mail_check, mail_read, the same implementation the pi extension uses
   // through `/comms`. The sender and reader is the token owner, never tool input.
-  const comms = commsTools(mailboxOf(store), (w: Wake) => {
+  const comms = commsTools(mirroringMailbox(mailboxOf(store), mirrorFor(cfg, store)), (w: Wake) => {
     // Wakes go through the events: the addressee, or each member the post reached, and never the sender.
     for (const to of w.to) scheduler.fire({ class: w.class, by: w.by, only: to,
       text: `new ${w.class === 'comms.mail' ? 'mail' : 'channel post'} "${w.subject}" (msgId ${w.msgId}) from ${w.by}: read it with mail_read` });
@@ -1139,8 +1140,8 @@ async function commsRoute(req: IncomingMessage, res: ServerResponse, deps: HubDe
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     const { tool, args } = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as { tool?: string; args?: Record<string, unknown> };
-    if (tool === '_tools') return json(200, { ok: true, tools: commsTools(mailboxOf(deps.store)).map(({ run, ...t }) => t) });
-    const t = commsTools(mailboxOf(deps.store), (w: Wake) => {
+    if (tool === '_tools') return json(200, { ok: true, tools: commsTools(mirroringMailbox(mailboxOf(deps.store), mirrorFor(deps.cfg, deps.store))).map(({ run, ...t }) => t) });
+    const t = commsTools(mirroringMailbox(mailboxOf(deps.store), mirrorFor(deps.cfg, deps.store)), (w: Wake) => {
       for (const to of w.to) deps.scheduler.fire({ class: w.class, by: w.by, only: to, text: `new ${w.class === 'comms.mail' ? 'mail' : 'channel post'} "${w.subject}" (msgId ${w.msgId}) from ${w.by}: read it with mail_read` });
     }).find((x) => x.name === tool);
     if (!t) return json(404, { ok: false, error: `No comms tool "${tool}".` });
