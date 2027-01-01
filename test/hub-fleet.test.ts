@@ -1223,6 +1223,10 @@ test('last activity: a turn that hangs goes stale while it keeps running, and ea
 
   const b = store.createTask({ title: 'ask', spec: 'ASK first', role: 'coder', createdBy: 'human' }); // ends with a tool call
   await until(() => store.task(b)!.status === 'done');
+  // finish_task ends the task before the hub records that call as activity, and that record is kept to one write per
+  // ACTIVITY.writeMs on a real timer: wait until the row has moved on from the hung turn's text, not just for the status.
+  const row = () => store.activity().find((x) => x.name === 'coder')?.last_progress;
+  await until(() => /^tool: /.test(row() ?? ''));
   const tool = coder();
   assert.ok(tool.last_activity_at! > at);
   assert.match(tool.last_progress, /^tool: (finish_task|send_message|task_claim|note_add)$/); // its last hub tool call; an idle claim turn may have followed
