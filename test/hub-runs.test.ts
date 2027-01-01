@@ -146,7 +146,7 @@ test('heartbeat: a due agent runs one opt-in turn with its purpose, persists the
   // Issue #67: the scheduler runs a heartbeat turn when an agent's interval is due, not just shows it.
   const dir = mkdtempSync(join(tmpdir(), 'hb-run-'));
   const file = join(dir, 'hub.config.json');
-  writeFileSync(file, JSON.stringify({ port: ports.take(), db: 'hub.db', tickMs: 20, maxAttempts: 5,
+  writeFileSync(file, JSON.stringify({ port: ports.take(), db: 'hub.db', tickMs: 20, retryBaseMs: 0, maxAttempts: 5,
     agents: [agent('triage', { heartbeat: { intervalMinutes: 1, purpose: 'triage new issues' } })] }));
   const peek = <T>(fn: (s: Store) => T): T => { const s = new Store(join(dir, 'hub.db')); try { return fn(s); } finally { s.close(); } };
 

@@ -139,6 +139,18 @@ const Config = z.object({
   /** Resume a task if another agent has not replied by then. Waiting on the human never times out. */
   replyTimeoutMs: z.number().default(15 * 60_000),
   maxAttempts: z.number().int().default(3),
+  /**
+   * Retries of a failed task turn wait `retryBaseMs * 2^(attempt - 1)`, capped at `retryBackoffMs` (#556, Symphony 8.4): the
+   * first retry after 10 s, then 20 s, 40 s. A task cut off by a shutdown is not an attempt and waits nothing.
+   */
+  retryBaseMs: z.number().default(10_000),
+  retryBackoffMs: z.number().default(5 * 60_000),
+  /** Past this long without a sign of life in an open turn, the agent is stopped and its task retried with the backoff (#556, Symphony 8.5). 0: only told about, as before. */
+  stallTimeoutMs: z.number().default(0),
+  /** How many agents may be in a turn at once, over all roles (#556, Symphony 8.3). Omitted: as many as there are agents. */
+  maxConcurrentTurns: z.number().int().min(1).optional(),
+  /** How many agents may work on tasks of a role at once, by role: with `{ reviewer: 1 }` a second review waits for the first. */
+  maxConcurrentByRole: z.record(z.string().min(1).max(100), z.number().int().min(1)).default({}),
   /** Turns one agent may run in an hour. A turn that fails again with the same error as the one before is not counted (#339). */
   maxTurnsPerHour: z.number().int().default(30),
   /** The orchestrator coordinates many workers and legitimately turns more often: its own, higher budget. */
