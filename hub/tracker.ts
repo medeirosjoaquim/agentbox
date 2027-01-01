@@ -262,3 +262,46 @@ export function trackerTools(tracker: Tracker, me: { name: string }, deps: { cfg
     },
   };
 }
+
+// --- Merged and closed: what the tracker says about a task's pull request (#619) ---
+
+/** What `gh pr view` answers for one pull request: its state and, when merged, the merge time. */
+export type PrState = { state: string; mergedAt: string | null };
+/** Reads one pull request's state on the host. Injectable, so a test never calls gh. */
+export type PrStateReader = (url: string) => Promise<PrState>;
+
+/** The host's `gh pr view`, as `openPr` uses it: the user's own login, no token in the hub. */
+const ghPrState: PrStateReader = (url) => new Promise((resolve, reject) => {
+  const p = spawn('gh', ['pr', 'view', url, '--json', 'state,mergedAt'], { env: { ...process.env, GH_PROMPT_DISABLED: '1' }, timeout: 30_000 });
+  let out = '';
+  p.stdout.on('data', (d) => { out += d; });
+  p.stderr.on('data', () => {});
+  p.on('error', (e) => reject(trackerError('tracker_request', e.message, true)));
+  p.on('close', (code) => {
+    if (code !== 0) return reject(trackerError('tracker_status', `gh pr view exited ${code}`));
+    try { resolve(JSON.parse(out) as PrState); } catch { reject(trackerError('tracker_response', 'gh did not return JSON')); }
+  });
+});
+
+export type MergeSync = { merged: number[]; closed: number[]; open: number[] };
+
+/**
+ * Reads the pull request of every task that opened one (#619) and marks the task merged or closed. A pull request
+ * still open leaves the task alone, and a task the tracker already decided is never flipped back. `label` narrows to
+ * one issue (#N). Returns the task ids in each outcome; `prState` is injectable, so a test never calls gh.
+ */
+export async function syncMerges(store: Store, opts: { label?: string; prState?: PrStateReader } = {}): Promise<MergeSync> {
+  const prState = opts.prState ?? ghPrState;
+  const out: MergeSync = { merged: [], closed: [], open: [] };
+  for (const t of store.tasks()) {
+    if (opts.label && t.label !== opts.label) continue;
+    const pr = store.prOf(t.id);
+    if (!pr?.url) continue;
+    if (t.merged_at !== null || t.closed_at !== null) continue;
+    const state = await prState(pr.url);
+    if (state.state === 'MERGED') { store.setTaskMerged(t.id, state.mergedAt ? Date.parse(state.mergedAt) : Date.now()); out.merged.push(t.id); }
+    else if (state.state === 'CLOSED') { store.setTaskClosed(t.id); out.closed.push(t.id); }
+    else out.open.push(t.id);
+  }
+  return out;
+}

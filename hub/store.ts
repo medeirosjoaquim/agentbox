@@ -23,12 +23,23 @@ export type Task = {
   status: 'ready' | 'running' | 'waiting' | 'done' | 'failed';
   owner: string | null; waiting_on: string | null; waiting_for: number | null; waiting_since: number | null; attempts: number; prepared: 0 | 1; profile_text: string | null; created_by: string;
   summary: string | null; commit_sha: string | null; label: string | null; lane: number | null; claimed_by: string | null; claimed_at: number | null;
+  /** When the tracker said the task's pull request merged (#619); null until then. */
+  merged_at: number | null;
+  /** When the tracker said the task's pull request closed unmerged (#619); null unless then. */
+  closed_at: number | null;
   reoffered_from: string | null; reoffered_at: number | null;
   /** 1..4: claimed lowest first, before every task without one; otherwise a tie-break after age (#556). */
   priority: number | null;
   coordination: Coordination | null;
   needs: string | null;
 };
+/**
+ * The task's state as the tracker sees it (#619): a merged pull request or one closed unmerged overrides the task's
+ * own status, so the board and the ledger show `merged` / `closed` rather than `done`. Stored in columns, not in
+ * `status`, so a database from before this feature needs no table rebuild.
+ */
+export const taskState = (t: Pick<Task, 'status' | 'merged_at' | 'closed_at'>): string =>
+  t.closed_at !== null ? 'closed' : t.merged_at !== null ? 'merged' : t.status;
 /** One row of `vetoes`: standing while `lifted_at` is null. */
 export type Veto = { id: number; by: string; team: string | null; reason: string | null; created_at: number; lifted_at: number | null; lifted_by: string | null };
 export type Decision = { id: number; team: string; proposal: string; created_by: string; status: string; deadline: number | null; accepted_by: string | null; rejected_by: string | null; applied_at: number | null; outcome: string | null; created_at: number };
@@ -246,7 +257,7 @@ export class Store {
     // Tasks from before takeover (#317) get their two columns the same way.
     if (this.get("SELECT 1 FROM sqlite_master WHERE name = 'tasks'")) {
       const taskColumns = new Set(this.all<{ name: string }>('PRAGMA table_info(tasks)').map((c) => c.name));
-      for (const [column, type] of [['reoffered_from', 'TEXT'], ['reoffered_at', 'INTEGER'], ['needs', 'TEXT']]) {
+      for (const [column, type] of [['reoffered_from', 'TEXT'], ['reoffered_at', 'INTEGER'], ['needs', 'TEXT'], ['merged_at', 'INTEGER'], ['closed_at', 'INTEGER']]) {
         if (!taskColumns.has(column)) this.db.exec(`ALTER TABLE tasks ADD COLUMN ${column} ${type}`);
       }
     }
@@ -977,6 +988,32 @@ export class Store {
     return !!this.get("SELECT 1 FROM event_log WHERE kind = ? AND task_id = ? AND at >= ? AND summary LIKE ? LIMIT 1", kind, taskId, since, `%${part}%`);
   }
   prOf(id: number) { return this.get<{ branch: string; url: string | null }>('SELECT branch, url FROM pr_attempts WHERE task_id = ?', id) ?? null; }
+  /**
+   * The tracker says the task's pull request merged (#619): the task is `merged` from this time on, whatever its own
+   * status says. The event names the owner, so the ledger counts merged work per member, team and task.
+   */
+  setTaskMerged(id: number, at: number) {
+    this.tx(() => {
+      // The task itself is done (a merged PR is finished work); merged_at carries what the board and ledger show.
+      this.run("UPDATE tasks SET status = CASE WHEN status = 'failed' THEN 'failed' ELSE 'done' END, merged_at = ?, closed_at = NULL WHERE id = ?", at, id);
+      this.event('merged', this.get<{ owner: string | null }>('SELECT owner FROM tasks WHERE id = ?', id)?.owner ?? null, `task ${id} merged`, id);
+    });
+  }
+  /**
+   * The tracker says the task's pull request closed without merging (#619): the task is `closed`, never counted as
+   * merged. The event names the owner, as `setTaskMerged` does.
+   */
+  setTaskClosed(id: number) {
+    this.tx(() => {
+      this.run("UPDATE tasks SET status = CASE WHEN status = 'failed' THEN 'failed' ELSE 'done' END, closed_at = ? WHERE id = ?", Date.now(), id);
+      this.event('closed', this.get<{ owner: string | null }>('SELECT owner FROM tasks WHERE id = ?', id)?.owner ?? null, `task ${id} closed unmerged`, id);
+    });
+  }
+  /** Tasks the tracker decided on (#619), newest first: the board's MERGED section. */
+  mergedTasks() {
+    return this.tasks().filter((t) => t.merged_at !== null || t.closed_at !== null)
+      .sort((a, b) => (b.merged_at ?? b.closed_at ?? 0) - (a.merged_at ?? a.closed_at ?? 0));
+  }
   /** Turns already spent stay counted; only the outcome is cleared. */
   retry(id: number) {
     return this.tx(() => {

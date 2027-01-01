@@ -257,10 +257,10 @@ test('the board and the activity feed are MCP Apps on the human client: same dat
   const structured = board.structuredContent as { counts: { open: number; stalled: number }; sections: { title: string; lines: string[] }[] };
   assert.equal(structured.counts.open, 1);
   assert.ok((board.content as { text: string }[])[0]!.text.startsWith('BOARD: 1 open task'));
-  // UNOWNED, OFFERS AND HELP, ROSTER, TEAMS, CLAIMED, STALLED, FINDINGS, NOTES, DECISIONS, COMMUNICATION (#354 added offers and roster; #403 added teams; #558 added attempts, which the page shows like the text board, since it lists the board's sections):
+  // UNOWNED, OFFERS AND HELP, ROSTER, TEAMS, CLAIMED, STALLED, MERGED, FINDINGS, NOTES, DECISIONS, COMMUNICATION (#354 added offers and roster; #403 added teams; #558 added attempts, which the page shows like the text board, since it lists the board's sections; #619 added merged):
   // the review is UNOWNED: ready to claim; COMMUNICATION lists the two agents.
   assert.deepEqual(structured.sections.map((sec) => [sec.title.split(' (')[0], sec.lines.length]), [
-    ['UNOWNED', 1], ['OFFERS AND HELP', 0], ['ROSTER', 0], ['TEAMS', 0], ['PAUSED', 0], ['CLAIMED', 0], ['STALLED', 0], ['ATTEMPTS', 0], ['FINDINGS', 0], ['NOTES', 0], ['DECISIONS', 0], ['LAST RESULTS', 1], ['COMMUNICATION', 2],
+    ['UNOWNED', 1], ['OFFERS AND HELP', 0], ['ROSTER', 0], ['TEAMS', 0], ['PAUSED', 0], ['CLAIMED', 0], ['STALLED', 0], ['MERGED', 0], ['ATTEMPTS', 0], ['FINDINGS', 0], ['NOTES', 0], ['DECISIONS', 0], ['LAST RESULTS', 1], ['COMMUNICATION', 2],
   ]);
   // The feed, newest first, before and after more happened, with the same client (no restart).
   const feed = async (args: Record<string, unknown> = {}) => {

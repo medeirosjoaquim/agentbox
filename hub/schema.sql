@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   reoffered_at INTEGER, -- ms
   created_by TEXT NOT NULL,
   summary TEXT,
-  commit_sha TEXT
+  commit_sha TEXT,
+  merged_at INTEGER, -- when the tracker said the pull request merged (#619); NULL until then
+  closed_at INTEGER, -- when the tracker said the pull request closed unmerged (#619); NULL unless then
   needs TEXT -- what the worker will need from others (create_task), shown by the board
 );
 
