@@ -1,5 +1,7 @@
 node_modules/
 hub.db*
+# Result databases of eval reports (eval/reports/**) stay local, like the hub's own.
+eval/reports/**/*.db
 repo.git/
 .env
 .env.*
