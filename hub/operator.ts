@@ -9,6 +9,8 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { humanPage } from './page.ts';
 import { busHealth, healthText } from './health.ts';
+import { MAINFRAME, mainframeDiff, mainframeStatus } from './mainframe.ts';
+import { incidentsOf, watchdogReport } from './watchdog.ts';
 import type { HubConfig } from './config.ts';
 import type { HubDeps } from './server.ts';
 import { boardFrom, boardText } from './board.ts';
@@ -24,6 +26,8 @@ const role = z.string().regex(/^[a-z][a-z0-9-]{0,20}$/).refine((r) => r !== 'orc
 /** What each command takes. Checked by the hub, whatever the client is. */
 export const OPERATOR = {
   status: z.strictObject({}),
+  /** Live status panel data (#651): the existing status, health, watchdog, budget, mainframe and page reads in one call. */
+  ui_status: z.strictObject({}),
   spawn: z.strictObject({ harness: name, role, wait: z.boolean().default(false) }),
   pause: z.strictObject({ name, now: z.boolean().default(false) }),
   resume: z.strictObject({ name }),
@@ -54,15 +58,38 @@ export const OPERATOR = {
 export type OperatorCommand = keyof typeof OPERATOR;
 type Parsed<C extends OperatorCommand> = z.output<(typeof OPERATOR)[C]>;
 
+const statusData = ({ cfg, store, scheduler, fleet, verify }: HubDeps) => ({
+  agents: scheduler.progress(),
+  verify: verify?.counts() ?? null,
+  creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
+  capacity: fleet.capacity(),
+  harnesses: Object.entries(cfg.harnesses).map(([n, h]) => ({ name: n, kind: h.kind })),
+  tasks: store.tasks().slice(-50).map((t) => ({ id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on })),
+});
+
 const commands = {
-  status: async ({ cfg, store, scheduler, fleet, verify }: HubDeps) => {
+  status: async (deps: HubDeps) => statusData(deps),
+
+  // The live status panel (#651) reads only what the hub already computes: status, health, watchdog report and
+  // incidents, the open budget, mainframe status/diff and the human page. No second source of truth.
+  ui_status: async (deps: HubDeps) => {
+    const { cfg, store } = deps;
+    const now = Date.now();
+    const wc = { ...cfg.watchdog, stallMs: cfg.watchdog.stallMs ?? cfg.stallMs };
+    const report = watchdogReport(store, cfg, wc, now);
     return {
-      agents: scheduler.progress(),
-      verify: verify?.counts() ?? null,
-      creating: store.spawned().map((s) => s.name).filter((n) => fleet.isCreating(n)),
-      capacity: fleet.capacity(),
-      harnesses: Object.entries(cfg.harnesses).map(([n, h]) => ({ name: n, kind: h.kind })),
-      tasks: store.tasks().slice(-50).map((t) => ({ id: t.id, title: t.title, role: t.role, status: t.status, owner: t.owner, waiting_on: t.waiting_on })),
+      now,
+      status: statusData(deps),
+      health: busHealth(store, cfg.bus, now),
+      watchdog: { ...report, incidents: incidentsOf(report, wc) },
+      budget: store.currentBudget(),
+      models: Object.fromEntries(cfg.agents.map((a) => [a.name, a.model ?? a.harness ?? a.kind])),
+      mainframe: {
+        active: store.teamByName(MAINFRAME.team) !== null || cfg.agents.some((a) => a.name.startsWith('mainframe-')),
+        roles: mainframeStatus(store, cfg, now),
+        diff: mainframeDiff(cfg),
+      },
+      page: humanPage(deps, undefined, now),
     };
   },
 
