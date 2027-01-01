@@ -7,6 +7,7 @@ import type { Store, Task, WorkerState } from './store.ts';
 import { describeCoordination } from './coordination.ts';
 import { attemptLine } from './runner.ts';
 import { prLabel } from './store.ts';
+import { resolverLines } from './address-render.ts';
 
 export type BoardOptions = {
   /** A claim older than this, with the task still open, is stalled. The hub's turnTimeoutMs. */
@@ -23,6 +24,9 @@ export type BoardOptions = {
   humanNudgeMs?: number;
   /** #481: the one-line diff summary of each finished task (files, +/−), from the mirror. Omitted: no diff shown. */
   diffs?: Map<number, string>;
+  /** #603: the members the RESOLVER section knows (agents and bots) and the coop: fan-out limit. */
+  resolverMembers?: string[];
+  maxCoopFanout?: number;
 };
 /** How a delivery mode is named on the board: the task's coordination block wins over the profile; none means mail as before. */
 export const DELIVERY_TEXT: Record<string, string> = { midturn: 'midturn', turn_boundary: 'turn_boundary', pull: 'pull' };
@@ -131,6 +135,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
   const push = named.filter((n) => (subs.get(n) ?? []).length), pull = named.filter((n) => !(subs.get(n) ?? []).length);
   const spend = store.spendLine();
   const durable = store.durablePendingAll();
+  const resolver = resolverLines(store, opts.resolverMembers ?? [...new Set(workers.map((w) => w.name))], opts.maxCoopFanout ?? 20);
   const section = (title: string, lines: string[]) => ({ title: `${title} (${lines.length})`, lines });
   return {
     counts: { open: open.length, unowned: unowned.length, claimed: claimed.length, stalled: stalled.length, findings: findings.length, notes: notes.length, decisions: decisions.length },
@@ -169,6 +174,7 @@ export function board(store: Store, workers: WorkerState[], harnesses: string[],
         const stalledCount = teamTasks.filter((task) => { const at = claimedAt(store, task); return at !== null && now - at > opts.stalledMs; }).length;
         return `${t.name} [${t.state}]${t.lead ? ` lead ${t.lead}` : ''}: ${t.aim} — members: ${members}; ${teamOpen} open${stalledCount ? `, ${stalledCount} stalled` : ''}`;
       })),
+      section('RESOLVER', resolver), // what each address means right now (#603)
       section('PAUSED', store.pausedAgents().map((p) => `${p.name}${p.pause_reason ? `: ${p.pause_reason}` : ''}`)), // who is paused, and why (#576)
       section('CLAIMED', claimed),
       section('STALLED', stalled),
@@ -192,12 +198,13 @@ export function boardText(b: Board): string {
 }
 
 /** One call for callers that have only the store and a config: workers come from the config with unknown state. */
-export function boardFrom(store: Store, cfg: { agents: { name: string; role: string; orchestrator?: boolean; profile?: string }[]; profiles?: Record<string, { delivery?: string }>; harnesses: Record<string, unknown>; turnTimeoutMs: number; lead?: { stallMinutes: number } }, opts?: Partial<BoardOptions>) {
+export function boardFrom(store: Store, cfg: { agents: { name: string; role: string; orchestrator?: boolean; profile?: string }[]; bots?: { name: string }[]; profiles?: Record<string, { delivery?: string }>; harnesses: Record<string, unknown>; turnTimeoutMs: number; maxCoopFanout?: number; lead?: { stallMinutes: number } }, opts?: Partial<BoardOptions>) {
   const workers: WorkerState[] = cfg.agents.map((a) => ({ name: a.name, role: a.role, state: 'unknown' as const }));
   const lead = cfg.agents.find((a) => a.orchestrator);
   const communication = cfg.profiles ? {
     agents: cfg.agents.map((a) => ({ name: a.name, mode: modeName(store.currentTask(a.name), a.profile ? cfg.profiles?.[a.profile]?.delivery : undefined) })),
     runs: store.openRuns().map((r) => ({ id: r.id, goal: r.goal, topology: r.topology })),
   } : undefined;
-  return board(store, workers, Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, humanNudgeMs: (cfg as { humanNudgeMs?: number }).humanNudgeMs, ...(lead ? { lead: leadStatus(store, lead.name, { stalledMs: (cfg.lead?.stallMinutes ?? 15) * 60_000 }) } : {}), ...(communication ? { communication } : {}), ...opts });
+  const resolverMembers = [...cfg.agents.map((a) => a.name), ...(cfg.bots ?? []).map((b) => b.name)];
+  return board(store, workers, Object.keys(cfg.harnesses), { stalledMs: cfg.turnTimeoutMs, notes: 20, humanNudgeMs: (cfg as { humanNudgeMs?: number }).humanNudgeMs, resolverMembers, maxCoopFanout: cfg.maxCoopFanout, ...(lead ? { lead: leadStatus(store, lead.name, { stalledMs: (cfg.lead?.stallMinutes ?? 15) * 60_000 }) } : {}), ...(communication ? { communication } : {}), ...opts });
 }
