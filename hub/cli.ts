@@ -1,3 +1,4 @@
+import { resolveAddress, type Address } from './address.ts';
 import { ensureVm, listVms, removeVm } from './agents.ts';
 import { CONFIG_PATH, budgetLimits, loadConfig, profileSummaries } from './config.ts';
 import { KITS, MAINFRAME_ROLES, startLiveRun } from './lifecycle.ts';
@@ -31,6 +32,7 @@ import { doctor, doctorText } from './doctor.ts';
 import { Store, prLabel, type WorkerState } from './store.ts';
 import { WorkflowWatcher, workflowPath } from './workflow.ts';
 import { busHealth, healthText } from './health.ts';
+import { knownMembers, lazyModule, lazyText } from './lazy-cli.ts';
 import { watch } from './watch.ts';
 
 const USAGE = `usage:
@@ -60,6 +62,9 @@ SEE STATE
   status                                list tasks, with what each one cost and why one is not running
   board                                 one read: unowned, claimed and stalled tasks, findings, notes, decisions
   health                                bus health: queue depth, oldest unread, open claims, delivery latency, stuck envelopes
+  resolve <address>                     who an address reaches right now: member:<name>, team:<id|name>, ch:<name>, coop: or human
+  lazy <member> [--busreq]              a member's start state (running, idle, reset pending); --busreq asks the hub to
+                                        start an idle one, once
   watch [--kind a,b] [--member x] [--task n] [--since seq] [--ws]
                                        the live event stream, in order, from a sequence; read-only
   agents                                the agents of the running hub: state, task, unread mail
@@ -145,6 +150,11 @@ process.on('uncaughtException', (e: Error & { stderr?: string }) => die(e.stderr
 
 /** Terminal escape sequences, 7- or 8-bit: CSI (`ESC [` … a letter) and OSC (`ESC ]` … BEL or `ESC \`). */
 const ESCAPE_SEQUENCE = /(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)/gu;
+/** The canonical form of a parsed address: `member:<name>`, `team:<id|name>`, `ch:<name>`, `coop:` or `human` (#604). */
+const addressText = (a: Address): string => a.kind === 'member' ? `member:${a.name}`
+  : a.kind === 'team' ? `team:${a.key}`
+  : a.kind === 'channel' ? `ch:${a.name}`
+  : a.kind === 'coop' ? 'coop:' : 'human';
 /**
  * Text from an agent (notes, messages, task titles): escape sequences are removed and other control or invisible
  * characters are shown as escapes, so none of it reaches the terminal as a command. Newlines and tabs stay.
@@ -496,9 +506,34 @@ switch (cmd) {
     await watch(cfg, { kinds: flag('--kind')?.split(',').map((k) => k.trim()).filter(Boolean), member: flag('--member'), task: num(flag('--task'), '--task'), since: num(flag('--since'), '--since'), ws: args.includes('--ws') });
     break;
   }
+  case 'lazy': {
+    // One member's start state (#601). The running hub knows what it is doing; when it is not up, the records answer.
+    const member = args[0];
+    if (!member) die('usage: agentbox lazy <member> [--busreq]');
+    const live = await operator(cfg, 'status', {}).then((s) => new Map(s.agents.map((a) => [a.name, a.member_state])), () => new Map<string, string>());
+    const known = knownMembers(store, cfg);
+    const lazy = lazyModule({ store, known, live: (name) => live.get(name) ?? null });
+    const answered = args.includes('--busreq') ? lazy.busreq(member, 'human') : { member, state: lazy.state(member), requested: false, why: 'read only' };
+    console.log(printable(lazyText(answered, known)));
+    if (!answered.state) process.exitCode = 1;
+    break;
+  }
   case 'health':
     console.log(printable(healthText(busHealth(store, cfg.bus))));
     break;
+  case 'resolve': {
+    // #604: the human's preview - the canonical address and the members it reaches right now; a bad one is refused.
+    const [to, ...rest] = args;
+    if (to === undefined || rest.length) die(USAGE);
+    const r = resolveAddress(to, 'human', {
+      members: [...cfg.agents.map((a) => a.name), ...cfg.bots.map((b) => b.name)],
+      store,
+      maxCoopFanout: cfg.maxCoopFanout,
+    });
+    if ('problem' in r) die(printable(r.problem));
+    console.log(`${printable(addressText(r.address))} -> ${r.members.length ? printable(r.members.join(', ')) : 'nobody'}`);
+    break;
+  }
   case 'board': {
     // Verification runs are known to the running hub only; without it, the board says so.
     const live = await operator(cfg, 'status', {}).then((s) => (s as { verify?: { running: number; waiting: number; budget: number } | null }).verify ?? undefined, () => undefined);

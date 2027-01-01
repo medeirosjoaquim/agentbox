@@ -23,6 +23,7 @@ import { EVENT_CLASSES, type EventClass } from './events.ts';
 import { accepts, newKey, OPERATOR_FILE, runOperator } from './operator.ts';
 import { drain, llmRoute } from './llm.ts';
 import { commsTools, type Wake } from './comms.ts';
+import { lazyModule, lazyText, knownMembers } from './lazy-cli.ts';
 import { mailboxOf } from './comms-store.ts';
 import { BehindBase, UncommittedChanges } from './repo.ts';
 import type { Repo } from './repo.ts';
@@ -721,6 +722,20 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
         : taken ? ok(`Task ${taken.id} "${taken.title}" is not yours to claim again: your claim on it was taken over. Only the human or the lead can give it back.`)
         : ok('No task to claim.');
     } catch (e) { return fail((e as Error).message); }
+  });
+
+  // Lazy start (#601): the state of a member that may not be running yet, and the one request that starts it. The
+  // surface is the same one `agentbox lazy` shows, so an agent and the human read the same words.
+  mcp.registerTool('lazy', {
+    description: 'The start state of a member: running, idle or reset pending, and with busreq the request that starts an idle one. '
+      + 'A member that is running, resetting or already requested is not asked again: one BUSREQ per member.',
+    inputSchema: { member: z.string().min(1).max(64), busreq: z.boolean().optional() },
+  }, async ({ member, busreq }) => {
+    const live = new Map(scheduler.progress().map((a) => [a.name, a.member_state as string]));
+    const known = knownMembers(store, cfg);
+    const lazy = lazyModule({ store, known, live: (name) => live.get(name) ?? null });
+    const r = busreq ? lazy.busreq(member, me.name) : { member, state: lazy.state(member), requested: false, why: 'read only' };
+    return r.state ? ok(lazyText(r, known)) : fail(lazyText(r, known));
   });
 
   return mcp;

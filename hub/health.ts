@@ -33,15 +33,21 @@ export type BusHealth = {
 
 const pct = (xs: number[], p: number) => { if (!xs.length) return null; const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(p * s.length))]!; };
 
+/** An unread comms envelope whose `by` deadline (#616) is due at `due` (ms): what the bus calls a missed deadline. */
+export type Deadline = { due: number; sender: string; subject: string };
+
 /** One queue's facts from its rows. `unread` are { at } in ms, `openClaims` { at }, `lat` the measured latencies. */
 export function queueOf(kind: Queue['kind'], name: string, bus: Bus, now: number,
-  unread: { at: number }[], openClaims: { at: number }[], lat: { delivered: number | null; claimed: number | null }[]): Queue {
+  unread: { at: number }[], openClaims: { at: number }[], lat: { delivered: number | null; claimed: number | null }[], deadlines: Deadline[] = []): Queue {
   const oldest_ms = unread.length ? now - Math.min(...unread.map((u) => u.at)) : null;
   const oldest_claim_ms = openClaims.length ? now - Math.min(...openClaims.map((c) => c.at)) : null;
   const delivered = lat.flatMap((l) => (l.delivered === null ? [] : [l.delivered]));
   const claimed = lat.flatMap((l) => (l.claimed === null ? [] : [l.claimed]));
   const slowest_ms = delivered.length ? Math.max(...delivered) : null;
-  const why = oldest_ms !== null && oldest_ms > bus.stuckMs ? `${unread.length} unread, the oldest ${age(-oldest_ms, 0)} old (limit ${age(-bus.stuckMs, 0)})`
+  // A deadline (#616) is missed whatever the age: an unread envelope past its `by` sticks its queue at once.
+  const missed = deadlines.filter((d) => d.due < now).sort((a, b) => a.due - b.due)[0];
+  const why = missed ? `deadline missed: ${missed.sender} "${missed.subject}" (by ${age(missed.due, now)} ago)`
+    : oldest_ms !== null && oldest_ms > bus.stuckMs ? `${unread.length} unread, the oldest ${age(-oldest_ms, 0)} old (limit ${age(-bus.stuckMs, 0)})`
     : oldest_claim_ms !== null && oldest_claim_ms > bus.claimedExpiryMs ? `${openClaims.length} claimed ${age(-oldest_claim_ms, 0)} ago by a turn that never ended (limit ${age(-bus.claimedExpiryMs, 0)})`
     : slowest_ms !== null && slowest_ms > bus.slowMs ? `slowest delivery ${age(-slowest_ms, 0)} (limit ${age(-bus.slowMs, 0)})` : null;
   return { kind, name, depth: unread.length, oldest_ms, open_claims: openClaims.length, oldest_claim_ms,
@@ -55,7 +61,8 @@ export function busHealth(store: Store, bus: Bus = DEFAULT_BUS, now = Date.now()
   for (const member of store.busMembers()) {
     const unread = store.busUnreadOf(member);
     // A member's queue is its mail and, per channel it is in, its unread posts: each cursor is its own queue below.
-    queues.push(queueOf('member', member, bus, now, unread, store.busOpenClaimsOf(member), store.busLatenciesOf(member, since)));
+    // Its comms envelopes with a `by` deadline (#616) make the same queue stuck when one is missed.
+    queues.push(queueOf('member', member, bus, now, unread, store.busOpenClaimsOf(member), store.busLatenciesOf(member, since), store.busCommsDeadlinesOf(member)));
   }
   for (const r of store.busRoomCursors()) queues.push(queueOf('channel', `${r.room} (${r.agent})`, bus, now, store.busRoomUnreadRows(r.room_id, r.agent), [], []));
   const alerts = queues.filter((q) => q.stuck);
