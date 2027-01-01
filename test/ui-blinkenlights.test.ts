@@ -154,4 +154,36 @@ test('mount streams events into the ticker, records a dismissal and ages the kee
   assert.match(el.children['.blink-keep'].textContent, /21s/);
 });
 
+test('connect then backlog fills the ticker and alerts after the page opens late', async () => {
+  const now = 1_000_000;
+  const { panel } = load({
+    Date: { now: () => now },
+    setInterval: () => 1,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    window: { Notification: { permission: 'denied' } },
+  });
+  const handlers: Record<string, (arg?: any) => void> = {};
+  const backlog = [
+    STREAM_ITEM({ seq: 1, at: now - 5000, kind: 'delivery', member: 'coder', text: 'old message' }),
+    STREAM_ITEM({ seq: 2, at: now - 4000, kind: 'escalate', member: 'coder', task: 7, text: 'task 7 waited for the human' }),
+  ];
+  const stream = {
+    connected: false,
+    seq: 0,
+    on(type: string, fn: (arg?: any) => void) { handlers[type] = fn; return () => {}; },
+    backlog: async (since: number) => { assert.equal(since, 0); return backlog; },
+  };
+  const el = fakeNode();
+  panel.mount(el, { events: [], stream, recordEvent: () => {}, fetchJSON: async () => ({}) });
+  assert.match(el.children['.blink-conn'].textContent, /connecting/);
+
+  (stream as { connected: boolean }).connected = true;
+  stream.seq = 2;
+  handlers.connect!({});
+  await new Promise((r) => setTimeout(r, 0));
+  assert.match(el.children['.blink-conn'].textContent, /connected seq=2/);
+  assert.match(el.children['.blink-ticker'].innerHTML, /old message/);
+  assert.match(el.children['.blink-alerts'].innerHTML, /data-key="escalate:7"/);
+});
+
 finishFile();

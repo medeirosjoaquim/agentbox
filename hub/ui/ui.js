@@ -44,6 +44,76 @@
     return base + path + query;
   }
 
+  /** Fetch the finite backlog from GET /events?since=... and stop once the server's ready last_seq is reached. */
+  async function fetchBacklog(key, origin, since) {
+    if (!key) throw new Error(readOnlyMessage());
+    var from = Number.isInteger(since) ? since : 0;
+    var url = new URL('/events', origin || 'http://localhost');
+    url.searchParams.set('key', key);
+    url.searchParams.set('since', String(from));
+    var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var res = await fetch(url.toString(), { headers: { Authorization: 'Bearer ' + key }, signal: controller ? controller.signal : undefined });
+    if (!res.ok) throw new Error(res.status + ' ' + res.statusText);
+    var items = [];
+    var seen = new Set();
+    var head = null;
+    var finish = function () {
+      if (controller) { try { controller.abort(); } catch (_) { /* already done */ } }
+    };
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      var all = await res.text();
+      for (var block of String(all).split(/\n\n/)) {
+        var parsed = parseSSEBlock(block);
+        if (parsed && parsed.data && typeof parsed.data === 'object' && typeof parsed.data.seq === 'number' && !seen.has(parsed.data.seq)) {
+          seen.add(parsed.data.seq); items.push(parsed.data);
+        }
+      }
+      return items;
+    }
+    var reader = res.body.getReader();
+    var decoder = new TextDecoder();
+    var buffer = '';
+    var idle = null;
+    var arm = function () {
+      if (idle) clearTimeout(idle);
+      idle = setTimeout(finish, 250);
+    };
+    arm();
+    try {
+      for (;;) {
+        var chunk = await reader.read();
+        if (chunk.done) break;
+        arm();
+        buffer += decoder.decode(chunk.value, { stream: true });
+        var at;
+        while ((at = buffer.indexOf('\n\n')) >= 0) {
+          var block = buffer.slice(0, at);
+          buffer = buffer.slice(at + 2);
+          var parsed = parseSSEBlock(block);
+          if (!parsed) continue;
+          if (parsed.event === 'ready') {
+            head = parsed.data && typeof parsed.data.last_seq === 'number' ? parsed.data.last_seq : null;
+            if (head !== null && head <= from) { finish(); return items; }
+            continue;
+          }
+          var item = parsed.data;
+          if (item && typeof item === 'object' && typeof item.seq === 'number' && !seen.has(item.seq)) {
+            seen.add(item.seq);
+            items.push(item);
+            if (head !== null && item.seq >= head) { finish(); return items; }
+          }
+        }
+      }
+    } catch (e) {
+      if (!(e && (e.name === 'AbortError' || /abort/i.test(String(e && e.message || e))))) throw e;
+    } finally {
+      if (idle) clearTimeout(idle);
+      finish();
+      try { await reader.cancel(); } catch (_) { /* already closed */ }
+    }
+    return items;
+  }
+
   function connectionText(snapshot) {
     if (!snapshot) return 'connecting…';
     if (snapshot.state === 'connected') return 'connected seq=' + snapshot.lastSeq;
@@ -248,7 +318,7 @@
     for (var id of list) mountPanel(id);
   }
 
-  function makeFetchJSON(key) {
+  function makeFetchJSON(key, backlogFn) {
     return async function fetchJSON(command, args) {
       if (!key) throw new Error(readOnlyMessage());
       if (typeof command !== 'string' || !command) throw new Error('fetchJSON needs an operator command or a URL');
@@ -256,6 +326,10 @@
       var res;
       if (command.charAt(0) === '/') {
         var url = new URL(command, origin);
+        if (url.pathname === '/events' && backlogFn) {
+          var rawSince = url.searchParams.get('since');
+          return await backlogFn(rawSince !== null && /^\d+$/.test(rawSince) ? Number(rawSince) : 0);
+        }
         url.searchParams.set('key', key);
         res = await fetch(url.toString(), { headers: { Authorization: 'Bearer ' + key } });
       } else {
@@ -298,11 +372,15 @@
       if (keepTimer) { clearInterval(keepTimer); keepTimer = null; }
       if (on && typeof setInterval === 'function') keepTimer = setInterval(function () { emitStream('keepalive', stream.seq); }, 15_000);
     };
+    var origin = root.location && root.location.origin ? root.location.origin : 'http://localhost';
+    var backlog = function (s) { return fetchBacklog(key, origin, s); };
     var stream = {
       get lastSeq() { return conn ? conn.state().lastSeq : 0; },
       get since() { return conn ? conn.state().lastSeq : 0; },
       get seq() { return conn ? conn.state().lastSeq : 0; },
       get connected() { return !!conn && conn.state().state === 'connected'; },
+      backlog: backlog,
+      fetchBacklog: backlog,
       on: function (type, fn) {
         if (typeof fn !== 'function') return function () {};
         var set = streamListeners.get(type);
@@ -349,12 +427,12 @@
         if (snapshot.state === 'connected') setKeepalive(true);
         else if (snapshot.state === 'read-only' || snapshot.state === 'disconnected' || snapshot.state === 'unauthorized') setKeepalive(false);
       },
-      onReady: function (data) { emitStream('ready', data || {}); emitStream('keepalive', data && data.last_seq); },
+      onReady: function (data) { emitStream('connect', data || {}); emitStream('ready', data || {}); emitStream('keepalive', data && data.last_seq); },
       onEvent: function (item) { notifyEvent(item); emitStream('keepalive', item && item.seq); },
     });
     ctx = {
       events: events,
-      fetchJSON: makeFetchJSON(key),
+      fetchJSON: makeFetchJSON(key, backlog),
       stream: stream,
       recordEvent: function (item) {
         if (!item || typeof item !== 'object') return;
