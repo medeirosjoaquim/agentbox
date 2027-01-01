@@ -501,10 +501,11 @@ test('inbox: the scheduler delivers a full mailbox over several turns, in order,
   const { store, cfg } = await hub({ agents: [agent('coder')], inboxPage: { messages: 4, bytes: 100 } });
   const sent = Array.from({ length: 11 }, (_, i) => { store.send({ from: 'human', to: 'coder', body: `m${i + 1}`, taskId: null }); return store.lastMessageId(); });
   const pages = join(tmpdir(), `agentbox-pages-${cfg.port}`);
-  await until(() => store.unreadCount('coder') === 0 && existsSync(pages) && readFileSync(pages, 'utf8').trim().split(' ').length === 2);
-  assert.equal(readFileSync(pages, 'utf8').trim(), '7 3'); // the last page leaves nothing, so it names nothing
-  assert.deepEqual(store.recentMessages(100).filter((m) => sent.includes(m.id)).map((m) => m.delivery_id !== null), sent.map(() => true)); // each delivered once, under its own id
-  assert.equal(store.turnsLastHour('coder'), 3); // four, four and three messages: no turn without a page
+  const seen = () => `turns ${store.turnsLastHour('coder')}, unread ${store.unreadCount('coder')}, pages ${existsSync(pages) ? JSON.stringify(readFileSync(pages, 'utf8')) : 'none'}`;
+  await until(() => store.unreadCount('coder') === 0 && existsSync(pages) && readFileSync(pages, 'utf8').trim().split(' ').length === 2, 120_000, seen);
+  assert.equal(readFileSync(pages, 'utf8').trim(), '7 3');
+  assert.deepEqual(store.recentMessages(100).filter((m) => sent.includes(m.id)).map((m) => m.delivery_id !== null), sent.map(() => true));
+  assert.equal(store.turnsLastHour('coder'), 3);
   unlinkSync(pages);
 });
 
