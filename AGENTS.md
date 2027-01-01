@@ -33,7 +33,7 @@ pull request and on every push to `main`.
 | `hub/runs.ts` | Goal runs: a validated plan of steps, each one task; moved on from the database on every tick, so restarts resume |
 | `hub/fleet.ts` | Spawns and removes agents while the hub runs |
 | `hub/events.ts` | Push wake-ups: the event classes an agent can subscribe to, and the one-line prompt it is woken with |
-| `hub/notify.ts` | Sends hub events to the orchestrator, or to the human if there is none |
+| `hub/notify.ts` | Sends hub events to the orchestrator, or to the human if there is none; mirrors a channel post to its human mirror (docs/mirror.md) |
 | `hub/acp.ts` | ACP client: hub to agent, JSON-RPC over stdio |
 | `hub/server.ts` | MCP server: agent to hub, the tools agents call |
 | `hub/durable.ts` | The same interface for a durable worker (prototype): it commits each step to storage it keeps |
