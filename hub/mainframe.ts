@@ -42,7 +42,6 @@ export const ROLE_TOOLS: Record<string, Tools> = {
   io: { allow: COMMON },
   // Read-only plus its reports, and the pause and resume of a member (#576).
   watchdog: { lead: true, allow: [...READ_TOOLS, 'watchdog_report', 'watchdog_pause', 'watchdog_resume', 'watchdog_alert', 'send_message', 'note_add', 'room_open', 'room_post', 'room_join', 'offer', 'request_help'], no_human: true },
->>>>>>> origin/dev
   'batch-1': BATCH(), 'batch-2': BATCH(), 'batch-3': BATCH(),
 };
 function BATCH(): Tools {
