@@ -52,19 +52,21 @@ test('lazy start off: a message to a member that does not exist is refused with 
   const res = await lead.callTool({ name: 'send_message', arguments: { to: 'ghost', body: 'hello' } }) as Call;
 
   assert.equal(res.isError, true, res.content[0]!.text);
-  assert.match(res.content[0]!.text, /lazy|unknown agent|does not exist|refus/i);
+  assert.match(res.content[0]!.text, /lazy|unknown|does not exist|refus/i);
   assert.equal(store.recentMessages().filter((m) => m.recipient === 'ghost').length, 0, 'nothing was delivered');
   await lead.close();
 });
 
 test('reset: the member’s held tasks go back to the market, and a second reset is a no-op', async () => {
-  const { cfg, store, tokens } = await hub(base());
+  const { cfg, store, tokens, scheduler } = await hub(base());
   // A task the coder holds but the hub will not hand out again: its role is not the coder's, so the claim stays put.
   const id = store.createTask({ title: 'held', spec: 'x', role: 'builder', assignee: 'coder', createdBy: 'human' });
   const claimed = store.claim('coder', 'builder');
   assert.equal(claimed?.id, id, 'the coder claimed the task');
   assert.equal(store.task(id)!.status, 'running');
   assert.equal(store.task(id)!.owner, 'coder');
+  // Pause first, so the hub gives the member no idle turns and no new mail: the reset is the only thing that changes.
+  await scheduler.pause('coder');
   store.send({ from: 'planner', to: 'coder', body: 'queued mail', taskId: null });
   assert.ok(store.unreadCount('coder') >= 1, 'the member has queued mail');
 

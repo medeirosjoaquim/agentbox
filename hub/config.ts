@@ -241,6 +241,12 @@ const Config = z.object({
 
   /** Bus health (#584): a queue is stuck when its oldest unread is older than `stuckMs`, a claim is stuck when a turn held it past `claimedExpiryMs`, a delivery slower than `slowMs` is named. */
   bus: z.object({ stuckMs: z.number().default(10 * 60_000), claimedExpiryMs: z.number().default(60 * 60_000), slowMs: z.number().default(60_000) }).prefault({}),
+  /** Lazy start (#583): a declared member is started by its first message or a `bus.req`, opt-in here. */
+  lazy: z.object({
+    enabled: z.boolean().default(false),
+    members: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]*$/), z.object({ harness: z.string().min(1), role: z.string().min(1), profile: profileId.optional() }).strict()).default({}),
+    max: z.number().int().min(1).optional(),
+  }).strict().prefault({}),
   lead: z.object({
     stallMinutes: z.number().int().min(1).default(15),
     /** On a stall, idle agents are told to claim the unowned work themselves; what they claim stays theirs when the lead is back. */
