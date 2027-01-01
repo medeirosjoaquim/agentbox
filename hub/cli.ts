@@ -28,6 +28,7 @@ import { isKeyed, missingKeys, removeSecret, secretUses, setSecret } from './sec
 import { Meter, usd } from './metering.ts';
 import { doctor, doctorText } from './doctor.ts';
 import { Store, prLabel, type WorkerState } from './store.ts';
+import { WorkflowWatcher, workflowPath } from './workflow.ts';
 
 const USAGE = `usage:
   agentbox <command> [options]
@@ -57,6 +58,7 @@ SEE STATE
                                          claims, stalls, cost and the rubric; --out writes report.md and report.html there,
                                          --live prints it, then streams new events until Ctrl-C (or --for)
   timeline [run]                        what happened, in order: the newest run, or one by its id
+  workflow                              the workflow policy from WORKFLOW.md: what applies now, and why a bad edit was refused
   inspect [--after-seq n] [--limit k] [--wait-idle]   the append-only event log after a sequence number; next: is the cursor
   replay <run> --to-seq <n>              the board as it was at a sequence number
   runs                                  every goal run: current step, blockers, next action
@@ -574,6 +576,18 @@ switch (cmd) {
     const runs = store.hubRuns();
     const run = runs.find((r) => r.id === runArg || r.id.startsWith(runArg))?.id ?? runArg;
     console.log(replayText(replayRun(store, run, Number(args[to + 1]))));
+    break;
+  }
+  case 'workflow': {
+    const w = new WorkflowWatcher(workflowPath(cfg));
+    const what = w.check();
+    const err = w.error();
+    const p = w.current().policy;
+    console.table([{ pattern: p.pattern, reviewer: p.reviewer ?? '-', kit: p.kit ?? '-', concurrency: p.concurrency ? JSON.stringify(p.concurrency) : '-',
+      retry_backoff_seconds: p.retry_backoff_seconds, stall_minutes: p.stall_minutes, tracker_scope: p.tracker_scope ?? '-', hooks: p.hooks ? JSON.stringify(p.hooks) : '-',
+      template: w.current().template ? `${w.current().template.length} chars` : 'none', file: workflowPath(cfg), state: what }]);
+    if (w.current().template) console.log(`Template:\n${w.current().template}`);
+    if (err) { console.log(`REFUSED (${err.kind}): ${err.message}\nThe last good policy stays active until the file is fixed.`); process.exitCode = 1; }
     break;
   }
   case 'profiles':

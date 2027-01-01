@@ -1,7 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { parseCoordination, type Coordination } from './coordination.ts';
+import { Coordination as CoordinationSchema, parseCoordination, type Coordination } from './coordination.ts';
+import { defaultCoordination, type Workflow } from './workflow.ts';
 import { oneLine } from './format.ts';
 import type { Monitor, SourceEvent } from './sources.ts';
 
@@ -614,10 +615,20 @@ export class Store {
       `SELECT id, sender, recipient, task_id, length(body) characters, reply_to, created_at, urgent, sent_ms, delivered_ms FROM messages WHERE ${where.join(' OR ')} ORDER BY id`, ...args);
   }
 
+  /** The workflow policy that gives a task without a coordination block of its own its pattern (#555); null: solo, as before. */
+  workflowPolicy: (() => Workflow['policy'] | null) | null = null;
+  setWorkflowPolicy(fn: () => Workflow['policy'] | null) { this.workflowPolicy = fn; }
+
   // --- tasks ---
   createTask(t: { title: string; spec: string; role: string; assignee?: string; createdBy: string; dependsOn?: number[]; label?: string | null; lane?: number | null; priority?: number | null; needs?: string | null; coordination?: Coordination | null }): number {
   // A block in the spec is refused here, when the task is made, if it is not valid.
-  const coordination = t.coordination === undefined ? parseCoordination(t.spec) : t.coordination;
+  let coordination = t.coordination === undefined ? parseCoordination(t.spec) : t.coordination;
+  if (!coordination && this.workflowPolicy) {
+    // No block of its own: the workflow policy decides the pattern (as `parseCoordination` would read it, so a mistake in the policy is refused here too).
+    const policy = this.workflowPolicy();
+    const d = policy ? defaultCoordination(policy, t.lane ?? null) : null;
+    if (d) coordination = CoordinationSchema.parse(d);
+  }
   // A swarm block names its lane: it is the task's lane for claiming too, unless the caller set one.
   const lane = t.lane ?? coordination?.lane ?? null;
     return this.tx(() => {
