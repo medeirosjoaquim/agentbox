@@ -33,7 +33,7 @@ TALK
 | `chat` | talk to the orchestrator; replies arrive as you type |
 | `ask <text>` | send the orchestrator one message; the reply goes to `inbox` |
 | `ask --reply <id> <text>` | answer its message; only this resumes an agent waiting for you |
-| `send <agent> [--reply <id>] <text>` | message one agent; `--reply` answers its message |
+| `send <address> [--reply <id>] <text>` | message any address (a bare name is a member); `--reply` answers its message |
 
 SEE STATE
 
@@ -109,7 +109,8 @@ Every agent
 | `list_profiles` | | the profiles with their names and missions (chat) |
 | `get_task` | `id?` | one task with its result; its own without `id` |
 | `inbox` | | its unread messages, one page; a last line from "hub" says how many remain (chat) |
-| `send_message` | `to, body, wait_for_reply?, reply_to?, urgent?, operationId?` | mail to an agent or "human"; `wait_for_reply` ends its turn until a reply names `reply_to` (chat) |
+| `send_message` | `to, body, wait_for_reply?, reply_to?, urgent?, operationId?` | mail to any address (`member:<name>`, `team:<id\|name>`, `ch:<name>`, `coop:`, `human`; a bare name is a member); `wait_for_reply` ends its turn until a reply names `reply_to` (chat) |
+| `resolve` | `address` | the members an address reaches right now; an empty, unknown or ambiguous one is refused, never guessed |
 | `message_status` | `id` | whether a message is queued or has reached its reader (chat) |
 | `finish_task` | `status: done\|failed, summary, commit?` | end its task; `commit` is the hash of its work. A done with uncommitted changes, or a failed with nobody told why, is refused once |
 | `task_claim` | `label?, lane?` | the oldest open task of its role with all dependencies done and no claim |
