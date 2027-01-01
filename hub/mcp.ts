@@ -15,6 +15,7 @@ import { Repo } from './repo.ts';
 import { exportRun } from './export.ts';
 import { appHtml, appMeta, appUri, viewOf } from './app.ts';
 import { pageText, type Page } from './page.ts';
+import { busHealth, healthText } from './health.ts';
 import { activity, activityText, ACTIVITY_LIMIT } from './activity.ts';
 import { boardFrom, boardText } from './board.ts';
 import { inspect, inspectText } from './inspect.ts';
@@ -209,6 +210,8 @@ mcp.registerTool('board', {
     + 'The hub is not asked for agent states, so only a role nobody has counts as missing.',
   ...app('board'),
 }, () => appAttempt(() => boardFrom(store, config()), (b) => boardText(b as ReturnType<typeof boardFrom>)));
+mcp.registerTool('health', { description: 'Bus health (#584): per member and channel the unread depth, the oldest unread age, open claims and delivery latency (p50/p90), the worst three queues, the oldest stuck envelope and the slowest delivery, from the records alone (the hub need not be running).' },
+  () => attempt(() => healthText(busHealth(store, config().bus))));
 mcp.registerResource('board', appUri('board'), { title: 'agentbox board', mimeType: 'text/html' },
   (uri) => ({ contents: [{ uri: uri.href, mimeType: 'text/html', text: appHtml('board') }] }));
 
