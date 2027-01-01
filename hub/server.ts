@@ -9,6 +9,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod';
 import type { Bots } from './bots.ts';
 import { deliveryOf, profileSummaries, type AgentConfig, type HubConfig } from './config.ts';
+import { trackerFrom, trackerTools } from './tracker.ts';
 import { openPr } from './github.ts';
 import type { Fleet } from './fleet.ts';
 import { deliverEvents, notify } from './notify.ts';
@@ -578,6 +579,21 @@ function toolsFor(me: AgentConfig, { cfg, store, tokens, scheduler, fleet, repo,
   if (me.orchestrator) leadTools(mcp, me, { cfg, store, scheduler, fleet, repo }, once);
   teamTools(mcp, me, { cfg, store, scheduler, fleet }, once);
   const claimFilter = { label: z.string().min(1).max(100).optional(), lane: z.number().int().min(0).optional() };
+  if (cfg.tracker) {
+    // Tracker writes for a worker: the hub performs them on the host with its own credential (#554, SPEC 11.5).
+    const tracker = trackerTools(trackerFrom(cfg.tracker), me, { cfg, store, ...(repo ? { repo } : {}) });
+    // Async on purpose: a refused or failed write is answered as an error, never an unhandled rejection.
+    const write = async (fn: () => Promise<unknown>) => { try { return ok(await fn()); } catch (e) { return fail((e as Error).message); } };
+    mcp.registerTool('tracker_comment', { description: `Comment on the tracker issue of your task (${cfg.tracker.type}), from the hub: no tracker token is in your VM.`,
+      inputSchema: { issue: z.string().min(1).max(40), body: z.string().min(1).max(8000) } }, ({ issue, body }) => write(() => tracker.comment({ issue, body })));
+    mcp.registerTool('tracker_label', { description: 'Add or remove a label on the tracker issue of your task.', inputSchema: { issue: z.string().min(1).max(40), label: z.string().min(1).max(60), remove: z.boolean().default(false) } },
+      ({ issue, label, remove }) => write(() => tracker.label({ issue, label, remove })));
+    mcp.registerTool('tracker_state', { description: 'Move the tracker issue of your task to a state.', inputSchema: { issue: z.string().min(1).max(40), state: z.string().min(1).max(40) } },
+      ({ issue, state }) => write(() => tracker.state({ issue, state })));
+    mcp.registerTool('tracker_pr', { description: 'Open the pull request of your finished task for its tracker issue, from the hub. Call finish_task first. Optional title and body.',
+      inputSchema: { issue: z.string().min(1).max(40), title: z.string().max(200).optional(), body: z.string().max(20_000).optional() } }, ({ issue, title, body }) => write(() => tracker.pr({ issue, title, body })));
+  }
+
   mcp.registerTool('task_claim', {
     description: 'Claim the oldest task that is open, has all dependencies done, matches your role (or is pinned to you) and has no claim. '
       + 'The hub records you as its claimer and starts it with you: your next turn is the task. Optional label and lane filters.',

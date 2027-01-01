@@ -4,6 +4,7 @@ import { cpus } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import { TrackerConfig } from './tracker.ts';
 
 /** "HH:MM", 00:00 to 23:59. */
 const Clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
@@ -107,6 +108,8 @@ const Config = z.object({
   db: z.string().default('hub.db'),
   /** Your project. Agents get its branch; finished work lands in the mirror as task/<id>. */
   repo: z.object({ path: z.string(), branch: z.string().default('main'), mirror: z.string().default('repo.git') }).optional(),
+  /** An issue tracker the hub reads work from and writes to for workers (#554, hub/tracker.ts). */
+  tracker: TrackerConfig.optional(),
   github: z.object({
     /** OWNER/REPO. Read from the project's origin remote when omitted. */
     repo: z.string().optional(),

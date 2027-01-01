@@ -456,6 +456,17 @@ async function act(prompt: string) {
     return void await call('finish_task', { status: 'done', summary: 'slow but fine' });
   }
   if (prompt.includes('STEPS')) return void await steps();
+  if (/^Tracker issue (#\d+): /m.test(prompt)) { // a task from the tracker: comment, finish, open the PR through the hub; says what token it sees
+    const issue = /^Tracker issue (#\d+): /m.exec(prompt)![1]!;
+    await call('tracker_comment', { issue, body: 'on it' });
+    await call('note_add', { title: 'tracker token', body: `GH_TOKEN=${process.env.GH_TOKEN ?? 'none'} GITHUB_TOKEN=${process.env.GITHUB_TOKEN ?? 'none'}` });
+    const commit = issue === '#7'; // only the first issue's work is committed and gets a pull request
+    if (commit) execSync('echo login > login.txt && git add login.txt && git -c user.name=a -c user.email=a@a commit -qm login');
+    await call('finish_task', { status: 'done', summary: 'fixed', ...(commit ? { commit: execSync('git rev-parse HEAD').toString().trim() } : {}) });
+    if (commit) await call('tracker_pr', { issue, title: `Fix ${issue}` });
+    return;
+  }
+  if (prompt.includes('TRACKER-FOREIGN')) return void await call('tracker_comment', { issue: '#99', body: 'not mine' }); // another agent's issue
   if (prompt.includes('TOOL-SLOW')) { // one named tool call that ends, then silence: the alert names the call
     send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call', toolCallId: 'slow', title: 'long build' } } });
     await new Promise((r) => setTimeout(r, 100));
